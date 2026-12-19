@@ -8,6 +8,7 @@ pub mod climate_25d;
 pub mod elevation;
 pub mod error;
 pub mod grid;
+pub mod hydrology;
 pub mod noise;
 pub mod params;
 pub mod spherical_pde;
@@ -30,6 +31,10 @@ pub use climate_25d::{
 pub use elevation::WorldElevation;
 pub use error::EngineError;
 pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
+pub use hydrology::{
+    D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
+    compute_hydrology, compute_hydrology_with_config,
+};
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;
 pub use spherical_pde::{

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use aether_engine::{ClassificationMaps, Grid, SimClimate};
+use aether_engine::{ClassificationMaps, D8_OFFSETS, Grid, HydrologyMaps, LakeKind, SimClimate};
 use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 
@@ -28,6 +28,9 @@ const LAND_MASK_COLOR: Rgba<u8> = Rgba([44, 50, 62, 255]);
 const VECTOR_COLOR: Rgba<u8> = Rgba([244, 248, 255, 255]);
 const SST_PAIR_DOT: Rgba<u8> = Rgba([255, 255, 255, 255]);
 const SST_PAIR_RING: Rgba<u8> = Rgba([12, 16, 24, 255]);
+const RIVER_COLOR: Rgba<u8> = Rgba([44, 152, 236, 255]);
+const FRESHWATER_LAKE_COLOR: [u8; 3] = [44, 134, 218];
+const ENDORHEIC_LAKE_COLOR: [u8; 3] = [56, 186, 178];
 
 const MAP_W: u32 = 512;
 const MAP_H: u32 = 256;
@@ -82,11 +85,16 @@ pub(crate) struct ImageDiffMetrics {
 }
 
 /// Renders a 2x3 multi-panel Stage 1.5 visual atlas and saves it to `out_path`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atlas composer combines distinct climate, classification, and hydrology layers"
+)]
 pub(crate) fn render_world_atlas(
     edit_elev: &Grid<f32>,
     climate: &SimClimate,
     sim_classes: &ClassificationMaps,
     edit_classes: &ClassificationMaps,
+    hydrology: &HydrologyMaps,
     summary: &AtlasSummary<'_>,
     earth_refs: Option<EarthOverlayRefs<'_>>,
     out_path: &Path,
@@ -164,28 +172,32 @@ pub(crate) fn render_world_atlas(
         draw_landmarks(&mut img, ox, oy, refs.landmarks);
         draw_precip_annual_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-        // Panel (0, 1): Modeled Ecological Biomes (High-Res Hillshaded)
+        // Panel (0, 1): Modeled Ecological Biomes + Rivers & Lakes (High-Res Hillshaded)
         let biome_title = format!(
-            "4. MODELED ECOLOGICAL BIOMES ({}X{})",
+            "4. BIOMES + RIVERS & LAKES ({}X{})",
             edit_elev.width(),
             edit_elev.height()
         );
         let (ox, oy) = open_panel(&mut img, 0, 1, &biome_title);
-        render_shaded_categorical_map(
+        render_shaded_biome_with_lakes(
             &mut img,
             ox,
             oy,
             &edit_classes.biome,
+            &hydrology.lake_mask,
             edit_elev,
-            biome_color,
         );
+        draw_river_network(&mut img, ox, oy, hydrology);
         draw_caption(
             &mut img,
             ox,
             oy,
             &format!(
-                "{}/14 LAND BIOMES (RAINFOREST, FOREST, GRASSLAND, DESERT, BOREAL, TUNDRA, ALPINE, ICE)",
-                report.biome_class_count
+                "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
+                report.biome_class_count,
+                report.freshwater_lake_count,
+                report.endorheic_lake_count,
+                report.max_discharge_m3ps
             ),
         );
 
@@ -272,26 +284,30 @@ pub(crate) fn render_world_atlas(
         );
 
         let biome_title = format!(
-            "6. MODELED ECOLOGICAL BIOMES ({}X{})",
+            "6. BIOMES + RIVERS & LAKES ({}X{})",
             edit_elev.width(),
             edit_elev.height()
         );
         let (ox, oy) = open_panel(&mut img, 2, 1, &biome_title);
-        render_shaded_categorical_map(
+        render_shaded_biome_with_lakes(
             &mut img,
             ox,
             oy,
             &edit_classes.biome,
+            &hydrology.lake_mask,
             edit_elev,
-            biome_color,
         );
+        draw_river_network(&mut img, ox, oy, hydrology);
         draw_caption(
             &mut img,
             ox,
             oy,
             &format!(
-                "{}/14 ECOLOGICAL BIOMES (ELEVATION-, ARIDITY- & SEASONALITY-AWARE)",
-                report.biome_class_count
+                "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
+                report.biome_class_count,
+                report.freshwater_lake_count,
+                report.endorheic_lake_count,
+                report.max_discharge_m3ps
             ),
         );
     }
@@ -719,28 +735,31 @@ where
     );
 }
 
-fn render_shaded_categorical_map<F>(
+fn render_shaded_biome_with_lakes(
     img: &mut RgbaImage,
     ox: u32,
     oy: u32,
-    grid: &Grid<u8>,
+    biome_grid: &Grid<u8>,
+    lake_mask: &Grid<u8>,
     elev: &Grid<f32>,
-    palette_fn: F,
-) where
-    F: Fn(u8) -> [u8; 3],
-{
+) {
     let dy_m = elev.dy_m();
     render_map(
         img,
         ox,
         oy,
-        (grid.width(), grid.height()),
+        (biome_grid.width(), biome_grid.height()),
         |px, py, sx, sy| {
-            let id = *grid.get(sx, sy);
-            let rgb = palette_fn(id);
+            let id = *biome_grid.get(sx, sy);
+            let lake = *lake_mask.get(sx, sy);
             let mut pixel = if id == 0 {
-                opaque(rgb)
+                opaque(biome_color(0))
+            } else if lake == LakeKind::Freshwater.id() {
+                opaque(FRESHWATER_LAKE_COLOR)
+            } else if lake == LakeKind::Endorheic.id() {
+                opaque(ENDORHEIC_LAKE_COLOR)
             } else {
+                let rgb = biome_color(id);
                 let dx_m = elev.dx_m(sy).max(1.0);
                 let (dz_dx, dz_dy) = central_gradient(elev, sx, sy, dx_m, dy_m);
                 let shade = 1.0 + ((-dz_dx * 0.7 - dz_dy * 0.7) * 28.0).clamp(-0.24, 0.24);
@@ -751,7 +770,7 @@ fn render_shaded_categorical_map<F>(
                 let shade_f32 = shade as f32;
                 apply_shade(rgb, shade_f32)
             };
-            let (east_id, south_id) = east_south(grid, sx, sy);
+            let (east_id, south_id) = east_south(biome_grid, sx, sy);
             if (id == 0) != (east_id == 0) || (id == 0) != (south_id == 0) {
                 pixel = blend(pixel, COAST_COLOR, 0.65);
             }
@@ -761,6 +780,71 @@ fn render_shaded_categorical_map<F>(
             pixel
         },
     );
+}
+
+/// Overlays D8 rivers scaled smoothly by `log10(discharge_m3ps)` onto a panel.
+fn draw_river_network(img: &mut RgbaImage, ox: u32, oy: u32, hydrology: &HydrologyMaps) {
+    const MIN_DRAW_Q_M3PS: f32 = 1_200.0;
+    let w = hydrology.discharge_m3ps.width();
+    let h = hydrology.discharge_m3ps.height();
+    let q_s = hydrology.discharge_m3ps.as_slice();
+    let dir_s = hydrology.flow_dir.as_slice();
+    let lake_s = hydrology.lake_mask.as_slice();
+
+    let sx_scale = f64::from(MAP_W) / w as f64;
+    let sy_scale = f64::from(MAP_H) / h as f64;
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let q = q_s[idx];
+            if q < MIN_DRAW_Q_M3PS || lake_s[idx] != 0 {
+                continue;
+            }
+            let dir = dir_s[idx];
+            if dir >= 8 {
+                continue;
+            }
+            let (dx, dy) = D8_OFFSETS[usize::from(dir)];
+            let nx_raw = x.cast_signed() + dx;
+            let ny_raw = y.cast_signed() + dy;
+            if ny_raw < 0 || ny_raw >= h.cast_signed() {
+                continue;
+            }
+            // Skip drawing a long horizontal streak across the antimeridian seam.
+            if nx_raw < 0 || nx_raw >= w.cast_signed() {
+                continue;
+            }
+
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "panel pixel coordinates fit in i32"
+            )]
+            let (x0, y0, x1, y1) = (
+                ((x as f64 + 0.5) * sx_scale).round() as i32,
+                ((y as f64 + 0.5) * sy_scale).round() as i32,
+                ((nx_raw as f64 + 0.5) * sx_scale).round() as i32,
+                ((ny_raw as f64 + 0.5) * sy_scale).round() as i32,
+            );
+
+            // Smooth log-discharge alpha (0.35 for ~1,200 m³/s up to 0.95 for >= 100,000 m³/s)
+            let log_t = ((q.log10() - 3.0) / 2.2).clamp(0.0, 1.0);
+            let alpha = 0.35 + 0.60 * log_t;
+            draw_panel_line(img, (ox, oy), (x0, y0), (x1, y1), RIVER_COLOR, alpha);
+            // Major continental rivers (>= 25,000 m³/s) get a subtle 2-pixel emphasis.
+            if q >= 25_000.0 {
+                draw_panel_line(
+                    img,
+                    (ox, oy),
+                    (x0 + 1, y0),
+                    (x1 + 1, y1),
+                    RIVER_COLOR,
+                    alpha * 0.65,
+                );
+            }
+        }
+    }
 }
 
 /// Signed copy of a grid cell index, for `Grid::get_wrapped` neighbour offsets.

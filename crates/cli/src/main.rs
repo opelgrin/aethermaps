@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use aether_engine::{
     Biome, ClassificationMaps, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT,
-    DEFAULT_SIM_WIDTH, Grid, KoppenClass, PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig,
-    SimObserver, SimProgress, SimStage, SyntheticWorldKind, classify_edit_grid, classify_sim_grid,
-    generate_synthetic_world, koppen_agreement, simulate_climate,
+    DEFAULT_SIM_WIDTH, Grid, HydrologyMaps, KoppenClass, PlanetParams, SEAWATER_FREEZING_C,
+    SimClimate, SimConfig, SimObserver, SimProgress, SimStage, SyntheticWorldKind,
+    classify_edit_grid, classify_sim_grid, compute_hydrology, generate_synthetic_world,
+    koppen_agreement, simulate_climate,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -191,6 +192,10 @@ fn run_validate(
     let earth_sim_classes = classify_sim_grid(&earth_climate)?;
     let earth_edit_classes = classify_edit_grid(&earth_climate, &earth_edit)?;
     let earth_cls_ms = earth_cls_start.elapsed().as_secs_f64() * 1_000.0;
+
+    let earth_hyd_start = Instant::now();
+    let earth_hydro = compute_hydrology(&earth_climate, &earth_edit, &params)?;
+    let earth_hyd_ms = earth_hyd_start.elapsed().as_secs_f64() * 1_000.0;
     let earth_elapsed_ms = earth_start.elapsed().as_secs_f64() * 1_000.0;
 
     let earth_koppen_score =
@@ -217,9 +222,11 @@ fn run_validate(
         &earth_climate,
         &earth_sim_classes,
         &earth_edit_classes,
+        &earth_hydro,
         earth_elapsed_ms,
         earth_timings,
         earth_cls_ms,
+        earth_hyd_ms,
         "earth_atlas.png",
     );
 
@@ -237,9 +244,10 @@ fn run_validate(
         &earth_climate,
         &earth_sim_classes,
         &earth_edit_classes,
+        &earth_hydro,
         &AtlasSummary {
             title: &earth_title,
-            subtitle: "STAGE 1.5A: OCEAN + WINDS + TEMP + PRECIP + KOPPEN-GEIGER & ECOLOGICAL BIOMES",
+            subtitle: "STAGE 1.5: OCEAN + WINDS + TEMP + PRECIP + BIOMES + PRIORITY-FLOOD HYDROLOGY",
             report: &earth_report,
         },
         Some(EarthOverlayRefs {
@@ -360,6 +368,10 @@ fn run_validate(
         let sim_classes = classify_sim_grid(&climate)?;
         let edit_classes = classify_edit_grid(&climate, &edit)?;
         let cls_ms = cls_start.elapsed().as_secs_f64() * 1_000.0;
+
+        let hyd_start = Instant::now();
+        let hydro = compute_hydrology(&climate, &edit, &params)?;
+        let hyd_ms = hyd_start.elapsed().as_secs_f64() * 1_000.0;
         let elapsed_ms = w_start.elapsed().as_secs_f64() * 1_000.0;
 
         let slug = kind.slug();
@@ -372,20 +384,23 @@ fn run_validate(
             &climate,
             &sim_classes,
             &edit_classes,
+            &hydro,
             elapsed_ms,
             timings,
             cls_ms,
+            hyd_ms,
             &atlas_file,
         );
 
         let subtitle = format!(
-            "STAGE 1.5A KOPPEN-GEIGER + ECOLOGICAL BIOMES (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
+            "STAGE 1.5 BIOMES + PRIORITY-FLOOD HYDROLOGY (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
         );
         render_world_atlas(
             &edit,
             &climate,
             &sim_classes,
             &edit_classes,
+            &hydro,
             &AtlasSummary {
                 title: kind.display_name(),
                 subtitle: &subtitle,
@@ -402,8 +417,8 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 6,
-        phase: "phase-1.5a".to_string(),
+        schema_version: 7,
+        phase: "phase-1.5".to_string(),
         sim_width,
         sim_height,
         synthetic_edit_width: edit_width,
@@ -430,7 +445,7 @@ fn run_validate(
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, cls {:>3.0}) | T={:>4.1}C | P={:>4.0} mm/yr | K={:>2} B={:>2} | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} | Qmax={:>7.0} m3/s | L={}/{} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
@@ -438,10 +453,12 @@ fn run_validate(
             w.temperature_elapsed_ms,
             w.moisture_elapsed_ms,
             w.classification_elapsed_ms,
+            w.hydrology_elapsed_ms,
             w.temp_mean_c,
             w.global_mean_precip_mm_yr,
-            w.koppen_class_count,
-            w.biome_class_count,
+            w.max_discharge_m3ps,
+            w.freshwater_lake_count,
+            w.endorheic_lake_count,
             w.atlas_file
         );
     }
@@ -610,9 +627,11 @@ fn summarize_world(
     climate: &SimClimate,
     sim_classes: &ClassificationMaps,
     edit_classes: &ClassificationMaps,
+    hydrology: &HydrologyMaps,
     elapsed_ms: f64,
     timings: StageTimings,
     classification_elapsed_ms: f64,
+    hydrology_elapsed_ms: f64,
     atlas_file: &str,
 ) -> WorldReport {
     let sim_grid = &climate.sim_elevation_m;
@@ -707,6 +726,7 @@ fn summarize_world(
     let biome_class_count = count_distinct_land_ids(&edit_classes.biome);
     let classes_valid = sim_classes.is_valid_for(sim_grid.width(), sim_grid.height())
         && edit_classes.is_valid_for(edit_grid.width(), edit_grid.height());
+    let hydro_valid = hydrology.is_valid_for(edit_grid.width(), edit_grid.height());
 
     let all_finite = edit_grid.is_all_finite() && climate.is_valid();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
@@ -720,6 +740,7 @@ fn summarize_world(
         precip_min_mm_yr >= 0.0 && (600.0..=1_400.0).contains(&global_mean_precip_mm_yr);
     let invariants_passed = all_finite
         && classes_valid
+        && hydro_valid
         && mean_conserved
         && bounded
         && has_both
@@ -742,6 +763,7 @@ fn summarize_world(
         temperature_elapsed_ms: timings.temperature_ms,
         moisture_elapsed_ms: timings.moisture_ms,
         classification_elapsed_ms,
+        hydrology_elapsed_ms,
         min_elevation_m,
         max_elevation_m,
         mean_elevation_m,
@@ -762,6 +784,12 @@ fn summarize_world(
         precip_max_mm_yr,
         koppen_class_count,
         biome_class_count,
+        freshwater_lake_count: hydrology.stats.freshwater_lake_count,
+        endorheic_lake_count: hydrology.stats.endorheic_lake_count,
+        max_discharge_m3ps: hydrology.stats.max_discharge_m3ps,
+        total_runoff_m3ps: hydrology.stats.total_runoff_m3ps,
+        ocean_outflow_m3ps: hydrology.stats.ocean_outflow_m3ps,
+        lake_evap_m3ps: hydrology.stats.lake_evap_m3ps,
         all_finite,
         invariants_passed,
         atlas_file: atlas_file.to_string(),
@@ -826,6 +854,7 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             moisture_elapsed_delta_ms: wb.moisture_elapsed_ms - wa.moisture_elapsed_ms,
             classification_elapsed_delta_ms: wb.classification_elapsed_ms
                 - wa.classification_elapsed_ms,
+            hydrology_elapsed_delta_ms: wb.hydrology_elapsed_ms - wa.hydrology_elapsed_ms,
             land_fraction_delta: wb.land_fraction - wa.land_fraction,
             mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
             max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
@@ -835,6 +864,7 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             temp_mean_delta_c: wb.temp_mean_c - wa.temp_mean_c,
             global_mean_precip_delta_mm_yr: wb.global_mean_precip_mm_yr
                 - wa.global_mean_precip_mm_yr,
+            max_discharge_delta_m3ps: wb.max_discharge_m3ps - wa.max_discharge_m3ps,
             invariants_passed_a: wa.invariants_passed,
             invariants_passed_b: wb.invariants_passed,
         });
@@ -964,6 +994,7 @@ mod tests {
             let climate = simulate_climate(&world, &params, &sim_cfg, &mut timer).unwrap();
             let sim_classes = classify_sim_grid(&climate).unwrap();
             let edit_classes = classify_edit_grid(&climate, &edit).unwrap();
+            let hydro = compute_hydrology(&climate, &edit, &params).unwrap();
             let report = summarize_world(
                 "w",
                 "synthetic",
@@ -972,8 +1003,10 @@ mod tests {
                 &climate,
                 &sim_classes,
                 &edit_classes,
+                &hydro,
                 0.0,
                 timer.finish(),
+                0.0,
                 0.0,
                 "w.png",
             );
