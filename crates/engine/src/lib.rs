@@ -2,18 +2,28 @@
 
 //! Pure, deterministic terrain, climate, and hydrology engine for AetherMaps.
 
+pub mod climate;
 pub mod elevation;
 pub mod error;
 pub mod grid;
 pub mod noise;
 pub mod params;
+pub mod spherical_pde;
 pub mod terrain;
 
+pub use climate::{
+    CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR, NoopObserver, OceanClimate,
+    SimClimate, SimConfig, SimMetadata, SimObserver, SimProgress, SimStage,
+};
 pub use elevation::WorldElevation;
 pub use error::EngineError;
 pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;
+pub use spherical_pde::{
+    AdvectionForm, CellKind, PdeSolution, PdeSolveStats, PdeSolverConfig, SphericalGeometry,
+    SphericalPdeSpec, solve_spherical_pde,
+};
 pub use terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
     generate_synthetic_world,

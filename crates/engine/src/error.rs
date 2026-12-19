@@ -23,4 +23,20 @@ pub enum EngineError {
     /// Input raster contained `NaN` or `Inf`.
     #[error("non-finite floating-point value encountered in {context}")]
     NonFiniteValue { context: &'static str },
+
+    /// Two grids that must share identical dimensions had mismatched shapes.
+    #[error(
+        "grid dimension mismatch in {context}: expected {expected_width}x{expected_height}, got {actual_width}x{actual_height}"
+    )]
+    GridDimensionMismatch {
+        context: &'static str,
+        expected_width: usize,
+        expected_height: usize,
+        actual_width: usize,
+        actual_height: usize,
+    },
+
+    /// Simulation was cancelled by the caller's observer.
+    #[error("simulation cancelled")]
+    Cancelled,
 }
