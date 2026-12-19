@@ -11,15 +11,17 @@ use std::time::Instant;
 
 use aether_engine::{
     DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, Grid,
-    PlanetParams, SyntheticWorldKind, generate_synthetic_world,
+    NoopObserver, PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SyntheticWorldKind,
+    generate_synthetic_world, simulate_climate,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
-use crate::fixtures::EarthFixtures;
+use crate::fixtures::{EarthFixtures, OceanSstContrast};
 use crate::report::{
-    DiffReport, ImageDiffReport, LandmarkElevationReport, ValidationReport, WorldDiff, WorldReport,
+    DiffReport, ImageDiffReport, LandmarkElevationReport, OceanSstContrastReport, ValidationReport,
+    WorldDiff, WorldReport,
 };
 
 #[derive(Debug, Parser)]
@@ -114,51 +116,54 @@ fn run_validate(
 
     let params = PlanetParams::default();
     params.validate()?;
+    let sim_config = SimConfig::new(sim_width, sim_height);
+    sim_config.validate()?;
 
     let mut worlds = Vec::with_capacity(4);
 
     // 1. Earth fixture world
     let earth_start = Instant::now();
     let earth = EarthFixtures::load(fixtures_dir)?;
-    let earth_sim =
-        earth
-            .elevation
-            .downsample_for_sim(sim_width, sim_height, params.sea_level_offset_m)?;
+    let ocean_start = Instant::now();
+    let earth_climate =
+        simulate_climate(&earth.elevation, &params, &sim_config, &mut NoopObserver)?;
+    let earth_ocean_ms = ocean_start.elapsed().as_secs_f64() * 1_000.0;
     let earth_elapsed_ms = earth_start.elapsed().as_secs_f64() * 1_000.0;
-    // Every edit-grid statistic, atlas panel, and landmark readout uses effective elevation so it
-    // stays comparable with the sim grid, which `downsample_for_sim` already offsets.
+
     let earth_edit = earth.elevation.effective_grid(params.sea_level_offset_m);
     let earth_report = summarize_world(
         "earth",
         "fixture",
         None,
         &earth_edit,
-        &earth_sim,
+        &earth_climate,
         earth_elapsed_ms,
+        earth_ocean_ms,
         "earth_atlas.png",
     );
 
     let earth_title = format!(
-        "EARTH REFERENCE (FIXTURE {}X{})",
+        "EARTH REFERENCE (FIXTURE {}X{}, SIM {}X{})",
         earth.elevation.width(),
-        earth.elevation.height()
+        earth.elevation.height(),
+        sim_width,
+        sim_height
     );
     let land_ids = |ids: &BTreeMap<String, u8>| ids.values().filter(|&&id| id != 0).count();
     let encoding = &earth.reference.koppen_encoding;
     render_world_atlas(
         &earth_edit,
-        &earth_sim,
+        &earth_climate,
         &AtlasSummary {
             title: &earth_title,
-            subtitle: "16-BIT ELEVATION + AREA-WEIGHTED SIM GRID + KOPPEN & ZONE REFS",
+            subtitle: "STAGE 1.1: STOMMEL OCEAN GYRES + MONTHLY SST + SEA ICE + EARTH REFS",
             report: &earth_report,
         },
         Some(EarthOverlayRefs {
             koppen: &earth.koppen,
-            zone: &earth.zone,
             koppen_class_count: land_ids(&encoding.class_ids),
-            zone_count: land_ids(&encoding.zone_ids),
             landmarks: &earth.reference.landmarks,
+            sst_contrasts: &earth.reference.ocean_sst_contrasts,
         }),
         &out_dir.join(&earth_report.atlas_file),
     )?;
@@ -169,8 +174,8 @@ fn run_validate(
         .iter()
         .map(|lm| {
             let edit_elevation_m = earth_edit.sample_bilinear(lm.lat, lm.lon);
-            let (sx, sy) = earth_sim.nearest_cell(lm.lat, lm.lon);
-            let sim_elevation_m = *earth_sim.get(sx, sy);
+            let (sx, sy) = earth_climate.sim_elevation_m.nearest_cell(lm.lat, lm.lon);
+            let sim_elevation_m = *earth_climate.sim_elevation_m.get(sx, sy);
             LandmarkElevationReport {
                 name: lm.name.clone(),
                 lat: lm.lat,
@@ -185,6 +190,9 @@ fn run_validate(
         })
         .collect();
 
+    let earth_ocean_sst_contrasts =
+        evaluate_sst_contrasts(&earth_climate, &earth.reference.ocean_sst_contrasts);
+
     worlds.push(earth_report);
 
     // 2. Three synthetic fantasy worlds
@@ -192,7 +200,9 @@ fn run_validate(
         let seed = kind.default_seed();
         let w_start = Instant::now();
         let world = generate_synthetic_world(kind, edit_width, edit_height, seed)?;
-        let sim = world.downsample_for_sim(sim_width, sim_height, params.sea_level_offset_m)?;
+        let ocean_start = Instant::now();
+        let climate = simulate_climate(&world, &params, &sim_config, &mut NoopObserver)?;
+        let ocean_ms = ocean_start.elapsed().as_secs_f64() * 1_000.0;
         let elapsed_ms = w_start.elapsed().as_secs_f64() * 1_000.0;
         let edit = world.effective_grid(params.sea_level_offset_m);
 
@@ -203,17 +213,18 @@ fn run_validate(
             "synthetic",
             Some(seed),
             &edit,
-            &sim,
+            &climate,
             elapsed_ms,
+            ocean_ms,
             &atlas_file,
         );
 
         let subtitle = format!(
-            "DETERMINISTIC 3D SPHERICAL TERRAIN (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
+            "STAGE 1.1 OCEAN GYRES & SST (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
         );
         render_world_atlas(
             &edit,
-            &sim,
+            &climate,
             &AtlasSummary {
                 title: kind.display_name(),
                 subtitle: &subtitle,
@@ -230,8 +241,8 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 1,
-        phase: "phase-0".to_string(),
+        schema_version: 2,
+        phase: "phase-1.1".to_string(),
         sim_width,
         sim_height,
         synthetic_edit_width: edit_width,
@@ -240,6 +251,7 @@ fn run_validate(
         all_invariants_passed,
         worlds,
         earth_landmarks,
+        earth_ocean_sst_contrasts,
     };
 
     let report_path = out_dir.join("report.json");
@@ -255,13 +267,27 @@ fn run_validate(
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms | land={:>5.1}% | elev=[{:>6.0}, {:>5.0}] m | {}",
+            "  - {:<15} {:>6.1} ms (ocean {:>5.1} ms) | land={:>5.1}% | sst=[{:>5.1}, {:>4.1}] C (mean {:>4.1} C) | {}",
             w.name,
             w.elapsed_ms,
+            w.ocean_elapsed_ms,
             w.land_fraction * 100.0,
-            w.min_elevation_m,
-            w.max_elevation_m,
+            w.sst_min_c,
+            w.sst_max_c,
+            w.sst_mean_c,
             w.atlas_file
+        );
+    }
+    println!("  Earth ocean SST contrasts (modeled vs ref):");
+    for c in &report.earth_ocean_sst_contrasts {
+        let status = if c.sign_matches {
+            "OK"
+        } else {
+            "SIGN MISMATCH"
+        };
+        println!(
+            "    - {:<20} A={:>5.1}C B={:>5.1}C | delta={:>+5.1}C (ref {:>+5.1}C) [{status}]",
+            c.pair, c.point_a_sst_mean_c, c.point_b_sst_mean_c, c.modeled_delta_c, c.ref_delta_c
         );
     }
 
@@ -274,31 +300,140 @@ fn run_validate(
     Ok(())
 }
 
-/// Summarizes one world from its effective (sea-level-offset) edit and sim grids.
-///
-/// Both grids must already have `sea_level_offset_m` applied, so `>= 0.0` is land on each and
-/// their area-weighted means are directly comparable.
+/// Evaluates all Earth cross-ocean SST contrast pairs against modeled annual mean SST.
+fn evaluate_sst_contrasts(
+    climate: &SimClimate,
+    contrasts: &[OceanSstContrast],
+) -> Vec<OceanSstContrastReport> {
+    let mean_sst = climate.ocean.annual_mean_sst_c();
+    contrasts
+        .iter()
+        .map(|pair| {
+            let sst_a = sample_nearest_ocean(
+                &mean_sst,
+                &climate.ocean_mask,
+                pair.point_a.lat,
+                pair.point_a.lon,
+            );
+            let sst_b = sample_nearest_ocean(
+                &mean_sst,
+                &climate.ocean_mask,
+                pair.point_b.lat,
+                pair.point_b.lon,
+            );
+            let modeled_delta_c = sst_a - sst_b;
+            let sign_matches = (f64::from(modeled_delta_c) * pair.delta_mean_c) > 0.0;
+            OceanSstContrastReport {
+                pair: pair.pair.clone(),
+                point_a_name: pair.point_a.name.clone(),
+                point_b_name: pair.point_b.name.clone(),
+                point_a_sst_mean_c: sst_a,
+                point_b_sst_mean_c: sst_b,
+                modeled_delta_c,
+                ref_delta_c: pair.delta_mean_c,
+                sign_matches,
+            }
+        })
+        .collect()
+}
+
+/// Samples `field` at `(lat, lon)` from the nearest ocean cell (expanding up to 2 cells if a
+/// coastal coordinate rounds onto a land cell at coarse sim resolution).
+fn sample_nearest_ocean(field: &Grid<f32>, ocean_mask: &Grid<u8>, lat: f64, lon: f64) -> f32 {
+    let (cx, cy) = field.nearest_cell(lat, lon);
+    if *ocean_mask.get(cx, cy) != 0 {
+        return *field.get(cx, cy);
+    }
+    #[expect(clippy::cast_possible_wrap, reason = "grid coordinates fit in isize")]
+    let (icx, icy) = (cx as isize, cy as isize);
+    for radius in 1_isize..=2 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let x = field.wrap_x(icx + dx);
+                let y = field.clamp_y(icy + dy);
+                if *ocean_mask.get(x, y) != 0 {
+                    return *field.get(x, y);
+                }
+            }
+        }
+    }
+    *field.get(cx, cy)
+}
+
+/// Summarizes one world from its effective edit grid and simulated climate state.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "summary builder records distinct report fields"
+)]
 fn summarize_world(
     name: &str,
     kind: &str,
     seed: Option<u64>,
     edit_grid: &Grid<f32>,
-    sim_grid: &Grid<f32>,
+    climate: &SimClimate,
     elapsed_ms: f64,
+    ocean_elapsed_ms: f64,
     atlas_file: &str,
 ) -> WorldReport {
+    let sim_grid = &climate.sim_elevation_m;
     let (min_elevation_m, max_elevation_m) = edit_grid.min_max();
     let mean_elevation_m = edit_grid.area_weighted_mean();
     let sim_mean_elevation_m = sim_grid.area_weighted_mean();
     let land_fraction = edit_grid.area_weighted_fraction(|v| v >= 0.0);
-
     let sim_land_fraction = sim_grid.area_weighted_fraction(|v| v >= 0.0);
 
-    let all_finite = edit_grid.is_all_finite() && sim_grid.is_all_finite();
+    // Ocean SST & current speed statistics over ocean cells (`ocean_mask == 1`)
+    let annual_sst = climate.ocean.annual_mean_sst_c();
+    let mut sst_min_c = f32::INFINITY;
+    let mut sst_max_c = f32::NEG_INFINITY;
+    let mut sst_area_sum = 0.0_f64;
+    let mut ocean_area_sum = 0.0_f64;
+    let mut max_ocean_speed_mps = 0.0_f32;
+    let mut sst_above_freeze = true;
+
+    for month in &climate.ocean.sst_monthly_c {
+        for (&t, &m) in month
+            .as_slice()
+            .iter()
+            .zip(climate.ocean_mask.as_slice().iter())
+        {
+            if m != 0 {
+                if t < SEAWATER_FREEZING_C - 1.0e-4 {
+                    sst_above_freeze = false;
+                }
+                sst_min_c = sst_min_c.min(t);
+                sst_max_c = sst_max_c.max(t);
+            }
+        }
+    }
+    for y in 0..annual_sst.height() {
+        let area = annual_sst.cell_area_m2(y);
+        for x in 0..annual_sst.width() {
+            if *climate.ocean_mask.get(x, y) != 0 {
+                sst_area_sum += f64::from(*annual_sst.get(x, y)) * area;
+                ocean_area_sum += area;
+                let u = *climate.ocean.current_u_mps.get(x, y);
+                let v = *climate.ocean.current_v_mps.get(x, y);
+                max_ocean_speed_mps = max_ocean_speed_mps.max(u.hypot(v));
+            }
+        }
+    }
+    let sst_mean_c = if ocean_area_sum > 0.0 {
+        sst_area_sum / ocean_area_sum
+    } else {
+        0.0
+    };
+    if !sst_min_c.is_finite() {
+        sst_min_c = 0.0;
+        sst_max_c = 0.0;
+    }
+
+    let all_finite = edit_grid.is_all_finite() && climate.is_valid();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
     let has_both = land_fraction > 0.01 && land_fraction < 0.99;
-    let invariants_passed = all_finite && mean_conserved && bounded && has_both;
+    let sst_bounded = sst_above_freeze && sst_max_c <= 45.0 && max_ocean_speed_mps < 5.0;
+    let invariants_passed = all_finite && mean_conserved && bounded && has_both && sst_bounded;
 
     WorldReport {
         name: name.to_string(),
@@ -309,12 +444,17 @@ fn summarize_world(
         sim_width: sim_grid.width(),
         sim_height: sim_grid.height(),
         elapsed_ms,
+        ocean_elapsed_ms,
         min_elevation_m,
         max_elevation_m,
         mean_elevation_m,
         sim_mean_elevation_m,
         land_fraction,
         sim_land_fraction,
+        sst_min_c,
+        sst_max_c,
+        sst_mean_c,
+        max_ocean_speed_mps,
         all_finite,
         invariants_passed,
         atlas_file: atlas_file.to_string(),
@@ -363,10 +503,12 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             elapsed_ms_a: wa.elapsed_ms,
             elapsed_ms_b: wb.elapsed_ms,
             elapsed_delta_ms: wb.elapsed_ms - wa.elapsed_ms,
+            ocean_elapsed_delta_ms: wb.ocean_elapsed_ms - wa.ocean_elapsed_ms,
             land_fraction_delta: wb.land_fraction - wa.land_fraction,
             mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
             max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
             min_elevation_delta_m: wb.min_elevation_m - wa.min_elevation_m,
+            sst_mean_delta_c: wb.sst_mean_c - wa.sst_mean_c,
             invariants_passed_a: wa.invariants_passed,
             invariants_passed_b: wb.invariants_passed,
         });
@@ -481,14 +623,20 @@ mod tests {
         .unwrap();
 
         let mut prev_land_fraction = f64::INFINITY;
+        let sim_cfg = SimConfig::new(72, 36);
         for offset_m in [
             aether_engine::params::MIN_SEA_LEVEL_OFFSET_M,
             0.0,
             aether_engine::params::MAX_SEA_LEVEL_OFFSET_M,
         ] {
+            let params = PlanetParams {
+                sea_level_offset_m: offset_m,
+                ..PlanetParams::default()
+            };
             let edit = world.effective_grid(offset_m);
-            let sim = world.downsample_for_sim(90, 45, offset_m).unwrap();
-            let report = summarize_world("w", "synthetic", None, &edit, &sim, 0.0, "w.png");
+            let climate = simulate_climate(&world, &params, &sim_cfg, &mut NoopObserver).unwrap();
+            let report =
+                summarize_world("w", "synthetic", None, &edit, &climate, 0.0, 0.0, "w.png");
 
             assert!(
                 report.invariants_passed,

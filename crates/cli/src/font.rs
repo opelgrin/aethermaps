@@ -86,6 +86,7 @@ fn draw_text_signed(img: &mut RgbaImage, x: i64, y: i64, text: &str, scale: u32,
 }
 
 /// Height in pixels of one text line at `scale`.
+#[expect(dead_code, reason = "helper for multi-line bitmap text layouts")]
 #[must_use]
 pub(crate) const fn line_height(scale: u32) -> u32 {
     GLYPH_H * scale

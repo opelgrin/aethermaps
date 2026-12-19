@@ -29,6 +29,7 @@ pub(crate) fn elevation_color(elev_m: f32) -> [u8; 3] {
 }
 
 /// Bathymetry & land mask palette highlighting shelves, abyssal basins, and continents.
+#[expect(dead_code, reason = "retained for bathymetry diagnostic views")]
 #[must_use]
 pub(crate) fn bathymetry_land_color(elev_m: f32) -> [u8; 3] {
     if elev_m < 0.0 {
@@ -80,6 +81,38 @@ pub(crate) fn diff_heat_color(norm: f32) -> [u8; 3] {
     sample_ramp(&STOPS, norm.clamp(0.0, 1.0))
 }
 
+/// Oceanographic sea surface temperature colormap (`-2 °C .. +32 °C`, sea ice highlight `<= -1.75 °C`).
+#[must_use]
+pub(crate) fn sst_color(temp_c: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 8] = [
+        (-1.75, [34, 44, 118]),
+        (3.0, [28, 88, 168]),
+        (9.0, [36, 152, 188]),
+        (15.0, [74, 192, 146]),
+        (20.0, [196, 216, 88]),
+        (25.0, [242, 156, 52]),
+        (29.0, [218, 66, 42]),
+        (32.0, [138, 18, 42]),
+    ];
+    if temp_c <= -1.75 {
+        return [216, 236, 250];
+    }
+    sample_ramp(&STOPS, temp_c)
+}
+
+/// Diverging ocean gyre streamfunction palette (`norm` in `[-1.0, +1.0]`: blue = CCW, red = CW).
+#[must_use]
+pub(crate) fn streamfunction_color(norm: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (-1.0, [28, 92, 214]),
+        (-0.35, [56, 156, 212]),
+        (0.0, [26, 36, 52]),
+        (0.35, [222, 142, 62]),
+        (1.0, [224, 56, 48]),
+    ];
+    sample_ramp(&STOPS, norm.clamp(-1.0, 1.0))
+}
+
 /// Standard Peel/Beck 30-class Köppen-Geiger palette (`0 = OCEAN`, `1..=30 = land classes`).
 #[must_use]
 pub(crate) const fn koppen_color(id: u8) -> [u8; 3] {
@@ -119,6 +152,10 @@ pub(crate) const fn koppen_color(id: u8) -> [u8; 3] {
 }
 
 /// 14-class simplified climate zone palette (`0 = OCEAN`, `1..=14 = zones`).
+#[expect(
+    dead_code,
+    reason = "used in Stage 1.5 simplified zone validation plates"
+)]
 #[must_use]
 pub(crate) const fn zone_color(id: u8) -> [u8; 3] {
     match id {

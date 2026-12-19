@@ -84,6 +84,13 @@ pub(crate) struct EarthFixtures {
     pub reference: EarthReference,
     pub elevation: WorldElevation,
     pub koppen: Grid<u8>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used in Stage 1.5 simplified climate zone validation"
+        )
+    )]
     pub zone: Grid<u8>,
 }
 

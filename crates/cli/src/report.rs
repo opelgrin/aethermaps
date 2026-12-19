@@ -15,9 +15,11 @@ pub(crate) struct ValidationReport {
     pub all_invariants_passed: bool,
     pub worlds: Vec<WorldReport>,
     pub earth_landmarks: Vec<LandmarkElevationReport>,
+    #[serde(default)]
+    pub earth_ocean_sst_contrasts: Vec<OceanSstContrastReport>,
 }
 
-/// Per-world timing, elevation statistics, and invariant results.
+/// Per-world timing, elevation/ocean statistics, and invariant results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorldReport {
     pub name: String,
@@ -28,18 +30,41 @@ pub(crate) struct WorldReport {
     pub sim_width: usize,
     pub sim_height: usize,
     pub elapsed_ms: f64,
+    #[serde(default)]
+    pub ocean_elapsed_ms: f64,
     pub min_elevation_m: f32,
     pub max_elevation_m: f32,
     pub mean_elevation_m: f64,
     pub sim_mean_elevation_m: f64,
     pub land_fraction: f64,
     pub sim_land_fraction: f64,
+    #[serde(default)]
+    pub sst_min_c: f32,
+    #[serde(default)]
+    pub sst_max_c: f32,
+    #[serde(default)]
+    pub sst_mean_c: f64,
+    #[serde(default)]
+    pub max_ocean_speed_mps: f32,
     pub all_finite: bool,
     pub invariants_passed: bool,
     pub atlas_file: String,
 }
 
-/// Sampled Earth landmark elevation readout for Phase 0 verification.
+/// Modeled vs. reference cross-ocean SST contrast pair on Earth (Stage 1.1 check).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct OceanSstContrastReport {
+    pub pair: String,
+    pub point_a_name: String,
+    pub point_b_name: String,
+    pub point_a_sst_mean_c: f32,
+    pub point_b_sst_mean_c: f32,
+    pub modeled_delta_c: f32,
+    pub ref_delta_c: f64,
+    pub sign_matches: bool,
+}
+
+/// Sampled Earth landmark elevation readout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LandmarkElevationReport {
     pub name: String,
@@ -91,10 +116,12 @@ pub(crate) struct WorldDiff {
     pub elapsed_ms_a: f64,
     pub elapsed_ms_b: f64,
     pub elapsed_delta_ms: f64,
+    pub ocean_elapsed_delta_ms: f64,
     pub land_fraction_delta: f64,
     pub mean_elevation_delta_m: f64,
     pub max_elevation_delta_m: f32,
     pub min_elevation_delta_m: f32,
+    pub sst_mean_delta_c: f64,
     pub invariants_passed_a: bool,
     pub invariants_passed_b: bool,
 }

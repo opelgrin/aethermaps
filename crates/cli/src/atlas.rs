@@ -2,15 +2,15 @@
 
 use std::path::Path;
 
-use aether_engine::Grid;
+use aether_engine::{Grid, SimClimate};
 use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 
-use crate::fixtures::LandmarkRef;
-use crate::font::{draw_text, draw_text_centered, draw_text_right, line_height};
+use crate::fixtures::{LandmarkRef, OceanSstContrast};
+use crate::font::{draw_text, draw_text_centered, draw_text_right};
 use crate::palette::{
-    apply_shade, bathymetry_land_color, diff_heat_color, elevation_color, koppen_color,
-    slope_relief_color, zone_color,
+    apply_shade, diff_heat_color, elevation_color, koppen_color, slope_relief_color, sst_color,
+    streamfunction_color,
 };
 use crate::report::WorldReport;
 
@@ -24,8 +24,10 @@ const COAST_COLOR: Rgba<u8> = Rgba([18, 22, 28, 255]);
 const GRATICULE_COLOR: Rgba<u8> = Rgba([210, 224, 240, 255]);
 const LANDMARK_RING: Rgba<u8> = Rgba([16, 18, 24, 255]);
 const LANDMARK_DOT: Rgba<u8> = Rgba([255, 240, 82, 255]);
-
-const MAP_BG: Rgba<u8> = Rgba([18, 23, 32, 255]);
+const LAND_MASK_COLOR: Rgba<u8> = Rgba([44, 50, 62, 255]);
+const VECTOR_COLOR: Rgba<u8> = Rgba([244, 248, 255, 255]);
+const SST_PAIR_DOT: Rgba<u8> = Rgba([255, 255, 255, 255]);
+const SST_PAIR_RING: Rgba<u8> = Rgba([12, 16, 24, 255]);
 
 const MAP_W: u32 = 512;
 const MAP_H: u32 = 256;
@@ -38,9 +40,13 @@ const MARGIN: u32 = 18;
 const GUTTER: u32 = 14;
 const HEADER_H: u32 = 54;
 
-/// Elevation range shown by the colorbar and the hypsometric histogram.
+/// Elevation range shown by the colorbar.
 const ELEV_MIN_M: f32 = -6_000.0;
 const ELEV_MAX_M: f32 = 6_000.0;
+
+/// SST colorbar bounds in Celsius.
+const SST_MIN_C: f32 = -2.0;
+const SST_MAX_C: f32 = 32.0;
 
 /// Banner text plus the world's validation stats shown in the atlas.
 #[derive(Debug, Clone, Copy)]
@@ -54,10 +60,9 @@ pub(crate) struct AtlasSummary<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EarthOverlayRefs<'a> {
     pub koppen: &'a Grid<u8>,
-    pub zone: &'a Grid<u8>,
     pub koppen_class_count: usize,
-    pub zone_count: usize,
     pub landmarks: &'a [LandmarkRef],
+    pub sst_contrasts: &'a [OceanSstContrast],
 }
 
 /// Image pixel comparison metrics returned by `render_diff_png`.
@@ -68,19 +73,10 @@ pub(crate) struct ImageDiffMetrics {
     pub changed_pixel_fraction: f64,
 }
 
-/// How `render_elevation_map` colors elevation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ElevationStyle {
-    /// Hypsometric tint with NW hillshade on land.
-    Hillshaded,
-    /// Flat shelf/abyss bathymetry tint with a plain land mask.
-    Bathymetry,
-}
-
-/// Renders a 2x3 multi-panel Phase 0 visual atlas and saves it to `out_path`.
+/// Renders a 2x3 multi-panel Stage 1.1 visual atlas and saves it to `out_path`.
 pub(crate) fn render_world_atlas(
     edit_elev: &Grid<f32>,
-    sim_elev: &Grid<f32>,
+    climate: &SimClimate,
     summary: &AtlasSummary<'_>,
     earth_refs: Option<EarthOverlayRefs<'_>>,
     out_path: &Path,
@@ -102,12 +98,12 @@ pub(crate) fn render_world_atlas(
     );
 
     let stats_line = format!(
-        "LAND: {:.1}% (SIM {:.1}%) | ELEV: {:.0}M .. {:.0}M | MEAN: {:.0}M",
+        "LAND: {:.1}% | SST: {:.1}C..{:.1}C (MEAN {:.1}C) | MAX FLOW: {:.2} M/S",
         report.land_fraction * 100.0,
-        report.sim_land_fraction * 100.0,
-        report.min_elevation_m,
-        report.max_elevation_m,
-        report.mean_elevation_m
+        report.sst_min_c,
+        report.sst_max_c,
+        report.sst_mean_c,
+        report.max_ocean_speed_mps
     );
     draw_text_right(
         &mut img,
@@ -118,6 +114,8 @@ pub(crate) fn render_world_atlas(
         TEXT_ACCENT,
     );
 
+    let annual_sst = climate.ocean.annual_mean_sst_c();
+
     // Panel (0, 0): Full-resolution elevation + hillshade
     let edit_title = format!(
         "1. ELEVATION + HILLSHADE ({}X{})",
@@ -125,28 +123,70 @@ pub(crate) fn render_world_atlas(
         edit_elev.height()
     );
     let (ox, oy) = open_panel(&mut img, 0, 0, &edit_title);
-    render_elevation_map(&mut img, ox, oy, edit_elev, ElevationStyle::Hillshaded);
+    render_elevation_map(&mut img, ox, oy, edit_elev);
     draw_elevation_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (1, 0): Downsampled sim-grid elevation
-    let sim_title = format!(
-        "2. SIM-GRID ELEVATION ({}X{})",
-        sim_elev.width(),
-        sim_elev.height()
+    // Panel (1, 0): Annual Mean SST + Surface Ocean Currents
+    let (ox, oy) = open_panel(&mut img, 1, 0, "2. ANNUAL MEAN SST + OCEAN CURRENTS");
+    render_sst_map(&mut img, ox, oy, &annual_sst, &climate.ocean_mask);
+    draw_current_vectors(
+        &mut img,
+        ox,
+        oy,
+        &climate.ocean.current_u_mps,
+        &climate.ocean.current_v_mps,
+        &climate.ocean_mask,
     );
-    let (ox, oy) = open_panel(&mut img, 1, 0, &sim_title);
-    render_elevation_map(&mut img, ox, oy, sim_elev, ElevationStyle::Hillshaded);
-    draw_elevation_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+    if let Some(refs) = earth_refs {
+        draw_sst_contrast_points(&mut img, ox, oy, refs.sst_contrasts);
+    }
+    draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (2, 0) & Panel (0, 1): Earth refs or Fantasy diagnostics
+    // Panel (2, 0): January SST + Sea Ice
+    let (ox, oy) = open_panel(&mut img, 2, 0, "3. JANUARY SST + SEA ICE (<= -1.8C)");
+    render_sst_map(
+        &mut img,
+        ox,
+        oy,
+        &climate.ocean.sst_monthly_c[0],
+        &climate.ocean_mask,
+    );
+    draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+
+    // Panel (0, 1): July SST + Sea Ice
+    let (ox, oy) = open_panel(&mut img, 0, 1, "4. JULY SST + SEA ICE (<= -1.8C)");
+    render_sst_map(
+        &mut img,
+        ox,
+        oy,
+        &climate.ocean.sst_monthly_c[6],
+        &climate.ocean_mask,
+    );
+    draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+
+    // Panel (1, 1): Ocean Gyre Streamfunction
+    let (ox, oy) = open_panel(
+        &mut img,
+        1,
+        1,
+        "5. OCEAN GYRE STREAMFUNCTION (RED=CW, BLUE=CCW)",
+    );
+    if let Some(psi) = &climate.ocean.streamfunction_m2ps {
+        let max_abs_psi = render_streamfunction_map(&mut img, ox, oy, psi, &climate.ocean_mask);
+        draw_psi_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W, max_abs_psi);
+    } else {
+        draw_caption(&mut img, ox, oy, "STREAMFUNCTION NOT PROVIDED BY BACKEND");
+    }
+
+    // Panel (2, 1): Earth Ref Köppen + Landmarks OR Fantasy Orographic Slope Relief
     if let Some(refs) = earth_refs {
         let title = format!(
-            "3. REF KOPPEN-GEIGER ({}X{}) + {} LANDMARKS",
+            "6. REF KOPPEN-GEIGER ({}X{}) + {} LANDMARKS",
             refs.koppen.width(),
             refs.koppen.height(),
             refs.landmarks.len()
         );
-        let (ox, oy) = open_panel(&mut img, 2, 0, &title);
+        let (ox, oy) = open_panel(&mut img, 2, 1, &title);
         render_categorical_map(&mut img, ox, oy, refs.koppen, koppen_color);
         draw_landmarks(&mut img, ox, oy, refs.landmarks);
         draw_caption(
@@ -158,25 +198,8 @@ pub(crate) fn render_world_atlas(
                 refs.koppen_class_count
             ),
         );
-
-        let title = format!(
-            "4. REF SIMPLIFIED ZONES ({}X{})",
-            refs.zone.width(),
-            refs.zone.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 0, 1, &title);
-        render_categorical_map(&mut img, ox, oy, refs.zone, zone_color);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            &format!(
-                "{} CLIMATE ZONES + OCEAN (TOLERANT KOPPEN TARGET >= 70%)",
-                refs.zone_count
-            ),
-        );
     } else {
-        let (ox, oy) = open_panel(&mut img, 2, 0, "3. OROGRAPHIC SLOPE / BARRIER RELIEF");
+        let (ox, oy) = open_panel(&mut img, 2, 1, "6. OROGRAPHIC SLOPE / BARRIER RELIEF");
         render_slope_map(&mut img, ox, oy, edit_elev);
         draw_caption(
             &mut img,
@@ -184,24 +207,7 @@ pub(crate) fn render_world_atlas(
             oy,
             "HIGHLIGHTED RIDGES = OROGRAPHIC RAIN-SHADOW BARRIERS",
         );
-
-        let (ox, oy) = open_panel(&mut img, 0, 1, "4. BATHYMETRY SHELVES + LAND MASK");
-        render_elevation_map(&mut img, ox, oy, edit_elev, ElevationStyle::Bathymetry);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            "SEA LEVEL = 0M | SHELF (-200M) TO ABYSS (-5500M)",
-        );
     }
-
-    // Panel (1, 1): Hypsometric elevation distribution histogram
-    let (ox, oy) = open_panel(&mut img, 1, 1, "5. HYPSOMETRIC ELEVATION DISTRIBUTION");
-    render_hypsometric_histogram(&mut img, ox, oy, edit_elev, report);
-
-    // Panel (2, 1): Phase 1 climate slots status card
-    let (ox, oy) = open_panel(&mut img, 2, 1, "6. PHASE 1 CLIMATE SLOTS [PENDING]");
-    render_phase1_placeholder(&mut img, ox, oy, edit_elev, sim_elev, report);
 
     img.save(out_path)
         .with_context(|| format!("failed to write atlas {}", out_path.display()))?;
@@ -329,12 +335,6 @@ fn draw_caption(img: &mut RgbaImage, ox: u32, oy: u32, text: &str) {
     draw_text(img, ox, oy + MAP_H + 10, text, 1, TEXT_MUTED);
 }
 
-/// Fills an empty bordered map well at `(ox, oy)`.
-fn draw_map_well(img: &mut RgbaImage, ox: u32, oy: u32) {
-    fill_rect(img, ox, oy, MAP_W, MAP_H, MAP_BG);
-    stroke_rect(img, ox, oy, MAP_W, MAP_H, BORDER_COLOR);
-}
-
 /// Renders a `gw x gh` grid into the `MAP_W x MAP_H` map at `(ox, oy)` by nearest-neighbour
 /// lookup: `pixel(px, py, sx, sy)` colors map pixel `(px, py)` from grid cell `(sx, sy)`.
 fn render_map(
@@ -355,13 +355,7 @@ fn render_map(
     stroke_rect(img, ox, oy, MAP_W, MAP_H, BORDER_COLOR);
 }
 
-fn render_elevation_map(
-    img: &mut RgbaImage,
-    ox: u32,
-    oy: u32,
-    grid: &Grid<f32>,
-    style: ElevationStyle,
-) {
+fn render_elevation_map(img: &mut RgbaImage, ox: u32, oy: u32, grid: &Grid<f32>) {
     let dx_rows_m: Vec<f64> = (0..grid.height())
         .map(|y| grid.dx_m(y).max(1_000.0))
         .collect();
@@ -376,27 +370,25 @@ fn render_elevation_map(
             let elev = *grid.get(sx, sy);
             let is_land = elev >= 0.0;
 
-            let (base_rgb, shade) = match style {
-                ElevationStyle::Bathymetry => (bathymetry_land_color(elev), 1.0),
-                ElevationStyle::Hillshaded if !is_land => (elevation_color(elev), 1.0),
-                ElevationStyle::Hillshaded => {
-                    let (gx, gy) = central_gradient(grid, sx, sy, dx_rows_m[sy], dy_m);
-                    // Vertical exaggeration scaled physically by horizontal spacing (in meters)
-                    let dz_dx = gx * 42.0;
-                    let dz_dy = gy * 42.0;
-                    // NW illumination vector
-                    let nx = -dz_dx;
-                    let ny = -dz_dy;
-                    let nz = 1.0;
-                    let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
-                    let dot = (nx * (-0.55) + ny * (-0.55) + nz * 0.63) * inv_len;
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "hillshade factor is in 0.6..1.3"
-                    )]
-                    let s = (0.52 + 0.92 * dot.max(0.0)) as f32;
-                    (elevation_color(elev), s)
-                }
+            let (base_rgb, shade) = if is_land {
+                let (gx, gy) = central_gradient(grid, sx, sy, dx_rows_m[sy], dy_m);
+                // Vertical exaggeration scaled physically by horizontal spacing (in meters)
+                let dz_dx = gx * 42.0;
+                let dz_dy = gy * 42.0;
+                // NW illumination vector
+                let nx = -dz_dx;
+                let ny = -dz_dy;
+                let nz = 1.0;
+                let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+                let dot = (nx * (-0.55) + ny * (-0.55) + nz * 0.63) * inv_len;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "hillshade factor is in 0.6..1.3"
+                )]
+                let s = (0.52 + 0.92 * dot.max(0.0)) as f32;
+                (elevation_color(elev), s)
+            } else {
+                (elevation_color(elev), 1.0)
             };
 
             let mut pixel = apply_shade(base_rgb, shade);
@@ -419,6 +411,190 @@ fn render_elevation_map(
             pixel
         },
     );
+}
+
+fn render_sst_map(img: &mut RgbaImage, ox: u32, oy: u32, sst_c: &Grid<f32>, ocean_mask: &Grid<u8>) {
+    render_map(
+        img,
+        ox,
+        oy,
+        (sst_c.width(), sst_c.height()),
+        |px, py, sx, sy| {
+            let is_ocean = *ocean_mask.get(sx, sy) != 0;
+            let mut pixel = if is_ocean {
+                opaque(sst_color(*sst_c.get(sx, sy)))
+            } else {
+                LAND_MASK_COLOR
+            };
+            let (east_m, south_m) = east_south(ocean_mask, sx, sy);
+            if is_ocean != (east_m != 0) || is_ocean != (south_m != 0) {
+                pixel = blend(pixel, COAST_COLOR, 0.78);
+            }
+            if is_graticule_pixel(px, py) {
+                let alpha = if py == MAP_H / 2 || px == MAP_W / 2 {
+                    0.26
+                } else {
+                    0.14
+                };
+                pixel = blend(pixel, GRATICULE_COLOR, alpha);
+            }
+            pixel
+        },
+    );
+}
+
+fn render_streamfunction_map(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    psi: &Grid<f32>,
+    ocean_mask: &Grid<u8>,
+) -> f32 {
+    let mut max_abs = 0.0_f32;
+    for (&v, &m) in psi.as_slice().iter().zip(ocean_mask.as_slice().iter()) {
+        if m != 0 {
+            max_abs = max_abs.max(v.abs());
+        }
+    }
+    let scale = if max_abs > 1.0e-6 { 1.0 / max_abs } else { 0.0 };
+
+    render_map(
+        img,
+        ox,
+        oy,
+        (psi.width(), psi.height()),
+        |px, py, sx, sy| {
+            let is_ocean = *ocean_mask.get(sx, sy) != 0;
+            let mut pixel = if is_ocean {
+                // Soft power-curve compression so weaker eastern return flows stay visible
+                // alongside intense western boundary currents.
+                let norm = (*psi.get(sx, sy) * scale).clamp(-1.0, 1.0);
+                let boosted = norm.signum() * norm.abs().powf(0.75);
+                opaque(streamfunction_color(boosted))
+            } else {
+                LAND_MASK_COLOR
+            };
+            let (east_m, south_m) = east_south(ocean_mask, sx, sy);
+            if is_ocean != (east_m != 0) || is_ocean != (south_m != 0) {
+                pixel = blend(pixel, COAST_COLOR, 0.78);
+            }
+            if is_graticule_pixel(px, py) {
+                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
+            }
+            pixel
+        },
+    );
+
+    max_abs
+}
+
+fn draw_current_vectors(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    u_mps: &Grid<f32>,
+    v_mps: &Grid<f32>,
+    ocean_mask: &Grid<u8>,
+) {
+    const COLS: u32 = 28;
+    const ROWS: u32 = 14;
+    let gw = u_mps.width();
+    let gh = u_mps.height();
+
+    for r in 0..ROWS {
+        let py = ((r * 2 + 1) * MAP_H) / (ROWS * 2);
+        let sy = ((py as usize) * gh) / (MAP_H as usize);
+        for c in 0..COLS {
+            let px = ((c * 2 + 1) * MAP_W) / (COLS * 2);
+            let sx = ((px as usize) * gw) / (MAP_W as usize);
+            if *ocean_mask.get(sx, sy) == 0 {
+                continue;
+            }
+            let u = f64::from(*u_mps.get(sx, sy));
+            let v = f64::from(*v_mps.get(sx, sy));
+            let speed = u.hypot(v);
+            if speed < 0.015 {
+                continue;
+            }
+
+            // Screen y increases southward, while `+v` points northward (`-y`).
+            let len = (4.5 + 9.5 * (speed / 0.35).min(1.0)).min(14.0);
+            let dx = (u / speed) * len;
+            let dy = (-v / speed) * len;
+
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "arrow endpoints fit within panel pixel coordinates"
+            )]
+            let (x0, y0, x1, y1) = (
+                (f64::from(px) - 0.35 * dx).round() as i32,
+                (f64::from(py) - 0.35 * dy).round() as i32,
+                (f64::from(px) + 0.65 * dx).round() as i32,
+                (f64::from(py) + 0.65 * dy).round() as i32,
+            );
+            draw_panel_line(img, (ox, oy), (x0, y0), (x1, y1), VECTOR_COLOR, 0.85);
+
+            // Arrowhead wings at ±145° from forward direction
+            let ux = u / speed;
+            let uy = -v / speed;
+            let head = 3.2_f64;
+            let cos_a = -0.82_f64;
+            let sin_a = 0.57_f64;
+            for sign in [-1.0_f64, 1.0] {
+                let wx = ux * cos_a - sign * uy * sin_a;
+                let wy = sign * ux * sin_a + uy * cos_a;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "arrowhead offsets are small pixel deltas"
+                )]
+                let (hx, hy) = (
+                    (f64::from(x1) + wx * head).round() as i32,
+                    (f64::from(y1) + wy * head).round() as i32,
+                );
+                draw_panel_line(img, (ox, oy), (x1, y1), (hx, hy), VECTOR_COLOR, 0.85);
+            }
+        }
+    }
+}
+
+fn draw_panel_line(
+    img: &mut RgbaImage,
+    (ox, oy): (u32, u32),
+    (x0, y0): (i32, i32),
+    (x1, y1): (i32, i32),
+    color: Rgba<u8>,
+    alpha: f32,
+) {
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+    for step in 0..=steps {
+        let t = f64::from(step) / f64::from(steps);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "interpolated pixel coordinates are bounded by panel dimensions"
+        )]
+        let px = (f64::from(x0) + f64::from(x1 - x0) * t).round() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "interpolated pixel coordinates are bounded by panel dimensions"
+        )]
+        let py = (f64::from(y0) + f64::from(y1 - y0) * t).round() as i32;
+        if px >= 0 && py >= 0 {
+            #[expect(clippy::cast_sign_loss, reason = "checked non-negative above")]
+            let (ux, uy) = (px as u32, py as u32);
+            if ux < MAP_W && uy < MAP_H {
+                let dst = *img.get_pixel(ox + ux, oy + uy);
+                img.put_pixel(ox + ux, oy + uy, blend(dst, color, alpha));
+            }
+        }
+    }
+}
+
+fn draw_sst_contrast_points(img: &mut RgbaImage, ox: u32, oy: u32, contrasts: &[OceanSstContrast]) {
+    for pair in contrasts {
+        for pt in [&pair.point_a, &pair.point_b] {
+            draw_lat_lon_dot(img, ox, oy, pt.lat, pt.lon, SST_PAIR_DOT, SST_PAIR_RING);
+        }
+    }
 }
 
 fn render_slope_map(img: &mut RgbaImage, ox: u32, oy: u32, grid: &Grid<f32>) {
@@ -498,164 +674,90 @@ fn central_gradient(grid: &Grid<f32>, sx: usize, sy: usize, dx_m: f64, dy_m: f64
 
 fn draw_landmarks(img: &mut RgbaImage, ox: u32, oy: u32, landmarks: &[LandmarkRef]) {
     for lm in landmarks {
-        let fx = ((lm.lon + 180.0).rem_euclid(360.0) / 360.0) * f64::from(MAP_W);
-        let fy = ((90.0 - lm.lat.clamp(-90.0, 90.0)) / 180.0) * f64::from(MAP_H);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to map pixel bounds"
-        )]
-        let (cx, cy) = (
-            (fx.round() as u32).min(MAP_W - 1),
-            (fy.round() as u32).min(MAP_H - 1),
-        );
+        draw_lat_lon_dot(img, ox, oy, lm.lat, lm.lon, LANDMARK_DOT, LANDMARK_RING);
+    }
+}
 
-        for dy in -3_i32..=3 {
-            for dx in -3_i32..=3 {
-                let d2 = dx * dx + dy * dy;
-                if d2 > 9 {
-                    continue;
-                }
-                if let (Some(px), Some(py)) = (cx.checked_add_signed(dx), cy.checked_add_signed(dy))
-                    && px < MAP_W
-                    && py < MAP_H
-                {
-                    let col = if d2 <= 3 { LANDMARK_DOT } else { LANDMARK_RING };
-                    img.put_pixel(ox + px, oy + py, col);
-                }
+fn draw_lat_lon_dot(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    lat: f64,
+    lon: f64,
+    dot_color: Rgba<u8>,
+    ring_color: Rgba<u8>,
+) {
+    let fx = ((lon + 180.0).rem_euclid(360.0) / 360.0) * f64::from(MAP_W);
+    let fy = ((90.0 - lat.clamp(-90.0, 90.0)) / 180.0) * f64::from(MAP_H);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to map pixel bounds"
+    )]
+    let (cx, cy) = (
+        (fx.round() as u32).min(MAP_W - 1),
+        (fy.round() as u32).min(MAP_H - 1),
+    );
+
+    for dy in -3_i32..=3 {
+        for dx in -3_i32..=3 {
+            let d2 = dx * dx + dy * dy;
+            if d2 > 9 {
+                continue;
+            }
+            if let (Some(px), Some(py)) = (cx.checked_add_signed(dx), cy.checked_add_signed(dy))
+                && px < MAP_W
+                && py < MAP_H
+            {
+                let col = if d2 <= 3 { dot_color } else { ring_color };
+                img.put_pixel(ox + px, oy + py, col);
             }
         }
     }
 }
 
-fn render_hypsometric_histogram(
-    img: &mut RgbaImage,
-    ox: u32,
-    oy: u32,
-    grid: &Grid<f32>,
-    report: &WorldReport,
-) {
-    const BINS: u32 = 48;
-
-    draw_map_well(img, ox, oy);
-
-    let mut weights = [0.0_f64; BINS as usize];
-    for (y, row) in grid.rows().enumerate() {
-        let area = grid.cell_area_m2(y);
-        for &v in row {
-            let t = ((v - ELEV_MIN_M) / (ELEV_MAX_M - ELEV_MIN_M)).clamp(0.0, 0.999_99);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "t is clamped to 0..1 so bin is in 0..BINS"
-            )]
-            let bin = (t * BINS as f32) as usize;
-            weights[bin] += area;
+fn draw_sst_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+    let bar_h = 10_u32;
+    for px in 0..width {
+        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
+        let c = opaque(sst_color(SST_MIN_C + t * (SST_MAX_C - SST_MIN_C)));
+        for py in 0..bar_h {
+            img.put_pixel(ox + px, oy + py, c);
         }
     }
+    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
 
-    let max_w = weights.iter().copied().fold(0.0_f64, f64::max).max(1.0);
-    let plot_x = ox + 28;
-    let plot_y = oy + 20;
-    let plot_w = MAP_W - 48;
-    let plot_h = MAP_H - 54;
-    let bar_w = (plot_w / BINS).max(2);
-
-    for (i, &w) in (0_u32..).zip(weights.iter()) {
-        let frac = (w / max_w).clamp(0.0, 1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "frac in 0..=1 scaled by plot_h"
-        )]
-        let bh = (frac * f64::from(plot_h)).round() as u32;
-        let elev_mid = ELEV_MIN_M + ((i as f32) + 0.5) / (BINS as f32) * (ELEV_MAX_M - ELEV_MIN_M);
-        if bh > 0 {
-            fill_rect(
-                img,
-                plot_x + i * bar_w,
-                plot_y + plot_h - bh,
-                bar_w.saturating_sub(1).max(1),
-                bh,
-                opaque(elevation_color(elev_mid)),
-            );
-        }
-    }
-
-    // Sea-level 0m vertical reference line (midpoint of the symmetric elevation range)
-    let zero_x = plot_x + (BINS / 2) * bar_w;
-    fill_rect(img, zero_x, plot_y, 2, plot_h, TEXT_ACCENT);
-
-    let axis_y = plot_y + plot_h + 6;
-    draw_text(img, plot_x, axis_y, &elev_label(ELEV_MIN_M), 1, TEXT_MUTED);
-    draw_text_centered(img, zero_x, axis_y, "0M (SEA)", 1, TEXT_ACCENT);
-    draw_text_right(
-        img,
-        plot_x + BINS * bar_w,
-        axis_y,
-        &elev_label(ELEV_MAX_M),
-        1,
-        TEXT_MUTED,
-    );
-
-    let footer = format!(
-        "AREA-WEIGHTED MEAN: {:.0}M | LAND: {:.1}% | OCEAN: {:.1}%",
-        report.mean_elevation_m,
-        report.land_fraction * 100.0,
-        (1.0 - report.land_fraction) * 100.0
-    );
-    draw_caption(img, ox, oy, &footer);
+    let ly = oy + bar_h + 4;
+    draw_text(img, ox, ly, "-2C (ICE)", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 4, ly, "6C", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "15C", 1, TEXT_ACCENT);
+    draw_text_centered(img, ox + (width * 3) / 4, ly, "24C", 1, TEXT_MUTED);
+    draw_text_right(img, ox + width, ly, "32C", 1, TEXT_MUTED);
 }
 
-fn render_phase1_placeholder(
-    img: &mut RgbaImage,
-    ox: u32,
-    oy: u32,
-    edit_elev: &Grid<f32>,
-    sim_elev: &Grid<f32>,
-    report: &WorldReport,
-) {
-    draw_map_well(img, ox, oy);
-
-    let lines = [
-        ("PHASE 0 FOUNDATION ACTIVE", TEXT_ACCENT),
-        ("NEXT STAGES POPULATE THESE ATLAS PLATES:", TEXT_PRIMARY),
-        (
-            "  STAGE 1: WIND-DRIVEN OCEAN GYRES + MONTHLY SST",
-            TEXT_MUTED,
-        ),
-        ("  STAGE 2: SEASONAL PRESSURE + EKMAN WINDS", TEXT_MUTED),
-        ("  STAGE 3: SURFACE TEMPERATURE + LAPSE RATE", TEXT_MUTED),
-        ("  STAGE 4: STORM-TRACK MOISTURE + OROGRAPHY", TEXT_MUTED),
-        ("  STAGE 5: PRIORITY-FLOOD HYDROLOGY + BIOMES", TEXT_MUTED),
-    ];
-
-    let x = ox + 18;
-    let mut y = oy + 22;
-    for (text, color) in lines {
-        draw_text(img, x, y, text, 1, color);
-        y += line_height(1) + 10;
+fn draw_psi_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32, max_abs_psi: f32) {
+    let bar_h = 10_u32;
+    for px in 0..width {
+        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
+        let norm = t * 2.0 - 1.0;
+        let c = opaque(streamfunction_color(norm));
+        for py in 0..bar_h {
+            img.put_pixel(ox + px, oy + py, c);
+        }
     }
+    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
 
-    let meta1 = format!(
-        "EDIT GRID: {}X{}   SIM GRID: {}X{}",
-        edit_elev.width(),
-        edit_elev.height(),
-        sim_elev.width(),
-        sim_elev.height()
-    );
-    let meta2 = format!(
-        "INVARIANTS: ALL FINITE={} | RANGE={:.0}M..{:.0}M",
-        report.all_finite, report.min_elevation_m, report.max_elevation_m
-    );
-    draw_text(img, x, y + 10, &meta1, 1, TEXT_PRIMARY);
-    draw_text(img, x, y + 28, &meta2, 1, TEXT_ACCENT);
-
-    draw_caption(
+    let ly = oy + bar_h + 4;
+    let mag_k = max_abs_psi / 1_000.0;
+    draw_text(img, ox, ly, &format!("-{mag_k:.0}K (CCW)"), 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "0", 1, TEXT_ACCENT);
+    draw_text_right(
         img,
-        ox,
-        oy,
-        "SEE REPORT.JSON FOR TIMINGS AND LANDMARK CHECKS",
+        ox + width,
+        ly,
+        &format!("+{mag_k:.0}K (CW)"),
+        1,
+        TEXT_MUTED,
     );
 }
 

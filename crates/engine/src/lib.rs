@@ -3,6 +3,7 @@
 //! Pure, deterministic terrain, climate, and hydrology engine for AetherMaps.
 
 pub mod climate;
+pub mod climate_25d;
 pub mod elevation;
 pub mod error;
 pub mod grid;
@@ -14,6 +15,10 @@ pub mod terrain;
 pub use climate::{
     CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR, NoopObserver, OceanClimate,
     SimClimate, SimConfig, SimMetadata, SimObserver, SimProgress, SimStage,
+};
+pub use climate_25d::{
+    Climate25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C, simulate_climate,
+    simulate_climate_with_config,
 };
 pub use elevation::WorldElevation;
 pub use error::EngineError;

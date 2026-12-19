@@ -1,0 +1,82 @@
+//! Built-in 2.5D climate simulation backend (`aether-2.5d`).
+//!
+//! Stages 1–4 remain tightly integrated inside this module and emit a solver-agnostic
+//! [`SimClimate`] output contract consumed by Stage 5, `aether-cli`, and the editor UI.
+
+pub mod ocean;
+
+use crate::climate::{
+    CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, SimClimate, SimConfig, SimMetadata,
+    SimObserver,
+};
+use crate::elevation::WorldElevation;
+use crate::error::EngineError;
+use crate::params::PlanetParams;
+use crate::spherical_pde::SphericalGeometry;
+
+pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
+
+/// Internal tuning parameters for the built-in 2.5D climate solver.
+///
+/// Kept separate from [`PlanetParams`] and `.aether` user parameters so future solver updates
+/// or alternative physics backends remain decoupled from user world files.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Climate25dConfig {
+    /// Stage 1.1 ocean gyres and monthly SST parameters.
+    pub ocean: Ocean25dConfig,
+}
+
+/// Runs the built-in 2.5D climate engine with default solver tuning.
+pub fn simulate_climate(
+    elevation: &WorldElevation,
+    params: &PlanetParams,
+    sim_config: &SimConfig,
+    observer: &mut dyn SimObserver,
+) -> Result<SimClimate, EngineError> {
+    simulate_climate_with_config(
+        elevation,
+        params,
+        sim_config,
+        &Climate25dConfig::default(),
+        observer,
+    )
+}
+
+/// Runs the built-in 2.5D climate engine with explicit internal tuning parameters.
+pub fn simulate_climate_with_config(
+    elevation: &WorldElevation,
+    params: &PlanetParams,
+    sim_config: &SimConfig,
+    solver_config: &Climate25dConfig,
+    observer: &mut dyn SimObserver,
+) -> Result<SimClimate, EngineError> {
+    params.validate()?;
+    sim_config.validate()?;
+    if observer.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+
+    let geom = SphericalGeometry::new(sim_config.sim_width, sim_config.sim_height)?;
+    let sim_elevation_m = elevation.downsample_for_sim(
+        sim_config.sim_width,
+        sim_config.sim_height,
+        params.sea_level_offset_m,
+    )?;
+    let ocean_mask = sim_elevation_m.map(|&elev_m| u8::from(elev_m < 0.0));
+
+    let ocean =
+        ocean::solve_ocean_stage(&geom, &ocean_mask, params, &solver_config.ocean, observer)?;
+
+    Ok(SimClimate {
+        meta: SimMetadata {
+            engine_id: CLIMATE_ENGINE_25D_ID.to_string(),
+            engine_version: CLIMATE_ENGINE_25D_VERSION.to_string(),
+            sim_width: sim_config.sim_width,
+            sim_height: sim_config.sim_height,
+            params: *params,
+        },
+        sim_elevation_m,
+        ocean_mask,
+        ocean,
+    })
+}

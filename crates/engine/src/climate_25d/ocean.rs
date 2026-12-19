@@ -1,0 +1,713 @@
+//! Stage 1.1 — Wind-driven ocean gyres (barotropic Stommel vorticity) and monthly SST.
+//!
+//! Solves on the configurable simulation grid ocean mask (`effective_elevation_m < 0.0`):
+//! 1. Idealized Earth-like zonal wind stress `τ_x(φ)` (tropical trades, mid-latitude westerlies,
+//!    polar easterlies) and its spherical curl.
+//! 2. 2nd-order Stommel barotropic vorticity PDE (`-β ∂ψ/∂x - r_drag ∇²ψ = -curl(τ)/(ρ₀ H)`)
+//!    with Dirichlet `ψ = 0` on land, yielding western boundary intensification on arbitrary
+//!    coastlines.
+//! 3. Surface drift currents `(u_o, v_o)` derived from `ψ` in physical spherical coordinates.
+//! 4. Monthly steady-state SST advection–diffusion–restoring (`12` months) with a `-1.8 °C`
+//!    seawater freezing floor and physical eastern-boundary coastal upwelling cooling.
+
+use std::f64::consts::PI;
+
+use crate::climate::{MONTHS_PER_YEAR, OceanClimate, SimObserver, SimProgress, SimStage};
+use crate::error::EngineError;
+use crate::grid::{EARTH_RADIUS_M, Grid};
+use crate::params::PlanetParams;
+use crate::spherical_pde::{
+    AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
+    solve_spherical_pde,
+};
+
+/// Earth's sidereal angular rotation rate (`rad/s`).
+const EARTH_OMEGA_RAD_PER_S: f64 = 7.292_115e-5;
+
+/// Reference seawater density (`kg/m³`).
+const SEAWATER_DENSITY_KG_M3: f64 = 1_025.0;
+
+/// Seawater freezing temperature (`°C`), marking sea-ice cover.
+pub const SEAWATER_FREEZING_C: f32 = -1.8;
+
+/// Internal physical tuning parameters for Stage 1.1 (kept separate from [`PlanetParams`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ocean25dConfig {
+    /// Reference wind-stress amplitude (`Pa = N/m²`).
+    pub wind_stress_pa: f64,
+    /// Effective upper-ocean wind-driven layer depth (`m`) scaling surface gyre speeds.
+    pub wind_layer_depth_m: f64,
+    /// Stommel western-boundary layer width scale at the equator (`m`).
+    pub stommel_boundary_width_m: f64,
+    /// Maximum surface ocean drift speed (`m/s`) via smooth `tanh` saturation.
+    pub max_current_speed_mps: f64,
+    /// Horizontal eddy diffusivity for SST (`m²/s`).
+    pub sst_diffusivity_m2ps: f64,
+    /// Ocean mixed-layer thermal restoring timescale (`s`).
+    pub sst_restoring_time_s: f64,
+    /// Lag of peak ocean radiative heating behind solar solstice (`days`).
+    pub sst_seasonal_lag_days: f64,
+    /// Peak radiative-equilibrium SST at the thermal equator (`°C`).
+    pub sst_equator_c: f64,
+    /// Radiative-equilibrium SST floor at the winter pole before freezing clamp (`°C`).
+    pub sst_pole_c: f64,
+    /// Cosine-latitude power controlling equator-to-pole SST gradient.
+    pub sst_lat_power: f64,
+    /// Fraction of axial-tilt declination migrated by the ocean thermal equator.
+    pub sst_tilt_migration_factor: f64,
+    /// Maximum eastern-boundary Ekman coastal upwelling cooling (`°C`).
+    pub coastal_upwelling_max_c: f64,
+    /// E-folding offshore reach of eastern-boundary coastal upwelling (`m`).
+    pub coastal_upwelling_reach_m: f64,
+}
+
+impl Default for Ocean25dConfig {
+    fn default() -> Self {
+        Self {
+            wind_stress_pa: 0.14,
+            wind_layer_depth_m: 42.0,
+            stommel_boundary_width_m: 360_000.0,
+            max_current_speed_mps: 1.10,
+            sst_diffusivity_m2ps: 2.0e4,
+            sst_restoring_time_s: 220.0 * 86_400.0,
+            sst_seasonal_lag_days: 45.0,
+            sst_equator_c: 28.0,
+            sst_pole_c: -3.5,
+            sst_lat_power: 1.75,
+            sst_tilt_migration_factor: 0.36,
+            coastal_upwelling_max_c: 4.0,
+            coastal_upwelling_reach_m: 700_000.0,
+        }
+    }
+}
+
+/// Evaluates idealized Earth-like zonal wind stress `τ_x(φ)` in Pascals (`+` Eastward).
+///
+/// Produces tropical trade easterlies (`|lat| < 29°`), strong mid-latitude westerlies
+/// peaking around `±43°` (`29°–61°`), and polar easterlies (`> 61°`) vanishing smoothly at `±90°`.
+#[must_use]
+fn zonal_wind_stress_pa(lat_rad: f64, amp_pa: f64) -> f64 {
+    let abs_lat_deg = lat_rad.to_degrees().abs();
+    // Smooth sum of three physical wind belts (trades, westerlies, polar easterlies),
+    // multiplied by a polar taper so stress vanishes cleanly at ±90°.
+    let trades = -0.68 * (-((abs_lat_deg - 14.0) / 13.0).powi(2)).exp();
+    let westerlies = 1.00 * (-((abs_lat_deg - 43.0) / 12.0).powi(2)).exp();
+    let polar = -0.40 * (-((abs_lat_deg - 70.0) / 10.0).powi(2)).exp();
+    let polar_taper = ((90.0 - abs_lat_deg) / 8.0).clamp(0.0, 1.0);
+    let smooth_taper = polar_taper * polar_taper * (3.0 - 2.0 * polar_taper);
+    amp_pa * (trades + westerlies + polar) * smooth_taper
+}
+
+/// Evaluates the vertical curl `-(1 / (R cos φ)) d(τ_x cos φ)/dφ` (`N/m³`) analytically via
+/// centered finite differences in latitude, preserving exact N/S antisymmetry.
+fn wind_stress_curl_n_m3(lat_rad: f64, amp_pa: f64) -> f64 {
+    let dphi = 1.0e-4_f64;
+    let phi_n = (lat_rad + dphi).min(0.5 * PI - 1.0e-6);
+    let phi_s = (lat_rad - dphi).max(-0.5 * PI + 1.0e-6);
+    let span = phi_n - phi_s;
+    let f_n = zonal_wind_stress_pa(phi_n, amp_pa) * phi_n.cos();
+    let f_s = zonal_wind_stress_pa(phi_s, amp_pa) * phi_s.cos();
+    let cos_phi = lat_rad.cos().max(1.0e-4);
+    -(f_n - f_s) / (EARTH_RADIUS_M * cos_phi * span)
+}
+
+/// Runs Stage 1.1: solves barotropic Stommel gyres, surface currents, and 12-month SST on `geom`.
+pub(crate) fn solve_ocean_stage(
+    geom: &SphericalGeometry,
+    ocean_mask: &Grid<u8>,
+    params: &PlanetParams,
+    cfg: &Ocean25dConfig,
+    observer: &mut dyn SimObserver,
+) -> Result<OceanClimate, EngineError> {
+    if observer.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+
+    let w = geom.width();
+    let h = geom.height();
+    let n = w * h;
+
+    observer.on_progress(SimProgress {
+        stage: SimStage::OceanGyresAndSst,
+        fraction: 0.02,
+        message: "Solving ocean gyre streamfunction",
+    });
+
+    // 1. Solve Stommel barotropic vorticity PDE on the ocean mask.
+    let psi = solve_stommel_streamfunction(geom, ocean_mask, cfg)?;
+
+    if observer.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+
+    // 2. Derive surface ocean drift currents `(u_o, v_o)` from `ψ`.
+    let (current_u_mps, current_v_mps) = derive_surface_currents(geom, ocean_mask, &psi, cfg)?;
+
+    // 3. Compute eastern-boundary coastal upwelling cooling mask (coastline-derived, general).
+    let upwelling_cooling_c =
+        compute_eastern_boundary_upwelling(geom, ocean_mask, &current_v_mps, cfg);
+
+    // 4. Solve 12 monthly steady-state SST advection–diffusion–restoring PDEs.
+    let sst_cells = Grid::from_vec(
+        w,
+        h,
+        ocean_mask
+            .as_slice()
+            .iter()
+            .map(|&is_ocean| {
+                if is_ocean != 0 {
+                    CellKind::Active
+                } else {
+                    CellKind::NeumannWall
+                }
+            })
+            .collect(),
+    )?;
+
+    let k_sst = Grid::new(w, h, to_f32(cfg.sst_diffusivity_m2ps))?;
+    let inv_tau = 1.0 / cfg.sst_restoring_time_s;
+    let r_sst = Grid::new(w, h, to_f32(inv_tau))?;
+    let solver_cfg = PdeSolverConfig {
+        relative_tolerance: 1.0e-5,
+        absolute_tolerance: 1.0e-10,
+        max_iterations: 400,
+    };
+
+    let tilt_rad = f64::from(params.axial_tilt_deg).to_radians();
+    let temp_offset_c = f64::from(params.global_temp_offset_c);
+
+    let mut sst_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
+    let mut prev_guess: Option<Grid<f32>> = None;
+
+    for month in 0..MONTHS_PER_YEAR {
+        if observer.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
+        let frac = 0.05 + 0.15 * (month as f32 / MONTHS_PER_YEAR as f32);
+        observer.on_progress(SimProgress {
+            stage: SimStage::OceanGyresAndSst,
+            fraction: frac,
+            message: "Solving monthly sea surface temperature",
+        });
+
+        let day_of_year = (month as f64 + 0.5) * (365.0 / MONTHS_PER_YEAR as f64);
+        // June solstice is day 172; ocean heating lags by `sst_seasonal_lag_days`.
+        let phase = 2.0 * PI * (day_of_year - 172.0 - cfg.sst_seasonal_lag_days) / 365.0;
+        let dec_ocean_rad = tilt_rad * phase.cos();
+
+        let mut source_data = Vec::with_capacity(n);
+        for y in 0..h {
+            let lat_rad = geom.lat_rad(y);
+            let t_eq_base = radiative_equilibrium_sst_c(lat_rad, dec_ocean_rad, temp_offset_c, cfg);
+            let row_off = y * w;
+            for x in 0..w {
+                let idx = row_off + x;
+                if ocean_mask.as_slice()[idx] != 0 {
+                    let t_eq = t_eq_base - upwelling_cooling_c[idx];
+                    source_data.push(to_f32(t_eq * inv_tau));
+                } else {
+                    source_data.push(0.0);
+                }
+            }
+        }
+        let source = Grid::from_vec(w, h, source_data)?;
+
+        let sol = solve_spherical_pde(
+            geom,
+            &SphericalPdeSpec {
+                advection_form: AdvectionForm::Advective,
+                cells: &sst_cells,
+                u_mps: &current_u_mps,
+                v_mps: &current_v_mps,
+                diffusivity_m2ps: &k_sst,
+                reaction_inv_s: &r_sst,
+                source_per_s: &source,
+                initial_guess: prev_guess.as_ref(),
+            },
+            solver_cfg,
+        )?;
+
+        // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`); keep land cells `0.0`.
+        let mut clamped = Vec::with_capacity(n);
+        for (&raw, &is_ocean) in sol
+            .field
+            .as_slice()
+            .iter()
+            .zip(ocean_mask.as_slice().iter())
+        {
+            if is_ocean != 0 {
+                clamped.push(raw.max(SEAWATER_FREEZING_C));
+            } else {
+                clamped.push(0.0);
+            }
+        }
+        let month_grid = Grid::from_vec(w, h, clamped)?;
+        // Warm-start next month from unclamped PDE solution for fastest convergence.
+        prev_guess = Some(sol.field);
+        sst_months.push(month_grid);
+    }
+
+    let sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] =
+        sst_months
+            .try_into()
+            .map_err(|_| EngineError::BufferLengthMismatch {
+                expected: MONTHS_PER_YEAR,
+                actual: 0,
+            })?;
+
+    Ok(OceanClimate {
+        streamfunction_m2ps: Some(psi),
+        current_u_mps,
+        current_v_mps,
+        sst_monthly_c,
+    })
+}
+
+/// Solves the 2nd-order Stommel barotropic vorticity equation on the ocean mask:
+///
+/// `-β ∂ψ/∂x - r_drag ∇²ψ = -curl(τ) / (ρ₀ H)`, with `ψ = 0` on land.
+///
+/// Scaled by `K_0 / r_drag` so the PDE inputs stay in well-conditioned `O(1)..O(1e5)` ranges.
+fn solve_stommel_streamfunction(
+    geom: &SphericalGeometry,
+    ocean_mask: &Grid<u8>,
+    cfg: &Ocean25dConfig,
+) -> Result<Grid<f32>, EngineError> {
+    let w = geom.width();
+    let h = geom.height();
+    let n = w * h;
+
+    let has_land = ocean_mask.as_slice().contains(&0);
+    let cells = Grid::from_vec(
+        w,
+        h,
+        ocean_mask
+            .as_slice()
+            .iter()
+            .map(|&is_ocean| {
+                if is_ocean != 0 {
+                    CellKind::Active
+                } else {
+                    CellKind::Dirichlet(0.0)
+                }
+            })
+            .collect(),
+    )?;
+
+    let beta_eq = 2.0 * EARTH_OMEGA_RAD_PER_S / EARTH_RADIUS_M;
+    let r_drag = beta_eq * cfg.stommel_boundary_width_m;
+    let k_scale = 1.0e5_f64;
+    let inv_delta_s = 1.0 / cfg.stommel_boundary_width_m;
+    let rhs_factor = -k_scale / (r_drag * SEAWATER_DENSITY_KG_M3 * cfg.wind_layer_depth_m);
+
+    // Tiny stabilization reaction guarantees nonsingularity even on a 100% Blank Ocean world.
+    let stab_reaction = if has_land {
+        k_scale / (20.0 * EARTH_RADIUS_M).powi(2)
+    } else {
+        k_scale / (2.0 * EARTH_RADIUS_M).powi(2)
+    };
+
+    let mut u_data = Vec::with_capacity(n);
+    let mut source_data = Vec::with_capacity(n);
+    for y in 0..h {
+        let lat_rad = geom.lat_rad(y);
+        let u_beta = -k_scale * inv_delta_s * geom.cos_lat(y);
+        let curl_tau = wind_stress_curl_n_m3(lat_rad, cfg.wind_stress_pa);
+        let s_val = rhs_factor * curl_tau;
+        let u_f32 = to_f32(u_beta);
+        let s_f32 = to_f32(s_val);
+        for _ in 0..w {
+            u_data.push(u_f32);
+            source_data.push(s_f32);
+        }
+    }
+
+    let u_pde = Grid::from_vec(w, h, u_data)?;
+    let v_zero = Grid::new(w, h, 0.0_f32)?;
+    let k_pde = Grid::new(w, h, to_f32(k_scale))?;
+    let r_pde = Grid::new(w, h, to_f32(stab_reaction))?;
+    let source = Grid::from_vec(w, h, source_data)?;
+
+    let sol = solve_spherical_pde(
+        geom,
+        &SphericalPdeSpec {
+            advection_form: AdvectionForm::Advective,
+            cells: &cells,
+            u_mps: &u_pde,
+            v_mps: &v_zero,
+            diffusivity_m2ps: &k_pde,
+            reaction_inv_s: &r_pde,
+            source_per_s: &source,
+            initial_guess: None,
+        },
+        PdeSolverConfig {
+            relative_tolerance: 1.0e-6,
+            absolute_tolerance: 1.0e-12,
+            max_iterations: 600,
+        },
+    )?;
+
+    Ok(sol.field)
+}
+
+/// Derives surface ocean velocities `(u_o, v_o)` (`m/s`) from streamfunction `ψ` (`m²/s`):
+/// `u_o = -(1/R) ∂ψ/∂φ = (ψ[y+1] - ψ[y-1]) / (2 Δy)`,
+/// `v_o = +(1/(R cos φ)) ∂ψ/∂λ = (ψ[x+1] - ψ[x-1]) / (2 Δx)`.
+fn derive_surface_currents(
+    geom: &SphericalGeometry,
+    ocean_mask: &Grid<u8>,
+    psi: &Grid<f32>,
+    cfg: &Ocean25dConfig,
+) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+    let w = geom.width();
+    let h = geom.height();
+    let n = w * h;
+    let psi_s = psi.as_slice();
+    let mask_s = ocean_mask.as_slice();
+
+    let dy = geom.dy_m();
+    let max_speed = cfg.max_current_speed_mps;
+
+    let mut u_out = vec![0.0_f32; n];
+    let mut v_out = vec![0.0_f32; n];
+
+    for y in 0..h {
+        let row_off = y * w;
+        let dx = geom.dx_m(y);
+        // Smooth polar speed taper avoids extreme 1/cos(lat) gradients right at ±89°.
+        let polar_taper = (geom.cos_lat(y) / 0.12).min(1.0);
+
+        for x in 0..w {
+            let idx = row_off + x;
+            if mask_s[idx] == 0 {
+                continue;
+            }
+
+            // Meridional derivative -> eastward velocity `u_o`.
+            // `y` increases southward, so `u_o = (ψ_south - ψ_north) / span_y`.
+            let u_raw = if y == 0 {
+                (f64::from(psi_s[w + x]) - f64::from(psi_s[idx])) / dy
+            } else if y + 1 == h {
+                (f64::from(psi_s[idx]) - f64::from(psi_s[(y - 1) * w + x])) / dy
+            } else {
+                (f64::from(psi_s[(y + 1) * w + x]) - f64::from(psi_s[(y - 1) * w + x])) / (2.0 * dy)
+            };
+
+            // Zonal derivative -> northward velocity `v_o`.
+            let x_e = if x + 1 == w { 0 } else { x + 1 };
+            let x_w = if x == 0 { w - 1 } else { x - 1 };
+            let v_raw = (f64::from(psi_s[row_off + x_e]) - f64::from(psi_s[row_off + x_w]))
+                / (2.0 * dx)
+                * polar_taper;
+
+            // Smoothly saturate extreme strait/grid-corner speeds while preserving direction.
+            let speed = u_raw.hypot(v_raw);
+            let (u_val, v_val) = if speed > 1.0e-12 && max_speed > 0.0 {
+                let capped = max_speed * (speed / max_speed).tanh();
+                let scale = capped / speed;
+                (u_raw * scale, v_raw * scale)
+            } else {
+                (u_raw, v_raw)
+            };
+
+            u_out[idx] = to_f32(u_val);
+            v_out[idx] = to_f32(v_val);
+        }
+    }
+
+    Ok((Grid::from_vec(w, h, u_out)?, Grid::from_vec(w, h, v_out)?))
+}
+
+/// Computes physical eastern-boundary coastal upwelling cooling (`°C >= 0`) for every sim cell.
+///
+/// In the subtropics (`10°–42°`), equatorward alongshore flow west of a continental coastline
+/// drives offshore Ekman transport and deep cold-water upwelling (Humboldt, Benguela, California,
+/// Canary, and analogous fantasy eastern ocean margins).
+fn compute_eastern_boundary_upwelling(
+    geom: &SphericalGeometry,
+    ocean_mask: &Grid<u8>,
+    current_v_mps: &Grid<f32>,
+    cfg: &Ocean25dConfig,
+) -> Vec<f64> {
+    let w = geom.width();
+    let h = geom.height();
+    let n = w * h;
+    let mut cooling = vec![0.0_f64; n];
+    if cfg.coastal_upwelling_max_c <= 0.0 || cfg.coastal_upwelling_reach_m <= 0.0 {
+        return cooling;
+    }
+
+    let mask_s = ocean_mask.as_slice();
+    let v_s = current_v_mps.as_slice();
+
+    for y in 0..h {
+        let lat_deg = geom.lat_rad(y).to_degrees();
+        let abs_lat = lat_deg.abs();
+        // Subtropical trade/eastern-boundary upwelling envelope peaking near 20°–32°.
+        let lat_env = (-((abs_lat - 26.0) / 13.0).powi(2)).exp();
+        if lat_env < 1.0e-3 {
+            continue;
+        }
+
+        let hemi_sign = if lat_deg >= 0.0 { 1.0 } else { -1.0 };
+        let dx = geom.dx_m(y);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "reach_m and dx are strictly positive and clamped to w / 2 below"
+        )]
+        let max_steps = (((cfg.coastal_upwelling_reach_m * 3.5) / dx).ceil() as usize).min(w / 2);
+        let row_off = y * w;
+
+        for x in 0..w {
+            let idx = row_off + x;
+            if mask_s[idx] == 0 {
+                continue;
+            }
+
+            // Equatorward current component: `v < 0` in NH, `v > 0` in SH.
+            let equatorward_mps = (-f64::from(v_s[idx]) * hemi_sign).max(0.0);
+            if equatorward_mps < 1.0e-4 {
+                continue;
+            }
+
+            // Scan eastward to measure physical distance to the nearest continental coast.
+            let mut dist_to_east_land = None;
+            for step in 1..=max_steps {
+                let xe = (x + step) % w;
+                if mask_s[row_off + xe] == 0 {
+                    dist_to_east_land = Some((step as f64 - 0.5) * dx);
+                    break;
+                }
+            }
+
+            if let Some(dist_m) = dist_to_east_land {
+                let coast_decay = (-dist_m / cfg.coastal_upwelling_reach_m).exp();
+                // Current strength factor saturates smoothly around ~0.08 m/s equatorward drift.
+                let flow_factor = (equatorward_mps / 0.08).tanh();
+                cooling[idx] = cfg.coastal_upwelling_max_c * lat_env * coast_decay * flow_factor;
+            }
+        }
+    }
+
+    cooling
+}
+
+/// Radiative-equilibrium ocean temperature `T_eq(φ, m)` (`°C`) before advection & freezing clamp.
+#[must_use]
+fn radiative_equilibrium_sst_c(
+    lat_rad: f64,
+    dec_ocean_rad: f64,
+    global_temp_offset_c: f64,
+    cfg: &Ocean25dConfig,
+) -> f64 {
+    let eff_lat =
+        (lat_rad - cfg.sst_tilt_migration_factor * dec_ocean_rad).clamp(-0.5 * PI, 0.5 * PI);
+    let cos_eff = eff_lat.cos().max(0.0);
+    let span = cfg.sst_equator_c - cfg.sst_pole_c;
+    cfg.sst_pole_c + span * cos_eff.powf(cfg.sst_lat_power) + global_temp_offset_c
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "ocean physical fields convert from f64 solver precision to f32 grid storage"
+)]
+const fn to_f32(v: f64) -> f32 {
+    v as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::climate::{NoopObserver, SimConfig};
+    use crate::climate_25d::{Climate25dConfig, simulate_climate, simulate_climate_with_config};
+    use crate::elevation::WorldElevation;
+    use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
+
+    #[test]
+    fn zonal_wind_stress_has_expected_belts_and_hemispheric_symmetry() {
+        let amp = 0.14;
+        // Tropical easterlies
+        assert!(zonal_wind_stress_pa(14.0_f64.to_radians(), amp) < -0.05);
+        // Mid-latitude westerlies
+        assert!(zonal_wind_stress_pa(43.0_f64.to_radians(), amp) > 0.10);
+        // Polar easterlies
+        assert!(zonal_wind_stress_pa(70.0_f64.to_radians(), amp) < -0.02);
+        // Vanishes at poles
+        assert!(zonal_wind_stress_pa(89.99_f64.to_radians(), amp).abs() < 1.0e-6);
+
+        // Exact N/S symmetry of wind stress and exact antisymmetry of curl
+        for lat_deg in [10.0_f64, 25.0, 45.0, 65.0] {
+            let n = zonal_wind_stress_pa(lat_deg.to_radians(), amp);
+            let s = zonal_wind_stress_pa((-lat_deg).to_radians(), amp);
+            assert!((n - s).abs() < 1.0e-12);
+
+            let curl_n = wind_stress_curl_n_m3(lat_deg.to_radians(), amp);
+            let curl_s = wind_stress_curl_n_m3((-lat_deg).to_radians(), amp);
+            assert!((curl_n + curl_s).abs() < 1.0e-15);
+        }
+
+        // NH subtropical curl is negative (drives clockwise ψ > 0 gyre)
+        assert!(wind_stress_curl_n_m3(30.0_f64.to_radians(), amp) < 0.0);
+        // NH subpolar curl is positive (drives counterclockwise ψ < 0 gyre)
+        assert!(wind_stress_curl_n_m3(60.0_f64.to_radians(), amp) > 0.0);
+    }
+
+    #[test]
+    fn rectangular_ocean_basin_produces_clockwise_nh_and_counterclockwise_sh_gyres() {
+        // Two meridian continents splitting the globe into clean ocean basins.
+        let edit = Grid::from_fn(180, 90, |x, _| {
+            if x < 10 || (85..95).contains(&x) {
+                500.0_f32
+            } else {
+                -3_000.0_f32
+            }
+        })
+        .unwrap();
+        let elev = WorldElevation::new(edit).unwrap();
+        let sim = simulate_climate(
+            &elev,
+            &PlanetParams::default(),
+            &SimConfig::new(90, 45),
+            &mut NoopObserver,
+        )
+        .unwrap();
+
+        assert!(sim.is_valid());
+        let psi = sim.ocean.streamfunction_m2ps.as_ref().unwrap();
+
+        // Check subtropical gyre sign in NH (~30°N) vs SH (~30°S) inside the western basin.
+        let (_, y_30n) = psi.nearest_cell(30.0, -90.0);
+        let (_, y_30s) = psi.nearest_cell(-30.0, -90.0);
+        let (x_west, _) = psi.nearest_cell(30.0, -145.0);
+        let (x_east, _) = psi.nearest_cell(30.0, -25.0);
+
+        let psi_nh = *psi.get(x_west, y_30n);
+        let psi_sh = *psi.get(x_west, y_30s);
+        assert!(
+            psi_nh > 0.0,
+            "expected clockwise NH gyre (ψ > 0), got {psi_nh}"
+        );
+        assert!(
+            psi_sh < 0.0,
+            "expected counterclockwise SH gyre (ψ < 0), got {psi_sh}"
+        );
+
+        // Western boundary warms NH subtropical west margin vs east margin!
+        let mean_sst = sim.ocean.annual_mean_sst_c();
+        let sst_w = *mean_sst.get(x_west, y_30n);
+        let sst_e = *mean_sst.get(x_east, y_30n);
+        assert!(
+            sst_w > sst_e + 1.5,
+            "expected warmer western boundary at 30°N: west={sst_w:.2}°C, east={sst_e:.2}°C"
+        );
+    }
+
+    #[test]
+    fn global_temp_offset_and_axial_tilt_shift_sst_monotonically() {
+        let world = generate_synthetic_world(
+            SyntheticWorldKind::Supercontinent,
+            128,
+            64,
+            SyntheticWorldKind::Supercontinent.default_seed(),
+        )
+        .unwrap();
+        let cfg = SimConfig::new(72, 36);
+
+        let cold_params = PlanetParams {
+            global_temp_offset_c: -6.0,
+            ..PlanetParams::default()
+        };
+        let warm_params = PlanetParams {
+            global_temp_offset_c: 6.0,
+            ..PlanetParams::default()
+        };
+
+        let cold = simulate_climate(&world, &cold_params, &cfg, &mut NoopObserver).unwrap();
+        let warm = simulate_climate(&world, &warm_params, &cfg, &mut NoopObserver).unwrap();
+
+        let ocean_mean = |sim: &crate::climate::SimClimate| {
+            let mean_grid = sim.ocean.annual_mean_sst_c();
+            let mut sum = 0.0_f64;
+            let mut wsum = 0.0_f64;
+            for y in 0..mean_grid.height() {
+                let area = mean_grid.cell_area_m2(y);
+                for x in 0..mean_grid.width() {
+                    if *sim.ocean_mask.get(x, y) != 0 {
+                        let t = *mean_grid.get(x, y);
+                        assert!(t >= SEAWATER_FREEZING_C - 1.0e-5);
+                        sum += f64::from(t) * area;
+                        wsum += area;
+                    }
+                }
+            }
+            sum / wsum
+        };
+
+        let t_cold = ocean_mean(&cold);
+        let t_warm = ocean_mean(&warm);
+        assert!(
+            t_warm > t_cold + 8.0,
+            "expected strong SST warming across [-6, +6]°C offset: cold={t_cold:.2}, warm={t_warm:.2}"
+        );
+
+        // Higher axial tilt must increase NH mid-latitude Jul-Jan seasonal swing.
+        let low_tilt = simulate_climate(
+            &world,
+            &PlanetParams {
+                axial_tilt_deg: 10.0,
+                ..PlanetParams::default()
+            },
+            &cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+        let high_tilt = simulate_climate(
+            &world,
+            &PlanetParams {
+                axial_tilt_deg: 35.0,
+                ..PlanetParams::default()
+            },
+            &cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+
+        let midlat_swing = |sim: &crate::climate::SimClimate| {
+            let mut sum = 0.0_f64;
+            let mut count = 0_usize;
+            for y in 0..sim.meta.sim_height {
+                let lat = sim.sim_elevation_m.lat_deg(y);
+                if (30.0..=50.0).contains(&lat) {
+                    for x in 0..sim.meta.sim_width {
+                        if *sim.ocean_mask.get(x, y) != 0 {
+                            let jul = f64::from(*sim.ocean.sst_monthly_c[6].get(x, y));
+                            let jan = f64::from(*sim.ocean.sst_monthly_c[0].get(x, y));
+                            sum += jul - jan;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            sum / count as f64
+        };
+
+        assert!(midlat_swing(&high_tilt) > midlat_swing(&low_tilt) * 2.0);
+    }
+
+    #[test]
+    fn blank_ocean_world_solves_cleanly_without_nans() {
+        let edit = Grid::new(64, 32, -4_000.0_f32).unwrap();
+        let world = WorldElevation::new(edit).unwrap();
+        let sim = simulate_climate_with_config(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(72, 36),
+            &Climate25dConfig::default(),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        assert!(sim.is_valid());
+    }
+}
