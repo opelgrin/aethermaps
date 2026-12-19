@@ -30,10 +30,12 @@ To avoid repeating the failure modes of the previous prototype:
 
 ```text
 aethermaps-next/
-├── ARCHITECTURE.md            # This technical charter
 ├── AGENTS.md                  # Engineering rules & agent workflow guardrails
-├── ROADMAP.md                 # Phased milestones & kickstart plan
 ├── Cargo.toml                 # Cargo workspace root
+├── docs/
+│   ├── ARCHITECTURE.md        # This technical charter
+│   ├── ROADMAP.md             # Phased milestones & kickstart plan
+│   └── TESTING.md             # Testing philosophy & verification tiers
 ├── crates/
 │   ├── engine/                # Pure Rust: terrain, 2.5D climate, hydrology, biomes, project I/O
 │   └── cli/                   # Headless agent/dev CLI: run, validate, diff, PNG atlases, dev server
