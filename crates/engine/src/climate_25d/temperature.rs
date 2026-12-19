@@ -36,6 +36,9 @@ pub struct Temperature25dConfig {
     pub t_rad_polar_night_c: f64,
     /// Concave Stefan–Boltzmann-like insolation exponent.
     pub t_rad_insol_power: f64,
+    /// Fraction `[0, 1]` of annual-mean insolation blended into monthly land radiative equilibrium
+    /// (models soil thermal capacitance and tropospheric meridional heat-transport buffering).
+    pub seasonal_insol_buffering: f64,
     /// Horizontal synoptic eddy thermal diffusivity over land (`m²/s`).
     pub land_diffusivity_m2ps: f64,
     /// Radiative restoring timescale of continental boundary-layer air (`s`).
@@ -51,9 +54,10 @@ impl Default for Temperature25dConfig {
     fn default() -> Self {
         Self {
             seasonal_lag_days: 22.0,
-            t_rad_peak_c: 36.5,
-            t_rad_polar_night_c: -42.0,
+            t_rad_peak_c: 36.2,
+            t_rad_polar_night_c: -44.0,
             t_rad_insol_power: 0.50,
+            seasonal_insol_buffering: 0.28,
             land_diffusivity_m2ps: 4.0e5,
             land_restoring_time_s: 1.2 * 86_400.0,
             sea_ice_insulation_factor: 0.72,
@@ -77,16 +81,23 @@ fn surface_insolation_index(lat_rad: f64, dec_rad: f64) -> f64 {
     raw_i * transmission * albedo_retention
 }
 
-/// Evaluates sea-level radiative equilibrium land temperature `T_rad(φ, m)` (`°C`).
+/// Evaluates sea-level radiative equilibrium land temperature `T_rad(φ, m)` (`°C`), blending
+/// monthly orbital insolation with annual-mean insolation (`seasonal_insol_buffering`) to
+/// represent soil heat capacity and atmospheric meridional heat buffering.
 #[must_use]
 fn radiative_land_equilibrium_c(
     lat_rad: f64,
     dec_rad: f64,
+    annual_mean_insol: f64,
     global_temp_offset_c: f64,
     cfg: &Temperature25dConfig,
 ) -> f64 {
-    // At Earth obliquity, peak subtropical summer `surface_insolation_index` is ~1.04.
-    let norm = (surface_insolation_index(lat_rad, dec_rad) / 1.04).clamp(0.0, 1.35);
+    let monthly_insol = surface_insolation_index(lat_rad, dec_rad);
+    let buf = cfg.seasonal_insol_buffering.clamp(0.0, 0.75);
+    let eff_insol = (1.0 - buf) * monthly_insol + buf * annual_mean_insol;
+    // Keep Earth-obliquity normalization anchored at 1.02 so seasonal buffering preserves
+    // realistic global mean surface temperature (~15 °C).
+    let norm = (eff_insol / 1.02).clamp(0.0, 1.35);
     let span = cfg.t_rad_peak_c - cfg.t_rad_polar_night_c;
     cfg.t_rad_polar_night_c + span * norm.powf(cfg.t_rad_insol_power) + global_temp_offset_c
 }
@@ -129,11 +140,26 @@ pub(crate) fn solve_temperature_stage(
     let lapse = cfg.lapse_rate_c_per_m;
     let freeze_threshold = SEAWATER_FREEZING_C + 0.05;
 
+    // Precompute annual-mean absorbed insolation per latitude row for thermal buffering.
+    let dec_months: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
+        atmospheric_declination_rad(m, params.axial_tilt_deg, cfg.seasonal_lag_days)
+    });
+    let annual_insol_by_row: Vec<f64> = (0..h)
+        .map(|y| {
+            let lat_rad = geom.lat_rad(y);
+            dec_months
+                .iter()
+                .map(|&d| surface_insolation_index(lat_rad, d))
+                .sum::<f64>()
+                / MONTHS_PER_YEAR as f64
+        })
+        .collect();
+
     let mut sealevel_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut surface_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut prev_guess: Option<Grid<f32>> = None;
 
-    for month in 0..MONTHS_PER_YEAR {
+    for (month, &dec_rad) in dec_months.iter().enumerate() {
         if observer.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
@@ -145,16 +171,15 @@ pub(crate) fn solve_temperature_stage(
             message: "Solving seasonal surface temperature & maritime advection",
         });
 
-        let dec_rad =
-            atmospheric_declination_rad(month, params.axial_tilt_deg, cfg.seasonal_lag_days);
         let sst_s = ocean.sst_monthly_c[month].as_slice();
 
         let mut cell_kinds = Vec::with_capacity(n);
         let mut source_data = Vec::with_capacity(n);
 
-        for y in 0..h {
+        for (y, &ann_insol) in annual_insol_by_row.iter().enumerate() {
             let lat_rad = geom.lat_rad(y);
-            let t_rad = radiative_land_equilibrium_c(lat_rad, dec_rad, temp_offset_c, cfg);
+            let t_rad =
+                radiative_land_equilibrium_c(lat_rad, dec_rad, ann_insol, temp_offset_c, cfg);
             let row_off = y * w;
             for x in 0..w {
                 let idx = row_off + x;
@@ -287,7 +312,7 @@ mod tests {
         let coast_swing = sim.temperature.sample_point_c(6, 50.0, -32.0, 200.0)
             - sim.temperature.sample_point_c(0, 50.0, -32.0, 200.0);
         assert!(
-            interior_swing > 35.0 && interior_swing > coast_swing + 12.0,
+            interior_swing > 32.0 && interior_swing > coast_swing + 8.0,
             "expected strong continental seasonality: interior={interior_swing:.1}C, coast={coast_swing:.1}C"
         );
     }

@@ -81,10 +81,10 @@ impl Default for Moisture25dConfig {
             ocean_evap_time_s: 8.5 * 86_400.0,
             cold_current_evap_sensitivity: 0.13,
             eddy_diff_base_m2ps: 7.5e5,
-            eddy_diff_storm_peak_m2ps: 8.5e6,
+            eddy_diff_storm_peak_m2ps: 9.8e6,
             barrier_scale_height_m: 2_100.0,
-            base_condensation_time_s: 8.2 * 86_400.0,
-            convergence_rainout_gain: 1.30,
+            base_condensation_time_s: 8.4 * 86_400.0,
+            convergence_rainout_gain: 1.12,
             pressure_subsidence_per_hpa: 0.085,
             coarse_orog_scale_height_m: 1_100.0,
             max_evap_recycle_fraction: 0.60,
@@ -129,38 +129,51 @@ pub(crate) fn solve_moisture_stage(
     let elev_s = sim_elevation_m.as_slice();
 
     // Precompute elevation barrier attenuation `exp(-max(h, 0) / H_barrier)` for eddy diffusivity
-    // and sim-grid terrain gradients `(dh/dx, dh/dy_north)` for coarse orographic depletion.
+    // and resolution-invariant sim-grid terrain gradients (`dh/dx`, `dh/dy_north`) over a fixed
+    // physical baseline (~180 km) so coarse mountain rainout stays consistent from 180×90 to 720×360.
     let mut barrier_atten = Vec::with_capacity(n);
     let mut dh_dx = Vec::with_capacity(n);
     let mut dh_dy_north = Vec::with_capacity(n);
-    let dy = geom.dy_m();
+    let slope_step_m = geom.dy_m().max(180_000.0);
+    let dlat_per_m = 180.0 / (PI * EARTH_RADIUS_M);
+    let dlat_step = slope_step_m * dlat_per_m;
+    let inv_two_step = 1.0 / (2.0 * slope_step_m);
 
     for y in 0..h {
         let row_off = y * w;
-        let dx = geom.dx_m(y);
-        let polar_taper = (geom.cos_lat(y) / 0.10).min(1.0);
+        let lat_deg = sim_elevation_m.lat_deg(y);
+        let cos_lat = geom.cos_lat(y);
+        let polar_taper = (cos_lat / 0.10).min(1.0);
+        let dlon_step = slope_step_m * dlat_per_m / cos_lat.max(0.08);
         for x in 0..w {
             let idx = row_off + x;
             let h_pos = f64::from(elev_s[idx].max(0.0));
             barrier_atten.push((-h_pos / cfg.barrier_scale_height_m).exp());
 
-            let x_e = if x + 1 == w { 0 } else { x + 1 };
-            let x_w = if x == 0 { w - 1 } else { x - 1 };
-            let h_e = f64::from(elev_s[row_off + x_e].max(0.0));
-            let h_w = f64::from(elev_s[row_off + x_w].max(0.0));
-            dh_dx.push(((h_e - h_w) / (2.0 * dx)) * polar_taper);
+            let lon_deg = sim_elevation_m.lon_deg(x);
+            let h_e = f64::from(
+                sim_elevation_m
+                    .sample_bilinear(lat_deg, lon_deg + dlon_step)
+                    .max(0.0),
+            );
+            let h_w = f64::from(
+                sim_elevation_m
+                    .sample_bilinear(lat_deg, lon_deg - dlon_step)
+                    .max(0.0),
+            );
+            dh_dx.push(((h_e - h_w) * inv_two_step) * polar_taper);
 
-            // `y` increases southward, so `dh/dy_north = (h_north - h_south) / span_y`.
-            let grad_n = if y == 0 {
-                (h_pos - f64::from(elev_s[w + x].max(0.0))) / dy
-            } else if y + 1 == h {
-                (f64::from(elev_s[(y - 1) * w + x].max(0.0)) - h_pos) / dy
-            } else {
-                let h_n = f64::from(elev_s[(y - 1) * w + x].max(0.0));
-                let h_s = f64::from(elev_s[(y + 1) * w + x].max(0.0));
-                (h_n - h_s) / (2.0 * dy)
-            };
-            dh_dy_north.push(grad_n);
+            let h_n = f64::from(
+                sim_elevation_m
+                    .sample_bilinear((lat_deg + dlat_step).min(89.5), lon_deg)
+                    .max(0.0),
+            );
+            let h_s = f64::from(
+                sim_elevation_m
+                    .sample_bilinear((lat_deg - dlat_step).max(-89.5), lon_deg)
+                    .max(0.0),
+            );
+            dh_dy_north.push((h_n - h_s) * inv_two_step);
         }
     }
 
@@ -303,7 +316,12 @@ pub(crate) fn solve_moisture_stage(
                     let q_sat = cfg.q_sat_mm_per_hpa * saturation_vapor_pressure_hpa(sst_f64);
                     let wind_boost = 0.55 + 0.45 * (speed / 6.0).min(2.2);
                     let sst_anom = (sst_f64 - row_sst_mean).clamp(-8.0, 6.0);
-                    let current_stab = (cfg.cold_current_evap_sensitivity * sst_anom).exp();
+                    let sens = if sst_anom >= 0.0 {
+                        cfg.cold_current_evap_sensitivity * 1.45
+                    } else {
+                        cfg.cold_current_evap_sensitivity
+                    };
+                    let current_stab = (sens * sst_anom).exp();
                     let ice_factor = if sst_val <= freeze_threshold {
                         0.12
                     } else {
