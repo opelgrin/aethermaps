@@ -1,12 +1,13 @@
 # AGENTS.md — AetherMaps (`aethermaps-next`)
 
 Essential rules for agents working in this repo. Read the detailed docs before making changes:
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — design, coordinate system, physics stages, performance targets, IPC.
-- [`ROADMAP.md`](ROADMAP.md) — active phase, milestones, and freeze gates.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — design, coordinate system, physics stages, performance targets, IPC.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — active phase, milestones, and freeze gates.
+- [`docs/TESTING.md`](docs/TESTING.md) — testing philosophy, high-value invariants, and verification tiers.
 
 ## Core Guardrails
 - **Interactive editor, not a GCM lab.** Don't introduce multi-year primitive-equation solvers or spend iterations chasing marginal ERA5/Köppen gains. Earth fixtures (`fixtures/`) are a macro sanity check, not a fitting target.
-- **Keep default mode responsive.** Target interactive iteration at default resolution (`180×90` sim, `1024×512` edit) per [`ARCHITECTURE.md`](ARCHITECTURE.md#performance-targets); check relative regressions with `aether-cli diff` instead of enforcing brittle machine-specific cutoffs.
+- **Keep default mode responsive.** Target interactive iteration at default resolution (`180×90` sim, `1024×512` edit) per [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#performance-targets); check relative regressions with `aether-cli diff` instead of enforcing brittle machine-specific cutoffs.
 - **Keep `crates/engine` pure & deterministic.** Zero Tauri, UI, or browser dependencies; explicit seeds for all noise/RNG. Parameterize physics in physical units (`m`, `km`, `m²/s`, `deg`), never hardcoded grid dimensions or cell counts.
 - **Don't commit generated artifacts.** Put CLI reports, PNG atlases, Playwright screenshots, and scratch dumps under `target/agent-reports/` (gitignored). Keep `fixtures/` compact (`< 200 KB` total).
 
@@ -29,4 +30,4 @@ Run before finishing any implementation task:
 - Use physical unit suffixes (`_c`, `_m`, `_mm`, `_mps`, `_pa`, `_rad`), `rayon` for parallel loops, strict TypeScript (no untyped `any`), and tests for physical invariants (symmetry, periodicity, conservation, no NaNs, contrast sign) rather than brittle magic numbers.
 
 ## Phase Discipline
-Check [`ROADMAP.md`](ROADMAP.md) for the active phase and freeze gates. Don't jump ahead or reopen frozen physics unless fixing a real bug or visual regression.
+Check [`docs/ROADMAP.md`](docs/ROADMAP.md) for the active phase and freeze gates. Don't jump ahead or reopen frozen physics unless fixing a real bug or visual regression.
