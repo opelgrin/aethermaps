@@ -53,6 +53,7 @@ pub(crate) fn bathymetry_land_color(elev_m: f32) -> [u8; 3] {
 }
 
 /// Slope / orographic barrier intensity colormap (`norm` in `[0.0, 1.0]`).
+#[expect(dead_code, reason = "retained for slope/orography diagnostic views")]
 #[must_use]
 pub(crate) fn slope_relief_color(norm: f32, is_land: bool) -> [u8; 3] {
     const STOPS: [(f32, [u8; 3]); 5] = [
@@ -133,6 +134,10 @@ pub(crate) fn pressure_color(pressure_hpa: f32) -> [u8; 3] {
 }
 
 /// Diverging Jul − Jan pressure swing palette (`-24 hPa` summer monsoon low → `0` → `+24 hPa` summer ocean high).
+#[expect(
+    dead_code,
+    reason = "retained for seasonal pressure swing diagnostic views"
+)]
 #[must_use]
 pub(crate) fn pressure_delta_color(delta_hpa: f32) -> [u8; 3] {
     const STOPS: [(f32, [u8; 3]); 5] = [
@@ -143,6 +148,37 @@ pub(crate) fn pressure_delta_color(delta_hpa: f32) -> [u8; 3] {
         (24.0, [214, 52, 46]),
     ];
     sample_ramp(&STOPS, delta_hpa.clamp(-24.0, 24.0))
+}
+
+/// Global surface air temperature colormap (`-45 °C .. +42 °C`, crisp transition at `0 °C`).
+#[must_use]
+pub(crate) fn temperature_color(temp_c: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 9] = [
+        (-45.0, [58, 28, 108]),
+        (-25.0, [44, 62, 166]),
+        (-10.0, [46, 128, 210]),
+        (0.0, [142, 216, 236]),
+        (8.0, [74, 186, 142]),
+        (16.0, [172, 212, 92]),
+        (24.0, [244, 178, 56]),
+        (33.0, [222, 76, 42]),
+        (42.0, [132, 18, 42]),
+    ];
+    sample_ramp(&STOPS, temp_c)
+}
+
+/// Seasonal temperature range (`|Jul - Jan|` in `°C`, `0 °C` maritime → `55 °C` hyper-continental).
+#[must_use]
+pub(crate) fn temp_range_color(range_c: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 6] = [
+        (0.0, [22, 42, 68]),
+        (8.0, [34, 114, 148]),
+        (18.0, [78, 182, 144]),
+        (30.0, [226, 198, 76]),
+        (42.0, [232, 104, 52]),
+        (56.0, [252, 224, 204]),
+    ];
+    sample_ramp(&STOPS, range_c.clamp(0.0, 56.0))
 }
 
 /// Standard Peel/Beck 30-class Köppen-Geiger palette (`0 = OCEAN`, `1..=30 = land classes`).

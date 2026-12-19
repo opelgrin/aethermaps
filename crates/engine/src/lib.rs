@@ -14,12 +14,12 @@ pub mod terrain;
 
 pub use climate::{
     AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
-    NoopObserver, OceanClimate, SimClimate, SimConfig, SimMetadata, SimObserver, SimProgress,
-    SimStage,
+    NoopObserver, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimClimate, SimConfig, SimMetadata,
+    SimObserver, SimProgress, SimStage, TemperatureClimate,
 };
 pub use climate_25d::{
-    Atmosphere25dConfig, Climate25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C, simulate_climate,
-    simulate_climate_with_config,
+    Atmosphere25dConfig, Climate25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C,
+    Temperature25dConfig, simulate_climate, simulate_climate_with_config,
 };
 pub use elevation::WorldElevation;
 pub use error::EngineError;

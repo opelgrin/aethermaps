@@ -9,8 +9,8 @@ use image::{Rgba, RgbaImage};
 use crate::fixtures::{LandmarkRef, OceanSstContrast};
 use crate::font::{draw_text, draw_text_centered, draw_text_right};
 use crate::palette::{
-    apply_shade, diff_heat_color, elevation_color, koppen_color, pressure_color,
-    pressure_delta_color, slope_relief_color, sst_color,
+    apply_shade, diff_heat_color, elevation_color, koppen_color, pressure_color, sst_color,
+    temp_range_color, temperature_color,
 };
 use crate::report::WorldReport;
 
@@ -53,8 +53,12 @@ const SST_MAX_C: f32 = 32.0;
 const PRESS_MIN_HPA: f32 = 990.0;
 const PRESS_MAX_HPA: f32 = 1_036.0;
 
-/// Jul − Jan pressure swing colorbar half-range in hPa.
-const PRESS_DELTA_MAX_HPA: f32 = 24.0;
+/// Surface air temperature colorbar bounds in Celsius.
+const TEMP_MIN_C: f32 = -45.0;
+const TEMP_MAX_C: f32 = 42.0;
+
+/// Seasonal temperature range colorbar maximum in Celsius.
+const TEMP_RANGE_MAX_C: f32 = 56.0;
 
 /// Banner text plus the world's validation stats shown in the atlas.
 #[derive(Debug, Clone, Copy)]
@@ -106,12 +110,13 @@ pub(crate) fn render_world_atlas(
     );
 
     let stats_line = format!(
-        "LAND: {:.1}% | SST MEAN: {:.1}C | SLP: {:.0}..{:.0} HPA | MAX WIND: {:.1} M/S",
+        "LAND: {:.1}% | TEMP: {:.1}C..{:.1}C (MEAN {:.1}C) | SLP: {:.0}..{:.0} HPA",
         report.land_fraction * 100.0,
-        report.sst_mean_c,
+        report.temp_min_c,
+        report.temp_max_c,
+        report.temp_mean_c,
         report.pressure_min_hpa,
-        report.pressure_max_hpa,
-        report.max_wind_speed_mps
+        report.pressure_max_hpa
     );
     draw_text_right(
         &mut img,
@@ -123,6 +128,8 @@ pub(crate) fn render_world_atlas(
     );
 
     let annual_sst = climate.ocean.annual_mean_sst_c();
+    let temp_jan_edit = climate.temperature.downscale_month_c(0, edit_elev)?;
+    let temp_jul_edit = climate.temperature.downscale_month_c(6, edit_elev)?;
 
     // Panel (0, 0): Full-resolution elevation + hillshade
     let edit_title = format!(
@@ -150,30 +157,8 @@ pub(crate) fn render_world_atlas(
     }
     draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (2, 0): January Sea-Level Pressure + Surface Winds
-    let (ox, oy) = open_panel(&mut img, 2, 0, "3. JANUARY PRESSURE (HPA) + WINDS");
-    render_pressure_map(
-        &mut img,
-        ox,
-        oy,
-        &climate.atmosphere.pressure_monthly_pa[0],
-        &climate.ocean_mask,
-    );
-    draw_vector_field(
-        &mut img,
-        (ox, oy),
-        (
-            &climate.atmosphere.wind_u_monthly_mps[0],
-            &climate.atmosphere.wind_v_monthly_mps[0],
-        ),
-        None,
-        (0.4, 10.0),
-        WIND_VECTOR_COLOR,
-    );
-    draw_pressure_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
-
-    // Panel (0, 1): July Sea-Level Pressure + Surface Winds
-    let (ox, oy) = open_panel(&mut img, 0, 1, "4. JULY PRESSURE (HPA) + WINDS");
+    // Panel (2, 0): July Sea-Level Pressure + Surface Winds
+    let (ox, oy) = open_panel(&mut img, 2, 0, "3. JULY PRESSURE (HPA) + WINDS");
     render_pressure_map(
         &mut img,
         ox,
@@ -194,24 +179,27 @@ pub(crate) fn render_world_atlas(
     );
     draw_pressure_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (1, 1): Jul − Jan Pressure Swing (Monsoon Thermal Contrast)
-    let (ox, oy) = open_panel(
-        &mut img,
-        1,
-        1,
-        "5. JUL - JAN PRESSURE SWING (MONSOON CONTRAST)",
+    // Panel (0, 1): January Surface Temperature (High-Res Downscaled)
+    let jan_title = format!(
+        "4. JANUARY SURFACE TEMP ({}X{} DOWNSCALED)",
+        edit_elev.width(),
+        edit_elev.height()
     );
-    render_pressure_delta_map(
-        &mut img,
-        ox,
-        oy,
-        &climate.atmosphere.pressure_monthly_pa[0],
-        &climate.atmosphere.pressure_monthly_pa[6],
-        &climate.ocean_mask,
-    );
-    draw_pressure_delta_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+    let (ox, oy) = open_panel(&mut img, 0, 1, &jan_title);
+    render_temperature_map(&mut img, ox, oy, &temp_jan_edit, edit_elev);
+    draw_temperature_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (2, 1): Earth Ref Köppen + Landmarks OR Fantasy Orographic Slope Relief
+    // Panel (1, 1): July Surface Temperature (High-Res Downscaled)
+    let jul_title = format!(
+        "5. JULY SURFACE TEMP ({}X{} DOWNSCALED)",
+        edit_elev.width(),
+        edit_elev.height()
+    );
+    let (ox, oy) = open_panel(&mut img, 1, 1, &jul_title);
+    render_temperature_map(&mut img, ox, oy, &temp_jul_edit, edit_elev);
+    draw_temperature_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+
+    // Panel (2, 1): Earth Ref Köppen + Landmarks OR Fantasy Seasonal Temperature Range
     if let Some(refs) = earth_refs {
         let title = format!(
             "6. REF KOPPEN-GEIGER ({}X{}) + {} LANDMARKS",
@@ -232,14 +220,9 @@ pub(crate) fn render_world_atlas(
             ),
         );
     } else {
-        let (ox, oy) = open_panel(&mut img, 2, 1, "6. OROGRAPHIC SLOPE / BARRIER RELIEF");
-        render_slope_map(&mut img, ox, oy, edit_elev);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            "HIGHLIGHTED RIDGES = OROGRAPHIC RAIN-SHADOW BARRIERS",
-        );
+        let (ox, oy) = open_panel(&mut img, 2, 1, "6. SEASONAL TEMP RANGE (|JUL - JAN|)");
+        render_temp_range_map(&mut img, ox, oy, &temp_jan_edit, &temp_jul_edit, edit_elev);
+        draw_temp_range_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
     }
 
     img.save(out_path)
@@ -504,26 +487,53 @@ fn render_pressure_map(
     );
 }
 
-fn render_pressure_delta_map(
+fn render_temperature_map(
     img: &mut RgbaImage,
     ox: u32,
     oy: u32,
-    p_jan_pa: &Grid<f32>,
-    p_jul_pa: &Grid<f32>,
-    ocean_mask: &Grid<u8>,
+    temp_c: &Grid<f32>,
+    edit_elev: &Grid<f32>,
 ) {
     render_map(
         img,
         ox,
         oy,
-        (p_jan_pa.width(), p_jan_pa.height()),
+        (temp_c.width(), temp_c.height()),
         |px, py, sx, sy| {
-            let delta_hpa = (*p_jul_pa.get(sx, sy) - *p_jan_pa.get(sx, sy)) * 0.01;
-            let mut pixel = opaque(pressure_delta_color(delta_hpa));
-            let is_ocean = *ocean_mask.get(sx, sy) != 0;
-            let (east_m, south_m) = east_south(ocean_mask, sx, sy);
-            if is_ocean != (east_m != 0) || is_ocean != (south_m != 0) {
-                pixel = blend(pixel, COAST_COLOR, 0.88);
+            let mut pixel = opaque(temperature_color(*temp_c.get(sx, sy)));
+            let is_land = *edit_elev.get(sx, sy) >= 0.0;
+            let (east_e, south_e) = east_south(edit_elev, sx, sy);
+            if is_land != (east_e >= 0.0) || is_land != (south_e >= 0.0) {
+                pixel = blend(pixel, COAST_COLOR, 0.85);
+            }
+            if is_graticule_pixel(px, py) {
+                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
+            }
+            pixel
+        },
+    );
+}
+
+fn render_temp_range_map(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    t_jan: &Grid<f32>,
+    t_jul: &Grid<f32>,
+    edit_elev: &Grid<f32>,
+) {
+    render_map(
+        img,
+        ox,
+        oy,
+        (t_jan.width(), t_jan.height()),
+        |px, py, sx, sy| {
+            let range = (*t_jul.get(sx, sy) - *t_jan.get(sx, sy)).abs();
+            let mut pixel = opaque(temp_range_color(range));
+            let is_land = *edit_elev.get(sx, sy) >= 0.0;
+            let (east_e, south_e) = east_south(edit_elev, sx, sy);
+            if is_land != (east_e >= 0.0) || is_land != (south_e >= 0.0) {
+                pixel = blend(pixel, COAST_COLOR, 0.85);
             }
             if is_graticule_pixel(px, py) {
                 pixel = blend(pixel, GRATICULE_COLOR, 0.16);
@@ -642,34 +652,6 @@ fn draw_sst_contrast_points(img: &mut RgbaImage, ox: u32, oy: u32, contrasts: &[
             draw_lat_lon_dot(img, ox, oy, pt.lat, pt.lon, SST_PAIR_DOT, SST_PAIR_RING);
         }
     }
-}
-
-fn render_slope_map(img: &mut RgbaImage, ox: u32, oy: u32, grid: &Grid<f32>) {
-    let dx_rows_m: Vec<f64> = (0..grid.height())
-        .map(|y| grid.dx_m(y).max(1_000.0))
-        .collect();
-    let dy_m = grid.dy_m().max(1_000.0);
-
-    render_map(
-        img,
-        ox,
-        oy,
-        (grid.width(), grid.height()),
-        |px, py, sx, sy| {
-            let elev = *grid.get(sx, sy);
-            let (gx, gy) = central_gradient(grid, sx, sy, dx_rows_m[sy], dy_m);
-            let slope = gx.hypot(gy);
-            // Combine slope + altitude barrier strength so high mountain chains shine clearly
-            let barrier =
-                (slope * 110.0 + f64::from(elev.max(0.0)) / 6_500.0 * 0.55).clamp(0.0, 1.0);
-            #[expect(clippy::cast_possible_truncation, reason = "normalized to 0..1")]
-            let mut pixel = opaque(slope_relief_color(barrier as f32, elev >= 0.0));
-            if is_graticule_pixel(px, py) {
-                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
-            }
-            pixel
-        },
-    );
 }
 
 fn render_categorical_map<F>(img: &mut RgbaImage, ox: u32, oy: u32, grid: &Grid<u8>, palette_fn: F)
@@ -800,12 +782,12 @@ fn draw_pressure_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     draw_text_right(img, ox + width, ly, "1036 HPA (HIGH)", 1, TEXT_MUTED);
 }
 
-fn draw_pressure_delta_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+fn draw_temperature_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     let bar_h = 10_u32;
     for px in 0..width {
         let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let delta = -PRESS_DELTA_MAX_HPA + t * (2.0 * PRESS_DELTA_MAX_HPA);
-        let c = opaque(pressure_delta_color(delta));
+        let temp_c = TEMP_MIN_C + t * (TEMP_MAX_C - TEMP_MIN_C);
+        let c = opaque(temperature_color(temp_c));
         for py in 0..bar_h {
             img.put_pixel(ox + px, oy + py, c);
         }
@@ -813,9 +795,29 @@ fn draw_pressure_delta_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u3
     stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
 
     let ly = oy + bar_h + 4;
-    draw_text(img, ox, ly, "-24 HPA (JUL LOW)", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 2, ly, "0", 1, TEXT_ACCENT);
-    draw_text_right(img, ox + width, ly, "+24 HPA (JUL HIGH)", 1, TEXT_MUTED);
+    draw_text(img, ox, ly, "-45C", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 4, ly, "-23C", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "0C", 1, TEXT_ACCENT);
+    draw_text_centered(img, ox + (width * 3) / 4, ly, "+21C", 1, TEXT_MUTED);
+    draw_text_right(img, ox + width, ly, "+42C", 1, TEXT_MUTED);
+}
+
+fn draw_temp_range_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+    let bar_h = 10_u32;
+    for px in 0..width {
+        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
+        let range_c = t * TEMP_RANGE_MAX_C;
+        let c = opaque(temp_range_color(range_c));
+        for py in 0..bar_h {
+            img.put_pixel(ox + px, oy + py, c);
+        }
+    }
+    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
+
+    let ly = oy + bar_h + 4;
+    draw_text(img, ox, ly, "0C (MARITIME)", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "28C", 1, TEXT_ACCENT);
+    draw_text_right(img, ox + width, ly, "56C (CONTINENTAL)", 1, TEXT_MUTED);
 }
 
 fn draw_elevation_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {

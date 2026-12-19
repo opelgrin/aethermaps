@@ -5,6 +5,7 @@
 
 pub mod atmosphere;
 pub mod ocean;
+pub mod temperature;
 
 use crate::climate::{
     CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, SimClimate, SimConfig, SimMetadata,
@@ -17,6 +18,7 @@ use crate::spherical_pde::SphericalGeometry;
 
 pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
 pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
+pub use temperature::Temperature25dConfig;
 
 /// Internal tuning parameters for the built-in 2.5D climate solver.
 ///
@@ -28,6 +30,8 @@ pub struct Climate25dConfig {
     pub ocean: Ocean25dConfig,
     /// Stage 1.2 seasonal surface pressure and Ekman wind parameters.
     pub atmosphere: Atmosphere25dConfig,
+    /// Stage 1.3 seasonal surface temperature and lapse-rate parameters.
+    pub temperature: Temperature25dConfig,
 }
 
 /// Runs the built-in 2.5D climate engine with default solver tuning.
@@ -79,6 +83,16 @@ pub fn simulate_climate_with_config(
         &solver_config.atmosphere,
         observer,
     )?;
+    let temperature = temperature::solve_temperature_stage(
+        &geom,
+        &sim_elevation_m,
+        &ocean_mask,
+        &ocean,
+        &atmosphere,
+        params,
+        &solver_config.temperature,
+        observer,
+    )?;
 
     Ok(SimClimate {
         meta: SimMetadata {
@@ -92,5 +106,6 @@ pub fn simulate_climate_with_config(
         ocean_mask,
         ocean,
         atmosphere,
+        temperature,
     })
 }

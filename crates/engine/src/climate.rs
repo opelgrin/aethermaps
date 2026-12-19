@@ -171,25 +171,7 @@ impl OceanClimate {
     /// Computes the annual mean SST (`°C`) across all 12 months on the simulation grid.
     #[must_use]
     pub fn annual_mean_sst_c(&self) -> Grid<f32> {
-        let width = self.current_u_mps.width();
-        let height = self.current_u_mps.height();
-        let len = width * height;
-        let mut mean = vec![0.0_f32; len];
-        let inv_months = 1.0_f64 / MONTHS_PER_YEAR as f64;
-        for (i, slot) in mean.iter_mut().enumerate() {
-            let mut sum = 0.0_f64;
-            for month in &self.sst_monthly_c {
-                sum += f64::from(month.as_slice()[i]);
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "annual mean SST converts back to f32 grid precision"
-            )]
-            {
-                *slot = (sum * inv_months) as f32;
-            }
-        }
-        Grid::from_vec(width, height, mean).unwrap_or_else(|_| self.sst_monthly_c[0].clone())
+        mean_monthly_grid(&self.sst_monthly_c)
     }
 }
 
@@ -220,11 +202,95 @@ impl AtmosphereClimate {
     }
 }
 
+/// Standard tropospheric environmental lapse rate (`6.5 °C / km = 0.0065 °C / m`).
+pub const STANDARD_LAPSE_RATE_C_PER_M: f32 = 0.0065;
+
+/// Solver-agnostic seasonal surface air temperature fields on the simulation grid, plus on-demand
+/// high-resolution elevation lapse-rate downscaling onto the edit grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemperatureClimate {
+    /// Monthly sea-level-equivalent 2m air temperature (`°C`) for months `0..12` (`Jan..Dec`).
+    ///
+    /// Used as the smooth base field for high-resolution edit-grid downscaling (subtracting
+    /// `lapse_rate_c_per_m * max(effective_elevation_m, 0.0)`).
+    pub sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly surface 2m air temperature (`°C`) on the sim grid (with sim-grid elevation lapse
+    /// rate applied over land).
+    pub surface_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Environmental lapse rate (`°C / m`, positive means cooler with altitude) used for
+    /// elevation downscaling.
+    pub lapse_rate_c_per_m: f32,
+}
+
+impl TemperatureClimate {
+    /// Returns `true` if every temperature raster is finite, matches `(width, height)`, and the
+    /// lapse rate is finite and non-negative.
+    #[must_use]
+    pub fn is_valid_for(&self, width: usize, height: usize) -> bool {
+        let shape_ok =
+            |g: &Grid<f32>| g.width() == width && g.height() == height && g.is_all_finite();
+        self.lapse_rate_c_per_m.is_finite()
+            && self.lapse_rate_c_per_m >= 0.0
+            && self.sealevel_temp_monthly_c.iter().all(shape_ok)
+            && self.surface_temp_monthly_c.iter().all(shape_ok)
+    }
+
+    /// Computes the annual mean surface air temperature (`°C`) on the simulation grid.
+    #[must_use]
+    pub fn annual_mean_surface_temp_c(&self) -> Grid<f32> {
+        mean_monthly_grid(&self.surface_temp_monthly_c)
+    }
+
+    /// Downscales month `month` (`0..12`) on demand onto `edit_effective_elev_m` using bilinear
+    /// interpolation of sea-level-equivalent temperature minus elevation lapse rate over land.
+    pub fn downscale_month_c(
+        &self,
+        month: usize,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<Grid<f32>, EngineError> {
+        let Some(sl_grid) = self.sealevel_temp_monthly_c.get(month) else {
+            return Err(EngineError::InvalidParameter {
+                name: "month",
+                value: month as f32,
+                min: 0.0,
+                max: (MONTHS_PER_YEAR - 1) as f32,
+            });
+        };
+        let w = edit_effective_elev_m.width();
+        let h = edit_effective_elev_m.height();
+        let lapse = self.lapse_rate_c_per_m;
+
+        Grid::from_par_fn(w, h, |x, y| {
+            let lat = edit_effective_elev_m.lat_deg(y);
+            let lon = edit_effective_elev_m.lon_deg(x);
+            let t_sl = sl_grid.sample_bilinear(lat, lon);
+            let elev_m = *edit_effective_elev_m.get(x, y);
+            if elev_m > 0.0 {
+                t_sl - lapse * elev_m
+            } else {
+                t_sl
+            }
+        })
+    }
+
+    /// Samples downscaled surface temperature (`°C`) for `month` at a single `(lat_deg, lon_deg)`
+    /// point with explicit effective elevation `elev_m`.
+    #[must_use]
+    pub fn sample_point_c(&self, month: usize, lat_deg: f64, lon_deg: f64, elev_m: f32) -> f32 {
+        let t_sl = self.sealevel_temp_monthly_c[month].sample_bilinear(lat_deg, lon_deg);
+        if elev_m > 0.0 {
+            t_sl - self.lapse_rate_c_per_m * elev_m
+        } else {
+            t_sl
+        }
+    }
+}
+
 /// Solver-agnostic climate state on the simulation grid.
 ///
 /// This struct is the stable outer boundary between climate physics backends and downstream
-/// consumers (Stage 5 hydrology/classification, `aether-cli`, and editor UI). Additional stage
-/// outputs (surface temperature, moisture/precipitation) attach here as Stages 1.3–1.4 land.
+/// consumers (Stage 5 hydrology/classification, `aether-cli`, and editor UI). Stage 1.4
+/// moisture/precipitation attaches here next.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimClimate {
     /// Engine provenance, grid dimensions, and planetary parameters.
@@ -237,6 +303,8 @@ pub struct SimClimate {
     pub ocean: OceanClimate,
     /// Stage 1.2 seasonal surface pressure and near-surface winds.
     pub atmosphere: AtmosphereClimate,
+    /// Stage 1.3 seasonal surface air temperature and lapse-rate downscaling.
+    pub temperature: TemperatureClimate,
 }
 
 impl SimClimate {
@@ -252,7 +320,30 @@ impl SimClimate {
             && self.ocean_mask.height() == h
             && self.ocean.is_valid_for(w, h)
             && self.atmosphere.is_valid_for(w, h)
+            && self.temperature.is_valid_for(w, h)
     }
+}
+
+fn mean_monthly_grid(months: &[Grid<f32>; MONTHS_PER_YEAR]) -> Grid<f32> {
+    let width = months[0].width();
+    let height = months[0].height();
+    let len = width * height;
+    let mut mean = vec![0.0_f32; len];
+    let inv_months = 1.0_f64 / MONTHS_PER_YEAR as f64;
+    for (i, slot) in mean.iter_mut().enumerate() {
+        let mut sum = 0.0_f64;
+        for month in months {
+            sum += f64::from(month.as_slice()[i]);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "annual mean scalar converts back to f32 grid precision"
+        )]
+        {
+            *slot = (sum * inv_months) as f32;
+        }
+    }
+    Grid::from_vec(width, height, mean).unwrap_or_else(|_| months[0].clone())
 }
 
 #[cfg(test)]

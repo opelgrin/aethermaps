@@ -14,14 +14,14 @@ pub(crate) struct ValidationReport {
     pub total_elapsed_ms: f64,
     pub all_invariants_passed: bool,
     pub worlds: Vec<WorldReport>,
-    pub earth_landmarks: Vec<LandmarkElevationReport>,
+    pub earth_landmarks: Vec<LandmarkClimateReport>,
     #[serde(default)]
     pub earth_ocean_sst_contrasts: Vec<OceanSstContrastReport>,
     #[serde(default)]
     pub earth_monsoon_checks: Vec<MonsoonCheckReport>,
 }
 
-/// Per-world timing, elevation/ocean/atmosphere statistics, and invariant results.
+/// Per-world timing, elevation/ocean/atmosphere/temperature statistics, and invariant results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorldReport {
     pub name: String,
@@ -36,6 +36,8 @@ pub(crate) struct WorldReport {
     pub ocean_elapsed_ms: f64,
     #[serde(default)]
     pub atmosphere_elapsed_ms: f64,
+    #[serde(default)]
+    pub temperature_elapsed_ms: f64,
     pub min_elevation_m: f32,
     pub max_elevation_m: f32,
     pub mean_elevation_m: f64,
@@ -56,6 +58,12 @@ pub(crate) struct WorldReport {
     pub pressure_max_hpa: f32,
     #[serde(default)]
     pub max_wind_speed_mps: f32,
+    #[serde(default)]
+    pub temp_min_c: f32,
+    #[serde(default)]
+    pub temp_max_c: f32,
+    #[serde(default)]
+    pub temp_mean_c: f64,
     pub all_finite: bool,
     pub invariants_passed: bool,
     pub atlas_file: String,
@@ -90,9 +98,9 @@ pub(crate) struct MonsoonCheckReport {
     pub reverses_seasonally: bool,
 }
 
-/// Sampled Earth landmark elevation readout.
+/// Sampled Earth landmark elevation and modeled vs. reference climate readout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct LandmarkElevationReport {
+pub(crate) struct LandmarkClimateReport {
     pub name: String,
     pub lat: f64,
     pub lon: f64,
@@ -100,6 +108,20 @@ pub(crate) struct LandmarkElevationReport {
     pub sim_elevation_m: f32,
     pub sim_is_land: bool,
     pub ref_is_land_180x90: bool,
+    #[serde(default)]
+    pub t_jan_c: f32,
+    #[serde(default)]
+    pub t_jul_c: f32,
+    #[serde(default)]
+    pub t_mean_c: f32,
+    #[serde(default)]
+    pub ref_t_jan_c: f64,
+    #[serde(default)]
+    pub ref_t_jul_c: f64,
+    #[serde(default)]
+    pub ref_t_mean_c: f64,
+    #[serde(default)]
+    pub t_mean_err_c: f64,
     pub koppen_ref: String,
     pub zone_ref: String,
 }
@@ -144,12 +166,14 @@ pub(crate) struct WorldDiff {
     pub elapsed_delta_ms: f64,
     pub ocean_elapsed_delta_ms: f64,
     pub atmosphere_elapsed_delta_ms: f64,
+    pub temperature_elapsed_delta_ms: f64,
     pub land_fraction_delta: f64,
     pub mean_elevation_delta_m: f64,
     pub max_elevation_delta_m: f32,
     pub min_elevation_delta_m: f32,
     pub sst_mean_delta_c: f64,
     pub max_wind_speed_delta_mps: f32,
+    pub temp_mean_delta_c: f64,
     pub invariants_passed_a: bool,
     pub invariants_passed_b: bool,
 }
