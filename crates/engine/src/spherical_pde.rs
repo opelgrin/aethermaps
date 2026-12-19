@@ -244,6 +244,18 @@ impl Default for PdeSolverConfig {
     }
 }
 
+impl PdeSolverConfig {
+    /// Scales `max_iterations` upward on fine simulation grids (e.g. `360×180`, `540×270`,
+    /// `720×360`) where elliptic iteration counts grow roughly linearly with `height`.
+    #[must_use]
+    pub fn scaled_for_grid(self, height: usize) -> Self {
+        Self {
+            max_iterations: self.max_iterations.max(height.saturating_mul(4)),
+            ..self
+        }
+    }
+}
+
 /// Convergence diagnostics returned alongside a solved PDE field.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdeSolveStats {
@@ -277,23 +289,123 @@ struct FivePointSystem {
     rhs: Vec<f64>,
 }
 
-/// Pre-factored longitude-line preconditioner for one latitude row.
-enum RowLineFactor {
-    /// Standard or cyclic tridiagonal factorized row (exact longitudinal inverse).
-    Tridiagonal {
-        inv_pivot: Vec<f64>,
-        mult: Vec<f64>,
-        upper: Vec<f64>,
-        /// For cyclic rows: Sherman–Morrison rank-1 correction `(q, alpha_w, inv_denom)`.
-        cyclic: Option<(Vec<f64>, f64, f64)>,
-    },
-    /// Fallback diagonal Jacobi scaling if a row has a near-singular tridiagonal pivot.
-    Jacobi { inv_diag: Vec<f64> },
+/// Minimum grid cell count (`width * height`) at which inner-loop `rayon` row parallelism beats
+/// thread-dispatch overhead for a single PDE solve (`180×90` and `360×180` stay cache-hot
+/// sequentially; `>= 540×270` / `720×360` benefit from inner row parallelism).
+const INNER_PAR_MIN_CELLS: usize = 150_000;
+
+/// Pre-assembled 5-point spherical PDE operator and pre-factored longitude-line preconditioner.
+///
+/// Reuse across multiple right-hand sides (e.g. all 12 months of Stage 1.1 SST or Stage 1.2
+/// Helmholtz smoothing) to avoid re-assembling the matrix and re-factoring the cyclic-tridiagonal
+/// preconditioner, and to solve all months in parallel with zero inner thread-pool contention.
+pub(crate) struct PreparedSphericalPde {
+    system: FivePointSystem,
+    precond: LinePreconditioner,
+    cells: Grid<CellKind>,
 }
 
-struct LinePreconditioner {
-    width: usize,
-    rows: Vec<RowLineFactor>,
+impl PreparedSphericalPde {
+    /// Assembles the 5-point operator and pre-factors the cyclic-tridiagonal row preconditioner
+    /// once for a fixed geometry, boundary mask, velocity field, diffusivity, and reaction rate.
+    pub(crate) fn prepare(
+        geom: &SphericalGeometry,
+        advection_form: AdvectionForm,
+        cells: &Grid<CellKind>,
+        u_mps: &Grid<f32>,
+        v_mps: &Grid<f32>,
+        diffusivity_m2ps: &Grid<f32>,
+        reaction_inv_s: &Grid<f32>,
+    ) -> Result<Self, EngineError> {
+        let zero_src = Grid::new(geom.width, geom.height, 0.0_f32)?;
+        let spec = SphericalPdeSpec {
+            advection_form,
+            cells,
+            u_mps,
+            v_mps,
+            diffusivity_m2ps,
+            reaction_inv_s,
+            source_per_s: &zero_src,
+            initial_guess: None,
+        };
+        validate_spec(geom, &spec, PdeSolverConfig::default())?;
+        let system = assemble_system(geom, &spec);
+        let precond =
+            LinePreconditioner::build(&system, geom.width * geom.height >= INNER_PAR_MIN_CELLS);
+        Ok(Self {
+            system,
+            precond,
+            cells: cells.clone(),
+        })
+    }
+
+    /// Solves the pre-factored operator for `source_per_s` on the calling thread (no inner `rayon`
+    /// barriers), designed to be called in parallel across months via `rayon::par_iter`.
+    pub(crate) fn solve_rhs_sequential(
+        &self,
+        source_per_s: &Grid<f32>,
+        initial_guess: Option<&Grid<f32>>,
+        config: PdeSolverConfig,
+    ) -> Result<PdeSolution, EngineError> {
+        let (w, h) = (self.system.width, self.system.height);
+        if source_per_s.width() != w || source_per_s.height() != h {
+            return Err(EngineError::GridDimensionMismatch {
+                context: "pde.source_per_s",
+                expected_width: w,
+                expected_height: h,
+                actual_width: source_per_s.width(),
+                actual_height: source_per_s.height(),
+            });
+        }
+        if !source_per_s.is_all_finite() {
+            return Err(EngineError::NonFiniteValue {
+                context: "pde.source_per_s",
+            });
+        }
+        if let Some(guess) = initial_guess {
+            if guess.width() != w || guess.height() != h {
+                return Err(EngineError::GridDimensionMismatch {
+                    context: "pde.initial_guess",
+                    expected_width: w,
+                    expected_height: h,
+                    actual_width: guess.width(),
+                    actual_height: guess.height(),
+                });
+            }
+            if !guess.is_all_finite() {
+                return Err(EngineError::NonFiniteValue {
+                    context: "pde.initial_guess",
+                });
+            }
+        }
+        validate_solver_config(config)?;
+
+        let n = w * h;
+        let src_s = source_per_s.as_slice();
+        let mut rhs = Vec::with_capacity(n);
+        for i in 0..n {
+            if self.system.active[i] {
+                // `self.system.rhs[i]` holds any fixed Dirichlet boundary flux contributions.
+                rhs.push(self.system.rhs[i] + f64::from(src_s[i]));
+            } else {
+                rhs.push(0.0);
+            }
+        }
+
+        let mut x = vec![0.0_f64; n];
+        if let Some(guess) = initial_guess {
+            let g = guess.as_slice();
+            for i in 0..n {
+                if self.system.active[i] {
+                    x[i] = f64::from(g[i]);
+                }
+            }
+        }
+
+        let eff_cfg = config.scaled_for_grid(h);
+        let stats = solve_bicgstab(&self.system, &self.precond, &rhs, &mut x, eff_cfg, false);
+        pack_solution(w, h, self.cells.as_slice(), &x, stats)
+    }
 }
 
 /// Solves a steady-state spherical advection–diffusion–reaction PDE using a 5-point finite-volume
@@ -304,10 +416,30 @@ pub fn solve_spherical_pde(
     spec: &SphericalPdeSpec<'_>,
     config: PdeSolverConfig,
 ) -> Result<PdeSolution, EngineError> {
+    let use_inner_par = geom.width * geom.height >= INNER_PAR_MIN_CELLS;
+    solve_spherical_pde_impl(geom, spec, config, use_inner_par)
+}
+
+/// Solves a spherical PDE entirely on the calling thread (no inner `rayon` barriers), designed
+/// for coarse-grained multi-month `rayon::par_iter()` loops in Stages 1.3 and 1.4.
+pub(crate) fn solve_spherical_pde_sequential(
+    geom: &SphericalGeometry,
+    spec: &SphericalPdeSpec<'_>,
+    config: PdeSolverConfig,
+) -> Result<PdeSolution, EngineError> {
+    solve_spherical_pde_impl(geom, spec, config, false)
+}
+
+fn solve_spherical_pde_impl(
+    geom: &SphericalGeometry,
+    spec: &SphericalPdeSpec<'_>,
+    config: PdeSolverConfig,
+    use_inner_par: bool,
+) -> Result<PdeSolution, EngineError> {
     validate_spec(geom, spec, config)?;
 
     let system = assemble_system(geom, spec);
-    let precond = LinePreconditioner::build(&system);
+    let precond = LinePreconditioner::build(&system, use_inner_par);
 
     let n = geom.width * geom.height;
     let mut x = vec![0.0_f64; n];
@@ -320,11 +452,27 @@ pub fn solve_spherical_pde(
         }
     }
 
-    let stats = solve_bicgstab(&system, &precond, &mut x, config);
+    let eff_cfg = config.scaled_for_grid(geom.height);
+    let stats = solve_bicgstab(
+        &system,
+        &precond,
+        &system.rhs,
+        &mut x,
+        eff_cfg,
+        use_inner_par,
+    );
 
-    // Pack final solution: Active -> solved x[i], Dirichlet(v) -> v, NeumannWall -> 0.0.
-    let cells = spec.cells.as_slice();
-    let mut out = Vec::with_capacity(n);
+    pack_solution(geom.width, geom.height, spec.cells.as_slice(), &x, stats)
+}
+
+fn pack_solution(
+    width: usize,
+    height: usize,
+    cells: &[CellKind],
+    x: &[f64],
+    stats: PdeSolveStats,
+) -> Result<PdeSolution, EngineError> {
+    let mut out = Vec::with_capacity(width * height);
     for (i, &cell) in cells.iter().enumerate() {
         let val = match cell {
             CellKind::Active => x[i],
@@ -343,8 +491,36 @@ pub fn solve_spherical_pde(
         out.push(val as f32);
     }
 
-    let field = Grid::from_vec(geom.width, geom.height, out)?;
+    let field = Grid::from_vec(width, height, out)?;
     Ok(PdeSolution { field, stats })
+}
+
+fn validate_solver_config(config: PdeSolverConfig) -> Result<(), EngineError> {
+    if !config.relative_tolerance.is_finite() || config.relative_tolerance <= 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "error reporting casts f64 tolerance to f32"
+        )]
+        return Err(EngineError::InvalidParameter {
+            name: "relative_tolerance",
+            value: config.relative_tolerance as f32,
+            min: f32::MIN_POSITIVE,
+            max: 1.0,
+        });
+    }
+    if !config.absolute_tolerance.is_finite() || config.absolute_tolerance < 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "error reporting casts f64 tolerance to f32"
+        )]
+        return Err(EngineError::InvalidParameter {
+            name: "absolute_tolerance",
+            value: config.absolute_tolerance as f32,
+            min: 0.0,
+            max: 1.0,
+        });
+    }
+    Ok(())
 }
 
 fn validate_spec(
@@ -419,30 +595,7 @@ fn validate_spec(
         });
     }
 
-    if !config.relative_tolerance.is_finite() || config.relative_tolerance <= 0.0 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "error reporting casts f64 tolerance to f32"
-        )]
-        return Err(EngineError::InvalidParameter {
-            name: "relative_tolerance",
-            value: config.relative_tolerance as f32,
-            min: f32::MIN_POSITIVE,
-            max: 1.0,
-        });
-    }
-    if !config.absolute_tolerance.is_finite() || config.absolute_tolerance < 0.0 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "error reporting casts f64 tolerance to f32"
-        )]
-        return Err(EngineError::InvalidParameter {
-            name: "absolute_tolerance",
-            value: config.absolute_tolerance as f32,
-            min: 0.0,
-            max: 1.0,
-        });
-    }
+    validate_solver_config(config)?;
 
     let cells = spec.cells.as_slice();
     let k_slice = spec.diffusivity_m2ps.as_slice();
@@ -671,79 +824,118 @@ fn assemble_system(geom: &SphericalGeometry, spec: &SphericalPdeSpec<'_>) -> Fiv
     }
 }
 
+/// Pre-factored longitude-line preconditioner for one latitude row.
+enum RowLineFactor {
+    /// Standard or cyclic tridiagonal factorized row (exact longitudinal inverse).
+    Tridiagonal {
+        inv_pivot: Vec<f64>,
+        mult: Vec<f64>,
+        upper: Vec<f64>,
+        /// For cyclic rows: Sherman–Morrison rank-1 correction `(q, alpha_w, inv_denom)`.
+        cyclic: Option<(Vec<f64>, f64, f64)>,
+    },
+    /// Fallback diagonal Jacobi scaling if a row has a near-singular tridiagonal pivot.
+    Jacobi { inv_diag: Vec<f64> },
+}
+
+struct LinePreconditioner {
+    width: usize,
+    rows: Vec<RowLineFactor>,
+}
+
 impl FivePointSystem {
-    /// Computes `out = A * x` deterministically across latitude rows.
-    fn matvec(&self, x: &[f64], out: &mut [f64]) {
+    /// Computes one row of `out = A * x`.
+    #[inline]
+    fn matvec_row(&self, y: usize, x: &[f64], out_row: &mut [f64]) {
         let w = self.width;
         let h = self.height;
-        out.par_chunks_exact_mut(w)
-            .enumerate()
-            .for_each(|(y, out_row)| {
-                let row_off = y * w;
-                let x_row = &x[row_off..row_off + w];
-                let x_north = if y > 0 {
-                    Some(&x[(y - 1) * w..y * w])
-                } else {
-                    None
-                };
-                let x_south = if y + 1 < h {
-                    Some(&x[(y + 1) * w..(y + 2) * w])
-                } else {
-                    None
-                };
+        let row_off = y * w;
+        let x_row = &x[row_off..row_off + w];
+        let x_north = if y > 0 {
+            Some(&x[(y - 1) * w..y * w])
+        } else {
+            None
+        };
+        let x_south = if y + 1 < h {
+            Some(&x[(y + 1) * w..(y + 2) * w])
+        } else {
+            None
+        };
 
-                for col in 0..w {
-                    let i = row_off + col;
-                    if !self.active[i] {
-                        out_row[col] = 0.0;
-                        continue;
-                    }
-                    let col_e = if col + 1 == w { 0 } else { col + 1 };
-                    let col_w = if col == 0 { w - 1 } else { col - 1 };
+        for col in 0..w {
+            let i = row_off + col;
+            if !self.active[i] {
+                out_row[col] = 0.0;
+                continue;
+            }
+            let col_e = if col + 1 == w { 0 } else { col + 1 };
+            let col_w = if col == 0 { w - 1 } else { col - 1 };
 
-                    let mut acc = self.diag[i] * x_row[col]
-                        + self.east[i] * x_row[col_e]
-                        + self.west[i] * x_row[col_w];
-                    if let Some(xn) = x_north {
-                        acc += self.north[i] * xn[col];
-                    }
-                    if let Some(xs) = x_south {
-                        acc += self.south[i] * xs[col];
-                    }
-                    out_row[col] = acc;
-                }
-            });
+            let mut acc = self.diag[i] * x_row[col]
+                + self.east[i] * x_row[col_e]
+                + self.west[i] * x_row[col_w];
+            if let Some(xn) = x_north {
+                acc += self.north[i] * xn[col];
+            }
+            if let Some(xs) = x_south {
+                acc += self.south[i] * xs[col];
+            }
+            out_row[col] = acc;
+        }
+    }
+
+    /// Computes `out = A * x` deterministically across latitude rows.
+    fn matvec(&self, x: &[f64], out: &mut [f64], use_inner_par: bool) {
+        let w = self.width;
+        if use_inner_par {
+            out.par_chunks_exact_mut(w)
+                .enumerate()
+                .for_each(|(y, out_row)| self.matvec_row(y, x, out_row));
+        } else {
+            for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
+                self.matvec_row(y, x, out_row);
+            }
+        }
     }
 }
 
 impl LinePreconditioner {
     /// Pre-factors the longitudinal (cyclic-)tridiagonal system for every latitude row.
-    fn build(sys: &FivePointSystem) -> Self {
+    fn build(sys: &FivePointSystem, use_inner_par: bool) -> Self {
         let w = sys.width;
         let h = sys.height;
-        let rows = (0..h)
-            .into_par_iter()
-            .map(|y| {
-                let off = y * w;
-                factor_longitude_row(
-                    &sys.west[off..off + w],
-                    &sys.diag[off..off + w],
-                    &sys.east[off..off + w],
-                )
-            })
-            .collect();
+        let factor_row = |y: usize| {
+            let off = y * w;
+            factor_longitude_row(
+                &sys.west[off..off + w],
+                &sys.diag[off..off + w],
+                &sys.east[off..off + w],
+            )
+        };
+        let rows = if use_inner_par {
+            (0..h).into_par_iter().map(factor_row).collect()
+        } else {
+            (0..h).map(factor_row).collect()
+        };
         Self { width: w, rows }
     }
 
     /// Applies `out = M^{-1} * r` independently per latitude row (100% deterministic).
-    fn apply(&self, r: &[f64], out: &mut [f64]) {
+    fn apply(&self, r: &[f64], out: &mut [f64], use_inner_par: bool) {
         let w = self.width;
-        out.par_chunks_exact_mut(w)
-            .enumerate()
-            .for_each(|(y, out_row)| {
+        if use_inner_par {
+            out.par_chunks_exact_mut(w)
+                .enumerate()
+                .for_each(|(y, out_row)| {
+                    let r_row = &r[y * w..(y + 1) * w];
+                    self.rows[y].solve_row(r_row, out_row);
+                });
+        } else {
+            for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
                 let r_row = &r[y * w..(y + 1) * w];
                 self.rows[y].solve_row(r_row, out_row);
-            });
+            }
+        }
     }
 }
 
@@ -864,46 +1056,66 @@ impl RowLineFactor {
     }
 }
 
-/// Deterministic parallel dot product: computes per-row sums in parallel, then accumulates rows
-/// strictly in `0..height` order so floating-point summation is bit-identical across runs.
-fn deterministic_dot(a: &[f64], b: &[f64], width: usize) -> f64 {
-    let row_sums: Vec<f64> = a
-        .par_chunks_exact(width)
-        .zip(b.par_chunks_exact(width))
-        .map(|(ar, br)| ar.iter().zip(br.iter()).map(|(&x, &y)| x * y).sum::<f64>())
-        .collect();
-    row_sums.into_iter().sum()
+/// Deterministic row-ordered dot product (zero heap allocation in both sequential and parallel
+/// modes; produces bit-identical floating-point summation regardless of `use_inner_par`).
+fn deterministic_dot(
+    a: &[f64],
+    b: &[f64],
+    width: usize,
+    row_sums: &mut [f64],
+    use_inner_par: bool,
+) -> f64 {
+    if use_inner_par {
+        row_sums
+            .par_iter_mut()
+            .zip(a.par_chunks_exact(width))
+            .zip(b.par_chunks_exact(width))
+            .for_each(|((dst, ar), br)| {
+                *dst = ar.iter().zip(br.iter()).map(|(&x, &y)| x * y).sum::<f64>();
+            });
+        row_sums.iter().copied().sum()
+    } else {
+        let mut total = 0.0_f64;
+        for (ar, br) in a.chunks_exact(width).zip(b.chunks_exact(width)) {
+            let row_sum: f64 = ar.iter().zip(br.iter()).map(|(&x, &y)| x * y).sum();
+            total += row_sum;
+        }
+        total
+    }
 }
 
-fn deterministic_norm2(a: &[f64], width: usize) -> f64 {
-    deterministic_dot(a, a, width).sqrt()
+fn deterministic_norm2(a: &[f64], width: usize, row_sums: &mut [f64], use_inner_par: bool) -> f64 {
+    deterministic_dot(a, a, width, row_sums, use_inner_par).sqrt()
 }
 
 fn solve_bicgstab(
     sys: &FivePointSystem,
     precond: &LinePreconditioner,
+    rhs: &[f64],
     x: &mut [f64],
     config: PdeSolverConfig,
+    use_inner_par: bool,
 ) -> PdeSolveStats {
-    let n = sys.rhs.len();
+    let n = rhs.len();
     let w = sys.width;
+    let mut row_sums = if use_inner_par {
+        vec![0.0_f64; sys.height]
+    } else {
+        Vec::new()
+    };
 
-    let b_norm = deterministic_norm2(&sys.rhs, w);
+    let b_norm = deterministic_norm2(rhs, w, &mut row_sums, use_inner_par);
     let tol = (config.relative_tolerance * b_norm).max(config.absolute_tolerance);
 
     let mut ax = vec![0.0_f64; n];
-    sys.matvec(x, &mut ax);
+    sys.matvec(x, &mut ax, use_inner_par);
 
     let mut r = vec![0.0_f64; n];
     for i in 0..n {
-        r[i] = if sys.active[i] {
-            sys.rhs[i] - ax[i]
-        } else {
-            0.0
-        };
+        r[i] = if sys.active[i] { rhs[i] - ax[i] } else { 0.0 };
     }
 
-    let mut r_norm = deterministic_norm2(&r, w);
+    let mut r_norm = deterministic_norm2(&r, w, &mut row_sums, use_inner_par);
     if r_norm <= tol || b_norm == 0.0 {
         return PdeSolveStats {
             iterations: 0,
@@ -927,13 +1139,13 @@ fn solve_bicgstab(
 
     for iter in 1..=config.max_iterations {
         iterations = iter;
-        let mut rho = deterministic_dot(&r_hat, &r, w);
+        let mut rho = deterministic_dot(&r_hat, &r, w, &mut row_sums, use_inner_par);
 
         // Breakdown recovery: restart shadow residual once from current residual.
         if rho.abs() < 1.0e-300 || omega.abs() < 1.0e-300 {
             r_hat.copy_from_slice(&r);
             p.copy_from_slice(&r);
-            rho = deterministic_dot(&r_hat, &r, w);
+            rho = deterministic_dot(&r_hat, &r, w, &mut row_sums, use_inner_par);
             if rho.abs() < 1.0e-300 {
                 break;
             }
@@ -946,10 +1158,10 @@ fn solve_bicgstab(
             }
         }
 
-        precond.apply(&p, &mut y);
-        sys.matvec(&y, &mut v);
+        precond.apply(&p, &mut y, use_inner_par);
+        sys.matvec(&y, &mut v, use_inner_par);
 
-        let r_hat_dot_v = deterministic_dot(&r_hat, &v, w);
+        let r_hat_dot_v = deterministic_dot(&r_hat, &v, w, &mut row_sums, use_inner_par);
         if !r_hat_dot_v.is_finite() || r_hat_dot_v.abs() < 1.0e-300 {
             r_hat.copy_from_slice(&r);
             rho_prev = 1.0;
@@ -963,7 +1175,7 @@ fn solve_bicgstab(
             s[i] = r[i] - alpha * v[i];
         }
 
-        let s_norm = deterministic_norm2(&s, w);
+        let s_norm = deterministic_norm2(&s, w, &mut row_sums, use_inner_par);
         if s_norm <= tol {
             for i in 0..n {
                 x[i] += alpha * y[i];
@@ -976,12 +1188,12 @@ fn solve_bicgstab(
             };
         }
 
-        precond.apply(&s, &mut z);
-        sys.matvec(&z, &mut t);
+        precond.apply(&s, &mut z, use_inner_par);
+        sys.matvec(&z, &mut t, use_inner_par);
 
-        let t_dot_t = deterministic_dot(&t, &t, w);
+        let t_dot_t = deterministic_dot(&t, &t, w, &mut row_sums, use_inner_par);
         omega = if t_dot_t > 1.0e-300 {
-            deterministic_dot(&t, &s, w) / t_dot_t
+            deterministic_dot(&t, &s, w, &mut row_sums, use_inner_par) / t_dot_t
         } else {
             0.0
         };
@@ -991,7 +1203,7 @@ fn solve_bicgstab(
             r[i] = s[i] - omega * t[i];
         }
 
-        r_norm = deterministic_norm2(&r, w);
+        r_norm = deterministic_norm2(&r, w, &mut row_sums, use_inner_par);
         if r_norm <= tol {
             return PdeSolveStats {
                 iterations,

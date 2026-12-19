@@ -11,6 +11,8 @@
 //!    temperature; edit-grid downscaling is evaluated on demand via
 //!    [`TemperatureClimate::downscale_month_c`].
 
+use rayon::prelude::*;
+
 use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
     SimProgress, SimStage, TemperatureClimate,
@@ -22,7 +24,7 @@ use crate::grid::Grid;
 use crate::params::PlanetParams;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
-    solve_spherical_pde,
+    solve_spherical_pde_sequential,
 };
 
 /// Internal physical tuning parameters for Stage 1.3 (kept separate from [`PlanetParams`]).
@@ -155,84 +157,89 @@ pub(crate) fn solve_temperature_stage(
         })
         .collect();
 
-    let mut sealevel_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
-    let mut surface_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
-    let mut prev_guess: Option<Grid<f32>> = None;
+    observer.on_progress(SimProgress {
+        stage: SimStage::SurfaceTemperature,
+        fraction: 0.42,
+        message: "Solving seasonal surface temperature & maritime advection",
+    });
 
-    for (month, &dec_rad) in dec_months.iter().enumerate() {
-        if observer.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
+    // All 12 months are physically independent; solve concurrently across CPU cores using
+    // sequential inner loops (eliminating fine-grained rayon synchronization overhead).
+    let monthly_results: Vec<(Grid<f32>, Grid<f32>)> = (0..MONTHS_PER_YEAR)
+        .into_par_iter()
+        .map(|month| -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+            let dec_rad = dec_months[month];
+            let sst_s = ocean.sst_monthly_c[month].as_slice();
 
-        let frac = 0.40 + 0.16 * (month as f32 / MONTHS_PER_YEAR as f32);
-        observer.on_progress(SimProgress {
-            stage: SimStage::SurfaceTemperature,
-            fraction: frac,
-            message: "Solving seasonal surface temperature & maritime advection",
-        });
+            let mut cell_kinds = Vec::with_capacity(n);
+            let mut source_data = Vec::with_capacity(n);
+            let mut guess_data = Vec::with_capacity(n);
 
-        let sst_s = ocean.sst_monthly_c[month].as_slice();
-
-        let mut cell_kinds = Vec::with_capacity(n);
-        let mut source_data = Vec::with_capacity(n);
-
-        for (y, &ann_insol) in annual_insol_by_row.iter().enumerate() {
-            let lat_rad = geom.lat_rad(y);
-            let t_rad =
-                radiative_land_equilibrium_c(lat_rad, dec_rad, ann_insol, temp_offset_c, cfg);
-            let row_off = y * w;
-            for x in 0..w {
-                let idx = row_off + x;
-                if mask_s[idx] == 0 {
-                    cell_kinds.push(CellKind::Active);
-                    source_data.push(to_f32(t_rad * inv_tau));
-                } else {
-                    let sst_val = sst_s[idx];
-                    let ocean_air_c = if sst_val <= freeze_threshold {
-                        // Sea ice insulates winter polar air from liquid seawater.
-                        let freeze_f64 = f64::from(SEAWATER_FREEZING_C);
-                        let cold_delta = (t_rad - freeze_f64).min(0.0);
-                        freeze_f64 + cfg.sea_ice_insulation_factor * cold_delta
+            for (y, &ann_insol) in annual_insol_by_row.iter().enumerate() {
+                let lat_rad = geom.lat_rad(y);
+                let t_rad =
+                    radiative_land_equilibrium_c(lat_rad, dec_rad, ann_insol, temp_offset_c, cfg);
+                let row_off = y * w;
+                for x in 0..w {
+                    let idx = row_off + x;
+                    if mask_s[idx] == 0 {
+                        cell_kinds.push(CellKind::Active);
+                        source_data.push(to_f32(t_rad * inv_tau));
+                        guess_data.push(to_f32(t_rad));
                     } else {
-                        f64::from(sst_val)
-                    };
-                    cell_kinds.push(CellKind::Dirichlet(ocean_air_c));
-                    source_data.push(0.0);
+                        let sst_val = sst_s[idx];
+                        let ocean_air_c = if sst_val <= freeze_threshold {
+                            // Sea ice insulates winter polar air from liquid seawater.
+                            let freeze_f64 = f64::from(SEAWATER_FREEZING_C);
+                            let cold_delta = (t_rad - freeze_f64).min(0.0);
+                            freeze_f64 + cfg.sea_ice_insulation_factor * cold_delta
+                        } else {
+                            f64::from(sst_val)
+                        };
+                        cell_kinds.push(CellKind::Dirichlet(ocean_air_c));
+                        source_data.push(0.0);
+                        guess_data.push(to_f32(ocean_air_c));
+                    }
                 }
             }
-        }
 
-        let cells = Grid::from_vec(w, h, cell_kinds)?;
-        let source = Grid::from_vec(w, h, source_data)?;
+            let cells = Grid::from_vec(w, h, cell_kinds)?;
+            let source = Grid::from_vec(w, h, source_data)?;
+            let guess = Grid::from_vec(w, h, guess_data)?;
 
-        let sol = solve_spherical_pde(
-            geom,
-            &SphericalPdeSpec {
-                advection_form: AdvectionForm::Advective,
-                cells: &cells,
-                u_mps: &atmosphere.wind_u_monthly_mps[month],
-                v_mps: &atmosphere.wind_v_monthly_mps[month],
-                diffusivity_m2ps: &k_land,
-                reaction_inv_s: &r_land,
-                source_per_s: &source,
-                initial_guess: prev_guess.as_ref(),
-            },
-            solver_cfg,
-        )?;
+            let sol = solve_spherical_pde_sequential(
+                geom,
+                &SphericalPdeSpec {
+                    advection_form: AdvectionForm::Advective,
+                    cells: &cells,
+                    u_mps: &atmosphere.wind_u_monthly_mps[month],
+                    v_mps: &atmosphere.wind_v_monthly_mps[month],
+                    diffusivity_m2ps: &k_land,
+                    reaction_inv_s: &r_land,
+                    source_per_s: &source,
+                    initial_guess: Some(&guess),
+                },
+                solver_cfg,
+            )?;
 
-        let sealevel_grid = sol.field;
-        let mut surface_data = Vec::with_capacity(n);
-        for (&t_sl, &elev_m) in sealevel_grid.as_slice().iter().zip(elev_s.iter()) {
-            let t_surf = if elev_m > 0.0 {
-                t_sl - lapse * elev_m
-            } else {
-                t_sl
-            };
-            surface_data.push(t_surf);
-        }
-        let surface_grid = Grid::from_vec(w, h, surface_data)?;
+            let sealevel_grid = sol.field;
+            let mut surface_data = Vec::with_capacity(n);
+            for (&t_sl, &elev_m) in sealevel_grid.as_slice().iter().zip(elev_s.iter()) {
+                let t_surf = if elev_m > 0.0 {
+                    t_sl - lapse * elev_m
+                } else {
+                    t_sl
+                };
+                surface_data.push(t_surf);
+            }
+            let surface_grid = Grid::from_vec(w, h, surface_data)?;
+            Ok((sealevel_grid, surface_grid))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-        prev_guess = Some(sealevel_grid.clone());
+    let mut sealevel_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
+    let mut surface_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
+    for (sealevel_grid, surface_grid) in monthly_results {
         sealevel_months.push(sealevel_grid);
         surface_months.push(surface_grid);
     }

@@ -16,6 +16,8 @@
 
 use std::f64::consts::PI;
 
+use rayon::prelude::*;
+
 use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, MoistureClimate, OceanClimate, OrographicDownscaleParams,
     SimObserver, SimProgress, SimStage, TemperatureClimate,
@@ -30,7 +32,7 @@ use crate::grid::{EARTH_RADIUS_M, Grid};
 use crate::params::PlanetParams;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
-    solve_spherical_pde,
+    solve_spherical_pde_sequential,
 };
 
 /// Average seconds per calendar month (`365 / 12` days).
@@ -99,6 +101,14 @@ impl Default for Moisture25dConfig {
 fn saturation_vapor_pressure_hpa(temp_c: f64) -> f64 {
     let t = temp_c.clamp(-65.0, 55.0);
     6.1094 * ((17.625 * t) / (t + 243.04)).exp()
+}
+
+struct MoistureMonthOutput {
+    q: Grid<f32>,
+    evap: Grid<f32>,
+    precip: Grid<f32>,
+    u_q: Grid<f32>,
+    v_q: Grid<f32>,
 }
 
 /// Runs Stage 1.4: solves 12 monthly synoptic moisture & precipitation fields on `geom`.
@@ -197,272 +207,278 @@ pub(crate) fn solve_moisture_stage(
     };
 
     let atm_cfg = Atmosphere25dConfig::default();
+
+    observer.on_progress(SimProgress {
+        stage: SimStage::MoistureAndPrecipitation,
+        fraction: 0.60,
+        message: "Solving synoptic moisture transport & precipitation",
+    });
+
+    // Solve all 12 independent monthly moisture transport PDEs concurrently across CPU cores
+    // with zero inner thread-pool contention.
+    let monthly_results: Vec<MoistureMonthOutput> = (0..MONTHS_PER_YEAR)
+        .into_par_iter()
+        .map(|month| -> Result<MoistureMonthOutput, EngineError> {
+            let dec_rad = atmospheric_declination_rad(
+                month,
+                params.axial_tilt_deg,
+                atm_cfg.seasonal_lag_days,
+            );
+            let dec_deg = dec_rad.to_degrees();
+            let nh_summer = (dec_deg / 23.44).clamp(-1.3, 1.3);
+            let sst_s = ocean.sst_monthly_c[month].as_slice();
+            let p_s = atmosphere.pressure_monthly_pa[month].as_slice();
+            let t_surf_s = temperature.surface_temp_monthly_c[month].as_slice();
+
+            // Smooth lower-tropospheric (~850 hPa) steering pressure `P_trop`:
+            // Preserves tropical ITCZ, trade winds, and subtropical monsoons (`|lat| <= 26°`),
+            // while damping shallow mid-latitude cold-core continental winter highs and summer
+            // heat lows that decay with height via thermal wind, and deepening the winter
+            // baroclinic trough.
+            let mut p_trop_data = Vec::with_capacity(n);
+            for y in 0..h {
+                let lat_rad = geom.lat_rad(y);
+                let lat_deg = lat_rad.to_degrees();
+                let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, &atm_cfg);
+                let mid_lat_w = ((lat_deg.abs() - 26.0) / 12.0).clamp(0.0, 1.0);
+                // Winter-hemisphere baroclinic thermal-wind deepening of subpolar westerly trough
+                let nh_winter_trough = -cfg.winter_westerly_trough_pa
+                    * (-nh_summer)
+                    * (-((lat_deg - 58.0) / 13.0).powi(2)).exp();
+                let sh_winter_trough = -cfg.winter_westerly_trough_pa
+                    * nh_summer
+                    * (-((lat_deg + 58.0) / 13.0).powi(2)).exp();
+                let thermal_wind_pa = nh_winter_trough + sh_winter_trough;
+
+                let row_off = y * w;
+                for x in 0..w {
+                    let p_sfc = f64::from(p_s[row_off + x]);
+                    let dp_anom = p_sfc - p_zonal;
+                    let damped_anom = if dp_anom >= 0.0 {
+                        dp_anom * (1.0 - cfg.cold_high_aloft_damping * mid_lat_w)
+                    } else {
+                        dp_anom * (1.0 - cfg.warm_low_aloft_damping * mid_lat_w)
+                    };
+                    p_trop_data.push(to_f32(p_zonal + damped_anom + thermal_wind_pa));
+                }
+            }
+            let p_trop_grid = Grid::from_vec(w, h, p_trop_data)?;
+            let p_trop_s = p_trop_grid.as_slice();
+            let (u_q_grid, v_q_grid) =
+                solve_ekman_winds(geom, &p_trop_grid, &free_trop_kappa, &free_trop_wind_cfg)?;
+            let u_s = u_q_grid.as_slice();
+            let v_s = v_q_grid.as_slice();
+
+            // 1. Zonal mean ocean SST per latitude row (for cold/warm boundary current anomaly).
+            let zonal_sst = zonal_mean_ocean_sst(w, h, mask_s, sst_s);
+
+            // 2. Exact finite-volume spherical wind divergence `∇ · u` (`s⁻¹`).
+            let wind_div = compute_spherical_divergence(geom, u_s, v_s);
+
+            // 3. Build monthly diffusivity `K_eddy(φ, h)`, net reaction `γ_net = (1 - r) γ_syn + γ_orog`,
+            //    gross condensation rate `γ_gross`, and ocean evaporation `E_ocean`.
+            let mut k_data = Vec::with_capacity(n);
+            let mut gamma_net_data = Vec::with_capacity(n);
+            let mut gamma_recycle_data = Vec::with_capacity(n);
+            let mut e_ocean = Vec::with_capacity(n);
+            let mut q_guess_data = Vec::with_capacity(n);
+            let storm_shift = 0.22 * dec_deg;
+
+            for (y, &row_sst_mean) in zonal_sst.iter().enumerate() {
+                let lat_deg = geom.lat_rad(y).to_degrees();
+                // Baroclinic storm tracks span ~30°–60° and intensify in the winter hemisphere
+                // where the meridional temperature gradient is steepest.
+                let nh_winter_boost = 1.0 - 0.30 * nh_summer;
+                let sh_winter_boost = 1.0 + 0.30 * nh_summer;
+                let nh_track =
+                    nh_winter_boost * (-((lat_deg - (41.0 + storm_shift)) / 17.5).powi(2)).exp();
+                let sh_track =
+                    sh_winter_boost * (-((lat_deg - (-41.0 + storm_shift)) / 17.5).powi(2)).exp();
+                let k_lat = cfg.eddy_diff_base_m2ps
+                    + cfg.eddy_diff_storm_peak_m2ps * nh_track.max(sh_track);
+
+                // Effective latitude relative to the seasonally migrating Hadley cell (`|lat - shift|`).
+                let abs_lat_eff = (lat_deg - storm_shift).abs();
+                // Subtropical Hadley subsidence is strongest around 16°–36° and tapers in mid-latitude
+                // baroclinic frontal belts (where shallow winter continental highs are overrun by fronts).
+                let hadley_sub_weight = if abs_lat_eff <= 34.0 {
+                    1.0
+                } else {
+                    (1.0 - ((abs_lat_eff - 34.0) / 14.0).clamp(0.0, 1.0)) * 0.78 + 0.22
+                };
+
+                let row_off = y * w;
+
+                for x in 0..w {
+                    let idx = row_off + x;
+                    k_data.push(to_f32(k_lat * barrier_atten[idx]));
+
+                    let u_val = f64::from(u_s[idx]);
+                    let v_val = f64::from(v_s[idx]);
+                    let speed = u_val.hypot(v_val);
+
+                    // Ocean evaporation (`mm/s`)
+                    let evap = if mask_s[idx] != 0 {
+                        let sst_val = sst_s[idx];
+                        let sst_f64 = f64::from(sst_val);
+                        let q_sat = cfg.q_sat_mm_per_hpa * saturation_vapor_pressure_hpa(sst_f64);
+                        let wind_boost = 0.55 + 0.45 * (speed / 6.0).min(2.2);
+                        let sst_anom = (sst_f64 - row_sst_mean).clamp(-8.0, 6.0);
+                        let sens = if sst_anom >= 0.0 {
+                            cfg.cold_current_evap_sensitivity * 1.45
+                        } else {
+                            cfg.cold_current_evap_sensitivity
+                        };
+                        let current_stab = (sens * sst_anom).exp();
+                        let ice_factor = if sst_val <= freeze_threshold {
+                            0.12
+                        } else {
+                            1.0
+                        };
+                        q_sat
+                            * inv_evap_tau
+                            * wind_boost
+                            * current_stab
+                            * ice_factor
+                            * moisture_factor
+                    } else {
+                        0.0
+                    };
+                    e_ocean.push(evap);
+
+                    // Condensation / rainout rate `γ_cond` (`s⁻¹`)
+                    let div = wind_div[idx];
+                    let conv = (-div).max(0.0);
+                    let div_pos = div.max(0.0);
+
+                    let dp_sfc_hpa = (f64::from(p_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
+                    let dp_trop_hpa =
+                        (f64::from(p_trop_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
+                    let eff_dp = if dp_sfc_hpa < 0.0 {
+                        dp_sfc_hpa.min(dp_trop_hpa)
+                    } else {
+                        dp_trop_hpa * hadley_sub_weight
+                    };
+                    let pressure_factor = (-cfg.pressure_subsidence_per_hpa * eff_dp)
+                        .exp()
+                        .clamp(0.14, 2.3);
+                    let div_suppress = 1.0 / (1.0 + 3.2e5 * hadley_sub_weight * div_pos);
+
+                    let (orog_rainout, lee_factor) = if mask_s[idx] == 0 {
+                        let w_orog = u_val * dh_dx[idx] + v_val * dh_dy_north[idx];
+                        if w_orog >= 0.0 {
+                            (w_orog / cfg.coarse_orog_scale_height_m, 1.0)
+                        } else {
+                            let steep_desc = (-w_orog - 0.025).max(0.0);
+                            (0.0, (-steep_desc / 0.06).exp().clamp(0.45, 1.0))
+                        }
+                    } else {
+                        (0.0, 1.0)
+                    };
+
+                    let thermal_conv = if mask_s[idx] == 0 && dp_sfc_hpa < 4.0 && abs_lat_eff > 26.0
+                    {
+                        let warm = ((f64::from(t_surf_s[idx]) - 14.0) / 16.0).clamp(0.0, 1.0);
+                        1.0 + 0.85 * warm * warm
+                    } else {
+                        1.0
+                    };
+
+                    let marine_stab = if mask_s[idx] != 0 {
+                        let sst_anom = (f64::from(sst_s[idx]) - row_sst_mean).clamp(-8.0, 4.0);
+                        if sst_anom < 0.0 {
+                            (0.08 * sst_anom).exp()
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+
+                    let gamma_syn = base_cond_rate
+                        * pressure_factor
+                        * div_suppress
+                        * lee_factor
+                        * marine_stab
+                        * thermal_conv
+                        + cfg.convergence_rainout_gain * conv;
+
+                    let recycle_frac = if mask_s[idx] == 0 {
+                        let warm_frac = ((f64::from(t_surf_s[idx]) + 2.0) / 26.0).clamp(0.0, 1.0);
+                        cfg.max_evap_recycle_fraction * warm_frac * warm_frac
+                    } else {
+                        0.0
+                    };
+                    let gamma_rec = recycle_frac * gamma_syn;
+                    let gamma_net =
+                        ((1.0 - recycle_frac) * gamma_syn + orog_rainout).max(conv * 1.08 + 1.0e-7);
+
+                    gamma_net_data.push(to_f32(gamma_net));
+                    gamma_recycle_data.push(gamma_rec);
+                    q_guess_data.push(to_f32((evap / gamma_net).min(80.0)));
+                }
+            }
+
+            let k_grid = Grid::from_vec(w, h, k_data)?;
+            let gamma_net_grid = Grid::from_vec(w, h, gamma_net_data)?;
+            let e_ocean_grid = Grid::from_vec(w, h, e_ocean.iter().map(|&v| to_f32(v)).collect())?;
+            let q_guess_grid = Grid::from_vec(w, h, q_guess_data)?;
+
+            // Single exact implicit solve with infinite-pass land evapotranspiration recycling:
+            // `∇ · (u_q q) - ∇ · (K ∇q) + γ_net q = E_ocean`
+            let sol = solve_spherical_pde_sequential(
+                geom,
+                &SphericalPdeSpec {
+                    advection_form: AdvectionForm::Conservative,
+                    cells: &all_active,
+                    u_mps: &u_q_grid,
+                    v_mps: &v_q_grid,
+                    diffusivity_m2ps: &k_grid,
+                    reaction_inv_s: &gamma_net_grid,
+                    source_per_s: &e_ocean_grid,
+                    initial_guess: Some(&q_guess_grid),
+                },
+                solver_cfg,
+            )?;
+
+            // Convert to strictly non-negative monthly `q (mm)`, `E (mm/month)`, `P (mm/month)`.
+            let mut q_out = Vec::with_capacity(n);
+            let mut evap_out = Vec::with_capacity(n);
+            let mut precip_out = Vec::with_capacity(n);
+            let q_s = sol.field.as_slice();
+            let gnet_s = gamma_net_grid.as_slice();
+            for i in 0..n {
+                let q_mm = f64::from(q_s[i]).max(0.0);
+                let g_net = f64::from(gnet_s[i]);
+                let g_rec = gamma_recycle_data[i];
+                let p_mm = q_mm * (g_net + g_rec) * SECONDS_PER_MONTH;
+                let e_mm = (e_ocean[i] + q_mm * g_rec) * SECONDS_PER_MONTH;
+                q_out.push(to_f32(q_mm));
+                evap_out.push(to_f32(e_mm));
+                precip_out.push(to_f32(p_mm));
+            }
+
+            Ok(MoistureMonthOutput {
+                q: Grid::from_vec(w, h, q_out)?,
+                evap: Grid::from_vec(w, h, evap_out)?,
+                precip: Grid::from_vec(w, h, precip_out)?,
+                u_q: u_q_grid,
+                v_q: v_q_grid,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let mut q_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut evap_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut precip_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut u_q_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut v_q_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
-    let mut prev_q_guess: Option<Grid<f32>> = None;
-
-    for month in 0..MONTHS_PER_YEAR {
-        if observer.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-
-        let frac = 0.58 + 0.20 * (month as f32 / MONTHS_PER_YEAR as f32);
-        observer.on_progress(SimProgress {
-            stage: SimStage::MoistureAndPrecipitation,
-            fraction: frac,
-            message: "Solving synoptic moisture transport & precipitation",
-        });
-
-        let dec_rad =
-            atmospheric_declination_rad(month, params.axial_tilt_deg, atm_cfg.seasonal_lag_days);
-        let dec_deg = dec_rad.to_degrees();
-        let nh_summer = (dec_deg / 23.44).clamp(-1.3, 1.3);
-        let sst_s = ocean.sst_monthly_c[month].as_slice();
-        let p_s = atmosphere.pressure_monthly_pa[month].as_slice();
-        let t_surf_s = temperature.surface_temp_monthly_c[month].as_slice();
-
-        // Smooth lower-tropospheric (~850 hPa) steering pressure `P_trop`:
-        // Preserves tropical ITCZ, trade winds, and subtropical monsoons (`|lat| <= 28°`), while
-        // damping shallow mid-latitude cold-core continental winter highs and summer heat lows
-        // that decay with height via thermal wind, and deepening the winter baroclinic trough.
-        let mut p_trop_data = Vec::with_capacity(n);
-        for y in 0..h {
-            let lat_rad = geom.lat_rad(y);
-            let lat_deg = lat_rad.to_degrees();
-            let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, &atm_cfg);
-            let mid_lat_w = ((lat_deg.abs() - 26.0) / 12.0).clamp(0.0, 1.0);
-            // Winter-hemisphere baroclinic thermal-wind deepening of subpolar westerly trough
-            let nh_winter_trough = -cfg.winter_westerly_trough_pa
-                * (-nh_summer)
-                * (-((lat_deg - 58.0) / 13.0).powi(2)).exp();
-            let sh_winter_trough = -cfg.winter_westerly_trough_pa
-                * nh_summer
-                * (-((lat_deg + 58.0) / 13.0).powi(2)).exp();
-            let thermal_wind_pa = nh_winter_trough + sh_winter_trough;
-
-            let row_off = y * w;
-            for x in 0..w {
-                let p_sfc = f64::from(p_s[row_off + x]);
-                let dp_anom = p_sfc - p_zonal;
-                let damped_anom = if dp_anom >= 0.0 {
-                    dp_anom * (1.0 - cfg.cold_high_aloft_damping * mid_lat_w)
-                } else {
-                    dp_anom * (1.0 - cfg.warm_low_aloft_damping * mid_lat_w)
-                };
-                p_trop_data.push(to_f32(p_zonal + damped_anom + thermal_wind_pa));
-            }
-        }
-        let p_trop_grid = Grid::from_vec(w, h, p_trop_data)?;
-        let p_trop_s = p_trop_grid.as_slice();
-        let (u_q_grid, v_q_grid) =
-            solve_ekman_winds(geom, &p_trop_grid, &free_trop_kappa, &free_trop_wind_cfg)?;
-        let u_s = u_q_grid.as_slice();
-        let v_s = v_q_grid.as_slice();
-
-        // 1. Zonal mean ocean SST per latitude row (for cold/warm boundary current anomaly).
-        let zonal_sst = zonal_mean_ocean_sst(w, h, mask_s, sst_s);
-
-        // 2. Exact finite-volume spherical wind divergence `∇ · u` (`s⁻¹`).
-        let wind_div = compute_spherical_divergence(geom, u_s, v_s);
-
-        // 3. Build monthly diffusivity `K_eddy(φ, h)`, net reaction `γ_net = (1 - r) γ_syn + γ_orog`,
-        //    gross condensation rate `γ_gross`, and ocean evaporation `E_ocean`.
-        let mut k_data = Vec::with_capacity(n);
-        let mut gamma_net_data = Vec::with_capacity(n);
-        let mut gamma_recycle_data = Vec::with_capacity(n);
-        let mut e_ocean = Vec::with_capacity(n);
-        let storm_shift = 0.22 * dec_deg;
-
-        for (y, &row_sst_mean) in zonal_sst.iter().enumerate() {
-            let lat_deg = geom.lat_rad(y).to_degrees();
-            // Baroclinic storm tracks span ~30°–60° and intensify in the winter hemisphere
-            // where the meridional temperature gradient is steepest.
-            let nh_winter_boost = 1.0 - 0.30 * nh_summer;
-            let sh_winter_boost = 1.0 + 0.30 * nh_summer;
-            let nh_track =
-                nh_winter_boost * (-((lat_deg - (41.0 + storm_shift)) / 17.5).powi(2)).exp();
-            let sh_track =
-                sh_winter_boost * (-((lat_deg - (-41.0 + storm_shift)) / 17.5).powi(2)).exp();
-            let k_lat =
-                cfg.eddy_diff_base_m2ps + cfg.eddy_diff_storm_peak_m2ps * nh_track.max(sh_track);
-
-            // Effective latitude relative to the seasonally migrating Hadley cell (`|lat - shift|`).
-            let abs_lat_eff = (lat_deg - storm_shift).abs();
-            // Subtropical Hadley subsidence is strongest around 16°–36° and tapers in mid-latitude
-            // baroclinic frontal belts (where shallow winter continental highs are overrun by fronts).
-            let hadley_sub_weight = if abs_lat_eff <= 34.0 {
-                1.0
-            } else {
-                (1.0 - ((abs_lat_eff - 34.0) / 14.0).clamp(0.0, 1.0)) * 0.78 + 0.22
-            };
-
-            let row_off = y * w;
-
-            for x in 0..w {
-                let idx = row_off + x;
-                k_data.push(to_f32(k_lat * barrier_atten[idx]));
-
-                let u_val = f64::from(u_s[idx]);
-                let v_val = f64::from(v_s[idx]);
-                let speed = u_val.hypot(v_val);
-
-                // Ocean evaporation (`mm/s`)
-                let evap = if mask_s[idx] != 0 {
-                    let sst_val = sst_s[idx];
-                    let sst_f64 = f64::from(sst_val);
-                    let q_sat = cfg.q_sat_mm_per_hpa * saturation_vapor_pressure_hpa(sst_f64);
-                    let wind_boost = 0.55 + 0.45 * (speed / 6.0).min(2.2);
-                    let sst_anom = (sst_f64 - row_sst_mean).clamp(-8.0, 6.0);
-                    let sens = if sst_anom >= 0.0 {
-                        cfg.cold_current_evap_sensitivity * 1.45
-                    } else {
-                        cfg.cold_current_evap_sensitivity
-                    };
-                    let current_stab = (sens * sst_anom).exp();
-                    let ice_factor = if sst_val <= freeze_threshold {
-                        0.12
-                    } else {
-                        1.0
-                    };
-                    q_sat * inv_evap_tau * wind_boost * current_stab * ice_factor * moisture_factor
-                } else {
-                    0.0
-                };
-                e_ocean.push(evap);
-
-                // Condensation / rainout rate `γ_cond` (`s⁻¹`)
-                let div = wind_div[idx];
-                let conv = (-div).max(0.0);
-                let div_pos = div.max(0.0);
-
-                let dp_sfc_hpa = (f64::from(p_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
-                let dp_trop_hpa =
-                    (f64::from(p_trop_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
-                // High-pressure subsidence suppression uses the ~850 hPa pressure anomaly (keeping
-                // deep subtropical Hadley highs strong while allowing winter mid-latitude fronts
-                // to overrun shallow continental cold highs). Surface thermal lows (`dp_sfc < 0`)
-                // retain full convective uplift.
-                let eff_dp = if dp_sfc_hpa < 0.0 {
-                    dp_sfc_hpa.min(dp_trop_hpa)
-                } else {
-                    dp_trop_hpa * hadley_sub_weight
-                };
-                let pressure_factor = (-cfg.pressure_subsidence_per_hpa * eff_dp)
-                    .exp()
-                    .clamp(0.14, 2.3);
-                let div_suppress = 1.0 / (1.0 + 3.2e5 * hadley_sub_weight * div_pos);
-
-                // Coarse elevation uplift over major barriers (depletes downwind moisture).
-                // Only apply sim-grid Foehn drying on steep mountain descents (`w_orog < -0.025 m/s`)
-                // so gently sloping continental plains aren't double-suppressed with edit-grid orography.
-                let (orog_rainout, lee_factor) = if mask_s[idx] == 0 {
-                    let w_orog = u_val * dh_dx[idx] + v_val * dh_dy_north[idx];
-                    if w_orog >= 0.0 {
-                        (w_orog / cfg.coarse_orog_scale_height_m, 1.0)
-                    } else {
-                        let steep_desc = (-w_orog - 0.025).max(0.0);
-                        (0.0, (-steep_desc / 0.06).exp().clamp(0.45, 1.0))
-                    }
-                } else {
-                    (0.0, 1.0)
-                };
-
-                // Warm-season continental convective boost (summer thunderstorms in humid interiors,
-                // excluded inside strong subtropical highs `dp_sfc_hpa >= 4`).
-                let thermal_conv = if mask_s[idx] == 0 && dp_sfc_hpa < 4.0 && abs_lat_eff > 26.0 {
-                    let warm = ((f64::from(t_surf_s[idx]) - 14.0) / 16.0).clamp(0.0, 1.0);
-                    1.0 + 0.85 * warm * warm
-                } else {
-                    1.0
-                };
-
-                // Cold-current marine inversion suppresses deep rainfall over cold eastern coasts.
-                let marine_stab = if mask_s[idx] != 0 {
-                    let sst_anom = (f64::from(sst_s[idx]) - row_sst_mean).clamp(-8.0, 4.0);
-                    if sst_anom < 0.0 {
-                        (0.08 * sst_anom).exp()
-                    } else {
-                        1.0
-                    }
-                } else {
-                    1.0
-                };
-
-                let gamma_syn = base_cond_rate
-                    * pressure_factor
-                    * div_suppress
-                    * lee_factor
-                    * marine_stab
-                    * thermal_conv
-                    + cfg.convergence_rainout_gain * conv;
-
-                // Implicit steady-state land evapotranspiration recycling:
-                // `P - E_land = (1 - r) * γ_syn * q + γ_orog * q`
-                // extends moisture penetration deep into warm humid basins while keeping
-                // mountain orographic rainout (`γ_orog`) non-recycled for crisp rain shadows.
-                let recycle_frac = if mask_s[idx] == 0 {
-                    let warm_frac = ((f64::from(t_surf_s[idx]) + 2.0) / 26.0).clamp(0.0, 1.0);
-                    cfg.max_evap_recycle_fraction * warm_frac * warm_frac
-                } else {
-                    0.0
-                };
-                let gamma_rec = recycle_frac * gamma_syn;
-                let gamma_net =
-                    ((1.0 - recycle_frac) * gamma_syn + orog_rainout).max(conv * 1.08 + 1.0e-7);
-
-                gamma_net_data.push(to_f32(gamma_net));
-                gamma_recycle_data.push(gamma_rec);
-            }
-        }
-
-        let k_grid = Grid::from_vec(w, h, k_data)?;
-        let gamma_net_grid = Grid::from_vec(w, h, gamma_net_data)?;
-        let e_ocean_grid = Grid::from_vec(w, h, e_ocean.iter().map(|&v| to_f32(v)).collect())?;
-
-        // Single exact implicit solve with infinite-pass land evapotranspiration recycling:
-        // `∇ · (u_q q) - ∇ · (K ∇q) + γ_net q = E_ocean`
-        let sol = solve_spherical_pde(
-            geom,
-            &SphericalPdeSpec {
-                advection_form: AdvectionForm::Conservative,
-                cells: &all_active,
-                u_mps: &u_q_grid,
-                v_mps: &v_q_grid,
-                diffusivity_m2ps: &k_grid,
-                reaction_inv_s: &gamma_net_grid,
-                source_per_s: &e_ocean_grid,
-                initial_guess: prev_q_guess.as_ref(),
-            },
-            solver_cfg,
-        )?;
-
-        // Convert to strictly non-negative monthly `q (mm)`, `E (mm/month)`, `P (mm/month)`.
-        // Exact mass balance holds per cell: `P = (γ_net + γ_recycle) * q`, `E = E_ocean + γ_recycle * q`.
-        let mut q_out = Vec::with_capacity(n);
-        let mut evap_out = Vec::with_capacity(n);
-        let mut precip_out = Vec::with_capacity(n);
-        let q_s = sol.field.as_slice();
-        let gnet_s = gamma_net_grid.as_slice();
-        for i in 0..n {
-            let q_mm = f64::from(q_s[i]).max(0.0);
-            let g_net = f64::from(gnet_s[i]);
-            let g_rec = gamma_recycle_data[i];
-            let p_mm = q_mm * (g_net + g_rec) * SECONDS_PER_MONTH;
-            let e_mm = (e_ocean[i] + q_mm * g_rec) * SECONDS_PER_MONTH;
-            q_out.push(to_f32(q_mm));
-            evap_out.push(to_f32(e_mm));
-            precip_out.push(to_f32(p_mm));
-        }
-
-        prev_q_guess = Some(sol.field);
-        q_months.push(Grid::from_vec(w, h, q_out)?);
-        evap_months.push(Grid::from_vec(w, h, evap_out)?);
-        precip_months.push(Grid::from_vec(w, h, precip_out)?);
-        u_q_months.push(u_q_grid);
-        v_q_months.push(v_q_grid);
+    for m in monthly_results {
+        q_months.push(m.q);
+        evap_months.push(m.evap);
+        precip_months.push(m.precip);
+        u_q_months.push(m.u_q);
+        v_q_months.push(m.v_q);
     }
 
     let precipitable_water_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] =

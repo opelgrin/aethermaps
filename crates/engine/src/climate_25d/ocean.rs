@@ -12,13 +12,15 @@
 
 use std::f64::consts::PI;
 
+use rayon::prelude::*;
+
 use crate::climate::{MONTHS_PER_YEAR, OceanClimate, SimObserver, SimProgress, SimStage};
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, Grid};
 use crate::params::PlanetParams;
 use crate::spherical_pde::{
-    AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
-    solve_spherical_pde,
+    AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
+    SphericalPdeSpec, solve_spherical_pde,
 };
 
 /// Earth's sidereal angular rotation rate (`rad/s`).
@@ -176,77 +178,73 @@ pub(crate) fn solve_ocean_stage(
     let tilt_rad = f64::from(params.axial_tilt_deg).to_radians();
     let temp_offset_c = f64::from(params.global_temp_offset_c);
 
-    let mut sst_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
-    let mut prev_guess: Option<Grid<f32>> = None;
+    if observer.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    observer.on_progress(SimProgress {
+        stage: SimStage::OceanGyresAndSst,
+        fraction: 0.08,
+        message: "Solving monthly sea surface temperature",
+    });
 
-    for month in 0..MONTHS_PER_YEAR {
-        if observer.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
+    // All 12 monthly SST PDEs share the exact same ocean currents, diffusivity, restoring rate,
+    // and ocean mask, so assemble and factor the 5-point operator + preconditioner ONCE and
+    // solve all 12 months concurrently across CPU cores.
+    let prepared_sst = PreparedSphericalPde::prepare(
+        geom,
+        AdvectionForm::Advective,
+        &sst_cells,
+        &current_u_mps,
+        &current_v_mps,
+        &k_sst,
+        &r_sst,
+    )?;
 
-        let frac = 0.05 + 0.15 * (month as f32 / MONTHS_PER_YEAR as f32);
-        observer.on_progress(SimProgress {
-            stage: SimStage::OceanGyresAndSst,
-            fraction: frac,
-            message: "Solving monthly sea surface temperature",
-        });
+    let mask_s = ocean_mask.as_slice();
+    let sst_months: Vec<Grid<f32>> = (0..MONTHS_PER_YEAR)
+        .into_par_iter()
+        .map(|month| -> Result<Grid<f32>, EngineError> {
+            let day_of_year = (month as f64 + 0.5) * (365.0 / MONTHS_PER_YEAR as f64);
+            // June solstice is day 172; ocean heating lags by `sst_seasonal_lag_days`.
+            let phase = 2.0 * PI * (day_of_year - 172.0 - cfg.sst_seasonal_lag_days) / 365.0;
+            let dec_ocean_rad = tilt_rad * phase.cos();
 
-        let day_of_year = (month as f64 + 0.5) * (365.0 / MONTHS_PER_YEAR as f64);
-        // June solstice is day 172; ocean heating lags by `sst_seasonal_lag_days`.
-        let phase = 2.0 * PI * (day_of_year - 172.0 - cfg.sst_seasonal_lag_days) / 365.0;
-        let dec_ocean_rad = tilt_rad * phase.cos();
-
-        let mut source_data = Vec::with_capacity(n);
-        for y in 0..h {
-            let lat_rad = geom.lat_rad(y);
-            let t_eq_base = radiative_equilibrium_sst_c(lat_rad, dec_ocean_rad, temp_offset_c, cfg);
-            let row_off = y * w;
-            for x in 0..w {
-                let idx = row_off + x;
-                if ocean_mask.as_slice()[idx] != 0 {
-                    let t_eq = t_eq_base - upwelling_cooling_c[idx];
-                    source_data.push(to_f32(t_eq * inv_tau));
-                } else {
-                    source_data.push(0.0);
+            let mut source_data = Vec::with_capacity(n);
+            let mut guess_data = Vec::with_capacity(n);
+            for y in 0..h {
+                let lat_rad = geom.lat_rad(y);
+                let t_eq_base =
+                    radiative_equilibrium_sst_c(lat_rad, dec_ocean_rad, temp_offset_c, cfg);
+                let row_off = y * w;
+                for x in 0..w {
+                    let idx = row_off + x;
+                    if mask_s[idx] != 0 {
+                        let t_eq = t_eq_base - upwelling_cooling_c[idx];
+                        source_data.push(to_f32(t_eq * inv_tau));
+                        guess_data.push(to_f32(t_eq));
+                    } else {
+                        source_data.push(0.0);
+                        guess_data.push(0.0);
+                    }
                 }
             }
-        }
-        let source = Grid::from_vec(w, h, source_data)?;
+            let source = Grid::from_vec(w, h, source_data)?;
+            let guess = Grid::from_vec(w, h, guess_data)?;
 
-        let sol = solve_spherical_pde(
-            geom,
-            &SphericalPdeSpec {
-                advection_form: AdvectionForm::Advective,
-                cells: &sst_cells,
-                u_mps: &current_u_mps,
-                v_mps: &current_v_mps,
-                diffusivity_m2ps: &k_sst,
-                reaction_inv_s: &r_sst,
-                source_per_s: &source,
-                initial_guess: prev_guess.as_ref(),
-            },
-            solver_cfg,
-        )?;
+            let sol = prepared_sst.solve_rhs_sequential(&source, Some(&guess), solver_cfg)?;
 
-        // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`); keep land cells `0.0`.
-        let mut clamped = Vec::with_capacity(n);
-        for (&raw, &is_ocean) in sol
-            .field
-            .as_slice()
-            .iter()
-            .zip(ocean_mask.as_slice().iter())
-        {
-            if is_ocean != 0 {
-                clamped.push(raw.max(SEAWATER_FREEZING_C));
-            } else {
-                clamped.push(0.0);
+            // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`); keep land cells `0.0`.
+            let mut clamped = Vec::with_capacity(n);
+            for (&raw, &is_ocean) in sol.field.as_slice().iter().zip(mask_s.iter()) {
+                if is_ocean != 0 {
+                    clamped.push(raw.max(SEAWATER_FREEZING_C));
+                } else {
+                    clamped.push(0.0);
+                }
             }
-        }
-        let month_grid = Grid::from_vec(w, h, clamped)?;
-        // Warm-start next month from unclamped PDE solution for fastest convergence.
-        prev_guess = Some(sol.field);
-        sst_months.push(month_grid);
-    }
+            Grid::from_vec(w, h, clamped)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] =
         sst_months
