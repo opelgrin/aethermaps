@@ -112,7 +112,7 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - Brush radius/strength/falloff + land/ocean lock + Undo/Redo stack (≥ 50 steps).
 
 ### 2.4 Climate Simulation, Inspection & Exports
-- **Simulate Climate** button running asynchronously on a Rust worker thread with stage progress bar & cancellation on edit.
+- **Simulate Climate** button running asynchronously on a Rust worker thread with stage progress bar & cancellation on edit, plus a **Simulation Grid Resolution** selector (e.g., Fast `180×90`, Detailed `360×180`, Ultra `540×270` / `720×360` with runtime hints) independent of the edit grid resolution.
 - Variable switcher (Elevation, Biomes, Köppen, Temperature, Precipitation, Winds, Ocean Currents/SST, Soil Moisture, Runoff) + **12-month timeline scrubber** (play/pause).
 - 4 bounded planetary sliders (Temp Offset, Axial Tilt, Sea Level, Moisture Factor).
 - Hover status bar (`lat, lon, elevation, active value`) + click-to-pin **annual climograph** (temperature line + precip bars + Köppen/Biome badge + elevation/river discharge).
@@ -135,6 +135,7 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
 
 ### Near-Term Post-MVP (First Extensions)
 - **Hydraulic & Thermal Erosion:** Multi-threaded CPU or GPU erosion brushes and global passes to carve dendritic valleys, alluvial fans, river deltas, and glacial fjords into the edit heightfield.
+- **Lake–Climate Feedback (Inland Seas & Lake-Effect Coupling):** Couple Stage 5 emergent lakes back into climate without runaway oscillation by (a) partial re-solve of Stages 3 & 4 only using area-weighted fractional sim-grid lake cover `f_lake` capped by actual hydrological evaporation (so giant elevated inland seas—and smaller lakes at high sim resolutions like `720×360`—resolve natively), and (b) a fast edit-grid upwind plume for sub-grid regional lake-effect precipitation and shore thermal moderation `(1 - f_lake)`.
 - **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), seasonal snowpack, and meltwater-driven spring flood pulses in hydrology.
 - **GPU Compute (`wgpu`) Live Mode:** Accelerate the 2.5D PDEs and edit-grid downscaling on GPU for near-instant (`<300 ms`) live climate previews while sculpting or real-time `360×180` simulation grids.
 - **Regional Zoom-In Maps (Multi-Scale Worldbuilding):** Select a kingdom-sized crop on the globe and generate a high-resolution local map (`~100 m – 1 km/pixel`) inheriting boundary winds, climate, and incoming river discharge from the global simulation.
