@@ -4,14 +4,14 @@ mod font;
 mod palette;
 mod report;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aether_engine::{
-    DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, PlanetParams,
-    SyntheticWorldKind, WorldElevation, generate_synthetic_world,
+    DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, Grid,
+    PlanetParams, SyntheticWorldKind, generate_synthetic_world,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -125,13 +125,15 @@ fn run_validate(
             .elevation
             .downsample_for_sim(sim_width, sim_height, params.sea_level_offset_m)?;
     let earth_elapsed_ms = earth_start.elapsed().as_secs_f64() * 1_000.0;
+    // Every edit-grid statistic, atlas panel, and landmark readout uses effective elevation so it
+    // stays comparable with the sim grid, which `downsample_for_sim` already offsets.
+    let earth_edit = earth.elevation.effective_grid(params.sea_level_offset_m);
     let earth_report = summarize_world(
         "earth",
         "fixture",
         None,
-        &earth.elevation,
+        &earth_edit,
         &earth_sim,
-        params.sea_level_offset_m,
         earth_elapsed_ms,
         "earth_atlas.png",
     );
@@ -144,7 +146,7 @@ fn run_validate(
     let land_ids = |ids: &BTreeMap<String, u8>| ids.values().filter(|&&id| id != 0).count();
     let encoding = &earth.reference.koppen_encoding;
     render_world_atlas(
-        earth.elevation.sculpted_grid(),
+        &earth_edit,
         &earth_sim,
         &AtlasSummary {
             title: &earth_title,
@@ -166,10 +168,7 @@ fn run_validate(
         .landmarks
         .iter()
         .map(|lm| {
-            let edit_elevation_m = earth
-                .elevation
-                .sculpted_grid()
-                .sample_bilinear(lm.lat, lm.lon);
+            let edit_elevation_m = earth_edit.sample_bilinear(lm.lat, lm.lon);
             let (sx, sy) = earth_sim.nearest_cell(lm.lat, lm.lon);
             let sim_elevation_m = *earth_sim.get(sx, sy);
             LandmarkElevationReport {
@@ -195,6 +194,7 @@ fn run_validate(
         let world = generate_synthetic_world(kind, edit_width, edit_height, seed)?;
         let sim = world.downsample_for_sim(sim_width, sim_height, params.sea_level_offset_m)?;
         let elapsed_ms = w_start.elapsed().as_secs_f64() * 1_000.0;
+        let edit = world.effective_grid(params.sea_level_offset_m);
 
         let slug = kind.slug();
         let atlas_file = format!("fantasy_{slug}_atlas.png");
@@ -202,9 +202,8 @@ fn run_validate(
             slug,
             "synthetic",
             Some(seed),
-            &world,
+            &edit,
             &sim,
-            params.sea_level_offset_m,
             elapsed_ms,
             &atlas_file,
         );
@@ -213,7 +212,7 @@ fn run_validate(
             "DETERMINISTIC 3D SPHERICAL TERRAIN (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
         );
         render_world_atlas(
-            world.sculpted_grid(),
+            &edit,
             &sim,
             &AtlasSummary {
                 title: kind.display_name(),
@@ -275,30 +274,27 @@ fn run_validate(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "structured summary builder for validation report"
-)]
+/// Summarizes one world from its effective (sea-level-offset) edit and sim grids.
+///
+/// Both grids must already have `sea_level_offset_m` applied, so `>= 0.0` is land on each and
+/// their area-weighted means are directly comparable.
 fn summarize_world(
     name: &str,
     kind: &str,
     seed: Option<u64>,
-    elevation: &WorldElevation,
-    sim_grid: &aether_engine::Grid<f32>,
-    sea_level_offset_m: f32,
+    edit_grid: &Grid<f32>,
+    sim_grid: &Grid<f32>,
     elapsed_ms: f64,
     atlas_file: &str,
 ) -> WorldReport {
-    let edit_grid = elevation.sculpted_grid();
     let (min_elevation_m, max_elevation_m) = edit_grid.min_max();
     let mean_elevation_m = edit_grid.area_weighted_mean();
     let sim_mean_elevation_m = sim_grid.area_weighted_mean();
-    let land_fraction = elevation.land_fraction_area_weighted(sea_level_offset_m);
+    let land_fraction = edit_grid.area_weighted_fraction(|v| v >= 0.0);
 
     let sim_land_fraction = sim_grid.area_weighted_fraction(|v| v >= 0.0);
 
-    // `WorldElevation::new` already rejects non-finite edit grids.
-    let all_finite = sim_grid.is_all_finite();
+    let all_finite = edit_grid.is_all_finite() && sim_grid.is_all_finite();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
     let has_both = land_fraction > 0.01 && land_fraction < 0.99;
@@ -345,11 +341,21 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
         .map(|w| (w.name.as_str(), w))
         .collect();
 
+    let names_b: BTreeSet<&str> = report_b.worlds.iter().map(|w| w.name.as_str()).collect();
+    let worlds_only_in_a: Vec<String> = map_a
+        .keys()
+        .filter(|name| !names_b.contains(*name))
+        .map(|name| (*name).to_string())
+        .collect();
+
     let mut world_diffs = Vec::new();
     let mut image_diffs = Vec::new();
+    let mut worlds_only_in_b = Vec::new();
+    let mut missing_atlases = Vec::new();
 
     for wb in &report_b.worlds {
         let Some(&wa) = map_a.get(wb.name.as_str()) else {
+            worlds_only_in_b.push(wb.name.clone());
             continue;
         };
         world_diffs.push(WorldDiff {
@@ -367,7 +373,14 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
 
         let img_a = dir_a.join(&wa.atlas_file);
         let img_b = dir_b.join(&wb.atlas_file);
-        if img_a.exists() && img_b.exists() {
+        let mut atlases_present = true;
+        for img in [&img_a, &img_b] {
+            if !img.exists() {
+                missing_atlases.push(img.display().to_string());
+                atlases_present = false;
+            }
+        }
+        if atlases_present {
             let diff_png_file = format!("diff_{}", wb.atlas_file);
             let metrics = render_diff_png(&img_a, &img_b, &out_dir.join(&diff_png_file))?;
             image_diffs.push(ImageDiffReport {
@@ -398,6 +411,9 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
         all_invariants_passed_b: report_b.all_invariants_passed,
         worlds: world_diffs,
         images: image_diffs,
+        worlds_only_in_a,
+        worlds_only_in_b,
+        missing_atlases,
     };
 
     let diff_json_path = out_dir.join("diff_report.json");
@@ -421,6 +437,22 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
         );
     }
 
+    if !diff_report.is_complete() {
+        for name in &diff_report.worlds_only_in_a {
+            println!("  ! world `{name}` is in A but missing from B");
+        }
+        for name in &diff_report.worlds_only_in_b {
+            println!("  ! world `{name}` is in B but missing from A");
+        }
+        for path in &diff_report.missing_atlases {
+            println!("  ! atlas {path} is missing; image diff skipped");
+        }
+        bail!(
+            "diff is incomplete: worlds or atlases missing from one run; inspect {}",
+            diff_json_path.display()
+        );
+    }
+
     Ok(())
 }
 
@@ -436,6 +468,39 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("aether_cli_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn summary_invariants_hold_for_any_valid_sea_level_offset() {
+        let world = generate_synthetic_world(
+            SyntheticWorldKind::Supercontinent,
+            128,
+            64,
+            SyntheticWorldKind::Supercontinent.default_seed(),
+        )
+        .unwrap();
+
+        let mut prev_land_fraction = f64::INFINITY;
+        for offset_m in [
+            aether_engine::params::MIN_SEA_LEVEL_OFFSET_M,
+            0.0,
+            aether_engine::params::MAX_SEA_LEVEL_OFFSET_M,
+        ] {
+            let edit = world.effective_grid(offset_m);
+            let sim = world.downsample_for_sim(90, 45, offset_m).unwrap();
+            let report = summarize_world("w", "synthetic", None, &edit, &sim, 0.0, "w.png");
+
+            assert!(
+                report.invariants_passed,
+                "invariants failed at sea_level_offset_m={offset_m}: {report:?}"
+            );
+            assert!(
+                (report.land_fraction - world.land_fraction_area_weighted(offset_m)).abs() < 1e-12
+            );
+            // Raising sea level must shrink land on both grids.
+            assert!(report.land_fraction < prev_land_fraction);
+            prev_land_fraction = report.land_fraction;
+        }
     }
 
     #[test]
@@ -475,7 +540,35 @@ mod tests {
                 img.atlas_file
             );
         }
+        assert!(diff.is_complete());
 
+        // Drop one world from B's report and delete another world's atlas from B: the diff must
+        // record both and fail instead of silently comparing fewer worlds.
+        let mut report_b = load_report(&dir_b).unwrap();
+        let dropped = report_b.worlds.remove(0);
+        let missing_atlas = dir_b.join(&report_b.worlds[0].atlas_file);
+        fs::write(
+            dir_b.join("report.json"),
+            serde_json::to_string_pretty(&report_b).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&missing_atlas).unwrap();
+
+        let incomplete_dir = temp_test_dir("diff_incomplete");
+        assert!(run_diff(&dir_a, &dir_b, &incomplete_dir).is_err());
+        let incomplete: DiffReport = serde_json::from_str(
+            &fs::read_to_string(incomplete_dir.join("diff_report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(incomplete.worlds_only_in_a, vec![dropped.name]);
+        assert_eq!(incomplete.worlds_only_in_b, Vec::<String>::new());
+        assert_eq!(
+            incomplete.missing_atlases,
+            vec![missing_atlas.display().to_string()]
+        );
+        assert_eq!(incomplete.images.len(), 2);
+
+        let _ = fs::remove_dir_all(&incomplete_dir);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
         let _ = fs::remove_dir_all(&diff_dir);

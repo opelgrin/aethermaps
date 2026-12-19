@@ -66,6 +66,22 @@ pub(crate) struct DiffReport {
     pub all_invariants_passed_b: bool,
     pub worlds: Vec<WorldDiff>,
     pub images: Vec<ImageDiffReport>,
+    /// World names present in run A but missing from run B.
+    pub worlds_only_in_a: Vec<String>,
+    /// World names present in run B but missing from run A.
+    pub worlds_only_in_b: Vec<String>,
+    /// Atlas paths listed in a report but absent on disk, so their image diff was skipped.
+    pub missing_atlases: Vec<String>,
+}
+
+impl DiffReport {
+    /// `true` when every world and atlas was present in both runs and compared.
+    #[must_use]
+    pub(crate) const fn is_complete(&self) -> bool {
+        self.worlds_only_in_a.is_empty()
+            && self.worlds_only_in_b.is_empty()
+            && self.missing_atlases.is_empty()
+    }
 }
 
 /// Per-world numeric delta between two validation runs.
