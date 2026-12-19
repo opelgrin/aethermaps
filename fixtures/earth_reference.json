@@ -320,7 +320,7 @@
     {
       "pair": "south_pacific_20S",
       "point_a": {
-        "name": "west_peru_humboldt_cold",
+        "name": "east_peru_humboldt_cold",
         "lat": -20.0,
         "lon": -73.0,
         "sst_jan_c": 23.7,
@@ -328,7 +328,7 @@
         "sst_mean_c": 20.4
       },
       "point_b": {
-        "name": "east_coral_sea_warm",
+        "name": "west_coral_sea_warm",
         "lat": -20.0,
         "lon": 155.0,
         "sst_jan_c": 27.6,

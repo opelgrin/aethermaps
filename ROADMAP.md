@@ -1,7 +1,7 @@
 # AetherMaps (`aethermaps-next`) — Phased Roadmap & Kickstart Plan
 
 This roadmap sequences work to de-risk both halves of the project early:
-1. Prove the **fast 2.5D physics engine** (`< 3s`, convincing Earth + fantasy maps) in a time-boxed Phase 1 via a headless Rust CLI with visual PNG atlases.
+1. Prove the **fast 2.5D physics engine** (interactive default mode, convincing Earth + fantasy maps) in a time-boxed Phase 1 via a headless Rust CLI with visual PNG atlases.
 2. **Freeze Phase 1** as soon as the Macro-Plausibility Gate passes, and immediately build the **interactive Tauri + WebGL2 map editor** in Phase 2.
 
 ---
@@ -17,19 +17,19 @@ This roadmap sequences work to de-risk both halves of the project early:
 2. Define core types in `crates/engine`:
    - `Grid<T>` (row-major `width × height`, universal coordinate helpers: `lat(y)`, `lon(x)`, `wrap_x(x)`, bilinear/bicubic sampling, `cos_lat(y)` spherical metrics).
    - `PlanetParams` (4 bounded Earth-like knobs with validation/clamping).
-   - `WorldElevation` (`Grid<f32>` in meters, sea level `0.0 m`, land mask helper, downsampling to `180×90` sim grid).
+   - `WorldElevation` (`Grid<f32>` in meters, sea level `0.0 m`, effective elevation & land mask helpers, downsampling to the configurable sim grid — default `180×90`).
    - Deterministic procedural terrain generators (FBM + ridged multifractal) and 3 named synthetic fantasy test worlds:
      - `supercontinent` (Pangea-like landmass spanning subtropics to high latitudes with a central/western mountain spine)
      - `archipelago` (equatorial & tropical volcanic islands with steep relief)
      - `cordillera` (north-south continent split by a continuous high mountain range across trade-wind and westerly belts)
 3. Implement fixture loader in `crates/cli`:
    - Load `fixtures/earth_elevation_512x256.png` (16-bit PNG → `Grid<f32>` meters using `fixtures/earth_reference.json`).
-   - Load `fixtures/earth_koppen_180x90.png` and landmark definitions.
+   - Load `fixtures/earth_koppen_180x90.png`, `fixtures/earth_zone_180x90.png`, and landmark definitions.
 4. Implement **Agent Visual Atlas Renderer** in `crates/cli`:
    - Crisp bitmap font / labels, colorbars, coastlines, gridlines, and 2×3 multi-panel PNG composer (`image` crate).
    - `aether-cli validate --out <dir>` and `aether-cli diff <dir_a> <dir_b>` subcommands (initially rendering elevation + synthetic world previews + `report.json`).
 
-**Exit check:** `cargo test --workspace` passes and `aether-cli validate` generates crisp, labeled elevation PNGs of Earth + 3 fantasy worlds in `< 0.5s`.
+**Exit check:** `cargo test --workspace` passes and `aether-cli validate` generates crisp, labeled elevation PNGs of Earth + 3 fantasy worlds (target `~0.5s` in `--release`).
 
 ---
 
@@ -40,9 +40,9 @@ This roadmap sequences work to de-risk both halves of the project early:
 Build one stage at a time; after each stage, run `aether-cli validate` and visually inspect `earth_atlas.png` and `fantasy_*_atlas.png`:
 
 ### 1.1 Stage 1 — Ocean Gyres & Monthly SST
-- Implement spherical Stommel-Munk barotropic vorticity solver on the `180×90` ocean mask (`elevation < 0`).
+- Implement spherical Stommel-Munk barotropic vorticity solver on the configurable sim grid (default `180×90`) ocean mask (`effective_elevation_m < 0`).
 - Derive surface ocean currents `(u_o, v_o)` with western boundary intensification.
-- Solve monthly steady-state SST advection-diffusion-restoring (`12 × 180 × 90`) with freezing floor (`-1.8°C`).
+- Solve monthly steady-state SST advection-diffusion-restoring (`12 × sim_width × sim_height`) with freezing floor (`-1.8°C`).
 - **Check:** All 4 `ocean_sst_contrasts` in `fixtures/earth_reference.json` have the right sign and clear thermal contrast; currents visibly form clockwise NH / counterclockwise SH subtropical gyres.
 
 ### 1.2 Stage 2 — Seasonal Surface Pressure & Winds
@@ -56,7 +56,7 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
 - **Check:** Europe (Paris) noticeably warmer in January than Labrador at similar latitude; Yakutsk seasonal swing `> 35°C`; smooth temperature response to `global_temp_offset_c` and `axial_tilt_deg`.
 
 ### 1.4 Stage 4 — Synoptic Moisture, Storm Tracks & Smith-Barstad Orography
-- Monthly `180×90` steady-state moisture advection-diffusion-condensation with:
+- Monthly sim-grid (default `180×90`) steady-state moisture advection-diffusion-condensation with:
   - Clausius-Clapeyron ocean evaporation (cold currents evaporate weakly → coastal deserts).
   - Latitude-dependent baroclinic storm-track eddy diffusivity `K_eddy(lat)` (carries rain into continental interiors!).
   - ITCZ convergence uplift + subtropical high subsidence suppression + inland evapotranspiration recycling.
@@ -66,12 +66,13 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
 ### 1.5 Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes
 - Monthly soil moisture bucket (`P - PET`) → annual runoff + lake evaporative demand.
 - Priority-Flood depression filling + D8 flow routing + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
-- 30-class Köppen-Geiger + 14-class simplified zones + 14-class ecological biomes.
+- 30-class Köppen-Geiger (`0..=30` with `0 = OCEAN`) + 14-class simplified zones (`0..=14` with `0 = OCEAN`) + 14-class ecological biomes.
 
 ### Phase 1 Freeze Gate (Verify Before Moving to Phase 2)
-- [ ] Runtime: Stages 1–4 + classification **`< 3.0s`** (`--release`); full hydrology at `1024×512` **`< 1.5s`** (`< 7.0s` at `2048×1024`).
-- [ ] Zero NaNs/Infs, exact longitude periodicity, global mean annual precip in `[700, 1200] mm/yr`.
-- [ ] Earth landmarks & SST contrasts pass qualitative checks; tolerant Köppen agreement **≥ 70–80%** against `fixtures/earth_koppen_180x90.png`.
+See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-criteria) for detailed criteria.
+- [ ] Performance: Meets interactive reference targets at default resolution (`180×90` sim, `1024×512` edit, `--release`), with timings recorded in `report.json` for `aether-cli diff` regression tracking.
+- [ ] Numerical sanity: Zero NaNs/Infs, exact longitude periodicity, global mean annual precip in `[700, 1200] mm/yr`, and a non-default sim-grid sanity run (e.g. `360×180`, no NaNs/blow-up).
+- [ ] Earth checks: Macro landmarks & SST contrasts pass qualitative checks; tolerant Köppen agreement **≥ 70%** (~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
 - [ ] All 3 synthetic fantasy worlds visually approved by the user.
 - **Action on pass:** Tag `phase-1-climate-frozen` and move straight to Phase 2.
 

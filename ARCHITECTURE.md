@@ -11,12 +11,16 @@
 A desktop map editor for power users who want **physically believable worlds** without waiting half an hour for a climate simulator. Users start from a blank ocean, a procedural continent seed, or an imported heightmap, sculpt elevation and mountain chains directly with brushes, and let pure physical simulation derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, lakes, biomes, and Köppen-Geiger climates** in seconds.
 
 ### Explicit Non-Goals (Anti-Rabbit-Hole Contract)
-These were the failure modes of the first prototype and are explicitly out of scope for v1:
+To avoid repeating the failure modes of the previous prototype:
+
+**Permanent non-goals:**
 - **No 3D primitive-equation GCM.** Multi-year spectral GCMs take minutes to hours, smear narrow mountain ranges at coarse truncation (e.g. T42 ≈ 310 km), and require months of radiative/sea-ice/albedo tuning.
-- **No exoplanet physics.** v1 simulates **Earth-like planets** (Earth radius, gravity, rotation rate, atmospheric composition) with 4 bounded worldbuilding knobs.
 - **No ERA5 cell-by-cell fitting.** Real Earth is a qualitative & macro-scale sanity check, not an optimization target. Chasing scalar RMS errors or sub-2% Köppen improvements is forbidden.
-- **No slow core loops.** Any climate model that cannot produce 12 monthly climatologies in **< 3 seconds on a laptop CPU** is disqualified from the interactive engine.
-- **No artistic climate overrides in v1.** Climate, hydrology, and biomes emerge purely from elevation and planetary parameters.
+- **No slow default core loops.** At default resolutions, the core climate loop must stay interactive (roughly a few seconds on a modern laptop, not minutes).
+
+**Deferred past MVP (first release = Phase 2 editor + Phase 3 packaging):**
+- **No exoplanet physics.** MVP simulates **Earth-like planets** (Earth radius, gravity, rotation rate, atmospheric composition) with 4 bounded worldbuilding knobs.
+- **No artistic climate overrides.** Climate, hydrology, and biomes emerge purely from elevation and planetary parameters in MVP.
 
 ---
 
@@ -35,7 +39,7 @@ aethermaps-next/
 │   └── cli/                   # Headless agent/dev CLI: run, validate, diff, PNG atlases, dev server
 ├── src-tauri/                 # Thin Tauri shell: owns WorldState, binary IPC, worker threads
 ├── ui/                        # Vite + React + TypeScript + WebGL2 canvas + Playwright visual tests
-└── fixtures/                  # Compact (<200 KB) Earth elevation, Köppen ref, and landmarks
+└── fixtures/                  # Compact (<200 KB) Earth elevation, Köppen/zone refs, and landmarks
 ```
 
 **Separation rule:** `crates/engine` has **zero** UI, Tauri, or browser dependencies. It compiles cleanly on its own (`cargo test`, `cargo bench`) and drives both `crates/cli` and `src-tauri`.
@@ -49,17 +53,31 @@ Every 2D raster in the entire codebase (Rust, fixtures, WebGL textures, exports)
 - **Storage:** Row-major `Vec<f32>` (or `Vec<u8>`), length `width * height`, indexed as `y * width + x`.
 - **Latitude (`y`):** Row `0` is **North (`+90°`)**, row `height - 1` is **South (`-90°`)**. Cell centers: `lat(y) = 90.0 - (y + 0.5) * (180.0 / height)`.
 - **Longitude (`x`):** Col `0` is **West (`-180°`)**, col `width - 1` is **East (`+180°`)**, wrapping seamlessly modulo `width`. Cell centers: `lon(x) = -180.0 + (x + 0.5) * (360.0 / width)`.
-- **Elevation:** Single continuous `f32` heightfield in **meters** (`-6000 m` to `+8848 m` typical). **Sea level is `0.0 m`**: `elevation >= 0.0` is land; `elevation < 0.0` is ocean (bathymetry).
+- **Elevation:** Single continuous `f32` heightfield in **meters** (`-6000 m` to `+8848 m` typical; `fixtures/earth_elevation_512x256.png` is encoded to `[-6000, +6000] m`). **Sea level is `0.0 m`**: `effective_elevation_m = sculpted_elevation_m - sea_level_offset_m`, where `>= 0.0` is land and `< 0.0` is ocean (bathymetry).
 
 ### Two-Grid Separation
 | Grid | Resolution | Purpose | Memory Footprint |
 |---|---|---|---|
 | **Edit / Render Grid** | Configurable: `1024×512` (default), `2048×1024` (detailed), `4096×2048` (power user) | Elevation sculpting, high-res hillshading, coastlines, rivers, lakes, biomes, Köppen, on-demand downscaled monthly overlays | ~2–33 MB per `f32` layer |
-| **Climate Sim Grid** | `180×90` (`2° × 2°` spherical grid) | Global 12-month ocean gyres, SST, pressure, winds, temperature, synoptic moisture & precip | ~1.5 MB for all 12 months × all fields |
+| **Climate Sim Grid** | Configurable: `180×90` (`2° × 2°`, **default & validation reference**), e.g. `360×180` (`1° × 1°`, opt-in quality mode) | Global 12-month ocean gyres, SST, pressure, winds, temperature, synoptic moisture & precip | ~1.5 MB at `180×90` (~6 MB at `360×180`) for all 12 months × all fields |
 
 **Why two grids:**
-- Global PDE solves at `180×90` finish in **1–3 seconds** in Rust.
+- Global PDE solves at the default `180×90` sim grid stay fast enough for interactive iteration on a modern laptop CPU, while users can opt into finer sim grids (e.g. `360×180`) at higher compute cost.
+- Parameterize `crates/engine` by `(sim_width, sim_height)` with smoothing lengths, diffusivities, and damping in **physical units** (`m`, `km`, `m²/s`, `deg`) rather than cell counts so changing resolution doesn't silently alter the physics.
 - Storing 12-month fields on the sim grid and downscaling the **active month** on demand onto the edit grid keeps RAM tiny even on a `4096×2048` canvas while preserving razor-sharp elevation lapse rates and orographic rain shadows.
+
+### Performance Targets
+Wall-clock numbers below are **reference targets** (`--release` on a modern multi-core laptop CPU), **not** hard pass/fail cutoffs across different machines. Use `aether-cli diff` to catch relative slowdowns against a saved baseline on the same machine.
+
+| Workload | Reference Resolution | Target (`--release`) | Note |
+|---|---|---|---|
+| Phase 0 `aether-cli validate` | Earth `512×256` + 3 synthetic | `~0.5 s` | Elevation previews only |
+| Climate (`Stages 1–4` + classification) | `180×90` sim grid | `~1–3 s` | Default interactive mode |
+| Hydrology (`Stage 5`) | `1024×512` edit grid | `~1.5 s` | Default edit resolution |
+| Hydrology (`Stage 5`) | `2048×1024` edit grid | `~7 s` | Detailed edit resolution |
+| Higher-res sim (e.g. `360×180`) | `360×180` sim grid | Opt-in (~4×–8× default) | Quality mode at longer compute time |
+
+MVP compute runs on pure CPU Rust (`rayon` for parallel loops). GPU compute is not required for MVP, and isn't ruled out as a future optimization.
 
 ---
 
@@ -71,27 +89,27 @@ All planetary physics assume Earth's radius (`6,371 km`), gravity (`9.81 m/s²`)
 |---|---|---|---|
 | `global_temp_offset_c` | `0.0 °C` | `[-8.0, +8.0]` | Ice Age ↔ Hothouse global mean shift (shifts snow/ice lines, SST baseline, and Clausius-Clapeyron moisture capacity) |
 | `axial_tilt_deg` | `23.44°` | `[10.0, 35.0]` | Controls seasonal insolation amplitude, ITCZ migration range, and monsoon strength |
-| `sea_level_offset_m` | `0.0 m` | `[-500.0, +500.0]` | Non-destructive sea-level shift applied on top of sculpted elevation (floods shelves or exposes land bridges) |
+| `sea_level_offset_m` | `0.0 m` | `[-500.0, +500.0]` | Non-destructive sea-level shift: `effective_elevation_m = sculpted_elevation_m - sea_level_offset_m` (positive values raise sea level and flood shelves; negative values expose land bridges) |
 | `moisture_factor` | `1.0` | `[0.5, 1.5]` | Global atmospheric moisture/precipitation multiplier (arid ↔ lush worlds) |
 
 ---
 
 ## 5. The 5-Stage 2.5D Climate & Hydrology Engine (`crates/engine`)
 
-All 5 stages are deterministic, unconditionally stable, and target **`< 3s`** total for Stages 1–4 + classification (and **`< 10s`** including full-resolution hydrology at `2048×1024`).
+All 5 stages are deterministic, unconditionally stable, and parameterized by physical units and configurable grid dimensions (see [Performance Targets](#performance-targets)).
 
-### Stage 1 — Wind-Driven Ocean Gyres & Monthly SST (`~0.3s`)
+### Stage 1 — Wind-Driven Ocean Gyres & Monthly SST
 Ocean currents are the single biggest driver of realistic coastal climates (warm Gulf Stream/Kuroshio vs. cold Humboldt/Benguela/California currents).
 1. **Zonal wind stress forcing** $\tau_x(\phi)$: Standard Earth-like easterlies in tropics (`|lat| < 30°`), westerlies in mid-latitudes (`30°–60°`), polar easterlies (`> 60°`).
-2. **Stommel-Munk barotropic vorticity equation** on the ocean mask (`elevation < 0`, Dirichlet $\psi = 0$ on land boundaries and coastlines):
+2. **Stommel-Munk barotropic vorticity equation** on the ocean mask (`effective_elevation_m < 0`, Dirichlet $\psi = 0$ on land boundaries and coastlines):
    $$r \nabla^2 \psi - A_H \nabla^4 \psi + \beta \frac{\partial \psi}{\partial x} = \frac{1}{\rho_0 H} \nabla \times \boldsymbol{\tau}$$
    Solved iteratively (multigrid or red-black SOR / BiCGSTAB in spherical coordinates with `cos(lat)` metric factors). Naturally produces **western boundary intensification** (narrow fast warm poleward currents on western ocean margins; broad cool equatorward return flow on eastern margins).
 3. **Surface velocity** $\mathbf{u}_o = (-\frac{\partial \psi}{\partial y}, \frac{\partial \psi}{\partial x})$ (with `1/(R cos φ)` spherical metric, scaled to realistic m/s surface drift).
-4. **Monthly SST (`12 × 180 × 90`)**: Steady-state (or periodic annual harmonic) 2D advection-diffusion-restoring equation on ocean cells:
+4. **Monthly SST (`12 × sim_width × sim_height`)**: Steady-state (or periodic annual harmonic) 2D advection-diffusion-restoring equation on ocean cells:
    $$\mathbf{u}_o \cdot \nabla T_s - K_o \nabla^2 T_s + \frac{T_s - T_{\text{eq}}(\phi, m)}{\tau_o} = 0$$
    where $T_{\text{eq}}(\phi, m)$ is radiative-equilibrium ocean temperature shifted by `global_temp_offset_c` and lagged ~1.5 months behind solar declination. Clamped below at freezing (`-1.8°C`, marking sea-ice cover).
 
-### Stage 2 — Seasonal Surface Pressure & Winds (`~0.2s`)
+### Stage 2 — Seasonal Surface Pressure & Winds
 For each month $m \in \{0..11\}$:
 1. **Baseline zonal pressure** $P_{\text{zonal}}(\phi, m)$: Equatorial trough (migrating seasonally with solar declination, scaled by `axial_tilt_deg`), subtropical high belts (~30° shifted seasonally), subpolar low belts (~60°), polar highs.
 2. **Land-sea thermal pressure anomaly**: Compute smoothed land heating anomaly relative to zonal/ocean baseline (hot summer continental interiors → thermal lows; freezing winter interiors → high-pressure anticyclones like the Siberian High).
@@ -99,7 +117,7 @@ For each month $m \in \{0..11\}$:
    $$f \hat{\mathbf{k}} \times \mathbf{u} + \kappa \mathbf{u} = -\frac{1}{\rho} \nabla P$$
    Solving this $2\times 2$ algebraic system per cell yields smooth, realistic winds everywhere (including cross-equatorial flow where $f \to 0$ without singular division!). Higher surface drag $\kappa$ over land and steep orography slows and turns winds toward low pressure, producing **emergent summer/winter monsoons**, **subtropical anticyclones** (dry Mediterranean summers, moist east-coast summers), and **mid-latitude westerlies**.
 
-### Stage 3 — Seasonal Surface Temperature (`~0.3s`)
+### Stage 3 — Seasonal Surface Temperature
 For each month $m \in \{0..11\}$ on the sim grid:
 1. **Radiative land equilibrium temperature** $T_{\text{rad}}(\phi, m)$ from solar insolation (including `axial_tilt_deg` and `global_temp_offset_c`) with strong seasonal amplitude over land.
 2. **Maritime advection-diffusion solve** on land cells (with ocean SST fixed as boundary condition):
@@ -108,21 +126,21 @@ For each month $m \in \{0..11\}$ on the sim grid:
    - Deep continental interiors and leeward east coasts revert toward $T_{\text{rad}}$ (harsh Siberia, wide continental seasonal range).
 3. **High-res downscaling (on demand for edit grid)**: Bilinear/bicubic interpolation of sea-level-equivalent sim temperature minus environmental lapse rate ($\Gamma \approx 6.5\text{ °C/km}$) applied to the exact edit-grid elevation.
 
-### Stage 4 — Synoptic Moisture, Precipitation & High-Res Orography (`~0.8s`)
+### Stage 4 — Synoptic Moisture, Precipitation & High-Res Orography
 Solves the structural flaw of naive local advection (dry continental interiors) by explicitly modeling **baroclinic storm-track eddy transport** alongside mean-wind advection:
 1. **Sim-grid steady-state moisture balance** per month $m$:
    - Ocean cells inject evaporation scaled by Clausius-Clapeyron saturation at SST (warm ocean currents evaporate heavily; cold eastern-boundary currents evaporate weakly and stabilize the boundary layer → Atacama/Namib coastal deserts!).
    - Atmospheric moisture $q$ obeys a spherical **advection-diffusion-condensation** equation:
      $$\mathbf{u} \cdot \nabla q - \nabla \cdot (K_{\text{eddy}}(\phi) \nabla q) = E_{\text{ocean}} + E_{\text{recycle}} - P_{\text{synoptic}}$$
      where:
-     - $K_{\text{eddy}}(\phi)$ peaks in mid-latitude baroclinic storm tracks (`35°–60°`), carrying moisture hundreds to thousands of km into continental interiors (fixing the V1 dry-core failure!).
+     - $K_{\text{eddy}}(\phi)$ peaks in mid-latitude baroclinic storm tracks (`35°–60°`), carrying moisture hundreds to thousands of km into continental interiors (fixing the previous prototype's dry-core failure!).
      - Convergence uplift ($\max(0, -\nabla \cdot \mathbf{u})$) drives intense **ITCZ** and **monsoon** rainfall; subtropical subsidence suppresses precipitation in descending Hadley/subtropical-high belts (Sahara, Arabian, Australian deserts).
      - Land evapotranspiration recycles a temperature- and moisture-dependent fraction of precipitation inland (supporting deep tropical basins like the Amazon).
 2. **High-res Orographic Downscaling (Smith & Barstad 2004 Linear Theory)**:
    - On the **edit grid**, modulate the smooth synoptic precipitation field using local wind-aligned slope forcing ($\mathbf{u} \cdot \nabla h$) with an advective cloud-formation & fallout decay length scale ($\tau_c, \tau_f$).
    - Produces **crisp windward precipitation maxima and sharp leeward rain shadows** even on narrow mountain chains like the Andes, Cascades, or custom sculpted fantasy ridges!
 
-### Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes (`~0.5–3s`)
+### Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes
 Computed on the **edit grid** from annual/monthly downscaled climate:
 1. **Water Balance & Runoff**: Monthly soil moisture bucket (`P - PET` via Thornthwaite/Hargreaves PET) yields effective local runoff $R \ge 0$ and evaporative deficit over standing water.
 2. **Priority-Flood Hydrology (Barnes 2014)**:
@@ -130,28 +148,26 @@ Computed on the **edit grid** from annual/monthly downscaled climate:
    - **Emergent endorheic basins & lakes**: Before spilling a depression to the ocean, compare total catchment inflow against basin surface evaporation (`E_lake`). If evaporation balances inflow below the spill elevation, it remains a realistic **inland/salt lake**; otherwise it fills to the spill point (freshwater lake) and routes outflow onward to the sea!
    - Accumulate volumetric river discharge (`m³/s`) for width-scaled vector river rendering.
 3. **Classification**:
-   - **Köppen-Geiger (30 classes + 14 simplified zones)**: Standard Peel/Beck rules on 12-month downscaled `T` and `P` (consistent IDs `0..30` matching `fixtures/earth_reference.json`).
+   - **Köppen-Geiger (30 land classes + ocean; 14 simplified zones + ocean)**: Standard Peel/Beck rules on 12-month downscaled `T` and `P` (inclusive IDs `0..=30` for Köppen and `0..=14` for zones, where `0 = OCEAN`, matching `fixtures/earth_reference.json`).
    - **Ecological Biomes (14 classes)**: Elevation-, aridity-, and seasonality-aware Whittaker scheme (Ice Sheet, Tundra, Boreal Forest, Temperate Rainforest, Temperate Deciduous Forest, Temperate Grassland, Mediterranean, Subtropical Scrub, Savanna, Tropical Seasonal Forest, Tropical Rainforest, Hot Desert, Temperate/Cold Desert, Alpine).
 
 ---
 
-## 6. Phase 1 Validation & Freeze Gate
+## 6. Macro-Plausibility Validation Criteria
 
-Before building the Tauri UI, `crates/engine` + `crates/cli` must pass this **Macro-Plausibility Gate**:
+Earth reference validation stays anchored at the default `180×90` sim grid (`fixtures/earth_koppen_180x90.png` and `fixtures/earth_zone_180x90.png`). See [`ROADMAP.md`](ROADMAP.md) for the active Phase 1 freeze checklist.
 
-1. **Performance:** Full 12-month climate simulation runs in **`< 3.0 seconds`** on laptop CPU (`cargo run --release`).
-2. **Numerical Invariants:** Zero NaNs/Infs, bounded temperatures (`[-90°C, +60°C]`), non-negative precipitation, global mean annual precipitation within `[700, 1200] mm/yr`, exact longitude periodicity (no seam at `±180°`).
+1. **Performance:** Meets the interactive reference targets in [Performance Targets](#performance-targets) (`--release`) with no unexplained regression vs. baseline in `aether-cli diff`.
+2. **Numerical Invariants:** Zero NaNs/Infs, bounded temperatures (`[-90°C, +60°C]`), non-negative precipitation, global mean annual precipitation within `[700, 1200] mm/yr`, exact longitude periodicity (no seam at `±180°`), plus a non-default sim-grid sanity run (e.g. `360×180`, no NaNs/blow-up).
 3. **Earth Macro-Landmarks** (verified via `fixtures/earth_reference.json`):
    - **Ocean SST contrasts**: All 4 cross-ocean pairs have the right sign and realistic magnitude (warm Gulf Stream vs. Labrador, cold Humboldt vs. Coral Sea, cold Benguela vs. Brazil, warm Kuroshio vs. California).
    - **Landmarks**: Amazon wet rainforest (`>1500 mm/yr`), Sahara & Atacama & Gobi arid (`<250–300 mm/yr`), India summer monsoon (`Jul >> Jan`), Seville/Mediterranean summer-dry, Paris noticeably warmer in Jan than Labrador at similar latitude, Yakutsk extreme seasonal range (`>35°C`), Central US continental interior receives meaningful rain (`>400 mm/yr`), PNW wet windward coast.
-   - **Coarse Köppen agreement**: **≥ 70–80% tolerant agreement** against `fixtures/earth_koppen_180x90.png` (neighbouring class tolerance).
+   - **Coarse Köppen agreement**: **≥ 70% tolerant agreement** (same simplified zone or adjacent Köppen class; ~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
 4. **3 Synthetic Fantasy Test Worlds** (generated procedurally by `crates/cli`):
    - *Supercontinent (Pangea-like)*: coastal monsoon, dry subtropical interior, western-boundary warmth.
    - *Equatorial Archipelago*: lush tropical islands with local orographic windward/leeward contrast.
    - *North-South Cordillera Continent*: dramatic rain shadow across a continuous north-south mountain wall in both trade-wind and westerly belts.
    - All 3 pass human visual review of the CLI PNG atlas plates.
-
-**Freeze rule:** Once all 4 criteria pass, **stop tuning physics** and immediately start Phase 2 (the Tauri editor).
 
 ---
 
@@ -190,7 +206,7 @@ export interface EngineBridge {
 - **Starting states:** Blank Ocean, Procedural Generator (FBM + ridged multifractal mountain chains, deterministic seed), or 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry).
 - **6 Core Brushes:** `Raise`, `Lower`, `Set Altitude`, `Flatten / Plateau`, `Smooth`, `Mountain Ridge` (directional/ridged noise stamp). Configurable radius, falloff curve, strength, and optional land-only/ocean-only lock. Snapshot/tile-based Undo/Redo stack (≥ 50 steps).
 - **Inspection UI:** Map-first layout (collapsible left tool/param sidebar, collapsible right inspector/legend, bottom 12-month timeline scrubber). Hover readout (`lat, lon, altitude, active layer value`); click-pin opens an **annual climograph** (Walter-Lieth temperature curve + monthly precip bars + Köppen/Biome badge + elevation/river readout).
-- **Project File (`.aether`):** Zip archive containing `manifest.json` (version, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in `< 3s` on load (keeping project files tiny, ~1–4 MB).
+- **Project File (`.aether`):** Zip archive containing `manifest.json` (version, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).
 - **Exports (Creator & Game-Dev Pack):**
   - High-res PNG map renders (full globe or saved regional crop, with active overlays + optional legend).
   - 16-bit grayscale PNG heightmap (with sidecar `heightmap.json` documenting min/max meters).
