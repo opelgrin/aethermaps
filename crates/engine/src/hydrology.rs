@@ -620,15 +620,66 @@ const fn d8_neighbor(x: usize, y: usize, dir: usize, w: usize, h: usize) -> Opti
     Some((nx, ny))
 }
 
+/// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `idx`, in direction order.
+#[inline]
+fn d8_neighbor_indices(idx: usize, w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
+    let (x, y) = (idx % w, idx / w);
+    (0..8).filter_map(move |dir| d8_neighbor(x, y, dir, w, h).map(|(nx, ny)| (dir, ny * w + nx)))
+}
+
+/// Narrows a D8 direction index (`0..8`) to its `u8` flow-direction code.
+#[inline]
+const fn d8_dir_code(dir: usize) -> u8 {
+    debug_assert!(dir < 8);
+    #[expect(clippy::cast_possible_truncation, reason = "D8 direction is in 0..8")]
+    let code = dir as u8;
+    code
+}
+
+/// Read-only edit-grid geometry shared by every hydrology routing stage.
+struct RoutingGrid<'a> {
+    /// Effective elevation (`m`, `< 0.0` is ocean), row-major.
+    elev_s: &'a [f32],
+    w: usize,
+    h: usize,
+    /// Spherical step distance (`m`) to each D8 neighbor, per row.
+    row_d8_dist: Vec<[f64; 8]>,
+    /// Spherical cell area (`m²`), per row.
+    row_area_m2: Vec<f64>,
+}
+
+impl<'a> RoutingGrid<'a> {
+    fn new(edit_effective_elev_m: &'a Grid<f32>) -> Self {
+        let h = edit_effective_elev_m.height();
+        Self {
+            elev_s: edit_effective_elev_m.as_slice(),
+            w: edit_effective_elev_m.width(),
+            h,
+            row_d8_dist: precompute_row_d8_distances(edit_effective_elev_m),
+            row_area_m2: (0..h)
+                .map(|y| edit_effective_elev_m.cell_area_m2(y))
+                .collect(),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.elev_s.len()
+    }
+
+    fn neighbors(&self, idx: usize) -> impl Iterator<Item = (usize, usize)> {
+        d8_neighbor_indices(idx, self.w, self.h)
+    }
+
+    fn cell_area_km2(&self, idx: usize) -> f64 {
+        self.row_area_m2[idx / self.w] * 1.0e-6
+    }
+}
+
 /// Core Barnes (2014) Priority-Flood + emergent endorheic lake equilibrium + spherical D8 routing.
 ///
 /// Factored separately from [`WaterBalanceAccumulator`] so unit tests can directly verify
 /// depression equilibrium, antimeridian river wrapping, and exact water mass conservation on
-/// synthetic elevation + runoff + PET rasters.
-#[expect(
-    clippy::too_many_lines,
-    reason = "cohesive multi-stage Priority-Flood, basin water balance, and D8 accumulation pipeline"
-)]
+/// synthetic elevation + runoff + PET rasters. Each numbered stage is its own helper below.
 pub(crate) fn route_hydrology_from_water_balance(
     edit_effective_elev_m: &Grid<f32>,
     wb: WaterBalanceGrids,
@@ -640,51 +691,89 @@ pub(crate) fn route_hydrology_from_water_balance(
         annual_runoff_mm,
         mean_soil_moisture,
     } = wb;
-    let w = edit_effective_elev_m.width();
-    let h = edit_effective_elev_m.height();
-    let n = w * h;
-    let elev_s = edit_effective_elev_m.as_slice();
-    let precip_s = annual_precip_mm.as_slice();
-    let pet_s = annual_pet_mm.as_slice();
-    let runoff_s = annual_runoff_mm.as_slice();
-    let row_d8_dist = precompute_row_d8_distances(edit_effective_elev_m);
-    let row_area_m2: Vec<f64> = (0..h)
-        .map(|y| edit_effective_elev_m.cell_area_m2(y))
-        .collect();
+    let (w, h) = (
+        edit_effective_elev_m.width(),
+        edit_effective_elev_m.height(),
+    );
+    let grid = RoutingGrid::new(edit_effective_elev_m);
 
-    // -------------------------------------------------------------------------
-    // 1. Barnes (2014) Priority-Flood depression filling (ocean cells = outlets)
-    // -------------------------------------------------------------------------
+    // 1. Depression filling (ocean cells = outlets).
+    let surface = priority_flood_fill(&grid);
+    // 2. Cycle-free flat-aware D8 flow directions on the filled surface.
+    let mut routing = compute_flow_directions(&grid, &surface);
+    // 3. Per-cell local runoff & open-water net lake evaporation.
+    let fluxes = local_water_fluxes(
+        &grid,
+        annual_precip_mm.as_slice(),
+        annual_pet_mm.as_slice(),
+        annual_runoff_mm.as_slice(),
+        cfg,
+    );
+    // 4. Initial exorheic flow accumulation (zero lake evaporation).
+    let mut q_acc =
+        accumulate_discharge_dag(grid.elev_s, &routing.downstream_idx, &fluxes.local_q_m3ps);
+    // 5. Depression basins & their emergent endorheic / exorheic lake balance.
+    let mut basins = identify_depression_basins(&grid, &surface);
+    let lakes =
+        resolve_depression_lakes(&grid, cfg, &fluxes, &mut basins, &mut routing, &mut q_acc);
+    // 6. Final mass-conserving discharge accumulation with lake evaporation.
+    let final_q = accumulate_discharge_with_evap(
+        grid.elev_s,
+        &routing.downstream_idx,
+        &fluxes.local_q_m3ps,
+        &lakes.lake_evap_sink_m3ps,
+    );
+    let discharge = summarize_discharge(grid.elev_s, &routing.downstream_idx, &final_q);
+
+    Ok(HydrologyMaps {
+        annual_precip_mm,
+        annual_pet_mm,
+        annual_runoff_mm,
+        mean_soil_moisture,
+        discharge_m3ps: Grid::from_vec(w, h, discharge.discharge_m3ps)?,
+        flow_dir: Grid::from_vec(w, h, routing.flow_dir)?,
+        lake_mask: Grid::from_vec(w, h, lakes.lake_mask)?,
+        lake_depth_m: Grid::from_vec(w, h, lakes.lake_depth_m)?,
+        stats: HydrologyStats {
+            freshwater_lake_count: lakes.freshwater_lake_count,
+            endorheic_lake_count: lakes.endorheic_lake_count,
+            freshwater_lake_area_km2: lakes.freshwater_lake_area_km2,
+            endorheic_lake_area_km2: lakes.endorheic_lake_area_km2,
+            max_discharge_m3ps: discharge.max_discharge_m3ps,
+            total_runoff_m3ps: fluxes.total_runoff_m3ps,
+            ocean_outflow_m3ps: discharge.ocean_outflow_m3ps,
+            lake_evap_m3ps: discharge.lake_evap_m3ps,
+        },
+    })
+}
+
+/// Depression-filled surface produced by Priority-Flood.
+struct FilledSurface {
+    /// Elevation raised to each depression's spill lip (`m`, `>= elev`; ocean cells unchanged).
+    filled_m: Vec<f32>,
+    /// Breadth-first distance (cells) from a flat's spill edge, used to drain flats without cycles.
+    flat_step: Vec<u32>,
+}
+
+/// Stage 1: Barnes (2014) Priority-Flood depression filling, seeded from coastal ocean cells
+/// (or from the global minimum cell on an all-land world).
+fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
+    let elev_s = grid.elev_s;
+    let n = grid.len();
     let mut visited = vec![false; n];
-    let mut filled = elev_s.to_vec();
+    let mut filled_m = elev_s.to_vec();
     let mut flat_step = vec![0_u32; n];
     let mut open: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
     let mut pit_queue: VecDeque<usize> = VecDeque::new();
 
     let mut ocean_count = 0_usize;
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            let idx = row_off + x;
-            if elev_s[idx] < 0.0 {
-                visited[idx] = true;
-                ocean_count += 1;
-                // Only push coastal ocean cells (adjacent to land) to keep the min-heap compact.
-                let mut touches_land = false;
-                for dir in 0..8 {
-                    if let Some((nx, ny)) = d8_neighbor(x, y, dir, w, h)
-                        && elev_s[ny * w + nx] >= 0.0
-                    {
-                        touches_land = true;
-                        break;
-                    }
-                }
-                if touches_land {
-                    open.push(Reverse(FloodEntry {
-                        elev_m: elev_s[idx],
-                        idx,
-                    }));
-                }
+    for (idx, &e) in elev_s.iter().enumerate() {
+        if e < 0.0 {
+            visited[idx] = true;
+            ocean_count += 1;
+            // Only push coastal ocean cells (adjacent to land) to keep the min-heap compact.
+            if grid.neighbors(idx).any(|(_, nb)| elev_s[nb] >= 0.0) {
+                open.push(Reverse(FloodEntry { elev_m: e, idx }));
             }
         }
     }
@@ -715,26 +804,19 @@ pub(crate) fn route_hydrology_from_water_balance(
             break;
         };
 
-        let cx = c_idx % w;
-        let cy = c_idx / w;
-        let c_fill = filled[c_idx];
+        let c_fill = filled_m[c_idx];
         let c_step = flat_step[c_idx];
-
-        for dir in 0..8 {
-            let Some((nx, ny)) = d8_neighbor(cx, cy, dir, w, h) else {
-                continue;
-            };
-            let n_idx = ny * w + nx;
+        for (_, n_idx) in grid.neighbors(c_idx) {
             if visited[n_idx] {
                 continue;
             }
             visited[n_idx] = true;
             if elev_s[n_idx] <= c_fill {
-                filled[n_idx] = c_fill;
+                filled_m[n_idx] = c_fill;
                 flat_step[n_idx] = c_step.saturating_add(1);
                 pit_queue.push_back(n_idx);
             } else {
-                filled[n_idx] = elev_s[n_idx];
+                filled_m[n_idx] = elev_s[n_idx];
                 flat_step[n_idx] = 0;
                 open.push(Reverse(FloodEntry {
                     elev_m: elev_s[n_idx],
@@ -744,115 +826,148 @@ pub(crate) fn route_hydrology_from_water_balance(
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 2. Cycle-free flat-aware D8 flow direction on the filled surface
-    // -------------------------------------------------------------------------
-    // Every land cell routes to a neighbor strictly lower in the lexicographic key
-    // `(filled_m, flat_step, elev_m, idx)`, picking the steepest spherical slope among
-    // strictly downhill neighbors, or the smallest `(flat_step, dist_m)` across flats.
+    FilledSurface {
+        filled_m,
+        flat_step,
+    }
+}
+
+/// D8 drainage graph (`FLOW_DIR_SINK` / `usize::MAX` on ocean cells and terminal sinks).
+struct FlowRouting {
+    flow_dir: Vec<u8>,
+    downstream_idx: Vec<usize>,
+}
+
+/// Stage 2: cycle-free, flat-aware D8 flow directions on the filled surface.
+fn compute_flow_directions(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> FlowRouting {
+    let n = grid.len();
+    let w = grid.w;
     let mut flow_dir = vec![FLOW_DIR_SINK; n];
     let mut downstream_idx = vec![usize::MAX; n];
 
     flow_dir
         .par_chunks_mut(w)
         .zip(downstream_idx.par_chunks_mut(w))
-        .zip(row_d8_dist.par_iter())
+        .zip(grid.row_d8_dist.par_iter())
         .enumerate()
         .for_each(|(y, ((dir_row, ds_row), dists))| {
             let row_off = y * w;
             for x in 0..w {
                 let idx = row_off + x;
-                if elev_s[idx] < 0.0 {
+                if grid.elev_s[idx] < 0.0 {
                     continue;
                 }
-                let f_c = filled[idx];
-                let step_c = flat_step[idx];
-                let e_c = elev_s[idx];
-
-                let mut best_downhill_dir: Option<u8> = None;
-                let mut best_slope = 0.0_f64;
-                let mut best_downhill_n = usize::MAX;
-
-                let mut best_flat_dir: Option<u8> = None;
-                let mut best_flat_key = (u32::MAX, f32::INFINITY, f64::INFINITY, usize::MAX);
-                let mut best_flat_n = usize::MAX;
-
-                for (dir, &dist_m) in dists.iter().enumerate() {
-                    let Some((nx, ny)) = d8_neighbor(x, y, dir, w, h) else {
-                        continue;
-                    };
-                    let n_idx = ny * w + nx;
-                    let f_n = filled[n_idx];
-                    match f_n.total_cmp(&f_c) {
-                        Ordering::Less => {
-                            let slope = f64::from(f_c - f_n) / dist_m;
-                            if slope > best_slope {
-                                best_slope = slope;
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    reason = "D8 direction is in 0..8"
-                                )]
-                                {
-                                    best_downhill_dir = Some(dir as u8);
-                                }
-                                best_downhill_n = n_idx;
-                            }
-                        }
-                        Ordering::Equal => {
-                            let n_step = flat_step[n_idx];
-                            let n_e = elev_s[n_idx];
-                            let strictly_better = n_step
-                                .cmp(&step_c)
-                                .then_with(|| n_e.total_cmp(&e_c))
-                                .then_with(|| n_idx.cmp(&idx))
-                                .is_lt();
-                            if strictly_better {
-                                let is_better = n_step
-                                    .cmp(&best_flat_key.0)
-                                    .then_with(|| n_e.total_cmp(&best_flat_key.1))
-                                    .then_with(|| dist_m.total_cmp(&best_flat_key.2))
-                                    .then_with(|| n_idx.cmp(&best_flat_key.3))
-                                    .is_lt();
-                                if is_better {
-                                    best_flat_key = (n_step, n_e, dist_m, n_idx);
-                                    #[expect(
-                                        clippy::cast_possible_truncation,
-                                        reason = "D8 direction is in 0..8"
-                                    )]
-                                    {
-                                        best_flat_dir = Some(dir as u8);
-                                    }
-                                    best_flat_n = n_idx;
-                                }
-                            }
-                        }
-                        Ordering::Greater => {}
-                    }
-                }
-
-                if let Some(d) = best_downhill_dir {
-                    dir_row[x] = d;
-                    ds_row[x] = best_downhill_n;
-                } else if let Some(d) = best_flat_dir {
-                    dir_row[x] = d;
-                    ds_row[x] = best_flat_n;
+                if let Some((dir, ds)) = select_downstream_neighbor(grid, surface, idx, dists) {
+                    dir_row[x] = dir;
+                    ds_row[x] = ds;
                 }
             }
         });
 
-    // -------------------------------------------------------------------------
-    // 3. Per-cell local runoff & open-water net lake evaporation (m³/s)
-    // -------------------------------------------------------------------------
+    FlowRouting {
+        flow_dir,
+        downstream_idx,
+    }
+}
+
+/// Picks the D8 receiver `(dir, neighbor_idx)` of land cell `idx`, or `None` for a sink.
+///
+/// The receiver is always strictly lower in the lexicographic key
+/// `(filled_m, flat_step, elev_m, idx)`, which keeps the drainage graph acyclic: the steepest
+/// spherical slope among strictly downhill neighbors wins, else the smallest
+/// `(flat_step, elev_m, dist_m, idx)` across the flat.
+fn select_downstream_neighbor(
+    grid: &RoutingGrid<'_>,
+    surface: &FilledSurface,
+    idx: usize,
+    dists: &[f64; 8],
+) -> Option<(u8, usize)> {
+    let FilledSurface {
+        filled_m,
+        flat_step,
+    } = surface;
+    let elev_s = grid.elev_s;
+    let f_c = filled_m[idx];
+    let step_c = flat_step[idx];
+    let e_c = elev_s[idx];
+
+    let mut best_slope = 0.0_f64;
+    let mut best_downhill: Option<(u8, usize)> = None;
+    let mut best_flat_key = (u32::MAX, f32::INFINITY, f64::INFINITY, usize::MAX);
+    let mut best_flat: Option<(u8, usize)> = None;
+
+    for (dir, n_idx) in grid.neighbors(idx) {
+        let dist_m = dists[dir];
+        let f_n = filled_m[n_idx];
+        match f_n.total_cmp(&f_c) {
+            Ordering::Less => {
+                let slope = f64::from(f_c - f_n) / dist_m;
+                if slope > best_slope {
+                    best_slope = slope;
+                    best_downhill = Some((d8_dir_code(dir), n_idx));
+                }
+            }
+            Ordering::Equal => {
+                let n_step = flat_step[n_idx];
+                let n_e = elev_s[n_idx];
+                let strictly_lower = n_step
+                    .cmp(&step_c)
+                    .then_with(|| n_e.total_cmp(&e_c))
+                    .then_with(|| n_idx.cmp(&idx))
+                    .is_lt();
+                if strictly_lower {
+                    let is_better = n_step
+                        .cmp(&best_flat_key.0)
+                        .then_with(|| n_e.total_cmp(&best_flat_key.1))
+                        .then_with(|| dist_m.total_cmp(&best_flat_key.2))
+                        .then_with(|| n_idx.cmp(&best_flat_key.3))
+                        .is_lt();
+                    if is_better {
+                        best_flat_key = (n_step, n_e, dist_m, n_idx);
+                        best_flat = Some((d8_dir_code(dir), n_idx));
+                    }
+                }
+            }
+            Ordering::Greater => {}
+        }
+    }
+
+    best_downhill.or(best_flat)
+}
+
+/// Per-cell land water sources and sinks (`m³/s`; zero on ocean cells).
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit physical unit suffix (_m3ps) per repo convention"
+)]
+struct LocalWaterFluxes {
+    /// Runoff generated locally in each land cell.
+    local_q_m3ps: Vec<f64>,
+    /// Open-water evaporation minus precipitation were the cell submerged (may be negative).
+    lake_net_evap_m3ps: Vec<f64>,
+    /// Sum of `local_q_m3ps` over all land cells.
+    total_runoff_m3ps: f64,
+}
+
+/// Stage 3: converts annual runoff, PET and precipitation (`mm/yr`) into per-cell volumetric
+/// local runoff and potential open-water net lake evaporation (`m³/s`).
+fn local_water_fluxes(
+    grid: &RoutingGrid<'_>,
+    precip_s: &[f32],
+    pet_s: &[f32],
+    runoff_s: &[f32],
+    cfg: &HydrologyConfig,
+) -> LocalWaterFluxes {
+    let n = grid.len();
     let mut local_q_m3ps = vec![0.0_f64; n];
     let mut lake_net_evap_m3ps = vec![0.0_f64; n];
     let mut total_runoff_m3ps = 0.0_f64;
 
-    for (y, &area_m2) in row_area_m2.iter().enumerate() {
+    for (y, &area_m2) in grid.row_area_m2.iter().enumerate() {
         let mm_yr_to_m3ps = (1.0e-3 * area_m2) / SECONDS_PER_YEAR;
-        let row_off = y * w;
-        for x in 0..w {
-            let idx = row_off + x;
-            if elev_s[idx] < 0.0 {
+        let row_off = y * grid.w;
+        for idx in row_off..row_off + grid.w {
+            if grid.elev_s[idx] < 0.0 {
                 continue;
             }
             let q = f64::from(runoff_s[idx]).max(0.0) * mm_yr_to_m3ps;
@@ -865,20 +980,44 @@ pub(crate) fn route_hydrology_from_water_balance(
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 4. Initial exorheic topological flow accumulation (zero lake evaporation)
-    // -------------------------------------------------------------------------
-    let mut q_acc = accumulate_discharge_dag(elev_s, &downstream_idx, &local_q_m3ps);
+    LocalWaterFluxes {
+        local_q_m3ps,
+        lake_net_evap_m3ps,
+        total_runoff_m3ps,
+    }
+}
 
-    // -------------------------------------------------------------------------
-    // 5. Identify depression basins & solve emergent endorheic / exorheic balance
-    // -------------------------------------------------------------------------
+struct DepressionBasin {
+    id: u32,
+    spill_elev_m: f32,
+    max_depth_m: f32,
+    max_step: u32,
+    cells: Vec<usize>,
+}
+
+/// Every filled depression on the edit grid.
+struct DepressionBasins {
+    /// Basin id per cell (`u32::MAX` outside any depression).
+    basin_id: Vec<u32>,
+    /// Basins ordered upstream to downstream (highest spill elevation first).
+    basins: Vec<DepressionBasin>,
+}
+
+/// Stage 5a: groups filled land cells into connected depression basins sharing one spill
+/// elevation, ordered upstream to downstream.
+fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> DepressionBasins {
+    let elev_s = grid.elev_s;
+    let FilledSurface {
+        filled_m,
+        flat_step,
+    } = surface;
+    let n = grid.len();
     let mut basin_id = vec![u32::MAX; n];
     let mut basins: Vec<DepressionBasin> = Vec::new();
     let mut bfs: VecDeque<usize> = VecDeque::new();
 
     for i in 0..n {
-        if elev_s[i] < 0.0 || basin_id[i] != u32::MAX || filled[i] <= elev_s[i] {
+        if elev_s[i] < 0.0 || basin_id[i] != u32::MAX || filled_m[i] <= elev_s[i] {
             continue;
         }
         #[expect(
@@ -886,7 +1025,7 @@ pub(crate) fn route_hydrology_from_water_balance(
             reason = "number of distinct basins fits well within u32"
         )]
         let bid = basins.len() as u32;
-        let spill_elev_m = filled[i];
+        let spill_elev_m = filled_m[i];
         let mut cells = Vec::new();
         let mut max_depth_m = 0.0_f32;
         let mut max_step = 0_u32;
@@ -895,19 +1034,13 @@ pub(crate) fn route_hydrology_from_water_balance(
         bfs.push_back(i);
         while let Some(c) = bfs.pop_front() {
             cells.push(c);
-            max_depth_m = max_depth_m.max(filled[c] - elev_s[c]);
+            max_depth_m = max_depth_m.max(filled_m[c] - elev_s[c]);
             max_step = max_step.max(flat_step[c]);
-            let cx = c % w;
-            let cy = c / w;
-            for dir in 0..8 {
-                let Some((nx, ny)) = d8_neighbor(cx, cy, dir, w, h) else {
-                    continue;
-                };
-                let n_idx = ny * w + nx;
+            for (_, n_idx) in grid.neighbors(c) {
                 if elev_s[n_idx] >= 0.0
                     && basin_id[n_idx] == u32::MAX
-                    && filled[n_idx] > elev_s[n_idx]
-                    && (filled[n_idx] - spill_elev_m).abs() < 1.0e-4
+                    && filled_m[n_idx] > elev_s[n_idx]
+                    && (filled_m[n_idx] - spill_elev_m).abs() < 1.0e-4
                 {
                     basin_id[n_idx] = bid;
                     bfs.push_back(n_idx);
@@ -932,116 +1065,77 @@ pub(crate) fn route_hydrology_from_water_balance(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut lake_mask = vec![LakeKind::None.id(); n];
-    let mut lake_depth_m = vec![0.0_f32; n];
-    let mut lake_evap_sink_m3ps = vec![0.0_f64; n];
-    let mut freshwater_lake_count = 0_usize;
-    let mut endorheic_lake_count = 0_usize;
-    let mut freshwater_lake_area_km2 = 0.0_f64;
-    let mut endorheic_lake_area_km2 = 0.0_f64;
+    DepressionBasins { basin_id, basins }
+}
 
-    for basin in &mut basins {
-        // Skip tiny quantization micro-pits (keep them filled and spilling cleanly).
-        let basin_area_km2: f64 = basin
-            .cells
-            .iter()
-            .map(|&c| row_area_m2[c / w] * 1.0e-6)
-            .sum();
-        if basin.max_depth_m < cfg.min_lake_depth_m || basin_area_km2 < cfg.min_lake_area_km2 {
-            continue;
+/// Lake rasters and tallies produced by the basin water-balance solve.
+struct LakeState {
+    lake_mask: Vec<u8>,
+    lake_depth_m: Vec<f32>,
+    /// Open-water evaporation demand (`m³/s`) applied to freshwater lake cells in the final
+    /// accumulation.
+    lake_evap_sink_m3ps: Vec<f64>,
+    freshwater_lake_count: usize,
+    endorheic_lake_count: usize,
+    freshwater_lake_area_km2: f64,
+    endorheic_lake_area_km2: f64,
+}
+
+impl LakeState {
+    fn new(n: usize) -> Self {
+        Self {
+            lake_mask: vec![LakeKind::None.id(); n],
+            lake_depth_m: vec![0.0_f32; n],
+            lake_evap_sink_m3ps: vec![0.0_f64; n],
+            freshwater_lake_count: 0,
+            endorheic_lake_count: 0,
+            freshwater_lake_area_km2: 0.0,
+            endorheic_lake_area_km2: 0.0,
         }
+    }
 
-        // Collect all external upstream inflows entering this basin and its spill exit cell(s).
-        let bid = basin.id;
-        let mut external_inflow_m3ps = 0.0_f64;
-        // Each exit is `(downstream cell, discharge the basin cell sends through it)`.
-        let mut exit_cells: Vec<(usize, f64)> = Vec::new();
-        for &c in &basin.cells {
-            let ds = downstream_idx[c];
-            if ds == usize::MAX || elev_s[ds] < 0.0 || basin_id[ds] != bid {
-                exit_cells.push((ds, q_acc[c]));
-            }
-            let cx = c % w;
-            let cy = c / w;
-            for dir in 0..8 {
-                let Some((nx, ny)) = d8_neighbor(cx, cy, dir, w, h) else {
-                    continue;
-                };
-                let n_idx = ny * w + nx;
-                if elev_s[n_idx] >= 0.0 && basin_id[n_idx] != bid && downstream_idx[n_idx] == c {
-                    external_inflow_m3ps += q_acc[n_idx];
-                }
+    /// Floods an exorheic basin to its spill lip and returns the lake's total evaporation
+    /// (`m³/s`) drawn from the water that would otherwise spill downstream.
+    fn fill_freshwater_lake(
+        &mut self,
+        grid: &RoutingGrid<'_>,
+        cfg: &HydrologyConfig,
+        basin: &DepressionBasin,
+        cell_evap_m3ps: &[f64],
+    ) -> f64 {
+        let mut lake_evap_m3ps = 0.0_f64;
+        let mut lake_area_km2 = 0.0_f64;
+        for (&c, &cell_evap) in basin.cells.iter().zip(cell_evap_m3ps) {
+            let depth = (basin.spill_elev_m - grid.elev_s[c]).max(0.0);
+            if depth > 0.0 {
+                self.lake_mask[c] = LakeKind::Freshwater.id();
+                self.lake_depth_m[c] = depth;
+                self.lake_evap_sink_m3ps[c] = cell_evap;
+                lake_evap_m3ps += cell_evap;
+                lake_area_km2 += grid.cell_area_km2(c);
             }
         }
+        if lake_area_km2 >= cfg.min_lake_area_km2 {
+            self.freshwater_lake_count += 1;
+            self.freshwater_lake_area_km2 += lake_area_km2;
+        }
+        lake_evap_m3ps
+    }
 
-        let internal_runoff_m3ps: f64 = basin.cells.iter().map(|&c| local_q_m3ps[c]).sum();
-        let initial_outflow_m3ps = external_inflow_m3ps + internal_runoff_m3ps;
-
-        // Sort basin cells from deepest floor upward to evaluate lake level equilibrium.
-        basin
-            .cells
-            .sort_by(|&a, &b| elev_s[a].total_cmp(&elev_s[b]).then_with(|| a.cmp(&b)));
-
-        let total_cells = basin.cells.len();
-        // Net evaporation over a submerged cell equals open-water loss (capped >= 0 so
-        // wet lakes don't synthesize extra water beyond `local_q_m3ps` already counted).
-        let cell_evap_m3ps: Vec<f64> = basin
-            .cells
-            .iter()
-            .map(|&c| (lake_net_evap_m3ps[c] + local_q_m3ps[c]).max(0.0))
-            .collect();
-        let full_evap_m3ps = cell_evap_m3ps.iter().fold(0.0_f64, |acc, &e| acc + e);
-
-        if full_evap_m3ps < initial_outflow_m3ps {
-            // Exorheic freshwater lake: fills to spill elevation and overflows downstream.
-            let mut actual_evap = 0.0_f64;
-            let mut lake_area_km2 = 0.0_f64;
-            for (&c, &cell_evap) in basin.cells.iter().zip(&cell_evap_m3ps) {
-                let depth = (basin.spill_elev_m - elev_s[c]).max(0.0);
-                if depth > 0.0 {
-                    lake_mask[c] = LakeKind::Freshwater.id();
-                    lake_depth_m[c] = depth;
-                    lake_evap_sink_m3ps[c] = cell_evap;
-                    actual_evap += cell_evap;
-                    lake_area_km2 += row_area_m2[c / w] * 1.0e-6;
-                }
-            }
-            if lake_area_km2 >= cfg.min_lake_area_km2 {
-                freshwater_lake_count += 1;
-                freshwater_lake_area_km2 += lake_area_km2;
-            }
-            // Propagate evaporated lake water reduction downstream so downstream basins see exact inflow.
-            subtract_split_across_exits(
-                &exit_cells,
-                actual_evap,
-                elev_s,
-                &downstream_idx,
-                &mut q_acc,
-            );
-        } else {
-            // Endorheic closed basin: evaporation balances inflow below the spill lip (no spill river!).
-            let mut cum_evap = 0.0_f64;
-            let mut eq_count = 0_usize;
-            if initial_outflow_m3ps > 0.0 {
-                for (k, &cell_evap) in cell_evap_m3ps.iter().enumerate() {
-                    let remaining = initial_outflow_m3ps - cum_evap;
-                    if cell_evap <= 0.0 || remaining >= 0.35 * cell_evap {
-                        eq_count = k + 1;
-                    }
-                    cum_evap += cell_evap;
-                    if cum_evap >= initial_outflow_m3ps {
-                        break;
-                    }
-                }
-            }
-
-            let eq_area_km2: f64 = basin.cells[..eq_count]
-                .iter()
-                .map(|&c| row_area_m2[c / w] * 1.0e-6)
-                .sum();
-            let water_surface_m = if eq_count == 0 {
-                elev_s[basin.cells[0]]
-            } else if eq_count < total_cells {
+    /// Marks the closed salt lake covering the `eq_count` deepest cells of an endorheic basin
+    /// (cells sorted floor-upward), when inflow sustains a visible water area.
+    fn fill_endorheic_lake(
+        &mut self,
+        grid: &RoutingGrid<'_>,
+        cfg: &HydrologyConfig,
+        basin: &DepressionBasin,
+        eq_count: usize,
+    ) {
+        let elev_s = grid.elev_s;
+        let lake_cells = &basin.cells[..eq_count];
+        let eq_area_km2: f64 = lake_cells.iter().map(|&c| grid.cell_area_km2(c)).sum();
+        if eq_count > 0 && eq_area_km2 >= cfg.min_lake_area_km2 {
+            let water_surface_m = if eq_count < basin.cells.len() {
                 f32::midpoint(
                     elev_s[basin.cells[eq_count - 1]],
                     elev_s[basin.cells[eq_count]],
@@ -1050,58 +1144,189 @@ pub(crate) fn route_hydrology_from_water_balance(
                 basin.spill_elev_m
             };
 
-            // Mark standing endorheic salt lake only when inflow sustains visible water area.
-            if eq_count > 0 && eq_area_km2 >= cfg.min_lake_area_km2 {
-                endorheic_lake_count += 1;
-                endorheic_lake_area_km2 += eq_area_km2;
-                for &c in &basin.cells[..eq_count] {
-                    lake_mask[c] = LakeKind::Endorheic.id();
-                    lake_depth_m[c] = (water_surface_m - elev_s[c]).max(0.5);
-                }
+            self.endorheic_lake_count += 1;
+            self.endorheic_lake_area_km2 += eq_area_km2;
+            for &c in lake_cells {
+                self.lake_mask[c] = LakeKind::Endorheic.id();
+                self.lake_depth_m[c] = (water_surface_m - elev_s[c]).max(0.5);
             }
+        }
+    }
+}
 
-            // Cut off spill outflow downstream of this endorheic basin!
+/// A depression basin's routing boundary under the initial (evaporation-free) accumulation.
+struct BasinBoundary {
+    /// Discharge entering the basin from upstream land cells outside it (`m³/s`).
+    external_inflow_m3ps: f64,
+    /// Spill exits as `(downstream cell, discharge the basin cell sends through it)`.
+    exits: Vec<(usize, f64)>,
+}
+
+fn basin_boundary(
+    grid: &RoutingGrid<'_>,
+    basin: &DepressionBasin,
+    basin_id: &[u32],
+    downstream_idx: &[usize],
+    q_acc: &[f64],
+) -> BasinBoundary {
+    let elev_s = grid.elev_s;
+    let bid = basin.id;
+    let mut external_inflow_m3ps = 0.0_f64;
+    let mut exits: Vec<(usize, f64)> = Vec::new();
+    for &c in &basin.cells {
+        let ds = downstream_idx[c];
+        if ds == usize::MAX || elev_s[ds] < 0.0 || basin_id[ds] != bid {
+            exits.push((ds, q_acc[c]));
+        }
+        for (_, n_idx) in grid.neighbors(c) {
+            if elev_s[n_idx] >= 0.0 && basin_id[n_idx] != bid && downstream_idx[n_idx] == c {
+                external_inflow_m3ps += q_acc[n_idx];
+            }
+        }
+    }
+    BasinBoundary {
+        external_inflow_m3ps,
+        exits,
+    }
+}
+
+/// A cell joins a closed lake while the inflow not yet evaporated by deeper cells still covers
+/// at least this fraction of the cell's own open-water evaporation.
+const ENDORHEIC_MIN_COVERED_EVAP_FRACTION: f64 = 0.35;
+
+/// Number of a closed basin's deepest cells (`cell_evap_m3ps` sorted floor-upward) that its lake
+/// covers once open-water evaporation balances `inflow_m3ps`.
+fn endorheic_equilibrium_cell_count(cell_evap_m3ps: &[f64], inflow_m3ps: f64) -> usize {
+    let mut cum_evap = 0.0_f64;
+    let mut eq_count = 0_usize;
+    if inflow_m3ps > 0.0 {
+        for (k, &cell_evap) in cell_evap_m3ps.iter().enumerate() {
+            let remaining = inflow_m3ps - cum_evap;
+            if cell_evap <= 0.0 || remaining >= ENDORHEIC_MIN_COVERED_EVAP_FRACTION * cell_evap {
+                eq_count = k + 1;
+            }
+            cum_evap += cell_evap;
+            if cum_evap >= inflow_m3ps {
+                break;
+            }
+        }
+    }
+    eq_count
+}
+
+/// Stage 5b: solves each significant depression's water balance, upstream to downstream.
+///
+/// A basin whose full open-water evaporation is below its inflow becomes an exorheic freshwater
+/// lake that spills downstream minus its evaporation. Otherwise it becomes a closed endorheic
+/// basin: its spill outflow is cut off downstream and its cells are rerouted inward to its floor.
+/// `q_acc` is kept up to date so downstream basins see the reduced inflow.
+fn resolve_depression_lakes(
+    grid: &RoutingGrid<'_>,
+    cfg: &HydrologyConfig,
+    fluxes: &LocalWaterFluxes,
+    depressions: &mut DepressionBasins,
+    routing: &mut FlowRouting,
+    q_acc: &mut [f64],
+) -> LakeState {
+    let elev_s = grid.elev_s;
+    let DepressionBasins { basin_id, basins } = depressions;
+    let mut lakes = LakeState::new(grid.len());
+
+    for basin in basins {
+        // Skip tiny quantization micro-pits (keep them filled and spilling cleanly).
+        let basin_area_km2: f64 = basin.cells.iter().map(|&c| grid.cell_area_km2(c)).sum();
+        if basin.max_depth_m < cfg.min_lake_depth_m || basin_area_km2 < cfg.min_lake_area_km2 {
+            continue;
+        }
+
+        let boundary = basin_boundary(grid, basin, basin_id, &routing.downstream_idx, q_acc);
+        let internal_runoff_m3ps: f64 = basin.cells.iter().map(|&c| fluxes.local_q_m3ps[c]).sum();
+        let initial_outflow_m3ps = boundary.external_inflow_m3ps + internal_runoff_m3ps;
+
+        // Sort basin cells from deepest floor upward to evaluate lake level equilibrium.
+        basin
+            .cells
+            .sort_by(|&a, &b| elev_s[a].total_cmp(&elev_s[b]).then_with(|| a.cmp(&b)));
+
+        // Net evaporation over a submerged cell equals open-water loss (capped >= 0 so
+        // wet lakes don't synthesize extra water beyond `local_q_m3ps` already counted).
+        let cell_evap_m3ps: Vec<f64> = basin
+            .cells
+            .iter()
+            .map(|&c| (fluxes.lake_net_evap_m3ps[c] + fluxes.local_q_m3ps[c]).max(0.0))
+            .collect();
+        let full_evap_m3ps = cell_evap_m3ps.iter().fold(0.0_f64, |acc, &e| acc + e);
+
+        if full_evap_m3ps < initial_outflow_m3ps {
+            // Exorheic freshwater lake: fills to spill elevation and overflows downstream, so
+            // propagate its evaporation loss downstream for the basins below it.
+            let lake_evap_m3ps = lakes.fill_freshwater_lake(grid, cfg, basin, &cell_evap_m3ps);
             subtract_split_across_exits(
-                &exit_cells,
+                &boundary.exits,
+                lake_evap_m3ps,
+                elev_s,
+                &routing.downstream_idx,
+                q_acc,
+            );
+        } else {
+            // Endorheic closed basin: evaporation balances inflow below the spill lip, so no
+            // spill river leaves it.
+            let eq_count = endorheic_equilibrium_cell_count(&cell_evap_m3ps, initial_outflow_m3ps);
+            lakes.fill_endorheic_lake(grid, cfg, basin, eq_count);
+            subtract_split_across_exits(
+                &boundary.exits,
                 initial_outflow_m3ps,
                 elev_s,
-                &downstream_idx,
-                &mut q_acc,
+                &routing.downstream_idx,
+                q_acc,
             );
-
-            // Re-route cells inside this endorheic basin inward to its deepest sink cell.
             reroute_endorheic_basin_inward(
                 &basin.cells,
-                bid,
-                w,
-                h,
+                basin.id,
+                grid.w,
+                grid.h,
                 elev_s,
-                &basin_id,
-                &mut flow_dir,
-                &mut downstream_idx,
+                basin_id,
+                &mut routing.flow_dir,
+                &mut routing.downstream_idx,
             );
         }
     }
 
-    // -------------------------------------------------------------------------
-    // 6. Final mass-conserving topological discharge accumulation
-    // -------------------------------------------------------------------------
-    let final_q = accumulate_discharge_with_evap(
-        elev_s,
-        &downstream_idx,
-        &local_q_m3ps,
-        &lake_evap_sink_m3ps,
-    );
+    lakes
+}
 
+/// Edit-grid discharge raster and global routing totals from the final accumulation.
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit physical unit suffix (_m3ps) per repo convention"
+)]
+struct DischargeSummary {
+    /// River discharge per cell (`m³/s`, `0.0` on ocean).
+    discharge_m3ps: Vec<f32>,
+    max_discharge_m3ps: f32,
+    ocean_outflow_m3ps: f64,
+    lake_evap_m3ps: f64,
+}
+
+/// Stage 6 output: converts the final accumulation into the discharge raster and the
+/// ocean-outflow / lake-evaporation totals used for the water-balance check.
+fn summarize_discharge(
+    elev_s: &[f32],
+    downstream_idx: &[usize],
+    final_q: &FinalDischarge,
+) -> DischargeSummary {
+    let mut discharge_m3ps = vec![0.0_f32; elev_s.len()];
     let mut max_discharge_m3ps = 0.0_f32;
     let mut ocean_outflow_m3ps = 0.0_f64;
     let mut lake_evap_m3ps = 0.0_f64;
 
-    for i in 0..n {
-        if elev_s[i] < 0.0 {
+    for (i, &e) in elev_s.iter().enumerate() {
+        if e < 0.0 {
             continue;
         }
         let q_f32 = to_f32(final_q.discharge[i].max(0.0));
+        discharge_m3ps[i] = q_f32;
         max_discharge_m3ps = max_discharge_m3ps.max(q_f32);
         lake_evap_m3ps += final_q.evaporated[i];
 
@@ -1114,44 +1339,12 @@ pub(crate) fn route_hydrology_from_water_balance(
         }
     }
 
-    let discharge_out: Vec<f32> = (0..n)
-        .map(|i| {
-            if elev_s[i] < 0.0 {
-                0.0
-            } else {
-                to_f32(final_q.discharge[i].max(0.0))
-            }
-        })
-        .collect();
-
-    Ok(HydrologyMaps {
-        annual_precip_mm,
-        annual_pet_mm,
-        annual_runoff_mm,
-        mean_soil_moisture,
-        discharge_m3ps: Grid::from_vec(w, h, discharge_out)?,
-        flow_dir: Grid::from_vec(w, h, flow_dir)?,
-        lake_mask: Grid::from_vec(w, h, lake_mask)?,
-        lake_depth_m: Grid::from_vec(w, h, lake_depth_m)?,
-        stats: HydrologyStats {
-            freshwater_lake_count,
-            endorheic_lake_count,
-            freshwater_lake_area_km2,
-            endorheic_lake_area_km2,
-            max_discharge_m3ps,
-            total_runoff_m3ps,
-            ocean_outflow_m3ps,
-            lake_evap_m3ps,
-        },
-    })
-}
-
-struct DepressionBasin {
-    id: u32,
-    spill_elev_m: f32,
-    max_depth_m: f32,
-    max_step: u32,
-    cells: Vec<usize>,
+    DischargeSummary {
+        discharge_m3ps,
+        max_discharge_m3ps,
+        ocean_outflow_m3ps,
+        lake_evap_m3ps,
+    }
 }
 
 /// Visits every land cell in upstream-to-downstream topological (Kahn) order along
@@ -1325,21 +1518,10 @@ fn reroute_endorheic_basin_inward(
 
     while let Some(Reverse(entry)) = heap.pop() {
         let c = entry.idx;
-        let cx = c % w;
-        let cy = c / w;
-        for dir in 0..8 {
-            let Some((nx, ny)) = d8_neighbor(cx, cy, dir, w, h) else {
-                continue;
-            };
-            let n_idx = ny * w + nx;
+        for (dir, n_idx) in d8_neighbor_indices(c, w, h) {
             if basin_id[n_idx] == bid && downstream_idx[n_idx] == usize::MAX - 1 {
                 // Reverse direction points from neighbor `n_idx` back to `c`.
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "opposite D8 direction fits in 0..8"
-                )]
-                let rev_dir = ((dir + 4) % 8) as u8;
-                flow_dir[n_idx] = rev_dir;
+                flow_dir[n_idx] = d8_dir_code((dir + 4) % 8);
                 downstream_idx[n_idx] = c;
                 heap.push(Reverse(FloodEntry {
                     elev_m: elev_s[n_idx],
@@ -1454,6 +1636,61 @@ mod tests {
             balance_err < 1.0e-6,
             "water conservation error too large: {balance_err}"
         );
+    }
+
+    #[test]
+    fn priority_flood_never_lowers_terrain_and_fills_the_bowl() {
+        let elev = synthetic_bowl_continent(64, 32);
+        let grid = RoutingGrid::new(&elev);
+        let surface = priority_flood_fill(&grid);
+        for (i, (&e, &f)) in grid.elev_s.iter().zip(&surface.filled_m).enumerate() {
+            assert!(f >= e, "cell {i} lowered from {e} to {f}");
+            if e < 0.0 {
+                assert_eq!(f.to_bits(), e.to_bits(), "ocean cell {i} was modified");
+            }
+        }
+        // The 200 m bowl floor at the centre is filled up to its (much higher) rim.
+        let centre = 16 * 64 + 32;
+        assert!(surface.filled_m[centre] > grid.elev_s[centre] + 500.0);
+    }
+
+    #[test]
+    fn flow_directions_drain_every_land_cell_downhill_to_the_ocean() {
+        let elev = synthetic_bowl_continent(64, 32);
+        let grid = RoutingGrid::new(&elev);
+        let surface = priority_flood_fill(&grid);
+        let routing = compute_flow_directions(&grid, &surface);
+        for start in (0..grid.len()).filter(|&i| grid.elev_s[i] >= 0.0) {
+            let mut cur = start;
+            for _ in 0..grid.len() {
+                let ds = routing.downstream_idx[cur];
+                assert_ne!(ds, usize::MAX, "land cell {cur} has no receiver");
+                assert!(
+                    surface.filled_m[ds] <= surface.filled_m[cur],
+                    "cell {cur} routes uphill to {ds}"
+                );
+                cur = ds;
+                if grid.elev_s[cur] < 0.0 {
+                    break;
+                }
+            }
+            assert!(
+                grid.elev_s[cur] < 0.0,
+                "cell {start} never reaches the ocean"
+            );
+        }
+    }
+
+    #[test]
+    fn endorheic_lake_grows_with_inflow_until_it_covers_the_basin() {
+        let evap = [1.0, 1.0, 1.0, 1.0];
+        assert_eq!(endorheic_equilibrium_cell_count(&evap, 0.0), 0);
+        // The third cell joins only when the leftover inflow covers enough of its evaporation.
+        assert_eq!(endorheic_equilibrium_cell_count(&evap, 2.2), 2);
+        assert_eq!(endorheic_equilibrium_cell_count(&evap, 2.5), 3);
+        assert_eq!(endorheic_equilibrium_cell_count(&evap, 10.0), 4);
+        // Cells that evaporate nothing never limit the lake.
+        assert_eq!(endorheic_equilibrium_cell_count(&[0.0, 2.0], 1.0), 2);
     }
 
     #[test]
