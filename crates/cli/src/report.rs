@@ -19,6 +19,20 @@ pub(crate) struct ValidationReport {
     pub earth_ocean_sst_contrasts: Vec<OceanSstContrastReport>,
     #[serde(default)]
     pub earth_monsoon_checks: Vec<MonsoonCheckReport>,
+    #[serde(default)]
+    pub earth_koppen_score: Option<KoppenAgreementReport>,
+}
+
+/// Quantitative Earth Köppen-Geiger & climate-zone agreement against `fixtures/earth_koppen_180x90.png`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct KoppenAgreementReport {
+    pub compared_land_cells: usize,
+    pub exact_koppen_area_pct: f64,
+    pub exact_zone_area_pct: f64,
+    pub tolerant_koppen_area_pct: f64,
+    pub exact_koppen_cell_pct: f64,
+    pub tolerant_koppen_cell_pct: f64,
+    pub passes_freeze_gate: bool,
 }
 
 /// Per-world timing, elevation/ocean/atmosphere/temperature statistics, and invariant results.
@@ -40,6 +54,8 @@ pub(crate) struct WorldReport {
     pub temperature_elapsed_ms: f64,
     #[serde(default)]
     pub moisture_elapsed_ms: f64,
+    #[serde(default)]
+    pub classification_elapsed_ms: f64,
     pub min_elevation_m: f32,
     pub max_elevation_m: f32,
     pub mean_elevation_m: f64,
@@ -70,6 +86,10 @@ pub(crate) struct WorldReport {
     pub global_mean_precip_mm_yr: f64,
     #[serde(default)]
     pub precip_max_mm_yr: f32,
+    #[serde(default)]
+    pub koppen_class_count: usize,
+    #[serde(default)]
+    pub biome_class_count: usize,
     pub all_finite: bool,
     pub invariants_passed: bool,
     pub atlas_file: String,
@@ -142,6 +162,14 @@ pub(crate) struct LandmarkClimateReport {
     pub ref_p_jul_mm: f64,
     pub koppen_ref: String,
     pub zone_ref: String,
+    #[serde(default)]
+    pub koppen_modeled: String,
+    #[serde(default)]
+    pub zone_modeled: String,
+    #[serde(default)]
+    pub biome_modeled: String,
+    #[serde(default)]
+    pub koppen_tolerant_match: bool,
 }
 
 /// Top-level JSON output written by `aether-cli diff`.
@@ -186,6 +214,7 @@ pub(crate) struct WorldDiff {
     pub atmosphere_elapsed_delta_ms: f64,
     pub temperature_elapsed_delta_ms: f64,
     pub moisture_elapsed_delta_ms: f64,
+    pub classification_elapsed_delta_ms: f64,
     pub land_fraction_delta: f64,
     pub mean_elevation_delta_m: f64,
     pub max_elevation_delta_m: f32,

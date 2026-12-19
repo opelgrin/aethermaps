@@ -2,6 +2,7 @@
 
 //! Pure, deterministic terrain, climate, and hydrology engine for AetherMaps.
 
+pub mod classification;
 pub mod climate;
 pub mod climate_25d;
 pub mod elevation;
@@ -12,6 +13,10 @@ pub mod params;
 pub mod spherical_pde;
 pub mod terrain;
 
+pub use classification::{
+    Biome, ClassificationMaps, ClimateZone, KoppenAgreement, KoppenClass, classify_biome,
+    classify_edit_grid, classify_koppen, classify_sim_grid, koppen_agreement,
+};
 pub use climate::{
     AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
     MoistureClimate, NoopObserver, OceanClimate, OrographicDownscaleParams,

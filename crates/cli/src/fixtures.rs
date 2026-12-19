@@ -230,5 +230,20 @@ mod tests {
             (0.24..=0.35).contains(&land_frac),
             "unexpected Earth land fraction: {land_frac}"
         );
+
+        // Engine KoppenClass::zone() mapping must match earth_zone_180x90.png on 100% of cells
+        for (&k_id, &z_id) in fixtures
+            .koppen
+            .as_slice()
+            .iter()
+            .zip(fixtures.zone.as_slice().iter())
+        {
+            let k = aether_engine::KoppenClass::from_id(k_id).unwrap();
+            assert_eq!(
+                k.zone().id(),
+                z_id,
+                "KoppenClass::{k:?} zone mismatch against earth_zone_180x90.png"
+            );
+        }
     }
 }

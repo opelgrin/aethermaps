@@ -119,6 +119,10 @@ pub(crate) fn streamfunction_color(norm: f32) -> [u8; 3] {
 }
 
 /// Synoptic sea-level pressure colormap (`990 hPa` deep low → `1013.25 hPa` neutral → `1036 hPa` high).
+#[expect(
+    dead_code,
+    reason = "retained for seasonal pressure & wind diagnostic views"
+)]
 #[must_use]
 pub(crate) fn pressure_color(pressure_hpa: f32) -> [u8; 3] {
     const STOPS: [(f32, [u8; 3]); 7] = [
@@ -202,6 +206,10 @@ pub(crate) fn precip_annual_color(mm_yr: f32) -> [u8; 3] {
 }
 
 /// Diverging precipitation seasonality (`Jul − Jan` in `mm/month`: amber = Jan-wet, blue = Jul-wet).
+#[expect(
+    dead_code,
+    reason = "retained for precipitation seasonality diagnostic views"
+)]
 #[must_use]
 pub(crate) fn precip_seasonality_color(delta_mm: f32) -> [u8; 3] {
     const STOPS: [(f32, [u8; 3]); 5] = [
@@ -274,6 +282,28 @@ pub(crate) const fn zone_color(id: u8) -> [u8; 3] {
         12 => [42, 118, 138],  // SUBARCTIC
         13 => [168, 176, 184], // TUNDRA
         14 => [236, 242, 248], // ICE_CAP
+        _ => [22, 34, 52],     // 0 = OCEAN
+    }
+}
+
+/// 14-class ecological biome palette (`0 = OCEAN`, `1..=14 = land biomes`).
+#[must_use]
+pub(crate) const fn biome_color(id: u8) -> [u8; 3] {
+    match id {
+        1 => [236, 242, 248],  // ICE_SHEET
+        2 => [164, 174, 166],  // TUNDRA
+        3 => [52, 102, 86],    // BOREAL_FOREST
+        4 => [18, 128, 92],    // TEMPERATE_RAINFOREST
+        5 => [86, 166, 78],    // TEMPERATE_DECIDUOUS_FOREST
+        6 => [194, 204, 110],  // TEMPERATE_GRASSLAND
+        7 => [178, 168, 72],   // MEDITERRANEAN
+        8 => [212, 166, 86],   // SUBTROPICAL_SCRUB
+        9 => [156, 186, 76],   // SAVANNA
+        10 => [56, 152, 68],   // TROPICAL_SEASONAL_FOREST
+        11 => [14, 112, 48],   // TROPICAL_RAINFOREST
+        12 => [228, 176, 108], // HOT_DESERT
+        13 => [196, 168, 138], // COLD_DESERT
+        14 => [142, 136, 148], // ALPINE
         _ => [22, 34, 52],     // 0 = OCEAN
     }
 }

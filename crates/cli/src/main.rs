@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aether_engine::{
-    DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, Grid,
-    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
-    SyntheticWorldKind, generate_synthetic_world, simulate_climate,
+    Biome, ClassificationMaps, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT,
+    DEFAULT_SIM_WIDTH, Grid, KoppenClass, PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig,
+    SimObserver, SimProgress, SimStage, SyntheticWorldKind, classify_edit_grid, classify_sim_grid,
+    generate_synthetic_world, koppen_agreement, simulate_climate,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -20,8 +21,8 @@ use clap::{Parser, Subcommand};
 use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
 use crate::fixtures::{EarthFixtures, OceanSstContrast};
 use crate::report::{
-    DiffReport, ImageDiffReport, LandmarkClimateReport, MonsoonCheckReport, OceanSstContrastReport,
-    ValidationReport, WorldDiff, WorldReport,
+    DiffReport, ImageDiffReport, KoppenAgreementReport, LandmarkClimateReport, MonsoonCheckReport,
+    OceanSstContrastReport, ValidationReport, WorldDiff, WorldReport,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -184,17 +185,41 @@ fn run_validate(
     let mut earth_timer = StageTimerObserver::new();
     let earth_climate = simulate_climate(&earth.elevation, &params, &sim_config, &mut earth_timer)?;
     let earth_timings = earth_timer.finish();
+    let earth_edit = earth.elevation.effective_grid(params.sea_level_offset_m);
+
+    let earth_cls_start = Instant::now();
+    let earth_sim_classes = classify_sim_grid(&earth_climate)?;
+    let earth_edit_classes = classify_edit_grid(&earth_climate, &earth_edit)?;
+    let earth_cls_ms = earth_cls_start.elapsed().as_secs_f64() * 1_000.0;
     let earth_elapsed_ms = earth_start.elapsed().as_secs_f64() * 1_000.0;
 
-    let earth_edit = earth.elevation.effective_grid(params.sea_level_offset_m);
+    let earth_koppen_score =
+        if sim_width == earth.koppen.width() && sim_height == earth.koppen.height() {
+            let agree = koppen_agreement(&earth_sim_classes.koppen, &earth.koppen)?;
+            Some(KoppenAgreementReport {
+                compared_land_cells: agree.compared_land_cells,
+                exact_koppen_area_pct: agree.exact_koppen_area_frac * 100.0,
+                exact_zone_area_pct: agree.exact_zone_area_frac * 100.0,
+                tolerant_koppen_area_pct: agree.tolerant_koppen_area_frac * 100.0,
+                exact_koppen_cell_pct: agree.exact_koppen_cell_frac * 100.0,
+                tolerant_koppen_cell_pct: agree.tolerant_koppen_cell_frac * 100.0,
+                passes_freeze_gate: agree.tolerant_koppen_area_frac >= 0.70,
+            })
+        } else {
+            None
+        };
+
     let earth_report = summarize_world(
         "earth",
         "fixture",
         None,
         &earth_edit,
         &earth_climate,
+        &earth_sim_classes,
+        &earth_edit_classes,
         earth_elapsed_ms,
         earth_timings,
+        earth_cls_ms,
         "earth_atlas.png",
     );
 
@@ -210,9 +235,11 @@ fn run_validate(
     render_world_atlas(
         &earth_edit,
         &earth_climate,
+        &earth_sim_classes,
+        &earth_edit_classes,
         &AtlasSummary {
             title: &earth_title,
-            subtitle: "STAGE 1.4: OCEAN + WINDS + TEMP + SYNOPTIC MOISTURE & SMITH-BARSTAD OROGRAPHY",
+            subtitle: "STAGE 1.5A: OCEAN + WINDS + TEMP + PRECIP + KOPPEN-GEIGER & ECOLOGICAL BIOMES",
             report: &earth_report,
         },
         Some(EarthOverlayRefs {
@@ -220,6 +247,7 @@ fn run_validate(
             koppen_class_count: land_ids(&encoding.class_ids),
             landmarks: &earth.reference.landmarks,
             sst_contrasts: &earth.reference.ocean_sst_contrasts,
+            koppen_score: earth_koppen_score.as_ref(),
         }),
         &out_dir.join(&earth_report.atlas_file),
     )?;
@@ -242,6 +270,7 @@ fn run_validate(
             let edit_elevation_m = earth_edit.sample_bilinear(lm.lat, lm.lon);
             let (sx, sy) = earth_climate.sim_elevation_m.nearest_cell(lm.lat, lm.lon);
             let sim_elevation_m = *earth_climate.sim_elevation_m.get(sx, sy);
+            let (ex, ey) = earth_edit.nearest_cell(lm.lat, lm.lon);
             let t_jan_c =
                 earth_climate
                     .temperature
@@ -269,6 +298,17 @@ fn run_validate(
             let p_annual_mm = earth_precip_annual_edit.sample_bilinear(lm.lat, lm.lon);
             let p_jan_mm = earth_precip_jan_edit.sample_bilinear(lm.lat, lm.lon);
             let p_jul_mm = earth_precip_jul_edit.sample_bilinear(lm.lat, lm.lon);
+
+            let mod_k = KoppenClass::from_id(*earth_edit_classes.koppen.get(ex, ey))
+                .unwrap_or(KoppenClass::Ocean);
+            let mod_b =
+                Biome::from_id(*earth_edit_classes.biome.get(ex, ey)).unwrap_or(Biome::Ocean);
+            let ref_k = encoding
+                .class_ids
+                .get(&lm.koppen_ref)
+                .and_then(|&id| KoppenClass::from_id(id))
+                .unwrap_or(KoppenClass::Ocean);
+
             LandmarkClimateReport {
                 name: lm.name.clone(),
                 lat: lm.lat,
@@ -292,6 +332,10 @@ fn run_validate(
                 ref_p_jul_mm: lm.p_jul_mm,
                 koppen_ref: lm.koppen_ref.clone(),
                 zone_ref: lm.zone_ref.clone(),
+                koppen_modeled: mod_k.code().to_string(),
+                zone_modeled: mod_k.zone().code().to_string(),
+                biome_modeled: mod_b.code().to_string(),
+                koppen_tolerant_match: mod_k.is_tolerant_match(ref_k),
             }
         })
         .collect();
@@ -310,8 +354,13 @@ fn run_validate(
         let mut timer = StageTimerObserver::new();
         let climate = simulate_climate(&world, &params, &sim_config, &mut timer)?;
         let timings = timer.finish();
-        let elapsed_ms = w_start.elapsed().as_secs_f64() * 1_000.0;
         let edit = world.effective_grid(params.sea_level_offset_m);
+
+        let cls_start = Instant::now();
+        let sim_classes = classify_sim_grid(&climate)?;
+        let edit_classes = classify_edit_grid(&climate, &edit)?;
+        let cls_ms = cls_start.elapsed().as_secs_f64() * 1_000.0;
+        let elapsed_ms = w_start.elapsed().as_secs_f64() * 1_000.0;
 
         let slug = kind.slug();
         let atlas_file = format!("fantasy_{slug}_atlas.png");
@@ -321,17 +370,22 @@ fn run_validate(
             Some(seed),
             &edit,
             &climate,
+            &sim_classes,
+            &edit_classes,
             elapsed_ms,
             timings,
+            cls_ms,
             &atlas_file,
         );
 
         let subtitle = format!(
-            "STAGE 1.4 MOISTURE + SMITH-BARSTAD OROGRAPHY (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
+            "STAGE 1.5A KOPPEN-GEIGER + ECOLOGICAL BIOMES (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
         );
         render_world_atlas(
             &edit,
             &climate,
+            &sim_classes,
+            &edit_classes,
             &AtlasSummary {
                 title: kind.display_name(),
                 subtitle: &subtitle,
@@ -348,8 +402,8 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 5,
-        phase: "phase-1.4".to_string(),
+        schema_version: 6,
+        phase: "phase-1.5a".to_string(),
         sim_width,
         sim_height,
         synthetic_edit_width: edit_width,
@@ -360,6 +414,7 @@ fn run_validate(
         earth_landmarks,
         earth_ocean_sst_contrasts,
         earth_monsoon_checks,
+        earth_koppen_score,
     };
 
     let report_path = out_dir.join("report.json");
@@ -375,31 +430,55 @@ fn run_validate(
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}) | T={:>4.1}C | P_mean={:>4.0} mm/yr | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, cls {:>3.0}) | T={:>4.1}C | P={:>4.0} mm/yr | K={:>2} B={:>2} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
             w.atmosphere_elapsed_ms,
             w.temperature_elapsed_ms,
             w.moisture_elapsed_ms,
+            w.classification_elapsed_ms,
             w.temp_mean_c,
             w.global_mean_precip_mm_yr,
+            w.koppen_class_count,
+            w.biome_class_count,
             w.atlas_file
+        );
+    }
+    if let Some(score) = &report.earth_koppen_score {
+        let status = if score.passes_freeze_gate {
+            "PASS"
+        } else {
+            "BELOW GATE"
+        };
+        println!(
+            "  Earth Koppen-Geiger agreement ({} land cells): tolerant={:.1}% [{}] | zone={:.1}% | exact={:.1}% (unweighted tol={:.1}%)",
+            score.compared_land_cells,
+            score.tolerant_koppen_area_pct,
+            status,
+            score.exact_zone_area_pct,
+            score.exact_koppen_area_pct,
+            score.tolerant_koppen_cell_pct
         );
     }
     println!("  Earth landmark climate (modeled vs ref):");
     for lm in &report.earth_landmarks {
+        let tag = if lm.koppen_tolerant_match {
+            "OK"
+        } else {
+            "DIFF"
+        };
         println!(
-            "    - {:<22} Tmean={:>5.1} ({:>5.1})C | P_yr={:>4.0} ({:>4.0}) [Jan {:>3.0}({:>3.0}), Jul {:>3.0}({:>3.0})] mm",
+            "    - {:<22} T={:>5.1}({:>5.1})C | P={:>4.0}({:>4.0}) mm | K={:<3}({:<3}) [{:>4}] | {}",
             lm.name,
             lm.t_mean_c,
             lm.ref_t_mean_c,
             lm.p_annual_mm,
             lm.ref_p_annual_mm,
-            lm.p_jan_mm,
-            lm.ref_p_jan_mm,
-            lm.p_jul_mm,
-            lm.ref_p_jul_mm
+            lm.koppen_modeled,
+            lm.koppen_ref,
+            tag,
+            lm.biome_modeled
         );
     }
 
@@ -529,8 +608,11 @@ fn summarize_world(
     seed: Option<u64>,
     edit_grid: &Grid<f32>,
     climate: &SimClimate,
+    sim_classes: &ClassificationMaps,
+    edit_classes: &ClassificationMaps,
     elapsed_ms: f64,
     timings: StageTimings,
+    classification_elapsed_ms: f64,
     atlas_file: &str,
 ) -> WorldReport {
     let sim_grid = &climate.sim_elevation_m;
@@ -621,6 +703,11 @@ fn summarize_world(
     let global_mean_precip_mm_yr = annual_precip.area_weighted_mean();
     let (precip_min_mm_yr, precip_max_mm_yr) = annual_precip.min_max();
 
+    let koppen_class_count = count_distinct_land_ids(&edit_classes.koppen);
+    let biome_class_count = count_distinct_land_ids(&edit_classes.biome);
+    let classes_valid = sim_classes.is_valid_for(sim_grid.width(), sim_grid.height())
+        && edit_classes.is_valid_for(edit_grid.width(), edit_grid.height());
+
     let all_finite = edit_grid.is_all_finite() && climate.is_valid();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
@@ -632,6 +719,7 @@ fn summarize_world(
     let precip_bounded =
         precip_min_mm_yr >= 0.0 && (600.0..=1_400.0).contains(&global_mean_precip_mm_yr);
     let invariants_passed = all_finite
+        && classes_valid
         && mean_conserved
         && bounded
         && has_both
@@ -653,6 +741,7 @@ fn summarize_world(
         atmosphere_elapsed_ms: timings.atmosphere_ms,
         temperature_elapsed_ms: timings.temperature_ms,
         moisture_elapsed_ms: timings.moisture_ms,
+        classification_elapsed_ms,
         min_elevation_m,
         max_elevation_m,
         mean_elevation_m,
@@ -671,10 +760,22 @@ fn summarize_world(
         temp_mean_c,
         global_mean_precip_mm_yr,
         precip_max_mm_yr,
+        koppen_class_count,
+        biome_class_count,
         all_finite,
         invariants_passed,
         atlas_file: atlas_file.to_string(),
     }
+}
+
+fn count_distinct_land_ids(grid: &Grid<u8>) -> usize {
+    let mut seen = [false; 256];
+    for &id in grid.as_slice() {
+        if id != 0 {
+            seen[usize::from(id)] = true;
+        }
+    }
+    seen.into_iter().filter(|&v| v).count()
 }
 
 fn load_report(dir: &Path) -> Result<ValidationReport> {
@@ -723,6 +824,8 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             atmosphere_elapsed_delta_ms: wb.atmosphere_elapsed_ms - wa.atmosphere_elapsed_ms,
             temperature_elapsed_delta_ms: wb.temperature_elapsed_ms - wa.temperature_elapsed_ms,
             moisture_elapsed_delta_ms: wb.moisture_elapsed_ms - wa.moisture_elapsed_ms,
+            classification_elapsed_delta_ms: wb.classification_elapsed_ms
+                - wa.classification_elapsed_ms,
             land_fraction_delta: wb.land_fraction - wa.land_fraction,
             mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
             max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
@@ -859,14 +962,19 @@ mod tests {
             let edit = world.effective_grid(offset_m);
             let mut timer = StageTimerObserver::new();
             let climate = simulate_climate(&world, &params, &sim_cfg, &mut timer).unwrap();
+            let sim_classes = classify_sim_grid(&climate).unwrap();
+            let edit_classes = classify_edit_grid(&climate, &edit).unwrap();
             let report = summarize_world(
                 "w",
                 "synthetic",
                 None,
                 &edit,
                 &climate,
+                &sim_classes,
+                &edit_classes,
                 0.0,
                 timer.finish(),
+                0.0,
                 "w.png",
             );
 
