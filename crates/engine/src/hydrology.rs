@@ -12,16 +12,14 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
-use crate::climate::{MONTHS_PER_YEAR, SimClimate};
-use crate::climate_25d::atmosphere::atmospheric_declination_rad;
+use crate::climate::{DAYS_PER_MONTH, DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate};
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
+use crate::solar::{daily_insolation_geom, solar_declination_rad};
 
-/// Average days per calendar month (`365 / 12`).
-const DAYS_PER_MONTH: f64 = 365.0 / 12.0;
 /// Seconds per year (`365 × 86,400`).
-const SECONDS_PER_YEAR: f64 = 365.0 * 86_400.0;
+const SECONDS_PER_YEAR: f64 = DAYS_PER_YEAR * SECONDS_PER_DAY;
 /// Solar constant in `MJ / (m² · min)` for Oudin (2005) extraterrestrial radiation `R_e`.
 const SOLAR_CONST_MJ_M2_MIN: f64 = 0.0820;
 /// Latent heat × water density `λ ρ_w` (`MJ / (m² · mm)`).
@@ -127,6 +125,8 @@ pub struct HydrologyStats {
 /// Complete edit-grid hydrology, lake, and river network outputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HydrologyMaps {
+    /// Annual Smith–Barstad downscaled precipitation (`mm/yr`, `>= 0.0`, ocean cells included).
+    pub annual_precip_mm: Grid<f32>,
     /// Annual potential evapotranspiration (`mm/yr`, `>= 0.0`, `0.0` on ocean).
     pub annual_pet_mm: Grid<f32>,
     /// Annual local runoff (`mm/yr`, `>= 0.0`, `0.0` on ocean).
@@ -180,7 +180,8 @@ impl HydrologyMaps {
             true
         };
 
-        nonneg_f32(&self.annual_pet_mm)
+        nonneg_f32(&self.annual_precip_mm)
+            && nonneg_f32(&self.annual_pet_mm)
             && nonneg_f32(&self.annual_runoff_mm)
             && nonneg_f32(&self.discharge_m3ps)
             && nonneg_f32(&self.lake_depth_m)
@@ -214,14 +215,7 @@ pub fn compute_hydrology_with_config(
     cfg: &HydrologyConfig,
 ) -> Result<HydrologyMaps, EngineError> {
     let wb = compute_water_balance_streaming(climate, edit_effective_elev_m, params, cfg)?;
-    route_hydrology_from_water_balance(
-        edit_effective_elev_m,
-        &wb.annual_precip_mm,
-        &wb.annual_pet_mm,
-        &wb.annual_runoff_mm,
-        &wb.mean_soil_moisture,
-        cfg,
-    )
+    route_hydrology_from_water_balance(edit_effective_elev_m, wb, cfg)
 }
 
 /// Intermediate edit-grid annual water-balance outputs before D8 routing.
@@ -237,10 +231,7 @@ struct WaterBalanceGrids {
 #[inline]
 #[must_use]
 fn extraterrestrial_radiation_mj_m2_day(lat_rad: f64, dec_rad: f64) -> f64 {
-    let cos_h0 = (-lat_rad.tan() * dec_rad.tan()).clamp(-1.0, 1.0);
-    let h0 = cos_h0.acos();
-    let geom_term =
-        (h0 * lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * h0.sin()).max(0.0);
+    let geom_term = daily_insolation_geom(lat_rad, dec_rad);
     (24.0 * 60.0 / PI) * SOLAR_CONST_MJ_M2_MIN * geom_term
 }
 
@@ -300,7 +291,7 @@ fn compute_water_balance_streaming(
     let mut dec_by_month = [0.0_f64; MONTHS_PER_YEAR];
     for (m, dec) in dec_by_month.iter_mut().enumerate() {
         // Astronomical insolation has zero thermal lag (`lag_days = 0.0`).
-        *dec = atmospheric_declination_rad(m, params.axial_tilt_deg, 0.0);
+        *dec = solar_declination_rad(m, params.axial_tilt_deg, 0.0);
     }
 
     // 1. Fast 2-year periodic spin-up on the simulation grid for exact Jan-1 initial soil storage.
@@ -384,13 +375,13 @@ fn compute_water_balance_streaming(
                 let row_off = y * w;
                 for x in 0..w {
                     let idx = row_off + x;
+                    let p_mm = f64::from(p_s[idx]).max(0.0);
+                    pr_row[x] += p_mm;
                     if elev_s[idx] < 0.0 {
                         continue;
                     }
-                    let p_mm = f64::from(p_s[idx]).max(0.0);
                     let pet_mm = oudin_pet_month_mm(f64::from(t_s[idx]), re);
                     let ro_mm = step_soil_bucket(&mut st_row[x], p_mm, pet_mm, cfg);
-                    pr_row[x] += p_mm;
                     pet_row[x] += pet_mm;
                     ro_row[x] += ro_mm;
                     sm_row[x] += st_row[x];
@@ -520,14 +511,17 @@ const fn d8_neighbor(x: usize, y: usize, dir: usize, w: usize, h: usize) -> Opti
     clippy::too_many_lines,
     reason = "cohesive multi-stage Priority-Flood, basin water balance, and D8 accumulation pipeline"
 )]
-pub(crate) fn route_hydrology_from_water_balance(
+fn route_hydrology_from_water_balance(
     edit_effective_elev_m: &Grid<f32>,
-    annual_precip_mm: &Grid<f32>,
-    annual_pet_mm: &Grid<f32>,
-    annual_runoff_mm: &Grid<f32>,
-    mean_soil_moisture: &Grid<f32>,
+    wb: WaterBalanceGrids,
     cfg: &HydrologyConfig,
 ) -> Result<HydrologyMaps, EngineError> {
+    let WaterBalanceGrids {
+        annual_precip_mm,
+        annual_pet_mm,
+        annual_runoff_mm,
+        mean_soil_moisture,
+    } = wb;
     let w = edit_effective_elev_m.width();
     let h = edit_effective_elev_m.height();
     let n = w * h;
@@ -641,87 +635,92 @@ pub(crate) fn route_hydrology_from_water_balance(
     let mut flow_dir = vec![FLOW_DIR_SINK; n];
     let mut downstream_idx = vec![usize::MAX; n];
 
-    for (y, dists) in row_d8_dist.iter().enumerate() {
-        let row_off = y * w;
-        for x in 0..w {
-            let idx = row_off + x;
-            if elev_s[idx] < 0.0 {
-                continue;
-            }
-            let f_c = filled[idx];
-            let step_c = flat_step[idx];
-            let e_c = elev_s[idx];
-
-            let mut best_downhill_dir: Option<u8> = None;
-            let mut best_slope = 0.0_f64;
-            let mut best_downhill_n = usize::MAX;
-
-            let mut best_flat_dir: Option<u8> = None;
-            let mut best_flat_key = (u32::MAX, f32::INFINITY, f64::INFINITY, usize::MAX);
-            let mut best_flat_n = usize::MAX;
-
-            for (dir, &dist_m) in dists.iter().enumerate() {
-                let Some((nx, ny)) = d8_neighbor(x, y, dir, w, h) else {
+    flow_dir
+        .par_chunks_mut(w)
+        .zip(downstream_idx.par_chunks_mut(w))
+        .zip(row_d8_dist.par_iter())
+        .enumerate()
+        .for_each(|(y, ((dir_row, ds_row), dists))| {
+            let row_off = y * w;
+            for x in 0..w {
+                let idx = row_off + x;
+                if elev_s[idx] < 0.0 {
                     continue;
-                };
-                let n_idx = ny * w + nx;
-                let f_n = filled[n_idx];
-                match f_n.total_cmp(&f_c) {
-                    Ordering::Less => {
-                        let slope = f64::from(f_c - f_n) / dist_m;
-                        if slope > best_slope {
-                            best_slope = slope;
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                reason = "D8 direction is in 0..8"
-                            )]
-                            {
-                                best_downhill_dir = Some(dir as u8);
-                            }
-                            best_downhill_n = n_idx;
-                        }
-                    }
-                    Ordering::Equal => {
-                        let n_step = flat_step[n_idx];
-                        let n_e = elev_s[n_idx];
-                        let strictly_better = n_step
-                            .cmp(&step_c)
-                            .then_with(|| n_e.total_cmp(&e_c))
-                            .then_with(|| n_idx.cmp(&idx))
-                            .is_lt();
-                        if strictly_better {
-                            let is_better = n_step
-                                .cmp(&best_flat_key.0)
-                                .then_with(|| n_e.total_cmp(&best_flat_key.1))
-                                .then_with(|| dist_m.total_cmp(&best_flat_key.2))
-                                .then_with(|| n_idx.cmp(&best_flat_key.3))
-                                .is_lt();
-                            if is_better {
-                                best_flat_key = (n_step, n_e, dist_m, n_idx);
+                }
+                let f_c = filled[idx];
+                let step_c = flat_step[idx];
+                let e_c = elev_s[idx];
+
+                let mut best_downhill_dir: Option<u8> = None;
+                let mut best_slope = 0.0_f64;
+                let mut best_downhill_n = usize::MAX;
+
+                let mut best_flat_dir: Option<u8> = None;
+                let mut best_flat_key = (u32::MAX, f32::INFINITY, f64::INFINITY, usize::MAX);
+                let mut best_flat_n = usize::MAX;
+
+                for (dir, &dist_m) in dists.iter().enumerate() {
+                    let Some((nx, ny)) = d8_neighbor(x, y, dir, w, h) else {
+                        continue;
+                    };
+                    let n_idx = ny * w + nx;
+                    let f_n = filled[n_idx];
+                    match f_n.total_cmp(&f_c) {
+                        Ordering::Less => {
+                            let slope = f64::from(f_c - f_n) / dist_m;
+                            if slope > best_slope {
+                                best_slope = slope;
                                 #[expect(
                                     clippy::cast_possible_truncation,
                                     reason = "D8 direction is in 0..8"
                                 )]
                                 {
-                                    best_flat_dir = Some(dir as u8);
+                                    best_downhill_dir = Some(dir as u8);
                                 }
-                                best_flat_n = n_idx;
+                                best_downhill_n = n_idx;
                             }
                         }
+                        Ordering::Equal => {
+                            let n_step = flat_step[n_idx];
+                            let n_e = elev_s[n_idx];
+                            let strictly_better = n_step
+                                .cmp(&step_c)
+                                .then_with(|| n_e.total_cmp(&e_c))
+                                .then_with(|| n_idx.cmp(&idx))
+                                .is_lt();
+                            if strictly_better {
+                                let is_better = n_step
+                                    .cmp(&best_flat_key.0)
+                                    .then_with(|| n_e.total_cmp(&best_flat_key.1))
+                                    .then_with(|| dist_m.total_cmp(&best_flat_key.2))
+                                    .then_with(|| n_idx.cmp(&best_flat_key.3))
+                                    .is_lt();
+                                if is_better {
+                                    best_flat_key = (n_step, n_e, dist_m, n_idx);
+                                    #[expect(
+                                        clippy::cast_possible_truncation,
+                                        reason = "D8 direction is in 0..8"
+                                    )]
+                                    {
+                                        best_flat_dir = Some(dir as u8);
+                                    }
+                                    best_flat_n = n_idx;
+                                }
+                            }
+                        }
+                        Ordering::Greater => {}
                     }
-                    Ordering::Greater => {}
+                }
+
+                if let Some(d) = best_downhill_dir {
+                    dir_row[x] = d;
+                    ds_row[x] = best_downhill_n;
+                } else if let Some(d) = best_flat_dir {
+                    dir_row[x] = d;
+                    ds_row[x] = best_flat_n;
                 }
             }
-
-            if let Some(d) = best_downhill_dir {
-                flow_dir[idx] = d;
-                downstream_idx[idx] = best_downhill_n;
-            } else if let Some(d) = best_flat_dir {
-                flow_dir[idx] = d;
-                downstream_idx[idx] = best_flat_n;
-            }
-        }
-    }
+        });
 
     // -------------------------------------------------------------------------
     // 3. Per-cell local runoff & open-water net lake evaporation (m³/s)
@@ -751,7 +750,7 @@ pub(crate) fn route_hydrology_from_water_balance(
     // -------------------------------------------------------------------------
     // 4. Initial exorheic topological flow accumulation (zero lake evaporation)
     // -------------------------------------------------------------------------
-    let mut q_acc = accumulate_discharge_dag(n, elev_s, &downstream_idx, &local_q_m3ps);
+    let mut q_acc = accumulate_discharge_dag(elev_s, &downstream_idx, &local_q_m3ps);
 
     // -------------------------------------------------------------------------
     // 5. Identify depression basins & solve emergent endorheic / exorheic balance
@@ -837,11 +836,11 @@ pub(crate) fn route_hydrology_from_water_balance(
         // Collect all external upstream inflows entering this basin and its spill exit cell(s).
         let bid = basin.id;
         let mut external_inflow_m3ps = 0.0_f64;
-        let mut exit_cells: Vec<(usize, usize)> = Vec::new();
+        let mut exit_cells: Vec<usize> = Vec::new();
         for &c in &basin.cells {
             let ds = downstream_idx[c];
             if ds == usize::MAX || elev_s[ds] < 0.0 || basin_id[ds] != bid {
-                exit_cells.push((c, ds));
+                exit_cells.push(ds);
             }
             let cx = c % w;
             let cy = c / w;
@@ -865,24 +864,24 @@ pub(crate) fn route_hydrology_from_water_balance(
             .sort_by(|&a, &b| elev_s[a].total_cmp(&elev_s[b]).then_with(|| a.cmp(&b)));
 
         let total_cells = basin.cells.len();
-        let mut full_evap_m3ps = 0.0_f64;
-        for &c in &basin.cells {
-            // Net evaporation over a submerged cell equals open-water loss (capped >= 0 so
-            // wet lakes don't synthesize extra water beyond `local_q_m3ps` already counted).
-            let evap_over_runoff = (lake_net_evap_m3ps[c] + local_q_m3ps[c]).max(0.0);
-            full_evap_m3ps += evap_over_runoff;
-        }
+        // Net evaporation over a submerged cell equals open-water loss (capped >= 0 so
+        // wet lakes don't synthesize extra water beyond `local_q_m3ps` already counted).
+        let cell_evap_m3ps: Vec<f64> = basin
+            .cells
+            .iter()
+            .map(|&c| (lake_net_evap_m3ps[c] + local_q_m3ps[c]).max(0.0))
+            .collect();
+        let full_evap_m3ps = cell_evap_m3ps.iter().fold(0.0_f64, |acc, &e| acc + e);
 
         if full_evap_m3ps < initial_outflow_m3ps {
             // Exorheic freshwater lake: fills to spill elevation and overflows downstream.
             let mut actual_evap = 0.0_f64;
             let mut lake_area_km2 = 0.0_f64;
-            for &c in &basin.cells {
+            for (&c, &cell_evap) in basin.cells.iter().zip(&cell_evap_m3ps) {
                 let depth = (basin.spill_elev_m - elev_s[c]).max(0.0);
                 if depth > 0.0 {
                     lake_mask[c] = LakeKind::Freshwater.id();
                     lake_depth_m[c] = depth;
-                    let cell_evap = (lake_net_evap_m3ps[c] + local_q_m3ps[c]).max(0.0);
                     lake_evap_sink_m3ps[c] = cell_evap;
                     actual_evap += cell_evap;
                     lake_area_km2 += row_area_m2[c / w] * 1.0e-6;
@@ -893,19 +892,19 @@ pub(crate) fn route_hydrology_from_water_balance(
                 freshwater_lake_area_km2 += lake_area_km2;
             }
             // Propagate evaporated lake water reduction downstream so downstream basins see exact inflow.
-            if actual_evap > 0.0 && !exit_cells.is_empty() {
-                let per_exit = actual_evap / exit_cells.len() as f64;
-                for &(_, ds) in &exit_cells {
-                    subtract_downstream_q(ds, per_exit, elev_s, &downstream_idx, &mut q_acc);
-                }
-            }
+            subtract_split_across_exits(
+                &exit_cells,
+                actual_evap,
+                elev_s,
+                &downstream_idx,
+                &mut q_acc,
+            );
         } else {
             // Endorheic closed basin: evaporation balances inflow below the spill lip (no spill river!).
             let mut cum_evap = 0.0_f64;
             let mut eq_count = 0_usize;
             if initial_outflow_m3ps > 0.0 {
-                for (k, &c) in basin.cells.iter().enumerate() {
-                    let cell_evap = (lake_net_evap_m3ps[c] + local_q_m3ps[c]).max(0.0);
+                for (k, &cell_evap) in cell_evap_m3ps.iter().enumerate() {
                     let remaining = initial_outflow_m3ps - cum_evap;
                     if cell_evap <= 0.0 || remaining >= 0.35 * cell_evap {
                         eq_count = k + 1;
@@ -943,12 +942,13 @@ pub(crate) fn route_hydrology_from_water_balance(
             }
 
             // Cut off spill outflow downstream of this endorheic basin!
-            if initial_outflow_m3ps > 0.0 && !exit_cells.is_empty() {
-                let per_exit = initial_outflow_m3ps / exit_cells.len() as f64;
-                for &(_, ds) in &exit_cells {
-                    subtract_downstream_q(ds, per_exit, elev_s, &downstream_idx, &mut q_acc);
-                }
-            }
+            subtract_split_across_exits(
+                &exit_cells,
+                initial_outflow_m3ps,
+                elev_s,
+                &downstream_idx,
+                &mut q_acc,
+            );
 
             // Re-route cells inside this endorheic basin inward to its deepest sink cell.
             reroute_endorheic_basin_inward(
@@ -968,7 +968,6 @@ pub(crate) fn route_hydrology_from_water_balance(
     // 6. Final mass-conserving topological discharge accumulation
     // -------------------------------------------------------------------------
     let final_q = accumulate_discharge_with_evap(
-        n,
         elev_s,
         &downstream_idx,
         &local_q_m3ps,
@@ -1007,9 +1006,10 @@ pub(crate) fn route_hydrology_from_water_balance(
         .collect();
 
     Ok(HydrologyMaps {
-        annual_pet_mm: annual_pet_mm.clone(),
-        annual_runoff_mm: annual_runoff_mm.clone(),
-        mean_soil_moisture: mean_soil_moisture.clone(),
+        annual_precip_mm,
+        annual_pet_mm,
+        annual_runoff_mm,
+        mean_soil_moisture,
         discharge_m3ps: Grid::from_vec(w, h, discharge_out)?,
         flow_dir: Grid::from_vec(w, h, flow_dir)?,
         lake_mask: Grid::from_vec(w, h, lake_mask)?,
@@ -1035,42 +1035,55 @@ struct DepressionBasin {
     cells: Vec<usize>,
 }
 
-/// Topological accumulation of `local_q_m3ps` across all land cells along `downstream_idx`.
-fn accumulate_discharge_dag(
-    n: usize,
+/// Visits every land cell in upstream-to-downstream topological (Kahn) order along
+/// `downstream_idx`, calling `visit(u, ds)` with `u`'s land downstream neighbor (if any) before
+/// that neighbor itself is visited.
+fn for_each_land_cell_topological(
     elev_s: &[f32],
     downstream_idx: &[usize],
-    local_q_m3ps: &[f64],
-) -> Vec<f64> {
-    let mut in_deg = vec![0_u32; n];
-    for i in 0..n {
-        if elev_s[i] < 0.0 {
-            continue;
-        }
+    mut visit: impl FnMut(usize, Option<usize>),
+) {
+    let n = elev_s.len();
+    let land_ds = |i: usize| {
         let ds = downstream_idx[i];
-        if ds != usize::MAX && elev_s[ds] >= 0.0 {
+        (ds != usize::MAX && elev_s[ds] >= 0.0).then_some(ds)
+    };
+    let mut in_deg = vec![0_u32; n];
+    for (i, &e) in elev_s.iter().enumerate() {
+        if e >= 0.0
+            && let Some(ds) = land_ds(i)
+        {
             in_deg[ds] += 1;
         }
     }
 
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    let mut q_acc = local_q_m3ps.to_vec();
-    for i in 0..n {
-        if elev_s[i] >= 0.0 && in_deg[i] == 0 {
-            queue.push_back(i);
-        }
-    }
-
+    let mut queue: VecDeque<usize> = (0..n)
+        .filter(|&i| elev_s[i] >= 0.0 && in_deg[i] == 0)
+        .collect();
     while let Some(u) = queue.pop_front() {
-        let ds = downstream_idx[u];
-        if ds != usize::MAX && elev_s[ds] >= 0.0 {
-            q_acc[ds] += q_acc[u];
+        let ds = land_ds(u);
+        visit(u, ds);
+        if let Some(ds) = ds {
             in_deg[ds] -= 1;
             if in_deg[ds] == 0 {
                 queue.push_back(ds);
             }
         }
     }
+}
+
+/// Topological accumulation of `local_q_m3ps` across all land cells along `downstream_idx`.
+fn accumulate_discharge_dag(
+    elev_s: &[f32],
+    downstream_idx: &[usize],
+    local_q_m3ps: &[f64],
+) -> Vec<f64> {
+    let mut q_acc = local_q_m3ps.to_vec();
+    for_each_land_cell_topological(elev_s, downstream_idx, |u, ds| {
+        if let Some(ds) = ds {
+            q_acc[ds] += q_acc[u];
+        }
+    });
     q_acc
 }
 
@@ -1084,55 +1097,49 @@ struct FinalDischarge {
 }
 
 fn accumulate_discharge_with_evap(
-    n: usize,
     elev_s: &[f32],
     downstream_idx: &[usize],
     local_q_m3ps: &[f64],
     evap_demand_m3ps: &[f64],
 ) -> FinalDischarge {
-    let mut in_deg = vec![0_u32; n];
-    for i in 0..n {
-        if elev_s[i] < 0.0 {
-            continue;
-        }
-        let ds = downstream_idx[i];
-        if ds != usize::MAX && elev_s[ds] >= 0.0 {
-            in_deg[ds] += 1;
-        }
-    }
-
-    let mut queue: VecDeque<usize> = VecDeque::new();
+    let n = elev_s.len();
     let mut discharge = local_q_m3ps.to_vec();
     let mut outflow = vec![0.0_f64; n];
     let mut evaporated = vec![0.0_f64; n];
 
-    for i in 0..n {
-        if elev_s[i] >= 0.0 && in_deg[i] == 0 {
-            queue.push_back(i);
-        }
-    }
-
-    while let Some(u) = queue.pop_front() {
+    for_each_land_cell_topological(elev_s, downstream_idx, |u, ds| {
         let avail = discharge[u].max(0.0);
         let evap = evap_demand_m3ps[u].clamp(0.0, avail);
         let out = (avail - evap).max(0.0);
         evaporated[u] = evap;
         outflow[u] = out;
-
-        let ds = downstream_idx[u];
-        if ds != usize::MAX && elev_s[ds] >= 0.0 {
+        if let Some(ds) = ds {
             discharge[ds] += out;
-            in_deg[ds] -= 1;
-            if in_deg[ds] == 0 {
-                queue.push_back(ds);
-            }
         }
-    }
+    });
 
     FinalDischarge {
         discharge,
         outflow,
         evaporated,
+    }
+}
+
+/// Splits a discharge reduction `total_m3ps` evenly across a basin's spill `exits` and
+/// propagates each share downstream.
+fn subtract_split_across_exits(
+    exits: &[usize],
+    total_m3ps: f64,
+    elev_s: &[f32],
+    downstream_idx: &[usize],
+    q_acc: &mut [f64],
+) {
+    if total_m3ps <= 0.0 || exits.is_empty() {
+        return;
+    }
+    let per_exit = total_m3ps / exits.len() as f64;
+    for &ds in exits {
+        subtract_downstream_q(ds, per_exit, elev_s, downstream_idx, q_acc);
     }
 }
 
@@ -1181,7 +1188,6 @@ fn reroute_endorheic_basin_inward(
     // BFS outward from the deepest sink cell inside the basin using a min-heap by elevation
     // so water routes strictly downhill toward the lake bottom with zero cycles.
     let mut heap: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
-    let mut seen: Vec<usize> = Vec::with_capacity(sorted_cells.len());
     // Mark unvisited basin cells with a temporary sentinel in `downstream_idx` (`usize::MAX - 1`),
     // leaving `sink` as `usize::MAX` (visited root).
     for &c in &sorted_cells[1..] {
@@ -1194,7 +1200,6 @@ fn reroute_endorheic_basin_inward(
 
     while let Some(Reverse(entry)) = heap.pop() {
         let c = entry.idx;
-        seen.push(c);
         let cx = c % w;
         let cy = c / w;
         for dir in 0..8 {
@@ -1226,14 +1231,6 @@ fn reroute_endorheic_basin_inward(
             flow_dir[c] = FLOW_DIR_SINK;
         }
     }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "hydrology diagnostics convert f64 accumulation to f32 grid storage"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
 }
 
 #[cfg(test)]
@@ -1286,9 +1283,17 @@ mod tests {
         let wet_pet = Grid::new(w, h, 600.0_f32).unwrap();
         let wet_ro = Grid::new(w, h, 1_400.0_f32).unwrap();
         let wet_sm = Grid::new(w, h, 0.9_f32).unwrap();
-        let wet =
-            route_hydrology_from_water_balance(&elev, &wet_p, &wet_pet, &wet_ro, &wet_sm, &cfg)
-                .unwrap();
+        let wet = route_hydrology_from_water_balance(
+            &elev,
+            WaterBalanceGrids {
+                annual_precip_mm: wet_p,
+                annual_pet_mm: wet_pet,
+                annual_runoff_mm: wet_ro,
+                mean_soil_moisture: wet_sm,
+            },
+            &cfg,
+        )
+        .unwrap();
         assert!(wet.is_valid_for(w, h));
         assert_eq!(wet.stats.freshwater_lake_count, 1);
         assert_eq!(wet.stats.endorheic_lake_count, 0);
@@ -1300,9 +1305,17 @@ mod tests {
         let arid_pet = Grid::new(w, h, 2_200.0_f32).unwrap();
         let arid_ro = Grid::new(w, h, 60.0_f32).unwrap();
         let arid_sm = Grid::new(w, h, 0.1_f32).unwrap();
-        let arid =
-            route_hydrology_from_water_balance(&elev, &arid_p, &arid_pet, &arid_ro, &arid_sm, &cfg)
-                .unwrap();
+        let arid = route_hydrology_from_water_balance(
+            &elev,
+            WaterBalanceGrids {
+                annual_precip_mm: arid_p,
+                annual_pet_mm: arid_pet,
+                annual_runoff_mm: arid_ro,
+                mean_soil_moisture: arid_sm,
+            },
+            &cfg,
+        )
+        .unwrap();
         assert!(arid.is_valid_for(w, h));
         assert_eq!(arid.stats.freshwater_lake_count, 0);
         assert_eq!(arid.stats.endorheic_lake_count, 1);
@@ -1338,10 +1351,12 @@ mod tests {
         let sm = Grid::new(w, h, 0.7_f32).unwrap();
         let hydro = route_hydrology_from_water_balance(
             &elev,
-            &p,
-            &pet,
-            &ro,
-            &sm,
+            WaterBalanceGrids {
+                annual_precip_mm: p,
+                annual_pet_mm: pet,
+                annual_runoff_mm: ro,
+                mean_soil_moisture: sm,
+            },
             &HydrologyConfig::default(),
         )
         .unwrap();

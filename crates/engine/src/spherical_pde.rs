@@ -198,6 +198,34 @@ impl SphericalGeometry {
     pub fn south_face_len_m(&self, y: usize) -> f64 {
         self.south_face_len_m[y]
     }
+
+    /// Centered zonal derivative `∂q/∂x` (`+` eastward, per meter) of row-major `field` at
+    /// `(x, y)`, wrapping seamlessly across the date line.
+    #[inline]
+    #[must_use]
+    pub fn d_dx_east(&self, field: &[f32], x: usize, y: usize) -> f64 {
+        let w = self.width;
+        let row_off = y * w;
+        let x_e = if x + 1 == w { 0 } else { x + 1 };
+        let x_w = if x == 0 { w - 1 } else { x - 1 };
+        (f64::from(field[row_off + x_e]) - f64::from(field[row_off + x_w])) / (2.0 * self.dx_m[y])
+    }
+
+    /// Meridional derivative `∂q/∂y` along increasing row index (`+` southward, per meter) of
+    /// row-major `field` at `(x, y)`: centered in the interior, one-sided on the pole rows.
+    #[inline]
+    #[must_use]
+    pub fn d_dy_south(&self, field: &[f32], x: usize, y: usize) -> f64 {
+        let w = self.width;
+        let at = |row: usize| f64::from(field[row * w + x]);
+        if y == 0 {
+            (at(1) - at(0)) / self.dy_m
+        } else if y + 1 == self.height {
+            (at(y) - at(y - 1)) / self.dy_m
+        } else {
+            (at(y + 1) - at(y - 1)) / (2.0 * self.dy_m)
+        }
+    }
 }
 
 /// Complete specification of a steady-state spherical advection–diffusion–reaction PDE:
@@ -1229,14 +1257,7 @@ fn solve_bicgstab(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "test fixtures construct f32 rasters from f64 analytic expressions"
-    )]
-    const fn to_f32(v: f64) -> f32 {
-        v as f32
-    }
+    use crate::grid::to_f32;
 
     fn constant_f32(w: usize, h: usize, val: f32) -> Grid<f32> {
         Grid::new(w, h, val).unwrap()

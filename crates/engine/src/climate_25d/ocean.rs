@@ -14,23 +14,34 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
-use crate::climate::{MONTHS_PER_YEAR, OceanClimate, SimObserver, SimProgress, SimStage};
+use crate::climate::{
+    MONTHS_PER_YEAR, OceanClimate, SimObserver, SimProgress, SimStage, into_monthly,
+};
+use crate::climate_25d::saturate_speed;
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid};
+use crate::grid::{EARTH_OMEGA_RAD_PER_S, EARTH_RADIUS_M, Grid, to_f32};
 use crate::params::PlanetParams;
+use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
     SphericalPdeSpec, solve_spherical_pde,
 };
-
-/// Earth's sidereal angular rotation rate (`rad/s`).
-const EARTH_OMEGA_RAD_PER_S: f64 = 7.292_115e-5;
 
 /// Reference seawater density (`kg/m³`).
 const SEAWATER_DENSITY_KG_M3: f64 = 1_025.0;
 
 /// Seawater freezing temperature (`°C`), marking sea-ice cover.
 pub const SEAWATER_FREEZING_C: f32 = -1.8;
+
+/// SST margin (`°C`) above the freezing floor within which an ocean cell counts as sea ice.
+const SEA_ICE_MARGIN_C: f32 = 0.05;
+
+/// Whether a (freezing-floor-clamped) Stage 1.1 SST indicates sea-ice cover.
+#[inline]
+#[must_use]
+pub(crate) fn is_sea_ice(sst_c: f32) -> bool {
+    sst_c <= SEAWATER_FREEZING_C + SEA_ICE_MARGIN_C
+}
 
 /// Internal physical tuning parameters for Stage 1.1 (kept separate from [`PlanetParams`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,7 +186,6 @@ pub(crate) fn solve_ocean_stage(
         max_iterations: 400,
     };
 
-    let tilt_rad = f64::from(params.axial_tilt_deg).to_radians();
     let temp_offset_c = f64::from(params.global_temp_offset_c);
 
     if observer.is_cancelled() {
@@ -204,10 +214,9 @@ pub(crate) fn solve_ocean_stage(
     let sst_months: Vec<Grid<f32>> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
         .map(|month| -> Result<Grid<f32>, EngineError> {
-            let day_of_year = (month as f64 + 0.5) * (365.0 / MONTHS_PER_YEAR as f64);
-            // June solstice is day 172; ocean heating lags by `sst_seasonal_lag_days`.
-            let phase = 2.0 * PI * (day_of_year - 172.0 - cfg.sst_seasonal_lag_days) / 365.0;
-            let dec_ocean_rad = tilt_rad * phase.cos();
+            // Ocean heating lags the solstice by `sst_seasonal_lag_days`.
+            let dec_ocean_rad =
+                solar_declination_rad(month, params.axial_tilt_deg, cfg.sst_seasonal_lag_days);
 
             let mut source_data = Vec::with_capacity(n);
             let mut guess_data = Vec::with_capacity(n);
@@ -246,13 +255,7 @@ pub(crate) fn solve_ocean_stage(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] =
-        sst_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
+    let sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(sst_months)?;
 
     Ok(OceanClimate {
         streamfunction_m2ps: Some(psi),
@@ -364,15 +367,11 @@ fn derive_surface_currents(
     let psi_s = psi.as_slice();
     let mask_s = ocean_mask.as_slice();
 
-    let dy = geom.dy_m();
-    let max_speed = cfg.max_current_speed_mps;
-
     let mut u_out = vec![0.0_f32; n];
     let mut v_out = vec![0.0_f32; n];
 
     for y in 0..h {
         let row_off = y * w;
-        let dx = geom.dx_m(y);
         // Smooth polar speed taper avoids extreme 1/cos(lat) gradients right at ±89°.
         let polar_taper = (geom.cos_lat(y) / 0.12).min(1.0);
 
@@ -381,34 +380,12 @@ fn derive_surface_currents(
             if mask_s[idx] == 0 {
                 continue;
             }
-
-            // Meridional derivative -> eastward velocity `u_o`.
-            // `y` increases southward, so `u_o = (ψ_south - ψ_north) / span_y`.
-            let u_raw = if y == 0 {
-                (f64::from(psi_s[w + x]) - f64::from(psi_s[idx])) / dy
-            } else if y + 1 == h {
-                (f64::from(psi_s[idx]) - f64::from(psi_s[(y - 1) * w + x])) / dy
-            } else {
-                (f64::from(psi_s[(y + 1) * w + x]) - f64::from(psi_s[(y - 1) * w + x])) / (2.0 * dy)
-            };
-
-            // Zonal derivative -> northward velocity `v_o`.
-            let x_e = if x + 1 == w { 0 } else { x + 1 };
-            let x_w = if x == 0 { w - 1 } else { x - 1 };
-            let v_raw = (f64::from(psi_s[row_off + x_e]) - f64::from(psi_s[row_off + x_w]))
-                / (2.0 * dx)
-                * polar_taper;
+            // `y` increases southward, so `u_o = -(1/R) ∂ψ/∂φ = +∂ψ/∂y_south`.
+            let u_raw = geom.d_dy_south(psi_s, x, y);
+            let v_raw = geom.d_dx_east(psi_s, x, y) * polar_taper;
 
             // Smoothly saturate extreme strait/grid-corner speeds while preserving direction.
-            let speed = u_raw.hypot(v_raw);
-            let (u_val, v_val) = if speed > 1.0e-12 && max_speed > 0.0 {
-                let capped = max_speed * (speed / max_speed).tanh();
-                let scale = capped / speed;
-                (u_raw * scale, v_raw * scale)
-            } else {
-                (u_raw, v_raw)
-            };
-
+            let (u_val, v_val) = saturate_speed(u_raw, v_raw, cfg.max_current_speed_mps);
             u_out[idx] = to_f32(u_val);
             v_out[idx] = to_f32(v_val);
         }
@@ -505,14 +482,6 @@ fn radiative_equilibrium_sst_c(
     let cos_eff = eff_lat.cos().max(0.0);
     let span = cfg.sst_equator_c - cfg.sst_pole_c;
     cfg.sst_pole_c + span * cos_eff.powf(cfg.sst_lat_power) + global_temp_offset_c
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "ocean physical fields convert from f64 solver precision to f32 grid storage"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
 }
 
 #[cfg(test)]

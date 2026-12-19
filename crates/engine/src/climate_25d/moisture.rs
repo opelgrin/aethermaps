@@ -19,24 +19,33 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::climate::{
-    AtmosphereClimate, MONTHS_PER_YEAR, MoistureClimate, OceanClimate, OrographicDownscaleParams,
-    SimObserver, SimProgress, SimStage, TemperatureClimate,
+    AtmosphereClimate, DAYS_PER_MONTH, MONTHS_PER_YEAR, MoistureClimate, OceanClimate,
+    OrographicDownscaleParams, SECONDS_PER_DAY, SimObserver, SimProgress, SimStage,
+    TemperatureClimate, into_monthly,
 };
 use crate::climate_25d::atmosphere::{
-    Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA, atmospheric_declination_rad,
-    solve_ekman_winds, zonal_pressure_pa,
+    Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA, solve_ekman_winds, zonal_pressure_pa,
 };
-use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
+use crate::climate_25d::ocean::is_sea_ice;
+use crate::climate_25d::zonal_ocean_mean;
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid};
+use crate::grid::{EARTH_RADIUS_M, Grid, to_f32};
 use crate::params::PlanetParams;
+use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
     solve_spherical_pde_sequential,
 };
 
+/// Degrees of latitude per meter of meridional arc on the sphere.
+const DEG_LAT_PER_M: f64 = 180.0 / (PI * EARTH_RADIUS_M);
+/// Uniform lower-tropospheric Ekman drag (`s⁻¹`) for the moisture transport wind.
+const FREE_TROP_DRAG_INV_S: f64 = 3.6e-5;
+/// Speed cap (`m/s`) for the ~850 hPa moisture transport wind.
+const FREE_TROP_MAX_WIND_MPS: f64 = 14.0;
+
 /// Average seconds per calendar month (`365 / 12` days).
-const SECONDS_PER_MONTH: f64 = (365.0 / 12.0) * 86_400.0;
+const SECONDS_PER_MONTH: f64 = DAYS_PER_MONTH * SECONDS_PER_DAY;
 
 /// Internal physical tuning parameters for Stage 1.4 (kept separate from [`PlanetParams`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -124,6 +133,7 @@ pub(crate) fn solve_moisture_stage(
     atmosphere: &AtmosphereClimate,
     temperature: &TemperatureClimate,
     params: &PlanetParams,
+    atm_cfg: &Atmosphere25dConfig,
     cfg: &Moisture25dConfig,
     observer: &mut dyn SimObserver,
 ) -> Result<MoistureClimate, EngineError> {
@@ -145,68 +155,41 @@ pub(crate) fn solve_moisture_stage(
     let mut dh_dx = Vec::with_capacity(n);
     let mut dh_dy_north = Vec::with_capacity(n);
     let slope_step_m = geom.dy_m().max(180_000.0);
-    let dlat_per_m = 180.0 / (PI * EARTH_RADIUS_M);
-    let dlat_step = slope_step_m * dlat_per_m;
     let inv_two_step = 1.0 / (2.0 * slope_step_m);
 
     for y in 0..h {
         let row_off = y * w;
         let lat_deg = sim_elevation_m.lat_deg(y);
-        let cos_lat = geom.cos_lat(y);
-        let polar_taper = (cos_lat / 0.10).min(1.0);
-        let dlon_step = slope_step_m * dlat_per_m / cos_lat.max(0.08);
+        let polar_taper = (geom.cos_lat(y) / 0.10).min(1.0);
         for x in 0..w {
             let idx = row_off + x;
             let h_pos = f64::from(elev_s[idx].max(0.0));
             barrier_atten.push((-h_pos / cfg.barrier_scale_height_m).exp());
 
-            let lon_deg = sim_elevation_m.lon_deg(x);
-            let h_e = f64::from(
-                sim_elevation_m
-                    .sample_bilinear(lat_deg, lon_deg + dlon_step)
-                    .max(0.0),
+            let (dh_ew, dh_ns) = sample_land_height_diffs(
+                sim_elevation_m,
+                lat_deg,
+                sim_elevation_m.lon_deg(x),
+                slope_step_m,
             );
-            let h_w = f64::from(
-                sim_elevation_m
-                    .sample_bilinear(lat_deg, lon_deg - dlon_step)
-                    .max(0.0),
-            );
-            dh_dx.push(((h_e - h_w) * inv_two_step) * polar_taper);
-
-            let h_n = f64::from(
-                sim_elevation_m
-                    .sample_bilinear((lat_deg + dlat_step).min(89.5), lon_deg)
-                    .max(0.0),
-            );
-            let h_s = f64::from(
-                sim_elevation_m
-                    .sample_bilinear((lat_deg - dlat_step).max(-89.5), lon_deg)
-                    .max(0.0),
-            );
-            dh_dy_north.push((h_n - h_s) * inv_two_step);
+            dh_dx.push((dh_ew * inv_two_step) * polar_taper);
+            dh_dy_north.push(dh_ns * inv_two_step);
         }
     }
 
     let moisture_factor = f64::from(params.moisture_factor);
     let inv_evap_tau = 1.0 / cfg.ocean_evap_time_s;
     let base_cond_rate = 1.0 / cfg.base_condensation_time_s;
-    let freeze_threshold = SEAWATER_FREEZING_C + 0.05;
 
     // Column-moisture-weighted lower-tropospheric transport wind uses spatially uniform drag
     // (avoiding a fake coastal-friction convergence wall) at realistic lower-tropospheric speeds.
-    let free_trop_kappa = vec![3.6e-5_f64; n];
-    let free_trop_wind_cfg = Atmosphere25dConfig {
-        max_wind_speed_mps: 14.0,
-        ..Atmosphere25dConfig::default()
-    };
+    let free_trop_kappa = vec![FREE_TROP_DRAG_INV_S; n];
 
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
         absolute_tolerance: 1.0e-11,
         max_iterations: 400,
     };
-
-    let atm_cfg = Atmosphere25dConfig::default();
 
     observer.on_progress(SimProgress {
         stage: SimStage::MoistureAndPrecipitation,
@@ -219,11 +202,8 @@ pub(crate) fn solve_moisture_stage(
     let monthly_results: Vec<MoistureMonthOutput> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
         .map(|month| -> Result<MoistureMonthOutput, EngineError> {
-            let dec_rad = atmospheric_declination_rad(
-                month,
-                params.axial_tilt_deg,
-                atm_cfg.seasonal_lag_days,
-            );
+            let dec_rad =
+                solar_declination_rad(month, params.axial_tilt_deg, atm_cfg.seasonal_lag_days);
             let dec_deg = dec_rad.to_degrees();
             let nh_summer = (dec_deg / 23.44).clamp(-1.3, 1.3);
             let sst_s = ocean.sst_monthly_c[month].as_slice();
@@ -239,7 +219,7 @@ pub(crate) fn solve_moisture_stage(
             for y in 0..h {
                 let lat_rad = geom.lat_rad(y);
                 let lat_deg = lat_rad.to_degrees();
-                let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, &atm_cfg);
+                let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, atm_cfg);
                 let mid_lat_w = ((lat_deg.abs() - 26.0) / 12.0).clamp(0.0, 1.0);
                 // Winter-hemisphere baroclinic thermal-wind deepening of subpolar westerly trough
                 let nh_winter_trough = -cfg.winter_westerly_trough_pa
@@ -265,12 +245,15 @@ pub(crate) fn solve_moisture_stage(
             let p_trop_grid = Grid::from_vec(w, h, p_trop_data)?;
             let p_trop_s = p_trop_grid.as_slice();
             let (u_q_grid, v_q_grid) =
-                solve_ekman_winds(geom, &p_trop_grid, &free_trop_kappa, &free_trop_wind_cfg)?;
+                solve_ekman_winds(geom, &p_trop_grid, &free_trop_kappa, FREE_TROP_MAX_WIND_MPS)?;
             let u_s = u_q_grid.as_slice();
             let v_s = v_q_grid.as_slice();
 
             // 1. Zonal mean ocean SST per latitude row (for cold/warm boundary current anomaly).
-            let zonal_sst = zonal_mean_ocean_sst(w, h, mask_s, sst_s);
+            let zonal_sst: Vec<f64> = zonal_ocean_mean(w, mask_s, sst_s)
+                .into_iter()
+                .map(|mean| mean.unwrap_or(0.0))
+                .collect();
 
             // 2. Exact finite-volume spherical wind divergence `∇ · u` (`s⁻¹`).
             let wind_div = compute_spherical_divergence(geom, u_s, v_s);
@@ -330,11 +313,7 @@ pub(crate) fn solve_moisture_stage(
                             cfg.cold_current_evap_sensitivity
                         };
                         let current_stab = (sens * sst_anom).exp();
-                        let ice_factor = if sst_val <= freeze_threshold {
-                            0.12
-                        } else {
-                            1.0
-                        };
+                        let ice_factor = if is_sea_ice(sst_val) { 0.12 } else { 1.0 };
                         q_sat
                             * inv_evap_tau
                             * wind_boost
@@ -481,38 +460,11 @@ pub(crate) fn solve_moisture_stage(
         v_q_months.push(m.v_q);
     }
 
-    let precipitable_water_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] =
-        q_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
-    let evaporation_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] =
-        evap_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
-    let precip_synoptic_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] = precip_months
-        .try_into()
-        .map_err(|_| EngineError::BufferLengthMismatch {
-            expected: MONTHS_PER_YEAR,
-            actual: 0,
-        })?;
-    let transport_wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = u_q_months
-        .try_into()
-        .map_err(|_| EngineError::BufferLengthMismatch {
-            expected: MONTHS_PER_YEAR,
-            actual: 0,
-        })?;
-    let transport_wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = v_q_months
-        .try_into()
-        .map_err(|_| EngineError::BufferLengthMismatch {
-            expected: MONTHS_PER_YEAR,
-            actual: 0,
-        })?;
+    let precipitable_water_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(q_months)?;
+    let evaporation_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(evap_months)?;
+    let precip_synoptic_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(precip_months)?;
+    let transport_wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(u_q_months)?;
+    let transport_wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(v_q_months)?;
 
     Ok(MoistureClimate {
         precipitable_water_monthly_mm,
@@ -544,7 +496,6 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     // `512×256` .. `4096×2048` edit grids without amplifying single-pixel elevation noise.
     let dy_m = edit_effective_elev_m.dy_m();
     let grad_step_m = dy_m.max(25_000.0);
-    let dlat_per_m = 180.0 / (PI * EARTH_RADIUS_M);
 
     Grid::from_par_fn(w, h, |x, y| {
         let lat = edit_effective_elev_m.lat_deg(y);
@@ -565,10 +516,10 @@ pub(crate) fn downscale_orographic_precip_month_mm(
         }
 
         let cos_lat = lat.to_radians().cos().max(0.08);
-        let dlon_per_m = dlat_per_m / cos_lat;
+        let dlon_per_m = DEG_LAT_PER_M / cos_lat;
         // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
         let upwind_dlon_per_m = -(u / speed) * dlon_per_m;
-        let upwind_dlat_per_m = -(v / speed) * dlat_per_m;
+        let upwind_dlat_per_m = -(v / speed) * DEG_LAT_PER_M;
 
         // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
         let fallout_m = (speed * params.fallout_time_s).clamp(25_000.0, 110_000.0);
@@ -588,7 +539,6 @@ pub(crate) fn downscale_orographic_precip_month_mm(
                 u,
                 v,
                 grad_step_m,
-                dlat_per_m,
             );
             let weight = (-frac).exp();
             w_sum += weight * w_orog;
@@ -623,6 +573,26 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     })
 }
 
+/// Samples east-minus-west and north-minus-south land heights (`m`, ocean clamped to `0`)
+/// around `(lat_deg, lon_deg)` at `±step_m` physical distance (a `2 step_m` baseline).
+#[inline]
+fn sample_land_height_diffs(
+    elev: &Grid<f32>,
+    lat_deg: f64,
+    lon_deg: f64,
+    step_m: f64,
+) -> (f64, f64) {
+    let dlat = step_m * DEG_LAT_PER_M;
+    let dlon = dlat / lat_deg.to_radians().cos().max(0.08);
+    let land = |lat: f64, lon: f64| f64::from(elev.sample_bilinear(lat, lon).max(0.0));
+
+    let h_e = land(lat_deg, lon_deg + dlon);
+    let h_w = land(lat_deg, lon_deg - dlon);
+    let h_n = land((lat_deg + dlat).min(89.5), lon_deg);
+    let h_s = land((lat_deg - dlat).max(-89.5), lon_deg);
+    (h_e - h_w, h_n - h_s)
+}
+
 /// Evaluates `u * dh/dx + v * dh/dy_north` (`m/s`) at `(lat_deg, lon_deg)` over physical distance `step_m`.
 #[inline]
 fn sample_orographic_vertical_vel(
@@ -632,25 +602,10 @@ fn sample_orographic_vertical_vel(
     u_mps: f64,
     v_mps: f64,
     step_m: f64,
-    dlat_per_m: f64,
 ) -> f64 {
-    let cos_lat = lat_deg.to_radians().cos().max(0.08);
-    let dlon = step_m * dlat_per_m / cos_lat;
-    let dlat = step_m * dlat_per_m;
-
-    let h_e = f64::from(elev.sample_bilinear(lat_deg, lon_deg + dlon).max(0.0));
-    let h_w = f64::from(elev.sample_bilinear(lat_deg, lon_deg - dlon).max(0.0));
-    let h_n = f64::from(
-        elev.sample_bilinear((lat_deg + dlat).min(89.5), lon_deg)
-            .max(0.0),
-    );
-    let h_s = f64::from(
-        elev.sample_bilinear((lat_deg - dlat).max(-89.5), lon_deg)
-            .max(0.0),
-    );
-
+    let (dh_ew, dh_ns) = sample_land_height_diffs(elev, lat_deg, lon_deg, step_m);
     let inv_span = 1.0 / (2.0 * step_m);
-    u_mps * (h_e - h_w) * inv_span + v_mps * (h_n - h_s) * inv_span
+    u_mps * dh_ew * inv_span + v_mps * dh_ns * inv_span
 }
 
 /// Computes exact finite-volume spherical divergence `∇ · u` (`s⁻¹`) matching `spherical_pde.rs`.
@@ -689,32 +644,6 @@ fn compute_spherical_divergence(geom: &SphericalGeometry, u_s: &[f32], v_s: &[f3
         }
     }
     div
-}
-
-fn zonal_mean_ocean_sst(w: usize, h: usize, mask_s: &[u8], sst_s: &[f32]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(h);
-    for y in 0..h {
-        let row_off = y * w;
-        let mut sum = 0.0_f64;
-        let mut count = 0_usize;
-        for x in 0..w {
-            let idx = row_off + x;
-            if mask_s[idx] != 0 {
-                sum += f64::from(sst_s[idx]);
-                count += 1;
-            }
-        }
-        out.push(if count > 0 { sum / count as f64 } else { 0.0 });
-    }
-    out
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "moisture solver fields convert from f64 precision to f32 grid storage"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
 }
 
 #[cfg(test)]

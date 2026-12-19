@@ -6,13 +6,60 @@
 
 use serde::{Deserialize, Serialize};
 
+use rayon::prelude::*;
+
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
 use crate::{DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH};
 
 /// Number of calendar months simulated per annual cycle (`0 = Jan .. 11 = Dec`).
 pub const MONTHS_PER_YEAR: usize = 12;
+
+/// Days per (non-leap) calendar year.
+pub(crate) const DAYS_PER_YEAR: f64 = 365.0;
+/// Average days per calendar month (`365 / 12`).
+pub(crate) const DAYS_PER_MONTH: f64 = DAYS_PER_YEAR / MONTHS_PER_YEAR as f64;
+/// Seconds per day.
+pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
+
+/// Converts a per-month `Vec` (e.g. collected from a parallel month loop) into a fixed
+/// `[T; MONTHS_PER_YEAR]` array.
+pub(crate) fn into_monthly<T>(months: Vec<T>) -> Result<[T; MONTHS_PER_YEAR], EngineError> {
+    let actual = months.len();
+    months
+        .try_into()
+        .map_err(|_| EngineError::BufferLengthMismatch {
+            expected: MONTHS_PER_YEAR,
+            actual,
+        })
+}
+
+/// Validates a calendar month index (`0..12`).
+const fn check_month(month: usize) -> Result<(), EngineError> {
+    if month < MONTHS_PER_YEAR {
+        Ok(())
+    } else {
+        Err(EngineError::InvalidParameter {
+            name: "month",
+            value: month as f32,
+            min: 0.0,
+            max: (MONTHS_PER_YEAR - 1) as f32,
+        })
+    }
+}
+
+/// Applies the environmental lapse rate to a sea-level-equivalent temperature over land
+/// (`elev_m > 0`); ocean and sea-level cells are returned unchanged.
+#[inline]
+#[must_use]
+pub(crate) fn apply_lapse_rate_c(t_sealevel_c: f32, elev_m: f32, lapse_rate_c_per_m: f32) -> f32 {
+    if elev_m > 0.0 {
+        t_sealevel_c - lapse_rate_c_per_m * elev_m
+    } else {
+        t_sealevel_c
+    }
+}
 
 /// Identifier for the built-in 2.5D climate solver (recorded in `.aether` manifests and reports).
 pub const CLIMATE_ENGINE_25D_ID: &str = "aether-2.5d";
@@ -248,28 +295,17 @@ impl TemperatureClimate {
         month: usize,
         edit_effective_elev_m: &Grid<f32>,
     ) -> Result<Grid<f32>, EngineError> {
-        let Some(sl_grid) = self.sealevel_temp_monthly_c.get(month) else {
-            return Err(EngineError::InvalidParameter {
-                name: "month",
-                value: month as f32,
-                min: 0.0,
-                max: (MONTHS_PER_YEAR - 1) as f32,
-            });
-        };
+        check_month(month)?;
         let w = edit_effective_elev_m.width();
         let h = edit_effective_elev_m.height();
-        let lapse = self.lapse_rate_c_per_m;
 
         Grid::from_par_fn(w, h, |x, y| {
-            let lat = edit_effective_elev_m.lat_deg(y);
-            let lon = edit_effective_elev_m.lon_deg(x);
-            let t_sl = sl_grid.sample_bilinear(lat, lon);
-            let elev_m = *edit_effective_elev_m.get(x, y);
-            if elev_m > 0.0 {
-                t_sl - lapse * elev_m
-            } else {
-                t_sl
-            }
+            self.sample_point_c(
+                month,
+                edit_effective_elev_m.lat_deg(y),
+                edit_effective_elev_m.lon_deg(x),
+                *edit_effective_elev_m.get(x, y),
+            )
         })
     }
 
@@ -278,11 +314,7 @@ impl TemperatureClimate {
     #[must_use]
     pub fn sample_point_c(&self, month: usize, lat_deg: f64, lon_deg: f64, elev_m: f32) -> f32 {
         let t_sl = self.sealevel_temp_monthly_c[month].sample_bilinear(lat_deg, lon_deg);
-        if elev_m > 0.0 {
-            t_sl - self.lapse_rate_c_per_m * elev_m
-        } else {
-            t_sl
-        }
+        apply_lapse_rate_c(t_sl, elev_m, self.lapse_rate_c_per_m)
     }
 }
 
@@ -374,14 +406,7 @@ impl MoistureClimate {
         month: usize,
         edit_effective_elev_m: &Grid<f32>,
     ) -> Result<Grid<f32>, EngineError> {
-        if month >= MONTHS_PER_YEAR {
-            return Err(EngineError::InvalidParameter {
-                name: "month",
-                value: month as f32,
-                min: 0.0,
-                max: (MONTHS_PER_YEAR - 1) as f32,
-            });
-        }
+        check_month(month)?;
         crate::climate_25d::moisture::downscale_orographic_precip_month_mm(
             &self.precip_synoptic_monthly_mm[month],
             &self.transport_wind_u_monthly_mps[month],
@@ -402,22 +427,12 @@ impl MoistureClimate {
         let mut total = vec![0.0_f64; w * h];
         for month in 0..MONTHS_PER_YEAR {
             let monthly = self.downscale_precip_month_mm(month, edit_effective_elev_m)?;
-            for (acc, &p) in total.iter_mut().zip(monthly.as_slice().iter()) {
-                *acc += f64::from(p);
-            }
+            total
+                .par_iter_mut()
+                .zip(monthly.as_slice().par_iter())
+                .for_each(|(acc, &p)| *acc += f64::from(p));
         }
-        let out: Vec<f32> = total
-            .into_iter()
-            .map(|v| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "annual precipitation converts back to f32 grid precision"
-                )]
-                let val = v as f32;
-                val
-            })
-            .collect();
-        Grid::from_vec(w, h, out)
+        Grid::from_vec(w, h, total.into_par_iter().map(to_f32).collect())
     }
 }
 
@@ -462,46 +477,25 @@ impl SimClimate {
 }
 
 fn sum_monthly_grid(months: &[Grid<f32>; MONTHS_PER_YEAR]) -> Grid<f32> {
-    let width = months[0].width();
-    let height = months[0].height();
-    let len = width * height;
-    let mut sum = vec![0.0_f32; len];
-    for (i, slot) in sum.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        for month in months {
-            acc += f64::from(month.as_slice()[i]);
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "annual sum scalar converts back to f32 grid precision"
-        )]
-        {
-            *slot = acc as f32;
-        }
-    }
-    Grid::from_vec(width, height, sum).unwrap_or_else(|_| months[0].clone())
+    fold_monthly_grid(months, 1.0)
 }
 
 fn mean_monthly_grid(months: &[Grid<f32>; MONTHS_PER_YEAR]) -> Grid<f32> {
-    let width = months[0].width();
-    let height = months[0].height();
-    let len = width * height;
-    let mut mean = vec![0.0_f32; len];
-    let inv_months = 1.0_f64 / MONTHS_PER_YEAR as f64;
-    for (i, slot) in mean.iter_mut().enumerate() {
-        let mut sum = 0.0_f64;
-        for month in months {
-            sum += f64::from(month.as_slice()[i]);
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "annual mean scalar converts back to f32 grid precision"
-        )]
-        {
-            *slot = (sum * inv_months) as f32;
-        }
-    }
-    Grid::from_vec(width, height, mean).unwrap_or_else(|_| months[0].clone())
+    fold_monthly_grid(months, 1.0 / MONTHS_PER_YEAR as f64)
+}
+
+/// Sums the 12 monthly grids per cell in `f64`, then scales by `scale`.
+fn fold_monthly_grid(months: &[Grid<f32>; MONTHS_PER_YEAR], scale: f64) -> Grid<f32> {
+    let w = months[0].width();
+    let h = months[0].height();
+    Grid::from_par_fn(w, h, |x, y| {
+        let i = y * w + x;
+        let sum = months
+            .iter()
+            .fold(0.0_f64, |acc, m| acc + f64::from(m.as_slice()[i]));
+        to_f32(sum * scale)
+    })
+    .expect("monthly grids share already-validated dimensions")
 }
 
 #[cfg(test)]

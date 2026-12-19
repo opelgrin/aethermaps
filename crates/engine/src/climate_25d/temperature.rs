@@ -15,13 +15,13 @@ use rayon::prelude::*;
 
 use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
-    SimProgress, SimStage, TemperatureClimate,
+    SimProgress, SimStage, TemperatureClimate, apply_lapse_rate_c, into_monthly,
 };
-use crate::climate_25d::atmosphere::atmospheric_declination_rad;
-use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
+use crate::climate_25d::ocean::{SEAWATER_FREEZING_C, is_sea_ice};
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
+use crate::solar::{daily_insolation_geom, solar_declination_rad};
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
     solve_spherical_pde_sequential,
@@ -72,10 +72,7 @@ impl Default for Temperature25dConfig {
 /// (combines exact hour-angle solar integral, noon zenith transmission, and polar albedo).
 #[must_use]
 fn surface_insolation_index(lat_rad: f64, dec_rad: f64) -> f64 {
-    let cos_h0 = (-lat_rad.tan() * dec_rad.tan()).clamp(-1.0, 1.0);
-    let h0 = cos_h0.acos();
-    let raw_i =
-        (h0 * lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * h0.sin()).max(0.0);
+    let raw_i = daily_insolation_geom(lat_rad, dec_rad);
     let cos_noon = (lat_rad - dec_rad).cos().max(0.0);
     let transmission = 0.40 + 0.60 * cos_noon;
     let sin_lat = lat_rad.sin();
@@ -140,11 +137,10 @@ pub(crate) fn solve_temperature_stage(
     let mask_s = ocean_mask.as_slice();
     let elev_s = sim_elevation_m.as_slice();
     let lapse = cfg.lapse_rate_c_per_m;
-    let freeze_threshold = SEAWATER_FREEZING_C + 0.05;
 
     // Precompute annual-mean absorbed insolation per latitude row for thermal buffering.
     let dec_months: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
-        atmospheric_declination_rad(m, params.axial_tilt_deg, cfg.seasonal_lag_days)
+        solar_declination_rad(m, params.axial_tilt_deg, cfg.seasonal_lag_days)
     });
     let annual_insol_by_row: Vec<f64> = (0..h)
         .map(|y| {
@@ -188,7 +184,7 @@ pub(crate) fn solve_temperature_stage(
                         guess_data.push(to_f32(t_rad));
                     } else {
                         let sst_val = sst_s[idx];
-                        let ocean_air_c = if sst_val <= freeze_threshold {
+                        let ocean_air_c = if is_sea_ice(sst_val) {
                             // Sea ice insulates winter polar air from liquid seawater.
                             let freeze_f64 = f64::from(SEAWATER_FREEZING_C);
                             let cold_delta = (t_rad - freeze_f64).min(0.0);
@@ -223,15 +219,12 @@ pub(crate) fn solve_temperature_stage(
             )?;
 
             let sealevel_grid = sol.field;
-            let mut surface_data = Vec::with_capacity(n);
-            for (&t_sl, &elev_m) in sealevel_grid.as_slice().iter().zip(elev_s.iter()) {
-                let t_surf = if elev_m > 0.0 {
-                    t_sl - lapse * elev_m
-                } else {
-                    t_sl
-                };
-                surface_data.push(t_surf);
-            }
+            let surface_data: Vec<f32> = sealevel_grid
+                .as_slice()
+                .iter()
+                .zip(elev_s)
+                .map(|(&t_sl, &elev_m)| apply_lapse_rate_c(t_sl, elev_m, lapse))
+                .collect();
             let surface_grid = Grid::from_vec(w, h, surface_data)?;
             Ok((sealevel_grid, surface_grid))
         })
@@ -244,33 +237,14 @@ pub(crate) fn solve_temperature_stage(
         surface_months.push(surface_grid);
     }
 
-    let sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = sealevel_months
-        .try_into()
-        .map_err(|_| EngineError::BufferLengthMismatch {
-            expected: MONTHS_PER_YEAR,
-            actual: 0,
-        })?;
-    let surface_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] =
-        surface_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
+    let sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(sealevel_months)?;
+    let surface_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(surface_months)?;
 
     Ok(TemperatureClimate {
         sealevel_temp_monthly_c,
         surface_temp_monthly_c,
         lapse_rate_c_per_m: lapse,
     })
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "temperature solver fields convert from f64 precision to f32 grid storage"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
 }
 
 #[cfg(test)]

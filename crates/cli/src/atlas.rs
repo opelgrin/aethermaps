@@ -2,10 +2,11 @@
 
 use std::path::Path;
 
-use aether_engine::{ClassificationMaps, D8_OFFSETS, Grid, HydrologyMaps, LakeKind, SimClimate};
+use aether_engine::{D8_OFFSETS, Grid, HydrologyMaps, LakeKind};
 use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 
+use crate::WorldRun;
 use crate::fixtures::{LandmarkRef, OceanSstContrast};
 use crate::font::{draw_text, draw_text_centered, draw_text_right};
 use crate::palette::{
@@ -85,20 +86,20 @@ pub(crate) struct ImageDiffMetrics {
 }
 
 /// Renders a 2x3 multi-panel Stage 1.5 visual atlas and saves it to `out_path`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "atlas composer combines distinct climate, classification, and hydrology layers"
-)]
 pub(crate) fn render_world_atlas(
-    edit_elev: &Grid<f32>,
-    climate: &SimClimate,
-    sim_classes: &ClassificationMaps,
-    edit_classes: &ClassificationMaps,
-    hydrology: &HydrologyMaps,
+    run: &WorldRun,
     summary: &AtlasSummary<'_>,
     earth_refs: Option<EarthOverlayRefs<'_>>,
     out_path: &Path,
 ) -> Result<()> {
+    let WorldRun {
+        edit: edit_elev,
+        climate,
+        sim_classes,
+        edit_classes,
+        hydro: hydrology,
+        ..
+    } = run;
     let canvas_w = MARGIN * 2 + PANEL_W * 3 + GUTTER * 2;
     let canvas_h = MARGIN * 2 + HEADER_H + PANEL_H * 2 + GUTTER;
     let mut img = RgbaImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
@@ -132,7 +133,49 @@ pub(crate) fn render_world_atlas(
     );
 
     let annual_sst = climate.ocean.annual_mean_sst_c();
-    let precip_annual_edit = climate.moisture.downscale_annual_precip_mm(edit_elev)?;
+    let (edit_w, edit_h) = (edit_elev.width(), edit_elev.height());
+
+    // Annual Smith-Barstad precipitation panel (shared by Earth and fantasy layouts).
+    let draw_precip_panel = |img: &mut RgbaImage, col: u32, row: u32, n: u32| {
+        let title = format!("{n}. ANNUAL PRECIPITATION ({edit_w}X{edit_h} SMITH-BARSTAD)");
+        let (ox, oy) = open_panel(img, col, row, &title);
+        render_scalar_on_land_map(
+            img,
+            (ox, oy),
+            &hydrology.annual_precip_mm,
+            edit_elev,
+            precip_annual_color,
+            0.88,
+        );
+        draw_precip_annual_colorbar(img, ox, oy + MAP_H + 6, MAP_W);
+        (ox, oy)
+    };
+    // Hillshaded biomes + rivers & lakes panel (shared by Earth and fantasy layouts).
+    let draw_biome_panel = |img: &mut RgbaImage, col: u32, row: u32, n: u32| {
+        let title = format!("{n}. BIOMES + RIVERS & LAKES ({edit_w}X{edit_h})");
+        let (ox, oy) = open_panel(img, col, row, &title);
+        render_shaded_biome_with_lakes(
+            img,
+            ox,
+            oy,
+            &edit_classes.biome,
+            &hydrology.lake_mask,
+            edit_elev,
+        );
+        draw_river_network(img, ox, oy, hydrology);
+        draw_caption(
+            img,
+            ox,
+            oy,
+            &format!(
+                "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
+                report.biome_class_count,
+                report.freshwater_lake_count,
+                report.endorheic_lake_count,
+                report.max_discharge_m3ps
+            ),
+        );
+    };
 
     // Panel (0, 0): Full-resolution elevation + hillshade
     let edit_title = format!(
@@ -161,45 +204,12 @@ pub(crate) fn render_world_atlas(
     draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
     if let Some(refs) = earth_refs {
-        // Panel (2, 0): Annual Precipitation (Smith-Barstad Downscaled)
-        let precip_title = format!(
-            "3. ANNUAL PRECIPITATION ({}X{} SMITH-BARSTAD)",
-            edit_elev.width(),
-            edit_elev.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 2, 0, &precip_title);
-        render_precip_annual_map(&mut img, ox, oy, &precip_annual_edit, edit_elev);
+        // Panel (2, 0): Annual Precipitation (Smith-Barstad Downscaled) + Landmarks
+        let (ox, oy) = draw_precip_panel(&mut img, 2, 0, 3);
         draw_landmarks(&mut img, ox, oy, refs.landmarks);
-        draw_precip_annual_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
         // Panel (0, 1): Modeled Ecological Biomes + Rivers & Lakes (High-Res Hillshaded)
-        let biome_title = format!(
-            "4. BIOMES + RIVERS & LAKES ({}X{})",
-            edit_elev.width(),
-            edit_elev.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 0, 1, &biome_title);
-        render_shaded_biome_with_lakes(
-            &mut img,
-            ox,
-            oy,
-            &edit_classes.biome,
-            &hydrology.lake_mask,
-            edit_elev,
-        );
-        draw_river_network(&mut img, ox, oy, hydrology);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            &format!(
-                "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
-                report.biome_class_count,
-                report.freshwater_lake_count,
-                report.endorheic_lake_count,
-                report.max_discharge_m3ps
-            ),
-        );
+        draw_biome_panel(&mut img, 0, 1, 4);
 
         // Panel (1, 1): Modeled Köppen-Geiger (Sim Grid) + Landmarks
         let mod_k_title = format!(
@@ -254,17 +264,17 @@ pub(crate) fn render_world_atlas(
             edit_elev.height()
         );
         let (ox, oy) = open_panel(&mut img, 2, 0, &jul_title);
-        render_temperature_map(&mut img, ox, oy, &temp_jul_edit, edit_elev);
+        render_scalar_on_land_map(
+            &mut img,
+            (ox, oy),
+            &temp_jul_edit,
+            edit_elev,
+            temperature_color,
+            0.85,
+        );
         draw_temperature_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-        let precip_title = format!(
-            "4. ANNUAL PRECIPITATION ({}X{} SMITH-BARSTAD)",
-            edit_elev.width(),
-            edit_elev.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 0, 1, &precip_title);
-        render_precip_annual_map(&mut img, ox, oy, &precip_annual_edit, edit_elev);
-        draw_precip_annual_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+        draw_precip_panel(&mut img, 0, 1, 4);
 
         let koppen_title = format!(
             "5. MODELED KOPPEN-GEIGER ({}X{})",
@@ -283,33 +293,7 @@ pub(crate) fn render_world_atlas(
             ),
         );
 
-        let biome_title = format!(
-            "6. BIOMES + RIVERS & LAKES ({}X{})",
-            edit_elev.width(),
-            edit_elev.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 2, 1, &biome_title);
-        render_shaded_biome_with_lakes(
-            &mut img,
-            ox,
-            oy,
-            &edit_classes.biome,
-            &hydrology.lake_mask,
-            edit_elev,
-        );
-        draw_river_network(&mut img, ox, oy, hydrology);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            &format!(
-                "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
-                report.biome_class_count,
-                report.freshwater_lake_count,
-                report.endorheic_lake_count,
-                report.max_discharge_m3ps
-            ),
-        );
+        draw_biome_panel(&mut img, 2, 1, 6);
     }
 
     img.save(out_path)
@@ -458,6 +442,36 @@ fn render_map(
     stroke_rect(img, ox, oy, MAP_W, MAP_H, BORDER_COLOR);
 }
 
+/// Whether `(sx, sy)` sits on a class boundary of `is_inside` against its east or south neighbour.
+fn is_edge<T: Copy>(grid: &Grid<T>, sx: usize, sy: usize, is_inside: impl Fn(T) -> bool) -> bool {
+    let c = is_inside(*grid.get(sx, sy));
+    let (east, south) = east_south(grid, sx, sy);
+    c != is_inside(east) || c != is_inside(south)
+}
+
+/// Darkens coastline pixels by `coast_alpha` and blends the 30° graticule on top, using
+/// `grat_alpha.0` on the equator / prime meridian and `grat_alpha.1` elsewhere.
+fn overlay_coast_graticule(
+    mut pixel: Rgba<u8>,
+    is_coast: bool,
+    coast_alpha: f32,
+    (px, py): (u32, u32),
+    (major_alpha, minor_alpha): (f32, f32),
+) -> Rgba<u8> {
+    if is_coast {
+        pixel = blend(pixel, COAST_COLOR, coast_alpha);
+    }
+    if is_graticule_pixel(px, py) {
+        let alpha = if py == MAP_H / 2 || px == MAP_W / 2 {
+            major_alpha
+        } else {
+            minor_alpha
+        };
+        pixel = blend(pixel, GRATICULE_COLOR, alpha);
+    }
+    pixel
+}
+
 fn render_elevation_map(img: &mut RgbaImage, ox: u32, oy: u32, grid: &Grid<f32>) {
     let dx_rows_m: Vec<f64> = (0..grid.height())
         .map(|y| grid.dx_m(y).max(1_000.0))
@@ -494,24 +508,14 @@ fn render_elevation_map(img: &mut RgbaImage, ox: u32, oy: u32, grid: &Grid<f32>)
                 (elevation_color(elev), 1.0)
             };
 
-            let mut pixel = apply_shade(base_rgb, shade);
-
-            // Crisp coastline contour on sign transition
-            let (east, south) = east_south(grid, sx, sy);
-            if is_land != (east >= 0.0) || is_land != (south >= 0.0) {
-                pixel = blend(pixel, COAST_COLOR, 0.72);
-            }
-
-            // Subtle 30-degree graticule gridlines
-            if is_graticule_pixel(px, py) {
-                let alpha = if py == MAP_H / 2 || px == MAP_W / 2 {
-                    0.32
-                } else {
-                    0.16
-                };
-                pixel = blend(pixel, GRATICULE_COLOR, alpha);
-            }
-            pixel
+            // Crisp coastline contour on sign transition + subtle 30-degree graticule.
+            overlay_coast_graticule(
+                apply_shade(base_rgb, shade),
+                is_edge(grid, sx, sy, |e| e >= 0.0),
+                0.72,
+                (px, py),
+                (0.32, 0.16),
+            )
         },
     );
 }
@@ -524,78 +528,44 @@ fn render_sst_map(img: &mut RgbaImage, ox: u32, oy: u32, sst_c: &Grid<f32>, ocea
         (sst_c.width(), sst_c.height()),
         |px, py, sx, sy| {
             let is_ocean = *ocean_mask.get(sx, sy) != 0;
-            let mut pixel = if is_ocean {
+            let pixel = if is_ocean {
                 opaque(sst_color(*sst_c.get(sx, sy)))
             } else {
                 LAND_MASK_COLOR
             };
-            let (east_m, south_m) = east_south(ocean_mask, sx, sy);
-            if is_ocean != (east_m != 0) || is_ocean != (south_m != 0) {
-                pixel = blend(pixel, COAST_COLOR, 0.78);
-            }
-            if is_graticule_pixel(px, py) {
-                let alpha = if py == MAP_H / 2 || px == MAP_W / 2 {
-                    0.26
-                } else {
-                    0.14
-                };
-                pixel = blend(pixel, GRATICULE_COLOR, alpha);
-            }
-            pixel
+            overlay_coast_graticule(
+                pixel,
+                is_edge(ocean_mask, sx, sy, |m| m != 0),
+                0.78,
+                (px, py),
+                (0.26, 0.14),
+            )
         },
     );
 }
 
-fn render_temperature_map(
+/// Renders a continuous edit-grid field through `color_fn` with the `edit_elev` coastline.
+fn render_scalar_on_land_map(
     img: &mut RgbaImage,
-    ox: u32,
-    oy: u32,
-    temp_c: &Grid<f32>,
+    (ox, oy): (u32, u32),
+    field: &Grid<f32>,
     edit_elev: &Grid<f32>,
+    color_fn: impl Fn(f32) -> [u8; 3],
+    coast_alpha: f32,
 ) {
     render_map(
         img,
         ox,
         oy,
-        (temp_c.width(), temp_c.height()),
+        (field.width(), field.height()),
         |px, py, sx, sy| {
-            let mut pixel = opaque(temperature_color(*temp_c.get(sx, sy)));
-            let is_land = *edit_elev.get(sx, sy) >= 0.0;
-            let (east_e, south_e) = east_south(edit_elev, sx, sy);
-            if is_land != (east_e >= 0.0) || is_land != (south_e >= 0.0) {
-                pixel = blend(pixel, COAST_COLOR, 0.85);
-            }
-            if is_graticule_pixel(px, py) {
-                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
-            }
-            pixel
-        },
-    );
-}
-
-fn render_precip_annual_map(
-    img: &mut RgbaImage,
-    ox: u32,
-    oy: u32,
-    precip_mm: &Grid<f32>,
-    edit_elev: &Grid<f32>,
-) {
-    render_map(
-        img,
-        ox,
-        oy,
-        (precip_mm.width(), precip_mm.height()),
-        |px, py, sx, sy| {
-            let mut pixel = opaque(precip_annual_color(*precip_mm.get(sx, sy)));
-            let is_land = *edit_elev.get(sx, sy) >= 0.0;
-            let (east_e, south_e) = east_south(edit_elev, sx, sy);
-            if is_land != (east_e >= 0.0) || is_land != (south_e >= 0.0) {
-                pixel = blend(pixel, COAST_COLOR, 0.88);
-            }
-            if is_graticule_pixel(px, py) {
-                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
-            }
-            pixel
+            overlay_coast_graticule(
+                opaque(color_fn(*field.get(sx, sy))),
+                is_edge(edit_elev, sx, sy, |e| e >= 0.0),
+                coast_alpha,
+                (px, py),
+                (0.16, 0.16),
+            )
         },
     );
 }
@@ -721,16 +691,13 @@ where
         oy,
         (grid.width(), grid.height()),
         |px, py, sx, sy| {
-            let id = *grid.get(sx, sy);
-            let mut pixel = opaque(palette_fn(id));
-            let (east_id, south_id) = east_south(grid, sx, sy);
-            if (id == 0) != (east_id == 0) || (id == 0) != (south_id == 0) {
-                pixel = blend(pixel, COAST_COLOR, 0.65);
-            }
-            if is_graticule_pixel(px, py) {
-                pixel = blend(pixel, GRATICULE_COLOR, 0.18);
-            }
-            pixel
+            overlay_coast_graticule(
+                opaque(palette_fn(*grid.get(sx, sy))),
+                is_edge(grid, sx, sy, |id| id == 0),
+                0.65,
+                (px, py),
+                (0.18, 0.18),
+            )
         },
     );
 }
@@ -752,7 +719,7 @@ fn render_shaded_biome_with_lakes(
         |px, py, sx, sy| {
             let id = *biome_grid.get(sx, sy);
             let lake = *lake_mask.get(sx, sy);
-            let mut pixel = if id == 0 {
+            let pixel = if id == 0 {
                 opaque(biome_color(0))
             } else if lake == LakeKind::Freshwater.id() {
                 opaque(FRESHWATER_LAKE_COLOR)
@@ -770,14 +737,13 @@ fn render_shaded_biome_with_lakes(
                 let shade_f32 = shade as f32;
                 apply_shade(rgb, shade_f32)
             };
-            let (east_id, south_id) = east_south(biome_grid, sx, sy);
-            if (id == 0) != (east_id == 0) || (id == 0) != (south_id == 0) {
-                pixel = blend(pixel, COAST_COLOR, 0.65);
-            }
-            if is_graticule_pixel(px, py) {
-                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
-            }
-            pixel
+            overlay_coast_graticule(
+                pixel,
+                is_edge(biome_grid, sx, sy, |id| id == 0),
+                0.65,
+                (px, py),
+                (0.16, 0.16),
+            )
         },
     );
 }
@@ -914,11 +880,20 @@ fn draw_lat_lon_dot(
     }
 }
 
-fn draw_sst_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+/// Draws a horizontal colorbar of `width` px whose color at fraction `t in 0..=1` is
+/// `color_at(t)`, with five evenly spaced labels (the middle one accented).
+fn draw_colorbar(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    width: u32,
+    color_at: impl Fn(f32) -> [u8; 3],
+    labels: [&str; 5],
+) {
     let bar_h = 10_u32;
     for px in 0..width {
         let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let c = opaque(sst_color(SST_MIN_C + t * (SST_MAX_C - SST_MIN_C)));
+        let c = opaque(color_at(t));
         for py in 0..bar_h {
             img.put_pixel(ox + px, oy + py, c);
         }
@@ -926,84 +901,62 @@ fn draw_sst_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
 
     let ly = oy + bar_h + 4;
-    draw_text(img, ox, ly, "-2C (ICE)", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 4, ly, "6C", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 2, ly, "15C", 1, TEXT_ACCENT);
-    draw_text_centered(img, ox + (width * 3) / 4, ly, "24C", 1, TEXT_MUTED);
-    draw_text_right(img, ox + width, ly, "32C", 1, TEXT_MUTED);
+    draw_text(img, ox, ly, labels[0], 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 4, ly, labels[1], 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, labels[2], 1, TEXT_ACCENT);
+    draw_text_centered(img, ox + (width * 3) / 4, ly, labels[3], 1, TEXT_MUTED);
+    draw_text_right(img, ox + width, ly, labels[4], 1, TEXT_MUTED);
+}
+
+fn draw_sst_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+    draw_colorbar(
+        img,
+        ox,
+        oy,
+        width,
+        |t| sst_color(SST_MIN_C + t * (SST_MAX_C - SST_MIN_C)),
+        ["-2C (ICE)", "6C", "15C", "24C", "32C"],
+    );
 }
 
 fn draw_temperature_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
-    let bar_h = 10_u32;
-    for px in 0..width {
-        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let temp_c = TEMP_MIN_C + t * (TEMP_MAX_C - TEMP_MIN_C);
-        let c = opaque(temperature_color(temp_c));
-        for py in 0..bar_h {
-            img.put_pixel(ox + px, oy + py, c);
-        }
-    }
-    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
-
-    let ly = oy + bar_h + 4;
-    draw_text(img, ox, ly, "-45C", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 4, ly, "-23C", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 2, ly, "0C", 1, TEXT_ACCENT);
-    draw_text_centered(img, ox + (width * 3) / 4, ly, "+21C", 1, TEXT_MUTED);
-    draw_text_right(img, ox + width, ly, "+42C", 1, TEXT_MUTED);
+    draw_colorbar(
+        img,
+        ox,
+        oy,
+        width,
+        |t| temperature_color(TEMP_MIN_C + t * (TEMP_MAX_C - TEMP_MIN_C)),
+        ["-45C", "-23C", "0C", "+21C", "+42C"],
+    );
 }
 
 fn draw_precip_annual_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
-    let bar_h = 10_u32;
-    for px in 0..width {
-        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let mm = t * PRECIP_ANNUAL_MAX_MM;
-        let c = opaque(precip_annual_color(mm));
-        for py in 0..bar_h {
-            img.put_pixel(ox + px, oy + py, c);
-        }
-    }
-    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
-
-    let ly = oy + bar_h + 4;
-    draw_text(img, ox, ly, "0 (ARID)", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 4, ly, "900", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 2, ly, "1800 MM/YR", 1, TEXT_ACCENT);
-    draw_text_centered(img, ox + (width * 3) / 4, ly, "2700", 1, TEXT_MUTED);
-    draw_text_right(img, ox + width, ly, "3600+", 1, TEXT_MUTED);
+    draw_colorbar(
+        img,
+        ox,
+        oy,
+        width,
+        |t| precip_annual_color(t * PRECIP_ANNUAL_MAX_MM),
+        ["0 (ARID)", "900", "1800 MM/YR", "2700", "3600+"],
+    );
 }
 
 fn draw_elevation_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
-    let bar_h = 10_u32;
-    for px in 0..width {
-        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let c = opaque(elevation_color(ELEV_MIN_M + t * (ELEV_MAX_M - ELEV_MIN_M)));
-        for py in 0..bar_h {
-            img.put_pixel(ox + px, oy + py, c);
-        }
-    }
-    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
-
-    let ly = oy + bar_h + 4;
-    draw_text(img, ox, ly, &elev_label(ELEV_MIN_M), 1, TEXT_MUTED);
-    draw_text_centered(
+    let labels = [
+        elev_label(ELEV_MIN_M),
+        elev_label(ELEV_MIN_M / 2.0),
+        "0M".to_string(),
+        elev_label(ELEV_MAX_M / 2.0),
+        elev_label(ELEV_MAX_M),
+    ];
+    draw_colorbar(
         img,
-        ox + width / 4,
-        ly,
-        &elev_label(ELEV_MIN_M / 2.0),
-        1,
-        TEXT_MUTED,
+        ox,
+        oy,
+        width,
+        |t| elevation_color(ELEV_MIN_M + t * (ELEV_MAX_M - ELEV_MIN_M)),
+        labels.each_ref().map(String::as_str),
     );
-    draw_text_centered(img, ox + width / 2, ly, "0M", 1, TEXT_ACCENT);
-    draw_text_centered(
-        img,
-        ox + (width * 3) / 4,
-        ly,
-        &elev_label(ELEV_MAX_M / 2.0),
-        1,
-        TEXT_MUTED,
-    );
-    draw_text_right(img, ox + width, ly, &elev_label(ELEV_MAX_M), 1, TEXT_MUTED);
 }
 
 /// Signed elevation axis label such as `-6000M` / `+3000M`.

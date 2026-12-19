@@ -22,6 +22,38 @@ pub use moisture::Moisture25dConfig;
 pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
 
+/// Smoothly saturates a velocity vector to at most `max_speed_mps` while preserving direction
+/// (`max · tanh(|u| / max)`); a non-positive `max_speed_mps` disables the cap.
+#[inline]
+#[must_use]
+pub(crate) fn saturate_speed(u: f64, v: f64, max_speed_mps: f64) -> (f64, f64) {
+    let speed = u.hypot(v);
+    if speed > 1.0e-12 && max_speed_mps > 0.0 {
+        let scale = max_speed_mps * (speed / max_speed_mps).tanh() / speed;
+        (u * scale, v * scale)
+    } else {
+        (u, v)
+    }
+}
+
+/// Mean of `field` over ocean cells (`mask != 0`) for each latitude row of a width-`w` grid;
+/// `None` on all-land rows so each caller picks its own fallback.
+pub(crate) fn zonal_ocean_mean(w: usize, mask: &[u8], field: &[f32]) -> Vec<Option<f64>> {
+    mask.chunks_exact(w)
+        .zip(field.chunks_exact(w))
+        .map(|(mask_row, field_row)| {
+            let (sum, count) = mask_row
+                .iter()
+                .zip(field_row)
+                .filter(|&(&is_ocean, _)| is_ocean != 0)
+                .fold((0.0_f64, 0_usize), |(sum, count), (_, &v)| {
+                    (sum + f64::from(v), count + 1)
+                });
+            (count > 0).then(|| sum / count as f64)
+        })
+        .collect()
+}
+
 /// Internal tuning parameters for the built-in 2.5D climate solver.
 ///
 /// Kept separate from [`PlanetParams`] and `.aether` user parameters so future solver updates
@@ -105,6 +137,7 @@ pub fn simulate_climate_with_config(
         &atmosphere,
         &temperature,
         params,
+        &solver_config.atmosphere,
         &solver_config.moisture,
         observer,
     )?;

@@ -7,6 +7,18 @@ use crate::error::EngineError;
 /// Mean Earth radius in meters (`6,371 km`).
 pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
+/// Earth sidereal rotation rate `Ω` (`rad/s`).
+pub(crate) const EARTH_OMEGA_RAD_PER_S: f64 = 7.292_115e-5;
+
+/// Narrows an `f64` solver-precision scalar to `f32` grid storage precision.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "solver fields convert from f64 working precision to f32 grid storage"
+)]
+pub(crate) const fn to_f32(v: f64) -> f32 {
+    v as f32
+}
+
 /// Row-major equirectangular 2D raster following the universal AetherMaps coordinate convention:
 /// - `y = 0` is North (`+90°`), `y = height - 1` is South (`-90°`)
 /// - `x = 0` is West (`-180°`), `x = width - 1` is East (`+180°`), wrapping modulo `width`

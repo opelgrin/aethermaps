@@ -13,22 +13,20 @@
 //!    trade winds, westerlies, anticyclones, and cross-equatorial monsoon flow without any
 //!    equatorial singularity.
 
-use std::f64::consts::PI;
-
 use rayon::prelude::*;
 
 use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, SimObserver, SimProgress, SimStage,
+    into_monthly,
 };
+use crate::climate_25d::{saturate_speed, zonal_ocean_mean};
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{EARTH_OMEGA_RAD_PER_S, Grid, to_f32};
 use crate::params::PlanetParams;
+use crate::solar::{daily_insolation_geom, solar_declination_rad};
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
 };
-
-/// Earth's sidereal angular rotation rate (`rad/s`).
-const EARTH_OMEGA_RAD_PER_S: f64 = 7.292_115e-5;
 
 /// Standard mean sea-level atmospheric pressure (`Pa`).
 pub const STANDARD_SEA_LEVEL_PRESSURE_PA: f64 = 101_325.0;
@@ -97,14 +95,6 @@ impl Default for Atmosphere25dConfig {
     }
 }
 
-/// Evaluates atmospheric solar declination (`rad`) for month `m in 0..12`.
-#[must_use]
-pub(crate) fn atmospheric_declination_rad(month: usize, axial_tilt_deg: f32, lag_days: f64) -> f64 {
-    let day_of_year = (month as f64 + 0.5) * (365.0 / MONTHS_PER_YEAR as f64);
-    let phase = 2.0 * PI * (day_of_year - 172.0 - lag_days) / 365.0;
-    f64::from(axial_tilt_deg).to_radians() * phase.cos()
-}
-
 /// Evaluates daily-mean absorbed orbital insolation index (normalized so equinox equator = `1.0`).
 ///
 /// Uses the exact astronomical hour-angle integral `I = H_0 sin φ sin δ + cos φ cos δ sin H_0`
@@ -113,10 +103,7 @@ pub(crate) fn atmospheric_declination_rad(month: usize, axial_tilt_deg: f32, lag
 /// and drops cleanly to zero during polar night.
 #[must_use]
 pub(crate) fn daily_insolation_index(lat_rad: f64, dec_rad: f64) -> f64 {
-    let cos_h0 = (-lat_rad.tan() * dec_rad.tan()).clamp(-1.0, 1.0);
-    let h0 = cos_h0.acos();
-    let raw_i =
-        (h0 * lat_rad.sin() * dec_rad.sin() + lat_rad.cos() * dec_rad.cos() * h0.sin()).max(0.0);
+    let raw_i = daily_insolation_geom(lat_rad, dec_rad);
     // Atmospheric optical-depth transmission (higher noon sun passes through less airmass)
     let cos_noon = (lat_rad - dec_rad).cos().max(0.0);
     let transmission = 0.55 + 0.45 * cos_noon;
@@ -252,7 +239,7 @@ pub(crate) fn solve_atmosphere_stage(
         .map(|month| -> Result<AtmosphereMonthOutput, EngineError> {
             let sst = &ocean.sst_monthly_c[month];
             let dec_rad =
-                atmospheric_declination_rad(month, params.axial_tilt_deg, cfg.seasonal_lag_days);
+                solar_declination_rad(month, params.axial_tilt_deg, cfg.seasonal_lag_days);
 
             // 1. Compute zonal-mean SST baseline for each latitude row (falling back to radiative
             //    land proxy on all-land latitude bands such as Antarctica).
@@ -313,7 +300,8 @@ pub(crate) fn solve_atmosphere_stage(
             let pressure_grid = Grid::from_vec(w, h, pressure_data)?;
 
             // 5. Solve algebraic 2×2 Coriolis + Ekman friction wind balance per cell.
-            let (u_grid, v_grid) = solve_ekman_winds(geom, &pressure_grid, &kappa_grid, cfg)?;
+            let (u_grid, v_grid) =
+                solve_ekman_winds(geom, &pressure_grid, &kappa_grid, cfg.max_wind_speed_mps)?;
             Ok(AtmosphereMonthOutput {
                 pressure: pressure_grid,
                 wind_u: u_grid,
@@ -331,27 +319,9 @@ pub(crate) fn solve_atmosphere_stage(
         wind_v_months.push(m.wind_v);
     }
 
-    let pressure_monthly_pa: [Grid<f32>; MONTHS_PER_YEAR] =
-        pressure_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
-    let wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] =
-        wind_u_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
-    let wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] =
-        wind_v_months
-            .try_into()
-            .map_err(|_| EngineError::BufferLengthMismatch {
-                expected: MONTHS_PER_YEAR,
-                actual: 0,
-            })?;
+    let pressure_monthly_pa: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(pressure_months)?;
+    let wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(wind_u_months)?;
+    let wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(wind_v_months)?;
 
     Ok(AtmosphereClimate {
         pressure_monthly_pa,
@@ -370,27 +340,8 @@ fn compute_zonal_ocean_sst_c(
     temp_offset_c: f64,
     cfg: &Atmosphere25dConfig,
 ) -> Vec<f64> {
-    let w = geom.width();
     let h = geom.height();
-    let mask_s = ocean_mask.as_slice();
-    let sst_s = sst.as_slice();
-
-    let mut zonal = vec![None; h];
-    for (y, slot) in zonal.iter_mut().enumerate() {
-        let row_off = y * w;
-        let mut sum = 0.0_f64;
-        let mut count = 0_usize;
-        for x in 0..w {
-            let idx = row_off + x;
-            if mask_s[idx] != 0 {
-                sum += f64::from(sst_s[idx]);
-                count += 1;
-            }
-        }
-        if count > 0 {
-            *slot = Some(sum / count as f64);
-        }
-    }
+    let zonal = zonal_ocean_mean(geom.width(), ocean_mask.as_slice(), sst.as_slice());
 
     let mut filled = Vec::with_capacity(h);
     for y in 0..h {
@@ -443,52 +394,35 @@ fn build_ekman_drag_field(
         .collect()
 }
 
-/// Solves `f k×u + κ u = -(1/ρ) ∇P` algebraically at every cell on the sphere.
+/// Solves `f k×u + κ u = -(1/ρ) ∇P` algebraically at every cell on the sphere, smoothly
+/// capping the resulting wind speed at `max_wind_speed_mps`.
 pub(crate) fn solve_ekman_winds(
     geom: &SphericalGeometry,
     pressure_pa: &Grid<f32>,
     kappa_inv_s: &[f64],
-    cfg: &Atmosphere25dConfig,
+    max_wind_speed_mps: f64,
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
     let w = geom.width();
     let h = geom.height();
     let n = w * h;
     let p_s = pressure_pa.as_slice();
-    let dy = geom.dy_m();
-    let max_speed = cfg.max_wind_speed_mps;
 
     let mut u_out = vec![0.0_f32; n];
     let mut v_out = vec![0.0_f32; n];
 
     for y in 0..h {
         let row_off = y * w;
-        let lat_rad = geom.lat_rad(y);
-        let f = 2.0 * EARTH_OMEGA_RAD_PER_S * lat_rad.sin();
-        let dx = geom.dx_m(y);
+        let f = 2.0 * EARTH_OMEGA_RAD_PER_S * geom.lat_rad(y).sin();
         // Taper zonal gradient very close to the poles where `1 / dx` shrinks rapidly.
         let polar_taper = (geom.cos_lat(y) / 0.08).min(1.0);
 
         for x in 0..w {
             let idx = row_off + x;
-            let x_e = if x + 1 == w { 0 } else { x + 1 };
-            let x_w = if x == 0 { w - 1 } else { x - 1 };
-
             // Zonal pressure gradient force `g_x = -(1/ρ) ∂P/∂x` (`+` Eastward).
-            let dp_dx =
-                (f64::from(p_s[row_off + x_e]) - f64::from(p_s[row_off + x_w])) / (2.0 * dx);
-            let gx = -(dp_dx / AIR_DENSITY_KG_M3) * polar_taper;
-
-            // Meridional pressure gradient force `g_y = -(1/ρ) ∂P/∂y_north` (`+` Northward).
-            // Since grid row `y` increases southward, `∂P/∂y_north = (P_north - P_south) / span_y`,
-            // so `g_y = +(P_south - P_north) / (ρ * span_y)`.
-            let dp_dy_south = if y == 0 {
-                (f64::from(p_s[w + x]) - f64::from(p_s[idx])) / dy
-            } else if y + 1 == h {
-                (f64::from(p_s[idx]) - f64::from(p_s[(y - 1) * w + x])) / dy
-            } else {
-                (f64::from(p_s[(y + 1) * w + x]) - f64::from(p_s[(y - 1) * w + x])) / (2.0 * dy)
-            };
-            let gy = dp_dy_south / AIR_DENSITY_KG_M3;
+            let gx = -(geom.d_dx_east(p_s, x, y) / AIR_DENSITY_KG_M3) * polar_taper;
+            // Meridional pressure gradient force `g_y = -(1/ρ) ∂P/∂y_north` (`+` Northward);
+            // grid rows increase southward, so `-∂P/∂y_north = +∂P/∂y_south`.
+            let gy = geom.d_dy_south(p_s, x, y) / AIR_DENSITY_KG_M3;
 
             // Exact 2×2 inverse of `[κ, -f; f, κ] [u; v] = [gx; gy]`.
             let kappa = kappa_inv_s[idx];
@@ -496,29 +430,13 @@ pub(crate) fn solve_ekman_winds(
             let u_raw = (kappa * gx + f * gy) * inv_det;
             let v_raw = (-f * gx + kappa * gy) * inv_det;
 
-            let speed = u_raw.hypot(v_raw);
-            let (u_val, v_val) = if speed > 1.0e-12 && max_speed > 0.0 {
-                let capped = max_speed * (speed / max_speed).tanh();
-                let scale = capped / speed;
-                (u_raw * scale, v_raw * scale)
-            } else {
-                (u_raw, v_raw)
-            };
-
+            let (u_val, v_val) = saturate_speed(u_raw, v_raw, max_wind_speed_mps);
             u_out[idx] = to_f32(u_val);
             v_out[idx] = to_f32(v_val);
         }
     }
 
     Ok((Grid::from_vec(w, h, u_out)?, Grid::from_vec(w, h, v_out)?))
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "atmosphere pressure/wind fields convert from f64 solver precision to f32 grid storage"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
 }
 
 #[cfg(test)]

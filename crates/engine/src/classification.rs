@@ -581,6 +581,65 @@ impl SeasonalStats {
     }
 }
 
+impl SeasonalStats {
+    /// Accumulates 12 monthly temperatures (`°C`) and precipitations (`mm/month`) at `lat_deg`.
+    fn from_months(
+        temps_c: &[f32; MONTHS_PER_YEAR],
+        precips_mm: &[f32; MONTHS_PER_YEAR],
+        lat_deg: f64,
+    ) -> Self {
+        let mut stats = Self::default();
+        for month in 0..MONTHS_PER_YEAR {
+            stats.push_month(
+                temps_c[month],
+                precips_mm[month],
+                is_summer_month(month, lat_deg),
+            );
+        }
+        stats
+    }
+}
+
+/// Fills Köppen, zone, and biome rasters in parallel for a `w × h` grid, classifying every cell
+/// for which `stats_at(y, idx)` yields seasonal statistics (land) and leaving others `0` (ocean).
+fn emit_classification_maps(
+    w: usize,
+    h: usize,
+    elev_s: &[f32],
+    stats_at: impl Fn(usize, usize) -> Option<SeasonalStats> + Sync,
+) -> Result<ClassificationMaps, EngineError> {
+    let n = w * h;
+    let mut koppen_out = vec![0_u8; n];
+    let mut zone_out = vec![0_u8; n];
+    let mut biome_out = vec![0_u8; n];
+
+    koppen_out
+        .par_chunks_mut(w)
+        .zip(zone_out.par_chunks_mut(w))
+        .zip(biome_out.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(y, ((k_row, z_row), b_row))| {
+            let row_off = y * w;
+            for x in 0..w {
+                let idx = row_off + x;
+                let Some(stats) = stats_at(y, idx) else {
+                    continue;
+                };
+                let k = classify_koppen_from_stats(&stats);
+                let b = classify_biome_from_stats(k, &stats, elev_s[idx]);
+                k_row[x] = k.id();
+                z_row[x] = k.zone().id();
+                b_row[x] = b.id();
+            }
+        });
+
+    Ok(ClassificationMaps {
+        koppen: Grid::from_vec(w, h, koppen_out)?,
+        zone: Grid::from_vec(w, h, zone_out)?,
+        biome: Grid::from_vec(w, h, biome_out)?,
+    })
+}
+
 /// Returns `true` if `month` (`0..12`) falls in the local high-sun ("summer") half of the year.
 ///
 /// Northern hemisphere (`lat_deg >= 0.0`): April–September (`3..=8`).
@@ -608,15 +667,7 @@ pub fn classify_koppen(
     precips_mm: &[f32; MONTHS_PER_YEAR],
     lat_deg: f64,
 ) -> KoppenClass {
-    let mut stats = SeasonalStats::default();
-    for month in 0..MONTHS_PER_YEAR {
-        stats.push_month(
-            temps_c[month],
-            precips_mm[month],
-            is_summer_month(month, lat_deg),
-        );
-    }
-    classify_koppen_from_stats(&stats)
+    classify_koppen_from_stats(&SeasonalStats::from_months(temps_c, precips_mm, lat_deg))
 }
 
 /// Classifies a single land cell into its 14-class ecological [`Biome`] from its [`KoppenClass`],
@@ -633,14 +684,7 @@ pub fn classify_biome(
     if matches!(koppen, KoppenClass::Ocean) || elev_m < 0.0 {
         return Biome::Ocean;
     }
-    let mut stats = SeasonalStats::default();
-    for month in 0..MONTHS_PER_YEAR {
-        stats.push_month(
-            temps_c[month],
-            precips_mm[month],
-            is_summer_month(month, lat_deg),
-        );
-    }
+    let stats = SeasonalStats::from_months(temps_c, precips_mm, lat_deg);
     classify_biome_from_stats(koppen, &stats, elev_m)
 }
 
@@ -870,47 +914,20 @@ fn classify_biome_from_stats(koppen: KoppenClass, s: &SeasonalStats, elev_m: f32
 pub fn classify_sim_grid(climate: &SimClimate) -> Result<ClassificationMaps, EngineError> {
     let w = climate.sim_elevation_m.width();
     let h = climate.sim_elevation_m.height();
-    let n = w * h;
-
-    let mut koppen_out = vec![0_u8; n];
-    let mut zone_out = vec![0_u8; n];
-    let mut biome_out = vec![0_u8; n];
-
-    let elev_s = climate.sim_elevation_m.as_slice();
     let mask_s = climate.ocean_mask.as_slice();
 
-    koppen_out
-        .par_chunks_mut(w)
-        .zip(zone_out.par_chunks_mut(w))
-        .zip(biome_out.par_chunks_mut(w))
-        .enumerate()
-        .for_each(|(y, ((k_row, z_row), b_row))| {
-            let lat_deg = climate.sim_elevation_m.lat_deg(y);
-            let row_off = y * w;
-            for x in 0..w {
-                let idx = row_off + x;
-                if mask_s[idx] != 0 {
-                    continue;
-                }
-                let mut stats = SeasonalStats::default();
-                for month in 0..MONTHS_PER_YEAR {
-                    let t_c = climate.temperature.surface_temp_monthly_c[month].as_slice()[idx];
-                    let p_mm = climate.moisture.precip_synoptic_monthly_mm[month].as_slice()[idx];
-                    stats.push_month(t_c, p_mm, is_summer_month(month, lat_deg));
-                }
-                let k = classify_koppen_from_stats(&stats);
-                let z = k.zone();
-                let b = classify_biome_from_stats(k, &stats, elev_s[idx]);
-                k_row[x] = k.id();
-                z_row[x] = z.id();
-                b_row[x] = b.id();
-            }
-        });
-
-    Ok(ClassificationMaps {
-        koppen: Grid::from_vec(w, h, koppen_out)?,
-        zone: Grid::from_vec(w, h, zone_out)?,
-        biome: Grid::from_vec(w, h, biome_out)?,
+    emit_classification_maps(w, h, climate.sim_elevation_m.as_slice(), |y, idx| {
+        if mask_s[idx] != 0 {
+            return None;
+        }
+        let lat_deg = climate.sim_elevation_m.lat_deg(y);
+        let mut stats = SeasonalStats::default();
+        for month in 0..MONTHS_PER_YEAR {
+            let t_c = climate.temperature.surface_temp_monthly_c[month].as_slice()[idx];
+            let p_mm = climate.moisture.precip_synoptic_monthly_mm[month].as_slice()[idx];
+            stats.push_month(t_c, p_mm, is_summer_month(month, lat_deg));
+        }
+        Some(stats)
     })
 }
 
@@ -957,36 +974,8 @@ pub fn classify_edit_grid(
             });
     }
 
-    let mut koppen_out = vec![0_u8; n];
-    let mut zone_out = vec![0_u8; n];
-    let mut biome_out = vec![0_u8; n];
-
-    koppen_out
-        .par_chunks_mut(w)
-        .zip(zone_out.par_chunks_mut(w))
-        .zip(biome_out.par_chunks_mut(w))
-        .enumerate()
-        .for_each(|(y, ((k_row, z_row), b_row))| {
-            let row_off = y * w;
-            for x in 0..w {
-                let idx = row_off + x;
-                if elev_s[idx] < 0.0 {
-                    continue;
-                }
-                let stats = &accum[idx];
-                let k = classify_koppen_from_stats(stats);
-                let z = k.zone();
-                let b = classify_biome_from_stats(k, stats, elev_s[idx]);
-                k_row[x] = k.id();
-                z_row[x] = z.id();
-                b_row[x] = b.id();
-            }
-        });
-
-    Ok(ClassificationMaps {
-        koppen: Grid::from_vec(w, h, koppen_out)?,
-        zone: Grid::from_vec(w, h, zone_out)?,
-        biome: Grid::from_vec(w, h, biome_out)?,
+    emit_classification_maps(w, h, elev_s, |_, idx| {
+        (elev_s[idx] >= 0.0).then_some(accum[idx])
     })
 }
 

@@ -11,6 +11,7 @@ pub mod grid;
 pub mod hydrology;
 pub mod noise;
 pub mod params;
+mod solar;
 pub mod spherical_pde;
 pub mod terrain;
 
