@@ -64,39 +64,21 @@ impl WorldElevation {
     /// Computes the full effective elevation grid (`sculpted_m - sea_level_offset_m`).
     #[must_use]
     pub fn effective_grid(&self, sea_level_offset_m: f32) -> Grid<f32> {
-        if sea_level_offset_m == 0.0 {
-            return self.sculpted_m.clone();
-        }
-        Grid::from_par_fn(self.width(), self.height(), |x, y| {
-            self.effective_elevation_m(x, y, sea_level_offset_m)
-        })
-        .expect("WorldElevation always has valid non-zero dimensions")
+        self.sculpted_m.map(|&v| v - sea_level_offset_m)
     }
 
     /// Computes a binary land mask (`1 = land`, `0 = ocean`) on the elevation grid.
     #[must_use]
     pub fn land_mask(&self, sea_level_offset_m: f32) -> Grid<u8> {
-        Grid::from_par_fn(self.width(), self.height(), |x, y| {
-            u8::from(self.is_land(x, y, sea_level_offset_m))
-        })
-        .expect("WorldElevation always has valid non-zero dimensions")
+        self.sculpted_m
+            .map(|&v| u8::from(v - sea_level_offset_m >= 0.0))
     }
 
     /// Computes the spherical area-weighted global land fraction (`[0.0, 1.0]`).
     #[must_use]
     pub fn land_fraction_area_weighted(&self, sea_level_offset_m: f32) -> f64 {
-        let mut land_area = 0.0_f64;
-        let mut total_area = 0.0_f64;
-        for (y, row) in self.sculpted_m.rows().enumerate() {
-            let area = self.sculpted_m.cell_area_m2(y);
-            let land_cells = row
-                .iter()
-                .filter(|&&elev| elev - sea_level_offset_m >= 0.0)
-                .count();
-            land_area += (land_cells as f64) * area;
-            total_area += (self.width() as f64) * area;
-        }
-        land_area / total_area
+        self.sculpted_m
+            .area_weighted_fraction(|v| v - sea_level_offset_m >= 0.0)
     }
 
     /// Downsamples effective elevation onto a configurable simulation grid `(sim_width, sim_height)`
@@ -110,10 +92,8 @@ impl WorldElevation {
         let mut sim = self
             .sculpted_m
             .downsample_area_weighted(sim_width, sim_height)?;
-        if sea_level_offset_m != 0.0 {
-            for v in sim.as_mut_slice() {
-                *v -= sea_level_offset_m;
-            }
+        for v in sim.as_mut_slice() {
+            *v -= sea_level_offset_m;
         }
         Ok(sim)
     }

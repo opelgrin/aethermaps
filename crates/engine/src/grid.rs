@@ -86,6 +86,21 @@ impl<T> Grid<T> {
         })
     }
 
+    /// Maps every cell through `f` in parallel, preserving dimensions.
+    #[must_use]
+    pub fn map<U, F>(&self, f: F) -> Grid<U>
+    where
+        T: Sync,
+        U: Send,
+        F: Fn(&T) -> U + Sync,
+    {
+        Grid {
+            width: self.width,
+            height: self.height,
+            data: self.data.par_iter().map(&f).collect(),
+        }
+    }
+
     /// Grid width (longitude columns).
     #[must_use]
     pub const fn width(&self) -> usize {
@@ -305,26 +320,24 @@ impl<T> Grid<T> {
 }
 
 impl Grid<f32> {
+    /// Splits `(lat_deg, lon_deg)` into the containing cell-center lattice corner `(x0, y0)`
+    /// and the fractional offsets `(tx, ty)` toward `(x0 + 1, y0 + 1)`.
+    fn cell_and_frac(&self, lat_deg: f64, lon_deg: f64) -> (isize, isize, f64, f64) {
+        let (fx, fy) = self.lat_lon_to_frac(lat_deg, lon_deg);
+        let (x0_f, y0_f) = (fx.floor(), fy.floor());
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "grid coordinates fit within isize"
+        )]
+        let (x0, y0) = (x0_f as isize, y0_f as isize);
+        (x0, y0, fx - x0_f, fy - y0_f)
+    }
+
     /// Bilinear interpolation at `(lat_deg, lon_deg)` with periodic longitude wrapping
     /// and pole clamping.
     #[must_use]
     pub fn sample_bilinear(&self, lat_deg: f64, lon_deg: f64) -> f32 {
-        let (fx, fy) = self.lat_lon_to_frac(lat_deg, lon_deg);
-        let x0_f = fx.floor();
-        let y0_f = fy.floor();
-        let tx = fx - x0_f;
-        let ty = fy - y0_f;
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "grid coordinates fit within isize"
-        )]
-        let x0 = x0_f as isize;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "grid coordinates fit within isize"
-        )]
-        let y0 = y0_f as isize;
+        let (x0, y0, tx, ty) = self.cell_and_frac(lat_deg, lon_deg);
 
         let c00 = f64::from(*self.get_wrapped(x0, y0));
         let c10 = f64::from(*self.get_wrapped(x0 + 1, y0));
@@ -345,22 +358,7 @@ impl Grid<f32> {
     /// wrapping and pole clamping.
     #[must_use]
     pub fn sample_bicubic(&self, lat_deg: f64, lon_deg: f64) -> f32 {
-        let (fx, fy) = self.lat_lon_to_frac(lat_deg, lon_deg);
-        let x0_f = fx.floor();
-        let y0_f = fy.floor();
-        let tx = fx - x0_f;
-        let ty = fy - y0_f;
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "grid coordinates fit within isize"
-        )]
-        let x0 = x0_f as isize;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "grid coordinates fit within isize"
-        )]
-        let y0 = y0_f as isize;
+        let (x0, y0, tx, ty) = self.cell_and_frac(lat_deg, lon_deg);
 
         let mut col_vals = [0.0_f64; 4];
         for (j, slot) in col_vals.iter_mut().enumerate() {
@@ -472,6 +470,20 @@ impl Grid<f32> {
             total_area += area * (self.width as f64);
         }
         sum / total_area
+    }
+
+    /// Spherical area-weighted fraction (`[0.0, 1.0]`) of cells satisfying `pred`.
+    #[must_use]
+    pub fn area_weighted_fraction(&self, pred: impl Fn(f32) -> bool) -> f64 {
+        let mut hit_area = 0.0_f64;
+        let mut total_area = 0.0_f64;
+        for (y, row) in self.rows().enumerate() {
+            let area = self.cell_area_m2(y);
+            let hits = row.iter().filter(|&&v| pred(v)).count();
+            hit_area += (hits as f64) * area;
+            total_area += (self.width as f64) * area;
+        }
+        hit_area / total_area
     }
 }
 

@@ -92,16 +92,12 @@ pub fn generate_procedural_world(
     let ridge_noise = SphericalNoise::new(config.seed.wrapping_add(1_047_293));
     let detail_noise = SphericalNoise::new(config.seed.wrapping_add(7_368_787));
 
-    let grid = Grid::from_par_fn(config.width, config.height, |x, y| {
-        let lat_rad = lat_deg_for_row(y, config.height).to_radians();
-        let lon_rad = lon_deg_for_col(x, config.width).to_radians();
-        let xyz = SphericalNoise::unit_sphere(lat_rad, lon_rad);
-
+    world_from_sphere_fn(config.width, config.height, |_, _, xyz| {
         let plate = continent_noise.warped_fbm_sphere(xyz, config.continent_freq, 0.32, 6)
             + config.land_bias;
         let detail = detail_noise.fbm_sphere(xyz, config.continent_freq * 4.5, 4, 2.1, 0.48);
 
-        let elev_m = if plate >= 0.0 {
+        if plate >= 0.0 {
             let inland = smoothstep(0.0, 0.45, plate);
             let ridge_band =
                 ridge_noise.ridged_sphere(xyz, config.continent_freq * 2.2, 5, 2.1, 0.5);
@@ -111,21 +107,9 @@ pub fn generate_procedural_world(
                 f64::from(config.mountain_scale_m) * inland * belt_mask * ridge_band.powf(1.3);
             (base_land + mountains).clamp(1.0, 8_200.0)
         } else {
-            let depth_t = smoothstep(0.0, 0.42, -plate);
-            let shelf = -180.0 * smoothstep(0.0, 0.08, -plate);
-            let abyss = -4_600.0 * depth_t + 320.0 * detail * depth_t;
-            (shelf + abyss).clamp(-6_000.0, -5.0)
-        };
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "elevation stored in f32 meters"
-        )]
-        let val = elev_m as f32;
-        val
-    })?;
-
-    WorldElevation::new(grid)
+            PROCEDURAL_OCEAN.depth_m(-plate, detail)
+        }
+    })
 }
 
 /// Generates one of the three named synthetic fantasy test worlds at `(width, height)`.
@@ -135,51 +119,58 @@ pub fn generate_synthetic_world(
     height: usize,
     seed: u64,
 ) -> Result<WorldElevation, EngineError> {
-    let base_noise = SphericalNoise::new(seed);
-    let ridge_noise = SphericalNoise::new(seed.wrapping_add(982_451));
-    let detail_noise = SphericalNoise::new(seed.wrapping_add(2_971_215));
+    let noise = TerrainNoise {
+        base: SphericalNoise::new(seed),
+        ridge: SphericalNoise::new(seed.wrapping_add(982_451)),
+        detail: SphericalNoise::new(seed.wrapping_add(2_971_215)),
+    };
+    let eval: fn(f64, f64, [f64; 3], &TerrainNoise) -> f64 = match kind {
+        SyntheticWorldKind::Supercontinent => eval_supercontinent,
+        SyntheticWorldKind::Archipelago => eval_archipelago,
+        SyntheticWorldKind::Cordillera => eval_cordillera,
+    };
+    world_from_sphere_fn(width, height, |lat_deg, lon_deg, xyz| {
+        eval(lat_deg, lon_deg, xyz, &noise)
+    })
+}
 
+/// Independent noise fields shared by the synthetic world evaluators.
+#[derive(Debug, Clone, Copy)]
+struct TerrainNoise {
+    base: SphericalNoise,
+    ridge: SphericalNoise,
+    detail: SphericalNoise,
+}
+
+/// Builds a world by evaluating `elev_m(lat_deg, lon_deg, unit_xyz)` at every cell center.
+fn world_from_sphere_fn<F>(
+    width: usize,
+    height: usize,
+    elev_m: F,
+) -> Result<WorldElevation, EngineError>
+where
+    F: Fn(f64, f64, [f64; 3]) -> f64 + Sync,
+{
     let grid = Grid::from_par_fn(width, height, |x, y| {
         let lat_deg = lat_deg_for_row(y, height);
         let lon_deg = lon_deg_for_col(x, width);
         let xyz = SphericalNoise::unit_sphere(lat_deg.to_radians(), lon_deg.to_radians());
-
-        let elev_m = match kind {
-            SyntheticWorldKind::Supercontinent => {
-                eval_supercontinent(lat_deg, lon_deg, xyz, base_noise, ridge_noise, detail_noise)
-            }
-            SyntheticWorldKind::Archipelago => {
-                eval_archipelago(lat_deg, lon_deg, xyz, base_noise, ridge_noise, detail_noise)
-            }
-            SyntheticWorldKind::Cordillera => {
-                eval_cordillera(lat_deg, lon_deg, xyz, base_noise, ridge_noise, detail_noise)
-            }
-        };
-
         #[expect(
             clippy::cast_possible_truncation,
             reason = "elevation stored in f32 meters"
         )]
-        let val = elev_m as f32;
+        let val = elev_m(lat_deg, lon_deg, xyz) as f32;
         val
     })?;
-
     WorldElevation::new(grid)
 }
 
-fn eval_supercontinent(
-    lat_deg: f64,
-    lon_deg: f64,
-    xyz: [f64; 3],
-    base_noise: SphericalNoise,
-    ridge_noise: SphericalNoise,
-    detail_noise: SphericalNoise,
-) -> f64 {
+fn eval_supercontinent(lat_deg: f64, lon_deg: f64, xyz: [f64; 3], noise: &TerrainNoise) -> f64 {
     // Organic Pangea-like supercontinent spanning ~58S..64N and ~82W..80E with an eastern Tethys bay
     let lat_norm = (lat_deg - 4.0) / 62.0;
     let lon_norm = (lon_deg + 4.0) / 78.0;
-    let warp_macro = base_noise.warped_fbm_sphere(xyz, 2.0, 0.42, 6);
-    let warp_coast = detail_noise.fbm_sphere(xyz, 5.5, 4, 2.1, 0.5);
+    let warp_macro = noise.base.warped_fbm_sphere(xyz, 2.0, 0.42, 6);
+    let warp_coast = noise.detail.fbm_sphere(xyz, 5.5, 4, 2.1, 0.5);
     let radial = lat_norm.hypot(lon_norm);
 
     // Deep eastern equatorial Tethys-like sea gulf so coastal monsoon geometry is unmistakable
@@ -188,13 +179,13 @@ fn eval_supercontinent(
     let gulf = (-0.5 * (gulf_dlat * gulf_dlat + gulf_dlon * gulf_dlon)).exp();
 
     let mask = 0.94 - radial + 0.46 * warp_macro + 0.14 * warp_coast - 0.62 * gulf;
-    let detail = detail_noise.fbm_sphere(xyz, 8.0, 4, 2.0, 0.5);
+    let detail = noise.detail.fbm_sphere(xyz, 8.0, 4, 2.0, 0.5);
 
     if mask >= 0.0 {
         let inland = smoothstep(0.0, 0.42, mask);
         // Meandering western-to-central tectonic spine with organic ridge modulation
         let spine_lon =
-            -24.0 + 0.34 * lat_deg + 12.0 * base_noise.fbm_sphere(xyz, 2.2, 4, 2.0, 0.5);
+            -24.0 + 0.34 * lat_deg + 12.0 * noise.base.fbm_sphere(xyz, 2.2, 4, 2.0, 0.5);
         let spine_dist = (lon_deg - spine_lon).abs();
         let spine_env = (-0.5 * (spine_dist / 10.5).powi(2)).exp()
             * smoothstep(-48.0, -30.0, lat_deg)
@@ -204,7 +195,7 @@ fn eval_supercontinent(
         let north_dist = ((lat_deg - 34.0) / 14.0).hypot((lon_deg - 24.0) / 22.0);
         let north_env = (-0.5 * north_dist * north_dist).exp();
 
-        let ridge = ridge_noise.ridged_sphere(xyz, 5.8, 5, 2.15, 0.52);
+        let ridge = noise.ridge.ridged_sphere(xyz, 5.8, 5, 2.15, 0.52);
         let ridge_sharp = ridge.powf(1.35);
 
         let plateau = 80.0 + 920.0 * inland + 260.0 * detail;
@@ -214,48 +205,31 @@ fn eval_supercontinent(
             (700.0 + 2_200.0 * ridge_sharp) * north_env * smoothstep(0.04, 0.22, mask);
         (plateau + main_mountains + north_highlands).clamp(2.0, 6_600.0)
     } else {
-        ocean_bathymetry(-mask, detail)
+        DEFAULT_OCEAN.depth_m(-mask, detail)
     }
 }
 
-fn eval_archipelago(
-    lat_deg: f64,
-    lon_deg: f64,
-    xyz: [f64; 3],
-    base_noise: SphericalNoise,
-    ridge_noise: SphericalNoise,
-    detail_noise: SphericalNoise,
-) -> f64 {
+fn eval_archipelago(lat_deg: f64, lon_deg: f64, xyz: [f64; 3], noise: &TerrainNoise) -> f64 {
     // Tropical/equatorial belt (mostly within +/-32 deg) with volcanic island arcs
     let lat_band = (-0.5 * (lat_deg / 21.0).powi(2)).exp();
-    let cluster = base_noise.warped_fbm_sphere(xyz, 4.6, 0.24, 5);
+    let cluster = noise.base.warped_fbm_sphere(xyz, 4.6, 0.24, 5);
     let arc_wave = (lon_deg.to_radians() * 3.0 + 0.8 * (lat_deg / 18.0).sin()).sin();
 
     // Combine organic volcanic ridges with an explicit equatorial island chain envelope
     let island_signal = (cluster + 0.20 * arc_wave) * lat_band - 0.14;
-    let detail = detail_noise.fbm_sphere(xyz, 11.0, 4, 2.1, 0.5);
+    let detail = noise.detail.fbm_sphere(xyz, 11.0, 4, 2.1, 0.5);
 
     if island_signal >= 0.0 {
         let peak_t = smoothstep(0.0, 0.32, island_signal);
-        let volcanic = ridge_noise.ridged_sphere(xyz, 9.5, 5, 2.1, 0.52);
+        let volcanic = noise.ridge.ridged_sphere(xyz, 9.5, 5, 2.1, 0.52);
         let elev = 40.0 + 1_800.0 * peak_t + 2_900.0 * peak_t * volcanic + 220.0 * detail;
         elev.clamp(2.0, 5_200.0)
     } else {
-        let depth_t = smoothstep(0.0, 0.35, -island_signal);
-        let shelf = -160.0 * smoothstep(0.0, 0.05, -island_signal);
-        let abyss = -4_800.0 * depth_t + 280.0 * detail * depth_t;
-        (shelf + abyss).clamp(-5_800.0, -5.0)
+        ARCHIPELAGO_OCEAN.depth_m(-island_signal, detail)
     }
 }
 
-fn eval_cordillera(
-    lat_deg: f64,
-    lon_deg: f64,
-    xyz: [f64; 3],
-    base_noise: SphericalNoise,
-    ridge_noise: SphericalNoise,
-    detail_noise: SphericalNoise,
-) -> f64 {
+fn eval_cordillera(lat_deg: f64, lon_deg: f64, xyz: [f64; 3], noise: &TerrainNoise) -> f64 {
     // Organic Americas-like N-S continent spanning ~58S..64N, widest in mid-latitudes and tapering toward poles
     let lat_norm = (lat_deg - 3.0) / 63.0;
     let lon_half_width =
@@ -265,24 +239,24 @@ fn eval_cordillera(
 
     // Smooth superellipse (p=3) gives a natural north-south span without boxy corners or polar artifacts
     let radial = (lat_norm.abs().powi(3) + lon_norm.abs().powi(3)).cbrt();
-    let coast_warp = base_noise.warped_fbm_sphere(xyz, 2.4, 0.36, 6);
-    let coast_fine = detail_noise.fbm_sphere(xyz, 6.0, 4, 2.1, 0.5);
+    let coast_warp = noise.base.warped_fbm_sphere(xyz, 2.4, 0.36, 6);
+    let coast_fine = noise.detail.fbm_sphere(xyz, 6.0, 4, 2.1, 0.5);
 
     let mask = 0.96 - radial + 0.34 * coast_warp + 0.11 * coast_fine;
-    let detail = detail_noise.fbm_sphere(xyz, 8.0, 4, 2.0, 0.5);
+    let detail = noise.detail.fbm_sphere(xyz, 8.0, 4, 2.0, 0.5);
 
     if mask >= 0.0 {
         let inland = smoothstep(0.0, 0.28, mask);
         // Continuous high north-south mountain cordillera crossing both trade-wind and westerly belts
         let wall_lon = lon_center - 8.0
             + 5.5 * (lat_deg / 22.0).sin()
-            + 5.0 * base_noise.fbm_sphere(xyz, 2.6, 3, 2.0, 0.5);
+            + 5.0 * noise.base.fbm_sphere(xyz, 2.6, 3, 2.0, 0.5);
         let wall_dist = (lon_deg - wall_lon).abs();
         let wall_profile = (-0.5 * (wall_dist / 5.8).powi(2)).exp();
         let foothills = (-0.5 * (wall_dist / 13.0).powi(2)).exp();
         let wall_lat_span =
             smoothstep(-54.0, -44.0, lat_deg) * (1.0 - smoothstep(48.0, 58.0, lat_deg));
-        let ridge = ridge_noise.ridged_sphere(xyz, 7.0, 5, 2.15, 0.52);
+        let ridge = noise.ridge.ridged_sphere(xyz, 7.0, 5, 2.15, 0.52);
 
         let lowlands = 70.0 + 420.0 * inland + 180.0 * detail;
         let crest = (2_750.0 + 3_500.0 * ridge.powf(1.2))
@@ -292,15 +266,61 @@ fn eval_cordillera(
         let piedmont = 850.0 * ridge * foothills * wall_lat_span * smoothstep(0.02, 0.16, mask);
         (lowlands + crest + piedmont).clamp(2.0, 6_600.0)
     } else {
-        ocean_bathymetry(-mask, detail)
+        DEFAULT_OCEAN.depth_m(-mask, detail)
     }
 }
 
-fn ocean_bathymetry(dist_out: f64, detail: f64) -> f64 {
-    let shelf = -200.0 * smoothstep(0.0, 0.07, dist_out);
-    let slope = smoothstep(0.04, 0.45, dist_out);
-    let abyss = -4_400.0 * slope + 260.0 * detail * slope;
-    (shelf + abyss).clamp(-5_800.0, -5.0)
+/// Shelf + continental slope + abyssal plain depth profile as a function of the distance
+/// `dist_out` (in land-mask units) beyond the coastline.
+#[derive(Debug, Clone, Copy)]
+struct OceanProfile {
+    shelf_m: f64,
+    shelf_edge: f64,
+    slope_start: f64,
+    slope_end: f64,
+    abyss_m: f64,
+    detail_m: f64,
+    floor_m: f64,
+}
+
+const DEFAULT_OCEAN: OceanProfile = OceanProfile {
+    shelf_m: -200.0,
+    shelf_edge: 0.07,
+    slope_start: 0.04,
+    slope_end: 0.45,
+    abyss_m: -4_400.0,
+    detail_m: 260.0,
+    floor_m: -5_800.0,
+};
+
+const PROCEDURAL_OCEAN: OceanProfile = OceanProfile {
+    shelf_m: -180.0,
+    shelf_edge: 0.08,
+    slope_start: 0.0,
+    slope_end: 0.42,
+    abyss_m: -4_600.0,
+    detail_m: 320.0,
+    floor_m: -6_000.0,
+};
+
+const ARCHIPELAGO_OCEAN: OceanProfile = OceanProfile {
+    shelf_m: -160.0,
+    shelf_edge: 0.05,
+    slope_start: 0.0,
+    slope_end: 0.35,
+    abyss_m: -4_800.0,
+    detail_m: 280.0,
+    floor_m: -5_800.0,
+};
+
+impl OceanProfile {
+    /// Ocean depth in meters (always `<= -5 m` so the cell stays ocean).
+    fn depth_m(&self, dist_out: f64, detail: f64) -> f64 {
+        let shelf = self.shelf_m * smoothstep(0.0, self.shelf_edge, dist_out);
+        let slope = smoothstep(self.slope_start, self.slope_end, dist_out);
+        let abyss = self.abyss_m * slope + self.detail_m * detail * slope;
+        (shelf + abyss).clamp(self.floor_m, -5.0)
+    }
 }
 
 #[inline]

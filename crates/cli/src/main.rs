@@ -136,25 +136,29 @@ fn run_validate(
         "earth_atlas.png",
     );
 
-    let earth_atlas_path = out_dir.join(&earth_report.atlas_file);
+    let earth_title = format!(
+        "EARTH REFERENCE (FIXTURE {}X{})",
+        earth.elevation.width(),
+        earth.elevation.height()
+    );
+    let land_ids = |ids: &BTreeMap<String, u8>| ids.values().filter(|&&id| id != 0).count();
+    let encoding = &earth.reference.koppen_encoding;
     render_world_atlas(
         earth.elevation.sculpted_grid(),
         &earth_sim,
         &AtlasSummary {
-            title: "EARTH REFERENCE (FIXTURE 512X256)",
+            title: &earth_title,
             subtitle: "16-BIT ELEVATION + AREA-WEIGHTED SIM GRID + KOPPEN & ZONE REFS",
-            min_m: earth_report.min_elevation_m,
-            max_m: earth_report.max_elevation_m,
-            mean_m: earth_report.mean_elevation_m,
-            land_fraction: earth_report.land_fraction,
-            sim_land_fraction: earth_report.sim_land_fraction,
+            report: &earth_report,
         },
         Some(EarthOverlayRefs {
             koppen: &earth.koppen,
             zone: &earth.zone,
+            koppen_class_count: land_ids(&encoding.class_ids),
+            zone_count: land_ids(&encoding.zone_ids),
             landmarks: &earth.reference.landmarks,
         }),
-        &earth_atlas_path,
+        &out_dir.join(&earth_report.atlas_file),
     )?;
 
     let earth_landmarks = earth
@@ -214,11 +218,7 @@ fn run_validate(
             &AtlasSummary {
                 title: kind.display_name(),
                 subtitle: &subtitle,
-                min_m: report.min_elevation_m,
-                max_m: report.max_elevation_m,
-                mean_m: report.mean_elevation_m,
-                land_fraction: report.land_fraction,
-                sim_land_fraction: report.sim_land_fraction,
+                report: &report,
             },
             None,
             &out_dir.join(&atlas_file),
@@ -295,19 +295,10 @@ fn summarize_world(
     let sim_mean_elevation_m = sim_grid.area_weighted_mean();
     let land_fraction = elevation.land_fraction_area_weighted(sea_level_offset_m);
 
-    let sim_land_fraction = {
-        let mut land_area = 0.0_f64;
-        let mut total_area = 0.0_f64;
-        for (y, row) in sim_grid.rows().enumerate() {
-            let area = sim_grid.cell_area_m2(y);
-            let n_land = row.iter().filter(|&&v| v >= 0.0).count();
-            land_area += (n_land as f64) * area;
-            total_area += (sim_grid.width() as f64) * area;
-        }
-        land_area / total_area
-    };
+    let sim_land_fraction = sim_grid.area_weighted_fraction(|v| v >= 0.0);
 
-    let all_finite = edit_grid.is_all_finite() && sim_grid.is_all_finite();
+    // `WorldElevation::new` already rejects non-finite edit grids.
+    let all_finite = sim_grid.is_all_finite();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
     let has_both = land_fraction > 0.01 && land_fraction < 0.99;
@@ -334,15 +325,16 @@ fn summarize_world(
     }
 }
 
+fn load_report(dir: &Path) -> Result<ValidationReport> {
+    let path = dir.join("report.json");
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+}
+
 fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
-    let report_a: ValidationReport = serde_json::from_str(
-        &fs::read_to_string(dir_a.join("report.json"))
-            .with_context(|| format!("failed to read {}/report.json", dir_a.display()))?,
-    )?;
-    let report_b: ValidationReport = serde_json::from_str(
-        &fs::read_to_string(dir_b.join("report.json"))
-            .with_context(|| format!("failed to read {}/report.json", dir_b.display()))?,
-    )?;
+    let report_a = load_report(dir_a)?;
+    let report_b = load_report(dir_b)?;
 
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create diff dir {}", out_dir.display()))?;
@@ -460,8 +452,7 @@ mod tests {
         run_validate(&dir_b, &fixtures, 90, 45, 128, 64).unwrap();
         run_diff(&dir_a, &dir_b, &diff_dir).unwrap();
 
-        let report: ValidationReport =
-            serde_json::from_str(&fs::read_to_string(dir_a.join("report.json")).unwrap()).unwrap();
+        let report = load_report(&dir_a).unwrap();
         assert!(report.all_invariants_passed);
         assert_eq!(report.worlds.len(), 4);
         for w in &report.worlds {

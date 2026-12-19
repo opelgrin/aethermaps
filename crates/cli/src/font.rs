@@ -20,72 +20,69 @@ pub(crate) fn text_width(text: &str, scale: u32) -> u32 {
 /// Draws ASCII text at `(x, y)` (top-left) onto `img` with integer scaling.
 pub(crate) fn draw_text(
     img: &mut RgbaImage,
-    x: i32,
-    y: i32,
+    x: u32,
+    y: u32,
     text: &str,
     scale: u32,
     color: Rgba<u8>,
 ) {
-    let mut cursor_x = x;
-    let img_w = i32::try_from(img.width()).unwrap_or(i32::MAX);
-    let img_h = i32::try_from(img.height()).unwrap_or(i32::MAX);
-    let step = i32::try_from(ADVANCE_X * scale).unwrap_or(0);
-
-    for ch in text.chars() {
-        let rows = glyph_5x7(ch);
-        for (ry, &bits) in rows.iter().enumerate() {
-            let ry_u32 = u32::try_from(ry).unwrap_or(0);
-            for rx in 0..GLYPH_W {
-                if (bits & (1 << (GLYPH_W - 1 - rx))) != 0 {
-                    let px_base = cursor_x + i32::try_from(rx * scale).unwrap_or(0);
-                    let py_base = y + i32::try_from(ry_u32 * scale).unwrap_or(0);
-                    for sy in 0..scale {
-                        let py = py_base + i32::try_from(sy).unwrap_or(0);
-                        if py < 0 || py >= img_h {
-                            continue;
-                        }
-                        for sx in 0..scale {
-                            let px = px_base + i32::try_from(sx).unwrap_or(0);
-                            if px >= 0 && px < img_w {
-                                #[expect(
-                                    clippy::cast_sign_loss,
-                                    reason = "px and py are bounds-checked >= 0"
-                                )]
-                                img.put_pixel(px as u32, py as u32, color);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cursor_x += step;
-    }
+    draw_text_signed(img, i64::from(x), i64::from(y), text, scale, color);
 }
 
 /// Draws text horizontally centered around `center_x`.
 pub(crate) fn draw_text_centered(
     img: &mut RgbaImage,
-    center_x: i32,
-    y: i32,
+    center_x: u32,
+    y: u32,
     text: &str,
     scale: u32,
     color: Rgba<u8>,
 ) {
-    let w = i32::try_from(text_width(text, scale)).unwrap_or(0);
-    draw_text(img, center_x - w / 2, y, text, scale, color);
+    let w = i64::from(text_width(text, scale));
+    let x = i64::from(center_x) - w / 2;
+    draw_text_signed(img, x, i64::from(y), text, scale, color);
 }
 
 /// Draws text right-aligned ending at `right_x`.
 pub(crate) fn draw_text_right(
     img: &mut RgbaImage,
-    right_x: i32,
-    y: i32,
+    right_x: u32,
+    y: u32,
     text: &str,
     scale: u32,
     color: Rgba<u8>,
 ) {
-    let w = i32::try_from(text_width(text, scale)).unwrap_or(0);
-    draw_text(img, right_x - w, y, text, scale, color);
+    let x = i64::from(right_x) - i64::from(text_width(text, scale));
+    draw_text_signed(img, x, i64::from(y), text, scale, color);
+}
+
+/// Draws text at a possibly off-canvas origin, clipping pixels outside `img`.
+fn draw_text_signed(img: &mut RgbaImage, x: i64, y: i64, text: &str, scale: u32, color: Rgba<u8>) {
+    let scale_i = i64::from(scale);
+    let mut cursor_x = x;
+
+    for ch in text.chars() {
+        for (ry, &bits) in (0_i64..).zip(glyph_5x7(ch).iter()) {
+            for rx in 0..GLYPH_W {
+                if (bits & (1 << (GLYPH_W - 1 - rx))) == 0 {
+                    continue;
+                }
+                let px_base = cursor_x + i64::from(rx) * scale_i;
+                let py_base = y + ry * scale_i;
+                for py in py_base..py_base + scale_i {
+                    for px in px_base..px_base + scale_i {
+                        if let (Ok(px), Ok(py)) = (u32::try_from(px), u32::try_from(py))
+                            && px < img.width()
+                            && py < img.height()
+                        {
+                            img.put_pixel(px, py, color);
+                        }
+                    }
+                }
+            }
+        }
+        cursor_x += i64::from(ADVANCE_X) * scale_i;
+    }
 }
 
 /// Height in pixels of one text line at `scale`.

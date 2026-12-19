@@ -4,7 +4,7 @@ use std::path::Path;
 
 use aether_engine::{Grid, WorldElevation};
 use anyhow::{Context, Result, bail};
-use image::ImageReader;
+use image::{DynamicImage, ImageReader};
 use serde::{Deserialize, Serialize};
 
 /// Parsed contents of `fixtures/earth_reference.json`.
@@ -99,20 +99,18 @@ impl EarthFixtures {
         let elev_path = fixtures_dir.join(&reference.elevation_file);
         let elevation = load_elevation_png(&elev_path, &reference.elevation_encoding)?;
 
-        let koppen_path = fixtures_dir.join(&reference.koppen_file);
+        let enc = &reference.koppen_encoding;
         let koppen = load_categorical_png(
-            &koppen_path,
-            reference.koppen_encoding.width,
-            reference.koppen_encoding.height,
-            30,
+            &fixtures_dir.join(&reference.koppen_file),
+            enc.width,
+            enc.height,
+            &enc.class_ids,
         )?;
-
-        let zone_path = fixtures_dir.join(&reference.zone_file);
         let zone = load_categorical_png(
-            &zone_path,
-            reference.koppen_encoding.width,
-            reference.koppen_encoding.height,
-            14,
+            &fixtures_dir.join(&reference.zone_file),
+            enc.width,
+            enc.height,
+            &enc.zone_ids,
         )?;
 
         Ok(Self {
@@ -133,23 +131,7 @@ fn load_elevation_png(path: &Path, encoding: &ElevationEncoding) -> Result<World
         );
     }
 
-    let img = ImageReader::open(path)
-        .with_context(|| format!("failed to open {}", path.display()))?
-        .decode()
-        .with_context(|| format!("failed to decode {}", path.display()))?
-        .into_luma16();
-
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w != encoding.width || h != encoding.height {
-        bail!(
-            "{} has dimensions {}x{}, expected {}x{}",
-            path.display(),
-            w,
-            h,
-            encoding.width,
-            encoding.height
-        );
-    }
+    let img = open_png(path, encoding.width, encoding.height)?.into_luma16();
 
     let span = encoding.max_meters - encoding.min_meters;
     let raw = img.into_raw();
@@ -166,35 +148,18 @@ fn load_elevation_png(path: &Path, encoding: &ElevationEncoding) -> Result<World
         })
         .collect();
 
-    let grid = Grid::from_vec(w, h, meters)?;
+    let grid = Grid::from_vec(encoding.width, encoding.height, meters)?;
     Ok(WorldElevation::new(grid)?)
 }
 
 fn load_categorical_png(
     path: &Path,
-    expected_w: usize,
-    expected_h: usize,
-    max_class_id: u8,
+    width: usize,
+    height: usize,
+    class_ids: &BTreeMap<String, u8>,
 ) -> Result<Grid<u8>> {
-    let img = ImageReader::open(path)
-        .with_context(|| format!("failed to open {}", path.display()))?
-        .decode()
-        .with_context(|| format!("failed to decode {}", path.display()))?
-        .into_luma8();
-
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w != expected_w || h != expected_h {
-        bail!(
-            "{} has dimensions {}x{}, expected {}x{}",
-            path.display(),
-            w,
-            h,
-            expected_w,
-            expected_h
-        );
-    }
-
-    let raw = img.into_raw();
+    let max_class_id = class_ids.values().copied().max().unwrap_or(0);
+    let raw = open_png(path, width, height)?.into_luma8().into_raw();
     if let Some(&bad) = raw.iter().find(|&&id| id > max_class_id) {
         bail!(
             "{} contains class ID {} exceeding maximum {}",
@@ -204,7 +169,23 @@ fn load_categorical_png(
         );
     }
 
-    Ok(Grid::from_vec(w, h, raw)?)
+    Ok(Grid::from_vec(width, height, raw)?)
+}
+
+/// Opens and decodes a PNG, checking it has the expected dimensions.
+fn open_png(path: &Path, width: usize, height: usize) -> Result<DynamicImage> {
+    let img = ImageReader::open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?
+        .decode()
+        .with_context(|| format!("failed to decode {}", path.display()))?;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if (w, h) != (width, height) {
+        bail!(
+            "{} has dimensions {w}x{h}, expected {width}x{height}",
+            path.display()
+        );
+    }
+    Ok(img)
 }
 
 #[cfg(test)]

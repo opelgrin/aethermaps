@@ -163,7 +163,7 @@ fn scale_channel(c: u8, factor: f32) -> u8 {
     v
 }
 
-fn sample_ramp<const N: usize>(stops: &[(f32, [u8; 3]); N], val: f32) -> [u8; 3] {
+fn sample_ramp(stops: &[(f32, [u8; 3])], val: f32) -> [u8; 3] {
     if val <= stops[0].0 {
         return stops[0].1;
     }
@@ -179,7 +179,7 @@ fn sample_ramp<const N: usize>(stops: &[(f32, [u8; 3]); N], val: f32) -> [u8; 3]
             ];
         }
     }
-    stops[N - 1].1
+    stops[stops.len() - 1].1
 }
 
 #[inline]

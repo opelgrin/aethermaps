@@ -49,25 +49,12 @@ impl SphericalNoise {
     /// Evaluates smooth 3D gradient noise at `(x, y, z)`, returning values in roughly `[-1.0, 1.0]`.
     #[must_use]
     pub fn sample_3d(&self, x: f64, y: f64, z: f64) -> f64 {
-        let xf = x.floor();
-        let yf = y.floor();
-        let zf = z.floor();
-
+        let [xf, yf, zf] = [x.floor(), y.floor(), z.floor()];
         #[expect(
             clippy::cast_possible_truncation,
             reason = "noise domain coordinates are well within i64 range"
         )]
-        let xi = xf as i64;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "noise domain coordinates are well within i64 range"
-        )]
-        let yi = yf as i64;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "noise domain coordinates are well within i64 range"
-        )]
-        let zi = zf as i64;
+        let [xi, yi, zi] = [xf, yf, zf].map(|v| v as i64);
 
         let dx = x - xf;
         let dy = y - yf;
@@ -77,14 +64,20 @@ impl SphericalNoise {
         let v = quintic_fade(dy);
         let w = quintic_fade(dz);
 
-        let c000 = self.grad_dot(xi, yi, zi, dx, dy, dz);
-        let c100 = self.grad_dot(xi + 1, yi, zi, dx - 1.0, dy, dz);
-        let c010 = self.grad_dot(xi, yi + 1, zi, dx, dy - 1.0, dz);
-        let c110 = self.grad_dot(xi + 1, yi + 1, zi, dx - 1.0, dy - 1.0, dz);
-        let c001 = self.grad_dot(xi, yi, zi + 1, dx, dy, dz - 1.0);
-        let c101 = self.grad_dot(xi + 1, yi, zi + 1, dx - 1.0, dy, dz - 1.0);
-        let c011 = self.grad_dot(xi, yi + 1, zi + 1, dx, dy - 1.0, dz - 1.0);
-        let c111 = self.grad_dot(xi + 1, yi + 1, zi + 1, dx - 1.0, dy - 1.0, dz - 1.0);
+        // The (x, y) half of each corner hash is shared by its two z corners.
+        let h00 = hash_xy(self.seed, xi, yi);
+        let h10 = hash_xy(self.seed, xi + 1, yi);
+        let h01 = hash_xy(self.seed, xi, yi + 1);
+        let h11 = hash_xy(self.seed, xi + 1, yi + 1);
+
+        let c000 = grad_dot(hash_z(h00, zi), dx, dy, dz);
+        let c100 = grad_dot(hash_z(h10, zi), dx - 1.0, dy, dz);
+        let c010 = grad_dot(hash_z(h01, zi), dx, dy - 1.0, dz);
+        let c110 = grad_dot(hash_z(h11, zi), dx - 1.0, dy - 1.0, dz);
+        let c001 = grad_dot(hash_z(h00, zi + 1), dx, dy, dz - 1.0);
+        let c101 = grad_dot(hash_z(h10, zi + 1), dx - 1.0, dy, dz - 1.0);
+        let c011 = grad_dot(hash_z(h01, zi + 1), dx, dy - 1.0, dz - 1.0);
+        let c111 = grad_dot(hash_z(h11, zi + 1), dx - 1.0, dy - 1.0, dz - 1.0);
 
         let x00 = lerp(c000, c100, u);
         let x10 = lerp(c010, c110, u);
@@ -181,43 +174,27 @@ impl SphericalNoise {
         warp_strength: f64,
         octaves: u32,
     ) -> f64 {
-        let wx = self.fbm_sphere(
-            [xyz[0] + 5.2, xyz[1] + 1.3, xyz[2] - 2.7],
-            base_freq * 0.9,
-            3,
-            2.0,
-            0.5,
-        );
-        let wy = self.fbm_sphere(
-            [xyz[0] - 3.8, xyz[1] + 7.1, xyz[2] + 4.4],
-            base_freq * 0.9,
-            3,
-            2.0,
-            0.5,
-        );
-        let wz = self.fbm_sphere(
-            [xyz[0] + 2.1, xyz[1] - 6.4, xyz[2] + 8.9],
-            base_freq * 0.9,
-            3,
-            2.0,
-            0.5,
-        );
+        const WARP_OFFSETS: [[f64; 3]; 3] = [[5.2, 1.3, -2.7], [-3.8, 7.1, 4.4], [2.1, -6.4, 8.9]];
+        let warp = WARP_OFFSETS.map(|[ox, oy, oz]| {
+            self.fbm_sphere(
+                [xyz[0] + ox, xyz[1] + oy, xyz[2] + oz],
+                base_freq * 0.9,
+                3,
+                2.0,
+                0.5,
+            )
+        });
 
-        let warped = [
-            xyz[0] + warp_strength * wx,
-            xyz[1] + warp_strength * wy,
-            xyz[2] + warp_strength * wz,
-        ];
+        let warped = [0, 1, 2].map(|i| xyz[i] + warp_strength * warp[i]);
         self.fbm_sphere(warped, base_freq, octaves, 2.05, 0.5)
     }
+}
 
-    #[inline]
-    fn grad_dot(self, xi: i64, yi: i64, zi: i64, dx: f64, dy: f64, dz: f64) -> f64 {
-        let h = hash_coords(self.seed, xi, yi, zi);
-        let idx = (h % 12) as usize;
-        let g = GRADIENTS_3D[idx];
-        g[0] * dx + g[1] * dy + g[2] * dz
-    }
+/// Dot product of the hashed lattice gradient with the corner offset `(dx, dy, dz)`.
+#[inline]
+fn grad_dot(hash: u64, dx: f64, dy: f64, dz: f64) -> f64 {
+    let g = GRADIENTS_3D[(hash % 12) as usize];
+    g[0] * dx + g[1] * dy + g[2] * dz
 }
 
 #[inline]
@@ -228,11 +205,17 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// First stage of the lattice hash: mixes the seed with the `(x, y)` lattice coordinates.
 #[inline]
-const fn hash_coords(seed: u64, x: i64, y: i64, z: i64) -> u64 {
-    let mut h = seed ^ x.cast_unsigned().wrapping_mul(0x9e37_79b1_85eb_ca87);
-    h = splitmix64(h ^ y.cast_unsigned().wrapping_mul(0xc2b2_ae3d_27d4_eb4f));
-    splitmix64(h ^ z.cast_unsigned().wrapping_mul(0x1656_67b1_9e37_79f9))
+const fn hash_xy(seed: u64, x: i64, y: i64) -> u64 {
+    let h = seed ^ x.cast_unsigned().wrapping_mul(0x9e37_79b1_85eb_ca87);
+    splitmix64(h ^ y.cast_unsigned().wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
+}
+
+/// Second stage of the lattice hash: finishes an `(x, y)` hash with the `z` coordinate.
+#[inline]
+const fn hash_z(hash_xy: u64, z: i64) -> u64 {
+    splitmix64(hash_xy ^ z.cast_unsigned().wrapping_mul(0x1656_67b1_9e37_79f9))
 }
 
 #[inline]
