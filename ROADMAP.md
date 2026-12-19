@@ -1,0 +1,114 @@
+# AetherMaps (`aethermaps-next`) — Phased Roadmap & Kickstart Plan
+
+This roadmap sequences work to de-risk both halves of the project early:
+1. Prove the **fast 2.5D physics engine** (`< 3s`, convincing Earth + fantasy maps) in a time-boxed Phase 1 via a headless Rust CLI with visual PNG atlases.
+2. **Freeze Phase 1** as soon as the Macro-Plausibility Gate passes, and immediately build the **interactive Tauri + WebGL2 map editor** in Phase 2.
+
+---
+
+## Phase 0 — Workspace Skeleton & Agent Tooling Foundation
+
+**Goal:** Compilable Rust workspace, fixture loading, synthetic test worlds, and PNG/JSON report renderer ready before any climate physics is written.
+
+### Tasks
+1. Initialize Cargo workspace (`Cargo.toml`) with two crates:
+   - `crates/engine` (`aether-engine`)
+   - `crates/cli` (`aether-cli`)
+2. Define core types in `crates/engine`:
+   - `Grid<T>` (row-major `width × height`, universal coordinate helpers: `lat(y)`, `lon(x)`, `wrap_x(x)`, bilinear/bicubic sampling, `cos_lat(y)` spherical metrics).
+   - `PlanetParams` (4 bounded Earth-like knobs with validation/clamping).
+   - `WorldElevation` (`Grid<f32>` in meters, sea level `0.0 m`, land mask helper, downsampling to `180×90` sim grid).
+   - Deterministic procedural terrain generators (FBM + ridged multifractal) and 3 named synthetic fantasy test worlds:
+     - `supercontinent` (Pangea-like landmass spanning subtropics to high latitudes with a central/western mountain spine)
+     - `archipelago` (equatorial & tropical volcanic islands with steep relief)
+     - `cordillera` (north-south continent split by a continuous high mountain range across trade-wind and westerly belts)
+3. Implement fixture loader in `crates/cli`:
+   - Load `fixtures/earth_elevation_512x256.png` (16-bit PNG → `Grid<f32>` meters using `fixtures/earth_reference.json`).
+   - Load `fixtures/earth_koppen_180x90.png` and landmark definitions.
+4. Implement **Agent Visual Atlas Renderer** in `crates/cli`:
+   - Crisp bitmap font / labels, colorbars, coastlines, gridlines, and 2×3 multi-panel PNG composer (`image` crate).
+   - `aether-cli validate --out <dir>` and `aether-cli diff <dir_a> <dir_b>` subcommands (initially rendering elevation + synthetic world previews + `report.json`).
+
+**Exit check:** `cargo test --workspace` passes and `aether-cli validate` generates crisp, labeled elevation PNGs of Earth + 3 fantasy worlds in `< 0.5s`.
+
+---
+
+## Phase 1 — 2.5D Climate, Hydrology & Biome Engine (Time-Boxed Proof-of-Concept)
+
+**Goal:** Build and visually verify all 5 physical stages in `crates/engine`, hit the Macro-Plausibility Gate, and **freeze physics**.
+
+Build one stage at a time; after each stage, run `aether-cli validate` and visually inspect `earth_atlas.png` and `fantasy_*_atlas.png`:
+
+### 1.1 Stage 1 — Ocean Gyres & Monthly SST
+- Implement spherical Stommel-Munk barotropic vorticity solver on the `180×90` ocean mask (`elevation < 0`).
+- Derive surface ocean currents `(u_o, v_o)` with western boundary intensification.
+- Solve monthly steady-state SST advection-diffusion-restoring (`12 × 180 × 90`) with freezing floor (`-1.8°C`).
+- **Check:** All 4 `ocean_sst_contrasts` in `fixtures/earth_reference.json` have the right sign and clear thermal contrast; currents visibly form clockwise NH / counterclockwise SH subtropical gyres.
+
+### 1.2 Stage 2 — Seasonal Surface Pressure & Winds
+- Monthly zonal pressure belts (migrating with solar declination × `axial_tilt_deg`) + smoothed land-sea thermal pressure anomalies.
+- Solve algebraic Coriolis + Ekman friction balance per cell (`f k×u + κ u = -(1/ρ) ∇P`), with higher drag over land/mountains.
+- **Check:** Trade winds, mid-latitude westerlies, seasonal Indian/East Asian monsoon reversal, and NH subtropical anticyclones clearly visible on Jan/Jul wind plates.
+
+### 1.3 Stage 3 — Seasonal Surface Temperature & Lapse-Rate Downscaling
+- Monthly radiative equilibrium land temperature + maritime advection-diffusion solve (ocean SST fixed as coastline boundary).
+- On-demand high-res downscaling via bilinear/bicubic interpolation + elevation lapse rate (`-6.5 °C/km`).
+- **Check:** Europe (Paris) noticeably warmer in January than Labrador at similar latitude; Yakutsk seasonal swing `> 35°C`; smooth temperature response to `global_temp_offset_c` and `axial_tilt_deg`.
+
+### 1.4 Stage 4 — Synoptic Moisture, Storm Tracks & Smith-Barstad Orography
+- Monthly `180×90` steady-state moisture advection-diffusion-condensation with:
+  - Clausius-Clapeyron ocean evaporation (cold currents evaporate weakly → coastal deserts).
+  - Latitude-dependent baroclinic storm-track eddy diffusivity `K_eddy(lat)` (carries rain into continental interiors!).
+  - ITCZ convergence uplift + subtropical high subsidence suppression + inland evapotranspiration recycling.
+- High-res edit-grid **Smith & Barstad (2004)** linear orographic precipitation downscaling (`u · ∇h` with cloud conversion/fallout smoothing).
+- **Check:** Amazon wet (`>1500 mm/yr`), Sahara/Atacama/Gobi arid, India summer monsoon (`Jul >> Jan`), Seville summer-dry, Central US interior humid (`>400 mm/yr`), crisp rain shadow on the `cordillera` fantasy world!
+
+### 1.5 Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes
+- Monthly soil moisture bucket (`P - PET`) → annual runoff + lake evaporative demand.
+- Priority-Flood depression filling + D8 flow routing + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
+- 30-class Köppen-Geiger + 14-class simplified zones + 14-class ecological biomes.
+
+### Phase 1 Freeze Gate (Verify Before Moving to Phase 2)
+- [ ] Runtime: Stages 1–4 + classification **`< 3.0s`** (`--release`); full hydrology at `1024×512` **`< 1.5s`** (`< 7.0s` at `2048×1024`).
+- [ ] Zero NaNs/Infs, exact longitude periodicity, global mean annual precip in `[700, 1200] mm/yr`.
+- [ ] Earth landmarks & SST contrasts pass qualitative checks; tolerant Köppen agreement **≥ 70–80%** against `fixtures/earth_koppen_180x90.png`.
+- [ ] All 3 synthetic fantasy worlds visually approved by the user.
+- **Action on pass:** Tag `phase-1-climate-frozen` and move straight to Phase 2.
+
+---
+
+## Phase 2 — Tauri + React + WebGL2 Interactive Map Editor (MVP)
+
+**Goal:** Ship a fast, tactile, power-user desktop map editor wired to the frozen Phase 1 engine, with Playwright visual verification.
+
+### 2.1 Shell, Binary IPC & Dev Bridge
+- Add `src-tauri` (Tauri v2) and `ui/` (Vite + React + TypeScript + Tailwind/Radix).
+- Implement `aether-cli serve-dev` exposing the real Rust `WorldState` over local binary HTTP endpoints.
+- Implement TypeScript `EngineBridge` (`TauriBridge` + `HttpDevBridge`) so the entire UI runs identically in Tauri and in Chrome/Playwright.
+- Set up Playwright visual test harness (`pnpm --dir ui test:visual`).
+
+### 2.2 WebGL2 Canvas (2D Seamless-Wrap + 3D Globe Preview)
+- 2D Equirectangular WebGL2 canvas with smooth pan/zoom, horizontal wrap-around, GPU hillshading from `R32F` elevation texture, bathymetry tint, crisp `0 m` coastline contour, and LUT colorscale rendering.
+- Read-only **3D WebGL Globe** preview toggle sharing the exact same GPU textures.
+- Vector/GPU overlays: river polylines (log-discharge width), lakes, wind vectors/streamlines, ocean current streamlines, elevation isolines.
+
+### 2.3 Terrain Sculpting & Creation
+- New World modal: Blank Ocean, Procedural Seed (FBM + ridged mountains, configurable `1024×512` / `2048×1024` / `4096×2048`), or **8/16-bit PNG Heightmap Import** (with sea-level calibration slider + auto-bathymetry generator).
+- 6 sculpting brushes executed in Rust with dirty-rect texture updates: **Raise, Lower, Set Altitude, Flatten, Smooth, Mountain Ridge**.
+- Brush radius/strength/falloff + land/ocean lock + Undo/Redo stack (≥ 50 steps).
+
+### 2.4 Climate Simulation, Inspection & Exports
+- **Simulate Climate** button running asynchronously on a Rust worker thread with stage progress bar & cancellation on edit.
+- Variable switcher (Elevation, Biomes, Köppen, Temperature, Precipitation, Winds, Ocean Currents/SST, Soil Moisture, Runoff) + **12-month timeline scrubber** (play/pause).
+- 4 bounded planetary sliders (Temp Offset, Axial Tilt, Sea Level, Moisture Factor).
+- Hover status bar (`lat, lon, elevation, active value`) + click-to-pin **annual climograph** (temperature line + precip bars + Köppen/Biome badge + elevation/river discharge).
+- Viewport bookmarks (save/jump to regional crops).
+- **Project Save/Load (`.aether`)** + **Creator & Game-Dev Export Pack** (high-res PNG full or cropped with overlays, 16-bit PNG heightmap + sidecar JSON, Biome/Köppen/River mask PNGs).
+
+---
+
+## Phase 3 — Polish, Scale & Distribution
+
+- Profile & optimize `4096×2048` editing, downscaling, and Priority-Flood hydrology memory/latency.
+- Theme polish (dark/light), keyboard shortcuts, comparison split-view (optional A/B planetary preset comparison).
+- Cross-platform Tauri bundler configuration (macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`).

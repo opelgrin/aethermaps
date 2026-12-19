@@ -1,0 +1,35 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Node / Vite / UI
+node_modules/
+ui/dist/
+ui/dist-ssr/
+ui/.vite/
+ui/playwright-report/
+ui/test-results/
+
+# Tauri generated artifacts
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Agent reports, dumps, and scratch outputs (never commit!)
+.artifacts/
+reports/
+*.aether
+*.nc
+*.h5
+*.hdf5
+*.tif
+*.tiff
+*.geotiff
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.log
