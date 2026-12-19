@@ -33,6 +33,7 @@ struct StageTimings {
     ocean_ms: f64,
     atmosphere_ms: f64,
     temperature_ms: f64,
+    moisture_ms: f64,
 }
 
 struct StageTimerObserver {
@@ -55,7 +56,8 @@ impl StageTimerObserver {
                 SimStage::OceanGyresAndSst => self.timings.ocean_ms += ms,
                 SimStage::SurfacePressureAndWinds => self.timings.atmosphere_ms += ms,
                 SimStage::SurfaceTemperature => self.timings.temperature_ms += ms,
-                SimStage::MoistureAndPrecipitation | SimStage::HydrologyAndBiomes => {}
+                SimStage::MoistureAndPrecipitation => self.timings.moisture_ms += ms,
+                SimStage::HydrologyAndBiomes => {}
             }
         }
     }
@@ -210,7 +212,7 @@ fn run_validate(
         &earth_climate,
         &AtlasSummary {
             title: &earth_title,
-            subtitle: "STAGE 1.3: OCEAN + WINDS + MARITIME TEMP & LAPSE-RATE DOWNSCALING",
+            subtitle: "STAGE 1.4: OCEAN + WINDS + TEMP + SYNOPTIC MOISTURE & SMITH-BARSTAD OROGRAPHY",
             report: &earth_report,
         },
         Some(EarthOverlayRefs {
@@ -221,6 +223,16 @@ fn run_validate(
         }),
         &out_dir.join(&earth_report.atlas_file),
     )?;
+
+    let earth_precip_annual_edit = earth_climate
+        .moisture
+        .downscale_annual_precip_mm(&earth_edit)?;
+    let earth_precip_jan_edit = earth_climate
+        .moisture
+        .downscale_precip_month_mm(0, &earth_edit)?;
+    let earth_precip_jul_edit = earth_climate
+        .moisture
+        .downscale_precip_month_mm(6, &earth_edit)?;
 
     let earth_landmarks: Vec<LandmarkClimateReport> = earth
         .reference
@@ -254,6 +266,9 @@ fn run_validate(
                 reason = "mean landmark temperature stored in f32"
             )]
             let t_mean_c = t_mean_f64 as f32;
+            let p_annual_mm = earth_precip_annual_edit.sample_bilinear(lm.lat, lm.lon);
+            let p_jan_mm = earth_precip_jan_edit.sample_bilinear(lm.lat, lm.lon);
+            let p_jul_mm = earth_precip_jul_edit.sample_bilinear(lm.lat, lm.lon);
             LandmarkClimateReport {
                 name: lm.name.clone(),
                 lat: lm.lat,
@@ -269,6 +284,12 @@ fn run_validate(
                 ref_t_jul_c: lm.t_jul_c,
                 ref_t_mean_c: lm.t_mean_c,
                 t_mean_err_c: t_mean_f64 - lm.t_mean_c,
+                p_annual_mm,
+                p_jan_mm,
+                p_jul_mm,
+                ref_p_annual_mm: lm.p_annual_mm,
+                ref_p_jan_mm: lm.p_jan_mm,
+                ref_p_jul_mm: lm.p_jul_mm,
                 koppen_ref: lm.koppen_ref.clone(),
                 zone_ref: lm.zone_ref.clone(),
             }
@@ -306,7 +327,7 @@ fn run_validate(
         );
 
         let subtitle = format!(
-            "STAGE 1.3 OCEAN + WINDS + SURFACE TEMP (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
+            "STAGE 1.4 MOISTURE + SMITH-BARSTAD OROGRAPHY (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
         );
         render_world_atlas(
             &edit,
@@ -327,8 +348,8 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 4,
-        phase: "phase-1.3".to_string(),
+        schema_version: 5,
+        phase: "phase-1.4".to_string(),
         sim_width,
         sim_height,
         synthetic_edit_width: edit_width,
@@ -354,42 +375,31 @@ fn run_validate(
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>4.0}, atm {:>4.0}, tmp {:>4.0}) | temp=[{:>5.1}, {:>4.1}] C (mean {:>4.1} C) | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}) | T={:>4.1}C | P_mean={:>4.0} mm/yr | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
             w.atmosphere_elapsed_ms,
             w.temperature_elapsed_ms,
-            w.temp_min_c,
-            w.temp_max_c,
+            w.moisture_elapsed_ms,
             w.temp_mean_c,
+            w.global_mean_precip_mm_yr,
             w.atlas_file
         );
     }
-    println!("  Earth ocean SST contrasts (modeled vs ref):");
-    for c in &report.earth_ocean_sst_contrasts {
-        let status = if c.sign_matches {
-            "OK"
-        } else {
-            "SIGN MISMATCH"
-        };
-        println!(
-            "    - {:<20} A={:>5.1}C B={:>5.1}C | delta={:>+5.1}C (ref {:>+5.1}C) [{status}]",
-            c.pair, c.point_a_sst_mean_c, c.point_b_sst_mean_c, c.modeled_delta_c, c.ref_delta_c
-        );
-    }
-    println!("  Earth landmark temperatures (modeled vs ref):");
+    println!("  Earth landmark climate (modeled vs ref):");
     for lm in &report.earth_landmarks {
         println!(
-            "    - {:<22} Jan={:>5.1} ({:>5.1}) Jul={:>5.1} ({:>5.1}) Mean={:>5.1} ({:>5.1}, err={:>+5.1}C)",
+            "    - {:<22} Tmean={:>5.1} ({:>5.1})C | P_yr={:>4.0} ({:>4.0}) [Jan {:>3.0}({:>3.0}), Jul {:>3.0}({:>3.0})] mm",
             lm.name,
-            lm.t_jan_c,
-            lm.ref_t_jan_c,
-            lm.t_jul_c,
-            lm.ref_t_jul_c,
             lm.t_mean_c,
             lm.ref_t_mean_c,
-            lm.t_mean_err_c
+            lm.p_annual_mm,
+            lm.ref_p_annual_mm,
+            lm.p_jan_mm,
+            lm.ref_p_jan_mm,
+            lm.p_jul_mm,
+            lm.ref_p_jul_mm
         );
     }
 
@@ -606,6 +616,11 @@ fn summarize_world(
         .annual_mean_surface_temp_c()
         .area_weighted_mean();
 
+    // Annual synoptic precipitation statistics on sim grid
+    let annual_precip = climate.moisture.annual_precip_synoptic_mm();
+    let global_mean_precip_mm_yr = annual_precip.area_weighted_mean();
+    let (precip_min_mm_yr, precip_max_mm_yr) = annual_precip.min_max();
+
     let all_finite = edit_grid.is_all_finite() && climate.is_valid();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
@@ -614,13 +629,16 @@ fn summarize_world(
     let atm_bounded =
         pressure_min_hpa >= 880.0 && pressure_max_hpa <= 1_100.0 && max_wind_speed_mps < 40.0;
     let temp_bounded = temp_min_c >= -90.0 && temp_max_c <= 60.0;
+    let precip_bounded =
+        precip_min_mm_yr >= 0.0 && (600.0..=1_400.0).contains(&global_mean_precip_mm_yr);
     let invariants_passed = all_finite
         && mean_conserved
         && bounded
         && has_both
         && sst_bounded
         && atm_bounded
-        && temp_bounded;
+        && temp_bounded
+        && precip_bounded;
 
     WorldReport {
         name: name.to_string(),
@@ -634,6 +652,7 @@ fn summarize_world(
         ocean_elapsed_ms: timings.ocean_ms,
         atmosphere_elapsed_ms: timings.atmosphere_ms,
         temperature_elapsed_ms: timings.temperature_ms,
+        moisture_elapsed_ms: timings.moisture_ms,
         min_elevation_m,
         max_elevation_m,
         mean_elevation_m,
@@ -650,6 +669,8 @@ fn summarize_world(
         temp_min_c,
         temp_max_c,
         temp_mean_c,
+        global_mean_precip_mm_yr,
+        precip_max_mm_yr,
         all_finite,
         invariants_passed,
         atlas_file: atlas_file.to_string(),
@@ -701,6 +722,7 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             ocean_elapsed_delta_ms: wb.ocean_elapsed_ms - wa.ocean_elapsed_ms,
             atmosphere_elapsed_delta_ms: wb.atmosphere_elapsed_ms - wa.atmosphere_elapsed_ms,
             temperature_elapsed_delta_ms: wb.temperature_elapsed_ms - wa.temperature_elapsed_ms,
+            moisture_elapsed_delta_ms: wb.moisture_elapsed_ms - wa.moisture_elapsed_ms,
             land_fraction_delta: wb.land_fraction - wa.land_fraction,
             mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
             max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
@@ -708,6 +730,8 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             sst_mean_delta_c: wb.sst_mean_c - wa.sst_mean_c,
             max_wind_speed_delta_mps: wb.max_wind_speed_mps - wa.max_wind_speed_mps,
             temp_mean_delta_c: wb.temp_mean_c - wa.temp_mean_c,
+            global_mean_precip_delta_mm_yr: wb.global_mean_precip_mm_yr
+                - wa.global_mean_precip_mm_yr,
             invariants_passed_a: wa.invariants_passed,
             invariants_passed_b: wb.invariants_passed,
         });

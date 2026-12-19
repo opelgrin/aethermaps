@@ -9,8 +9,8 @@ use image::{Rgba, RgbaImage};
 use crate::fixtures::{LandmarkRef, OceanSstContrast};
 use crate::font::{draw_text, draw_text_centered, draw_text_right};
 use crate::palette::{
-    apply_shade, diff_heat_color, elevation_color, koppen_color, pressure_color, sst_color,
-    temp_range_color, temperature_color,
+    apply_shade, diff_heat_color, elevation_color, koppen_color, precip_annual_color,
+    precip_seasonality_color, pressure_color, sst_color, temperature_color,
 };
 use crate::report::WorldReport;
 
@@ -57,8 +57,11 @@ const PRESS_MAX_HPA: f32 = 1_036.0;
 const TEMP_MIN_C: f32 = -45.0;
 const TEMP_MAX_C: f32 = 42.0;
 
-/// Seasonal temperature range colorbar maximum in Celsius.
-const TEMP_RANGE_MAX_C: f32 = 56.0;
+/// Annual precipitation colorbar maximum in mm/yr.
+const PRECIP_ANNUAL_MAX_MM: f32 = 3_600.0;
+
+/// Monthly precipitation seasonality (`Jul - Jan`) colorbar half-range in mm/month.
+const PRECIP_SEASON_MAX_MM: f32 = 200.0;
 
 /// Banner text plus the world's validation stats shown in the atlas.
 #[derive(Debug, Clone, Copy)]
@@ -110,13 +113,11 @@ pub(crate) fn render_world_atlas(
     );
 
     let stats_line = format!(
-        "LAND: {:.1}% | TEMP: {:.1}C..{:.1}C (MEAN {:.1}C) | SLP: {:.0}..{:.0} HPA",
+        "LAND: {:.1}% | TEMP MEAN: {:.1}C | PRECIP MEAN: {:.0} MM/YR (MAX {:.0})",
         report.land_fraction * 100.0,
-        report.temp_min_c,
-        report.temp_max_c,
         report.temp_mean_c,
-        report.pressure_min_hpa,
-        report.pressure_max_hpa
+        report.global_mean_precip_mm_yr,
+        report.precip_max_mm_yr
     );
     draw_text_right(
         &mut img,
@@ -128,8 +129,10 @@ pub(crate) fn render_world_atlas(
     );
 
     let annual_sst = climate.ocean.annual_mean_sst_c();
-    let temp_jan_edit = climate.temperature.downscale_month_c(0, edit_elev)?;
     let temp_jul_edit = climate.temperature.downscale_month_c(6, edit_elev)?;
+    let precip_annual_edit = climate.moisture.downscale_annual_precip_mm(edit_elev)?;
+    let precip_jan_edit = climate.moisture.downscale_precip_month_mm(0, edit_elev)?;
+    let precip_jul_edit = climate.moisture.downscale_precip_month_mm(6, edit_elev)?;
 
     // Panel (0, 0): Full-resolution elevation + hillshade
     let edit_title = format!(
@@ -179,27 +182,30 @@ pub(crate) fn render_world_atlas(
     );
     draw_pressure_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (0, 1): January Surface Temperature (High-Res Downscaled)
-    let jan_title = format!(
-        "4. JANUARY SURFACE TEMP ({}X{} DOWNSCALED)",
-        edit_elev.width(),
-        edit_elev.height()
-    );
-    let (ox, oy) = open_panel(&mut img, 0, 1, &jan_title);
-    render_temperature_map(&mut img, ox, oy, &temp_jan_edit, edit_elev);
-    draw_temperature_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
-
-    // Panel (1, 1): July Surface Temperature (High-Res Downscaled)
+    // Panel (0, 1): July Surface Temperature (High-Res Downscaled)
     let jul_title = format!(
-        "5. JULY SURFACE TEMP ({}X{} DOWNSCALED)",
+        "4. JULY SURFACE TEMP ({}X{} DOWNSCALED)",
         edit_elev.width(),
         edit_elev.height()
     );
-    let (ox, oy) = open_panel(&mut img, 1, 1, &jul_title);
+    let (ox, oy) = open_panel(&mut img, 0, 1, &jul_title);
     render_temperature_map(&mut img, ox, oy, &temp_jul_edit, edit_elev);
     draw_temperature_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (2, 1): Earth Ref Köppen + Landmarks OR Fantasy Seasonal Temperature Range
+    // Panel (1, 1): Annual Precipitation (Smith-Barstad Downscaled)
+    let precip_title = format!(
+        "5. ANNUAL PRECIPITATION ({}X{} SMITH-BARSTAD)",
+        edit_elev.width(),
+        edit_elev.height()
+    );
+    let (ox, oy) = open_panel(&mut img, 1, 1, &precip_title);
+    render_precip_annual_map(&mut img, ox, oy, &precip_annual_edit, edit_elev);
+    if let Some(refs) = earth_refs {
+        draw_landmarks(&mut img, ox, oy, refs.landmarks);
+    }
+    draw_precip_annual_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+
+    // Panel (2, 1): Earth Ref Köppen + Landmarks OR Fantasy Precip Seasonality
     if let Some(refs) = earth_refs {
         let title = format!(
             "6. REF KOPPEN-GEIGER ({}X{}) + {} LANDMARKS",
@@ -220,9 +226,16 @@ pub(crate) fn render_world_atlas(
             ),
         );
     } else {
-        let (ox, oy) = open_panel(&mut img, 2, 1, "6. SEASONAL TEMP RANGE (|JUL - JAN|)");
-        render_temp_range_map(&mut img, ox, oy, &temp_jan_edit, &temp_jul_edit, edit_elev);
-        draw_temp_range_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+        let (ox, oy) = open_panel(&mut img, 2, 1, "6. PRECIP SEASONALITY (JUL - JAN MM/MO)");
+        render_precip_seasonality_map(
+            &mut img,
+            ox,
+            oy,
+            &precip_jan_edit,
+            &precip_jul_edit,
+            edit_elev,
+        );
+        draw_precip_seasonality_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
     }
 
     img.save(out_path)
@@ -514,26 +527,53 @@ fn render_temperature_map(
     );
 }
 
-fn render_temp_range_map(
+fn render_precip_annual_map(
     img: &mut RgbaImage,
     ox: u32,
     oy: u32,
-    t_jan: &Grid<f32>,
-    t_jul: &Grid<f32>,
+    precip_mm: &Grid<f32>,
     edit_elev: &Grid<f32>,
 ) {
     render_map(
         img,
         ox,
         oy,
-        (t_jan.width(), t_jan.height()),
+        (precip_mm.width(), precip_mm.height()),
         |px, py, sx, sy| {
-            let range = (*t_jul.get(sx, sy) - *t_jan.get(sx, sy)).abs();
-            let mut pixel = opaque(temp_range_color(range));
+            let mut pixel = opaque(precip_annual_color(*precip_mm.get(sx, sy)));
             let is_land = *edit_elev.get(sx, sy) >= 0.0;
             let (east_e, south_e) = east_south(edit_elev, sx, sy);
             if is_land != (east_e >= 0.0) || is_land != (south_e >= 0.0) {
-                pixel = blend(pixel, COAST_COLOR, 0.85);
+                pixel = blend(pixel, COAST_COLOR, 0.88);
+            }
+            if is_graticule_pixel(px, py) {
+                pixel = blend(pixel, GRATICULE_COLOR, 0.16);
+            }
+            pixel
+        },
+    );
+}
+
+fn render_precip_seasonality_map(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    p_jan: &Grid<f32>,
+    p_jul: &Grid<f32>,
+    edit_elev: &Grid<f32>,
+) {
+    render_map(
+        img,
+        ox,
+        oy,
+        (p_jan.width(), p_jan.height()),
+        |px, py, sx, sy| {
+            let delta = *p_jul.get(sx, sy) - *p_jan.get(sx, sy);
+            let mut pixel = opaque(precip_seasonality_color(delta));
+            let is_land = *edit_elev.get(sx, sy) >= 0.0;
+            let (east_e, south_e) = east_south(edit_elev, sx, sy);
+            if is_land != (east_e >= 0.0) || is_land != (south_e >= 0.0) {
+                pixel = blend(pixel, COAST_COLOR, 0.88);
             }
             if is_graticule_pixel(px, py) {
                 pixel = blend(pixel, GRATICULE_COLOR, 0.16);
@@ -802,12 +842,12 @@ fn draw_temperature_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) 
     draw_text_right(img, ox + width, ly, "+42C", 1, TEXT_MUTED);
 }
 
-fn draw_temp_range_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+fn draw_precip_annual_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     let bar_h = 10_u32;
     for px in 0..width {
         let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let range_c = t * TEMP_RANGE_MAX_C;
-        let c = opaque(temp_range_color(range_c));
+        let mm = t * PRECIP_ANNUAL_MAX_MM;
+        let c = opaque(precip_annual_color(mm));
         for py in 0..bar_h {
             img.put_pixel(ox + px, oy + py, c);
         }
@@ -815,9 +855,29 @@ fn draw_temp_range_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
 
     let ly = oy + bar_h + 4;
-    draw_text(img, ox, ly, "0C (MARITIME)", 1, TEXT_MUTED);
-    draw_text_centered(img, ox + width / 2, ly, "28C", 1, TEXT_ACCENT);
-    draw_text_right(img, ox + width, ly, "56C (CONTINENTAL)", 1, TEXT_MUTED);
+    draw_text(img, ox, ly, "0 (ARID)", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 4, ly, "900", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "1800 MM/YR", 1, TEXT_ACCENT);
+    draw_text_centered(img, ox + (width * 3) / 4, ly, "2700", 1, TEXT_MUTED);
+    draw_text_right(img, ox + width, ly, "3600+", 1, TEXT_MUTED);
+}
+
+fn draw_precip_seasonality_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+    let bar_h = 10_u32;
+    for px in 0..width {
+        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
+        let delta = -PRECIP_SEASON_MAX_MM + t * (2.0 * PRECIP_SEASON_MAX_MM);
+        let c = opaque(precip_seasonality_color(delta));
+        for py in 0..bar_h {
+            img.put_pixel(ox + px, oy + py, c);
+        }
+    }
+    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
+
+    let ly = oy + bar_h + 4;
+    draw_text(img, ox, ly, "-200 (JAN WET)", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "0 (EVEN)", 1, TEXT_ACCENT);
+    draw_text_right(img, ox + width, ly, "+200 (JUL WET)", 1, TEXT_MUTED);
 }
 
 fn draw_elevation_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {

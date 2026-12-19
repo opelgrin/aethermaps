@@ -38,6 +38,8 @@ pub(crate) struct WorldReport {
     pub atmosphere_elapsed_ms: f64,
     #[serde(default)]
     pub temperature_elapsed_ms: f64,
+    #[serde(default)]
+    pub moisture_elapsed_ms: f64,
     pub min_elevation_m: f32,
     pub max_elevation_m: f32,
     pub mean_elevation_m: f64,
@@ -64,6 +66,10 @@ pub(crate) struct WorldReport {
     pub temp_max_c: f32,
     #[serde(default)]
     pub temp_mean_c: f64,
+    #[serde(default)]
+    pub global_mean_precip_mm_yr: f64,
+    #[serde(default)]
+    pub precip_max_mm_yr: f32,
     pub all_finite: bool,
     pub invariants_passed: bool,
     pub atlas_file: String,
@@ -122,6 +128,18 @@ pub(crate) struct LandmarkClimateReport {
     pub ref_t_mean_c: f64,
     #[serde(default)]
     pub t_mean_err_c: f64,
+    #[serde(default)]
+    pub p_annual_mm: f32,
+    #[serde(default)]
+    pub p_jan_mm: f32,
+    #[serde(default)]
+    pub p_jul_mm: f32,
+    #[serde(default)]
+    pub ref_p_annual_mm: f64,
+    #[serde(default)]
+    pub ref_p_jan_mm: f64,
+    #[serde(default)]
+    pub ref_p_jul_mm: f64,
     pub koppen_ref: String,
     pub zone_ref: String,
 }
@@ -167,6 +185,7 @@ pub(crate) struct WorldDiff {
     pub ocean_elapsed_delta_ms: f64,
     pub atmosphere_elapsed_delta_ms: f64,
     pub temperature_elapsed_delta_ms: f64,
+    pub moisture_elapsed_delta_ms: f64,
     pub land_fraction_delta: f64,
     pub mean_elevation_delta_m: f64,
     pub max_elevation_delta_m: f32,
@@ -174,6 +193,7 @@ pub(crate) struct WorldDiff {
     pub sst_mean_delta_c: f64,
     pub max_wind_speed_delta_mps: f32,
     pub temp_mean_delta_c: f64,
+    pub global_mean_precip_delta_mm_yr: f64,
     pub invariants_passed_a: bool,
     pub invariants_passed_b: bool,
 }

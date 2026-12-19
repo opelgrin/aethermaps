@@ -144,7 +144,7 @@ pub(crate) fn radiative_land_temp_proxy_c(
 /// Combines the migrating equatorial ITCZ trough, NH/SH subtropical high belts, NH/SH subpolar
 /// low troughs (slightly deeper in the winter hemisphere), and polar high caps.
 #[must_use]
-fn zonal_pressure_pa(lat_rad: f64, dec_rad: f64, cfg: &Atmosphere25dConfig) -> f64 {
+pub(crate) fn zonal_pressure_pa(lat_rad: f64, dec_rad: f64, cfg: &Atmosphere25dConfig) -> f64 {
     let lat_deg = lat_rad.to_degrees();
     let dec_deg = dec_rad.to_degrees();
 
@@ -431,7 +431,7 @@ fn build_ekman_drag_field(
 }
 
 /// Solves `f k×u + κ u = -(1/ρ) ∇P` algebraically at every cell on the sphere.
-fn solve_ekman_winds(
+pub(crate) fn solve_ekman_winds(
     geom: &SphericalGeometry,
     pressure_pa: &Grid<f32>,
     kappa_inv_s: &[f64],

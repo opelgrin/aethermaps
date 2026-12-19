@@ -286,11 +286,145 @@ impl TemperatureClimate {
     }
 }
 
+/// Orographic downscaling parameters for Smith & Barstad (2004) edit-grid precipitation modulation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrographicDownscaleParams {
+    /// Combined cloud conversion + fallout timescale `τ_c + τ_f` (`s`).
+    pub fallout_time_s: f64,
+    /// Characteristic upslope vertical velocity (`m/s`) scaling windward enhancement.
+    pub upslope_scale_mps: f64,
+    /// Maximum fractional windward precipitation boost (e.g. `1.6` -> up to `2.6×` synoptic).
+    pub windward_boost_gain: f64,
+    /// Leeward downslope suppression strength.
+    pub leeward_suppress_gain: f64,
+    /// Upwind ridge height scale (`m`) for rain-shadow moisture stripping.
+    pub shadow_height_scale_m: f64,
+    /// Upwind rain-shadow suppression strength.
+    pub shadow_suppress_gain: f64,
+    /// Lower clamp on multiplicative orographic factor (strictly positive).
+    pub min_factor: f64,
+    /// Upper clamp on multiplicative orographic factor.
+    pub max_factor: f64,
+}
+
+impl Default for OrographicDownscaleParams {
+    fn default() -> Self {
+        Self {
+            fallout_time_s: 2_600.0,
+            upslope_scale_mps: 0.045,
+            windward_boost_gain: 1.55,
+            leeward_suppress_gain: 0.85,
+            shadow_height_scale_m: 1_500.0,
+            shadow_suppress_gain: 0.65,
+            min_factor: 0.22,
+            max_factor: 2.65,
+        }
+    }
+}
+
+/// Solver-agnostic monthly synoptic moisture and precipitation fields on the simulation grid,
+/// plus on-demand high-resolution Smith & Barstad (2004) orographic precipitation downscaling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoistureClimate {
+    /// Monthly column-integrated precipitable water (`mm = kg/m²`) on the sim grid (`0..12`).
+    pub precipitable_water_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly evaporation + evapotranspiration source (`mm/month`) on the sim grid (`0..12`).
+    pub evaporation_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly synoptic precipitation (`mm/month`, strictly `>= 0.0`) on the sim grid (`0..12`).
+    pub precip_synoptic_monthly_mm: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly lower-tropospheric (~850 hPa) moisture-transport zonal wind `u_q` (`m/s`, `> 0` East).
+    pub transport_wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly lower-tropospheric (~850 hPa) moisture-transport meridional wind `v_q` (`m/s`, `> 0` North).
+    pub transport_wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Parameters controlling high-resolution edit-grid orographic modulation.
+    pub orographic_params: OrographicDownscaleParams,
+}
+
+impl MoistureClimate {
+    /// Returns `true` if every moisture/precipitation grid is finite, non-negative (for scalars),
+    /// and matches `(width, height)`.
+    #[must_use]
+    pub fn is_valid_for(&self, width: usize, height: usize) -> bool {
+        let nonneg_ok = |g: &Grid<f32>| {
+            g.width() == width
+                && g.height() == height
+                && g.as_slice().iter().all(|&v| v.is_finite() && v >= 0.0)
+        };
+        let finite_ok = |g: &Grid<f32>| {
+            g.width() == width && g.height() == height && g.as_slice().iter().all(|v| v.is_finite())
+        };
+        self.precipitable_water_monthly_mm.iter().all(nonneg_ok)
+            && self.evaporation_monthly_mm.iter().all(nonneg_ok)
+            && self.precip_synoptic_monthly_mm.iter().all(nonneg_ok)
+            && self.transport_wind_u_monthly_mps.iter().all(finite_ok)
+            && self.transport_wind_v_monthly_mps.iter().all(finite_ok)
+    }
+
+    /// Computes total annual synoptic precipitation (`mm/yr`) on the simulation grid.
+    #[must_use]
+    pub fn annual_precip_synoptic_mm(&self) -> Grid<f32> {
+        sum_monthly_grid(&self.precip_synoptic_monthly_mm)
+    }
+
+    /// Downscales monthly precipitation (`mm/month`) onto `edit_effective_elev_m` using
+    /// Smith & Barstad (2004) linear orographic uplift (`u_q · ∇h`) with advective cloud
+    /// conversion/fallout smoothing and leeward rain-shadow stripping.
+    pub fn downscale_precip_month_mm(
+        &self,
+        month: usize,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<Grid<f32>, EngineError> {
+        if month >= MONTHS_PER_YEAR {
+            return Err(EngineError::InvalidParameter {
+                name: "month",
+                value: month as f32,
+                min: 0.0,
+                max: (MONTHS_PER_YEAR - 1) as f32,
+            });
+        }
+        crate::climate_25d::moisture::downscale_orographic_precip_month_mm(
+            &self.precip_synoptic_monthly_mm[month],
+            &self.transport_wind_u_monthly_mps[month],
+            &self.transport_wind_v_monthly_mps[month],
+            edit_effective_elev_m,
+            &self.orographic_params,
+        )
+    }
+
+    /// Computes total annual downscaled precipitation (`mm/yr`) on `edit_effective_elev_m` by
+    /// streaming one month at a time (avoids holding all 12 full-res grids in RAM simultaneously).
+    pub fn downscale_annual_precip_mm(
+        &self,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<Grid<f32>, EngineError> {
+        let w = edit_effective_elev_m.width();
+        let h = edit_effective_elev_m.height();
+        let mut total = vec![0.0_f64; w * h];
+        for month in 0..MONTHS_PER_YEAR {
+            let monthly = self.downscale_precip_month_mm(month, edit_effective_elev_m)?;
+            for (acc, &p) in total.iter_mut().zip(monthly.as_slice().iter()) {
+                *acc += f64::from(p);
+            }
+        }
+        let out: Vec<f32> = total
+            .into_iter()
+            .map(|v| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "annual precipitation converts back to f32 grid precision"
+                )]
+                let val = v as f32;
+                val
+            })
+            .collect();
+        Grid::from_vec(w, h, out)
+    }
+}
+
 /// Solver-agnostic climate state on the simulation grid.
 ///
 /// This struct is the stable outer boundary between climate physics backends and downstream
-/// consumers (Stage 5 hydrology/classification, `aether-cli`, and editor UI). Stage 1.4
-/// moisture/precipitation attaches here next.
+/// consumers (Stage 5 hydrology/classification, `aether-cli`, and editor UI).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimClimate {
     /// Engine provenance, grid dimensions, and planetary parameters.
@@ -305,6 +439,8 @@ pub struct SimClimate {
     pub atmosphere: AtmosphereClimate,
     /// Stage 1.3 seasonal surface air temperature and lapse-rate downscaling.
     pub temperature: TemperatureClimate,
+    /// Stage 1.4 synoptic moisture, precipitation, and edit-grid orographic downscaling.
+    pub moisture: MoistureClimate,
 }
 
 impl SimClimate {
@@ -321,7 +457,29 @@ impl SimClimate {
             && self.ocean.is_valid_for(w, h)
             && self.atmosphere.is_valid_for(w, h)
             && self.temperature.is_valid_for(w, h)
+            && self.moisture.is_valid_for(w, h)
     }
+}
+
+fn sum_monthly_grid(months: &[Grid<f32>; MONTHS_PER_YEAR]) -> Grid<f32> {
+    let width = months[0].width();
+    let height = months[0].height();
+    let len = width * height;
+    let mut sum = vec![0.0_f32; len];
+    for (i, slot) in sum.iter_mut().enumerate() {
+        let mut acc = 0.0_f64;
+        for month in months {
+            acc += f64::from(month.as_slice()[i]);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "annual sum scalar converts back to f32 grid precision"
+        )]
+        {
+            *slot = acc as f32;
+        }
+    }
+    Grid::from_vec(width, height, sum).unwrap_or_else(|_| months[0].clone())
 }
 
 fn mean_monthly_grid(months: &[Grid<f32>; MONTHS_PER_YEAR]) -> Grid<f32> {

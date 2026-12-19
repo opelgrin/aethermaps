@@ -4,6 +4,7 @@
 //! [`SimClimate`] output contract consumed by Stage 5, `aether-cli`, and the editor UI.
 
 pub mod atmosphere;
+pub mod moisture;
 pub mod ocean;
 pub mod temperature;
 
@@ -17,6 +18,7 @@ use crate::params::PlanetParams;
 use crate::spherical_pde::SphericalGeometry;
 
 pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
+pub use moisture::Moisture25dConfig;
 pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
 
@@ -32,6 +34,8 @@ pub struct Climate25dConfig {
     pub atmosphere: Atmosphere25dConfig,
     /// Stage 1.3 seasonal surface temperature and lapse-rate parameters.
     pub temperature: Temperature25dConfig,
+    /// Stage 1.4 synoptic moisture and Smith–Barstad orography parameters.
+    pub moisture: Moisture25dConfig,
 }
 
 /// Runs the built-in 2.5D climate engine with default solver tuning.
@@ -93,6 +97,17 @@ pub fn simulate_climate_with_config(
         &solver_config.temperature,
         observer,
     )?;
+    let moisture = moisture::solve_moisture_stage(
+        &geom,
+        &sim_elevation_m,
+        &ocean_mask,
+        &ocean,
+        &atmosphere,
+        &temperature,
+        params,
+        &solver_config.moisture,
+        observer,
+    )?;
 
     Ok(SimClimate {
         meta: SimMetadata {
@@ -107,5 +122,6 @@ pub fn simulate_climate_with_config(
         ocean,
         atmosphere,
         temperature,
+        moisture,
     })
 }

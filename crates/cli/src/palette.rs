@@ -168,6 +168,10 @@ pub(crate) fn temperature_color(temp_c: f32) -> [u8; 3] {
 }
 
 /// Seasonal temperature range (`|Jul - Jan|` in `°C`, `0 °C` maritime → `55 °C` hyper-continental).
+#[expect(
+    dead_code,
+    reason = "retained for temperature continentality diagnostic views"
+)]
 #[must_use]
 pub(crate) fn temp_range_color(range_c: f32) -> [u8; 3] {
     const STOPS: [(f32, [u8; 3]); 6] = [
@@ -179,6 +183,35 @@ pub(crate) fn temp_range_color(range_c: f32) -> [u8; 3] {
         (56.0, [252, 224, 204]),
     ];
     sample_ramp(&STOPS, range_c.clamp(0.0, 56.0))
+}
+
+/// Annual precipitation colormap (`0 mm/yr` hyper-arid desert → `3000+ mm/yr` tropical rainforest).
+#[must_use]
+pub(crate) fn precip_annual_color(mm_yr: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 8] = [
+        (0.0, [192, 128, 74]),
+        (150.0, [216, 178, 106]),
+        (350.0, [212, 212, 126]),
+        (650.0, [132, 198, 124]),
+        (1_100.0, [52, 172, 148]),
+        (1_800.0, [36, 122, 188]),
+        (2_600.0, [38, 68, 166]),
+        (3_600.0, [72, 34, 134]),
+    ];
+    sample_ramp(&STOPS, mm_yr.max(0.0))
+}
+
+/// Diverging precipitation seasonality (`Jul − Jan` in `mm/month`: amber = Jan-wet, blue = Jul-wet).
+#[must_use]
+pub(crate) fn precip_seasonality_color(delta_mm: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (-200.0, [214, 86, 44]),
+        (-55.0, [232, 176, 82]),
+        (0.0, [42, 52, 64]),
+        (55.0, [68, 168, 206]),
+        (200.0, [32, 74, 188]),
+    ];
+    sample_ramp(&STOPS, delta_mm.clamp(-200.0, 200.0))
 }
 
 /// Standard Peel/Beck 30-class Köppen-Geiger palette (`0 = OCEAN`, `1..=30 = land classes`).
