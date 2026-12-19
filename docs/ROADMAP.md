@@ -37,12 +37,14 @@ This roadmap sequences work to de-risk both halves of the project early:
 
 **Goal:** Build and visually verify all 5 physical stages in `crates/engine`, hit the Macro-Plausibility Gate, and **freeze physics**.
 
+**Engine boundary:** Keep Stages 1–4 tightly integrated internally inside the 2.5D climate module (avoid premature per-stage traits), but expose a clean, solver-agnostic output contract (`SimClimate` on the sim grid + edit-grid downscaling interface) that Stage 5 hydrology/classification, `crates/cli`, and the Phase 2 editor consume. Keep 2.5D tuning constants out of `PlanetParams` and `.aether` user parameters so alternative physics backends can plug in cleanly at the outer boundary later.
+
 Build one stage at a time; after each stage, run `aether-cli validate` and visually inspect `earth_atlas.png` and `fantasy_*_atlas.png`:
 
 ### 1.1 Stage 1 — Ocean Gyres & Monthly SST
-- Implement spherical Stommel-Munk barotropic vorticity solver on the configurable sim grid (default `180×90`) ocean mask (`effective_elevation_m < 0`).
+- Implement a spherical barotropic vorticity solver on the configurable sim grid (default `180×90`) ocean mask (`effective_elevation_m < 0`): start with 2nd-order Stommel drag + harmonic diffusion (adding the 4th-order biharmonic Munk $\nabla^4\psi$ term only if needed) and handle polar metric stiffness (`cos(lat)` convergence near `±90°`).
 - Derive surface ocean currents `(u_o, v_o)` with western boundary intensification.
-- Solve monthly steady-state SST advection-diffusion-restoring (`12 × sim_width × sim_height`) with freezing floor (`-1.8°C`).
+- Solve monthly steady-state SST advection-diffusion-restoring (`12 × sim_width × sim_height`) with freezing floor (`-1.8°C`), plus an optional simple eastern-boundary coastal upwelling cooling term if pure gyre advection under-cools Humboldt/Benguela contrasts.
 - **Check:** All 4 `ocean_sst_contrasts` in `fixtures/earth_reference.json` have the right sign and clear thermal contrast; currents visibly form clockwise NH / counterclockwise SH subtropical gyres.
 
 ### 1.2 Stage 2 — Seasonal Surface Pressure & Winds
@@ -60,12 +62,14 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
   - Clausius-Clapeyron ocean evaporation (cold currents evaporate weakly → coastal deserts).
   - Latitude-dependent baroclinic storm-track eddy diffusivity `K_eddy(lat)` (carries rain into continental interiors!).
   - ITCZ convergence uplift + subtropical high subsidence suppression + inland evapotranspiration recycling.
-- High-res edit-grid **Smith & Barstad (2004)** linear orographic precipitation downscaling (`u · ∇h` with cloud conversion/fallout smoothing).
+  - Coarse elevation-aware condensation/depletion over major plateaus and mountain belts so continental-scale rain shadows (e.g. Gobi, `cordillera` lee) genuinely deplete downwind vapor.
+- High-res edit-grid **Smith & Barstad (2004)** linear orographic precipitation downscaling (`u · ∇h` with cloud conversion/fallout smoothing) using bounded, non-negative modulation that sharpens local ridge-scale contrast without distorting macro precipitation balance.
 - **Check:** Amazon wet (`>1500 mm/yr`), Sahara/Atacama/Gobi arid, India summer monsoon (`Jul >> Jan`), Seville summer-dry, Central US interior humid (`>400 mm/yr`), crisp rain shadow on the `cordillera` fantasy world!
+- **Coupled calibration pass:** Once Stages 1.1–1.4 are wired together (since Stage 2 winds feed Stages 3 & 4), run one brief, time-boxed calibration pass strictly against the Macro-Plausibility Gate—with zero Earth-specific lat/lon hacks.
 
 ### 1.5 Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes
-- Monthly soil moisture bucket (`P - PET`) → annual runoff + lake evaporative demand.
-- Priority-Flood depression filling + D8 flow routing + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
+- Monthly soil moisture bucket (`P - PET`) → annual runoff + lake evaporative demand. Balance speed and RAM pragmatically: cache intermediate layers where it speeds up simulation or layer switching at default/detailed resolutions, while using streaming or tiled monthly evaluation where full-resolution 12-month allocations would blow up memory (especially at `4096×2048`).
+- Priority-Flood depression filling + D8 flow routing (using true spherical step distances `R cos(lat) dlon`, `R dlat` and flat-basin epsilon tie-breaking for organic drainage) + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
 - 30-class Köppen-Geiger (`0..=30` with `0 = OCEAN`) + 14-class simplified zones (`0..=14` with `0 = OCEAN`) + 14-class ecological biomes.
 
 ### Phase 1 Freeze Gate (Verify Before Moving to Phase 2)
@@ -104,7 +108,7 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - 4 bounded planetary sliders (Temp Offset, Axial Tilt, Sea Level, Moisture Factor).
 - Hover status bar (`lat, lon, elevation, active value`) + click-to-pin **annual climograph** (temperature line + precip bars + Köppen/Biome badge + elevation/river discharge).
 - Viewport bookmarks (save/jump to regional crops).
-- **Project Save/Load (`.aether`)** + **Creator & Game-Dev Export Pack** (high-res PNG full or cropped with overlays, 16-bit PNG heightmap + sidecar JSON, Biome/Köppen/River mask PNGs).
+- **Project Save/Load (`.aether`)** (recording `engine_id` / `engine_version` in `manifest.json`) + **Creator & Game-Dev Export Pack** (high-res PNG full or cropped with overlays, 16-bit PNG heightmap + sidecar JSON, Biome/Köppen/River mask PNGs).
 
 ---
 

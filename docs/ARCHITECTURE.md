@@ -66,7 +66,7 @@ Every 2D raster in the entire codebase (Rust, fixtures, WebGL textures, exports)
 **Why two grids:**
 - Global PDE solves at the default `180×90` sim grid stay fast enough for interactive iteration on a modern laptop CPU, while users can opt into finer sim grids (e.g. `360×180`) at higher compute cost.
 - Parameterize `crates/engine` by `(sim_width, sim_height)` with smoothing lengths, diffusivities, and damping in **physical units** (`m`, `km`, `m²/s`, `deg`) rather than cell counts so changing resolution doesn't silently alter the physics.
-- Storing 12-month fields on the sim grid and downscaling the **active month** on demand onto the edit grid keeps RAM tiny even on a `4096×2048` canvas while preserving razor-sharp elevation lapse rates and orographic rain shadows.
+- Storing 12-month fields on the sim grid and downscaling onto the edit grid preserves razor-sharp elevation lapse rates and orographic rain shadows without unbounded RAM growth. Apply pragmatic speed-vs-memory judgement: cache intermediate or active edit-grid layers freely when doing so meaningfully speeds up simulation or layer switching (e.g. at `1024×512` / `2048×1024`), while using streaming or tiled monthly evaluation where holding all 12 full-resolution grids simultaneously would bloat memory (especially at `4096×2048`).
 
 ### Performance Targets
 Wall-clock numbers below are **reference targets** (`--release` on a modern multi-core laptop CPU), **not** hard pass/fail cutoffs across different machines. Use `aether-cli diff` to catch relative slowdowns against a saved baseline on the same machine.
@@ -100,16 +100,18 @@ All planetary physics assume Earth's radius (`6,371 km`), gravity (`9.81 m/s²`)
 
 All 5 stages are deterministic, unconditionally stable, and parameterized by physical units and configurable grid dimensions (see [Performance Targets](#performance-targets)).
 
+**Engine boundary:** Stages 1–4 remain tightly integrated inside the 2.5D climate solver module and emit a solver-agnostic `SimClimate` output contract (monthly sim-grid ocean, wind, temperature, and synoptic precipitation fields + edit-grid downscaling interface). Stage 5 hydrology/classification, `crates/cli`, and `src-tauri`/UI depend only on these physical outputs, and 2.5D tuning constants live in an internal config struct rather than `PlanetParams` or `.aether` user parameters—allowing alternative physics backends (e.g. exoplanet or GPU solvers) to plug in cleanly at the outer boundary later without premature internal trait hierarchies.
+
 ### Stage 1 — Wind-Driven Ocean Gyres & Monthly SST
 Ocean currents are the single biggest driver of realistic coastal climates (warm Gulf Stream/Kuroshio vs. cold Humboldt/Benguela/California currents).
 1. **Zonal wind stress forcing** $\tau_x(\phi)$: Standard Earth-like easterlies in tropics (`|lat| < 30°`), westerlies in mid-latitudes (`30°–60°`), polar easterlies (`> 60°`).
-2. **Stommel-Munk barotropic vorticity equation** on the ocean mask (`effective_elevation_m < 0`, Dirichlet $\psi = 0$ on land boundaries and coastlines):
+2. **Stommel–Munk barotropic vorticity equation** on the ocean mask (`effective_elevation_m < 0`, Dirichlet $\psi = 0$ on land boundaries and coastlines):
    $$r \nabla^2 \psi - A_H \nabla^4 \psi + \beta \frac{\partial \psi}{\partial x} = \frac{1}{\rho_0 H} \nabla \times \boldsymbol{\tau}$$
-   Solved iteratively (multigrid or red-black SOR / BiCGSTAB in spherical coordinates with `cos(lat)` metric factors). Naturally produces **western boundary intensification** (narrow fast warm poleward currents on western ocean margins; broad cool equatorward return flow on eastern margins).
+   Start with the 2nd-order Stommel + harmonic diffusion form ($A_H = 0$, adding the 4th-order biharmonic Munk term only if needed for visual sharpness), solved iteratively in spherical coordinates with explicit handling of polar metric stiffness (`cos(lat)` convergence near `±90°`). Naturally produces **western boundary intensification** (narrow fast warm poleward currents on western ocean margins; broad cool equatorward return flow on eastern margins).
 3. **Surface velocity** $\mathbf{u}_o = (-\frac{\partial \psi}{\partial y}, \frac{\partial \psi}{\partial x})$ (with `1/(R cos φ)` spherical metric, scaled to realistic m/s surface drift).
 4. **Monthly SST (`12 × sim_width × sim_height`)**: Steady-state (or periodic annual harmonic) 2D advection-diffusion-restoring equation on ocean cells:
    $$\mathbf{u}_o \cdot \nabla T_s - K_o \nabla^2 T_s + \frac{T_s - T_{\text{eq}}(\phi, m)}{\tau_o} = 0$$
-   where $T_{\text{eq}}(\phi, m)$ is radiative-equilibrium ocean temperature shifted by `global_temp_offset_c` and lagged ~1.5 months behind solar declination. Clamped below at freezing (`-1.8°C`, marking sea-ice cover).
+   where $T_{\text{eq}}(\phi, m)$ is radiative-equilibrium ocean temperature shifted by `global_temp_offset_c` and lagged ~1.5 months behind solar declination, optionally augmented with a simple eastern-boundary coastal upwelling cooling term if pure gyre advection under-cools Humboldt/Benguela contrasts. Clamped below at freezing (`-1.8°C`, marking sea-ice cover).
 
 ### Stage 2 — Seasonal Surface Pressure & Winds
 For each month $m \in \{0..11\}$:
@@ -138,15 +140,16 @@ Solves the structural flaw of naive local advection (dry continental interiors) 
      - $K_{\text{eddy}}(\phi)$ peaks in mid-latitude baroclinic storm tracks (`35°–60°`), carrying moisture hundreds to thousands of km into continental interiors (fixing the previous prototype's dry-core failure!).
      - Convergence uplift ($\max(0, -\nabla \cdot \mathbf{u})$) drives intense **ITCZ** and **monsoon** rainfall; subtropical subsidence suppresses precipitation in descending Hadley/subtropical-high belts (Sahara, Arabian, Australian deserts).
      - Land evapotranspiration recycles a temperature- and moisture-dependent fraction of precipitation inland (supporting deep tropical basins like the Amazon).
+     - Coarse elevation-aware condensation/depletion over major plateaus and mountain belts depletes downwind vapor on the sim grid so continental-scale rain shadows (e.g. Gobi, broad cordillera lee) form realistically.
 2. **High-res Orographic Downscaling (Smith & Barstad 2004 Linear Theory)**:
-   - On the **edit grid**, modulate the smooth synoptic precipitation field using local wind-aligned slope forcing ($\mathbf{u} \cdot \nabla h$) with an advective cloud-formation & fallout decay length scale ($\tau_c, \tau_f$).
+   - On the **edit grid**, modulate the smooth synoptic precipitation field using local wind-aligned slope forcing ($\mathbf{u} \cdot \nabla h$) with an advective cloud-formation & fallout decay length scale ($\tau_c, \tau_f$), bounded to remain non-negative and preserve macro precipitation balance.
    - Produces **crisp windward precipitation maxima and sharp leeward rain shadows** even on narrow mountain chains like the Andes, Cascades, or custom sculpted fantasy ridges!
 
 ### Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes
-Computed on the **edit grid** from annual/monthly downscaled climate:
+Computed on the **edit grid** from annual/monthly downscaled climate (using streaming or tiled monthly evaluation where appropriate at `4096×2048`, while caching intermediate buffers freely at lower resolutions when it improves responsiveness):
 1. **Water Balance & Runoff**: Monthly soil moisture bucket (`P - PET` via Thornthwaite/Hargreaves PET) yields effective local runoff $R \ge 0$ and evaporative deficit over standing water.
 2. **Priority-Flood Hydrology (Barnes 2014)**:
-   - Depression-filling + D8 flow routing (`O(N log N)` in Rust — fast even at `2048×1024`).
+   - Depression-filling + D8 flow routing (`O(N log N)` in Rust — fast even at `2048×1024`), using true spherical neighbor distances ($\Delta x = R\cos\phi\,\Delta\lambda$, $\Delta y = R\Delta\phi$) and gentle flat-basin epsilon gradients so polar and flat-plain rivers remain organic.
    - **Emergent endorheic basins & lakes**: Before spilling a depression to the ocean, compare total catchment inflow against basin surface evaporation (`E_lake`). If evaporation balances inflow below the spill elevation, it remains a realistic **inland/salt lake**; otherwise it fills to the spill point (freshwater lake) and routes outflow onward to the sea!
    - Accumulate volumetric river discharge (`m³/s`) for width-scaled vector river rendering.
 3. **Classification**:
@@ -208,7 +211,7 @@ export interface EngineBridge {
 - **Starting states:** Blank Ocean, Procedural Generator (FBM + ridged multifractal mountain chains, deterministic seed), or 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry).
 - **6 Core Brushes:** `Raise`, `Lower`, `Set Altitude`, `Flatten / Plateau`, `Smooth`, `Mountain Ridge` (directional/ridged noise stamp). Configurable radius, falloff curve, strength, and optional land-only/ocean-only lock. Snapshot/tile-based Undo/Redo stack (≥ 50 steps).
 - **Inspection UI:** Map-first layout (collapsible left tool/param sidebar, collapsible right inspector/legend, bottom 12-month timeline scrubber). Hover readout (`lat, lon, altitude, active layer value`); click-pin opens an **annual climograph** (Walter-Lieth temperature curve + monthly precip bars + Köppen/Biome badge + elevation/river readout).
-- **Project File (`.aether`):** Zip archive containing `manifest.json` (version, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).
+- **Project File (`.aether`):** Zip archive containing `manifest.json` (schema version, `engine_id`/`engine_version`, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).
 - **Exports (Creator & Game-Dev Pack):**
   - High-res PNG map renders (full globe or saved regional crop, with active overlays + optional legend).
   - 16-bit grayscale PNG heightmap (with sidecar `heightmap.json` documenting min/max meters).
