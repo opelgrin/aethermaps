@@ -11,10 +11,10 @@ use std::time::Instant;
 
 use aether_engine::{
     Biome, ClassificationMaps, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT,
-    DEFAULT_SIM_WIDTH, Grid, HydrologyMaps, KoppenClass, PlanetParams, SEAWATER_FREEZING_C,
-    SimClimate, SimConfig, SimObserver, SimProgress, SimStage, SyntheticWorldKind, WorldElevation,
-    classify_edit_grid, classify_sim_grid, compute_hydrology, generate_synthetic_world,
-    koppen_agreement, simulate_climate,
+    DEFAULT_SIM_WIDTH, EditProducts, Grid, HydrologyConfig, HydrologyMaps, KoppenClass,
+    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
+    SyntheticWorldKind, WorldElevation, classify_sim_grid, generate_synthetic_world,
+    koppen_agreement, simulate_climate, stream_edit_climate,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -65,13 +65,19 @@ fn run_world(
     let timings = timer.finish();
     let edit = world.effective_grid(params.sea_level_offset_m);
 
+    // One shared 12-month edit-grid downscale pass feeds both classification and the soil
+    // water balance. `classification_ms` covers that shared pass (incl. water-balance
+    // accumulation); `hydrology_ms` covers lake equilibrium and D8 routing.
     let cls_start = Instant::now();
     let sim_classes = classify_sim_grid(&climate)?;
-    let edit_classes = classify_edit_grid(&climate, &edit)?;
+    let edit_pass = stream_edit_climate(&climate, &edit, params, &HydrologyConfig::default())?;
     let classification_ms = cls_start.elapsed().as_secs_f64() * 1_000.0;
 
     let hyd_start = Instant::now();
-    let hydro = compute_hydrology(&climate, &edit, params)?;
+    let EditProducts {
+        classification: edit_classes,
+        hydrology: hydro,
+    } = edit_pass.route_hydrology(&edit)?;
     let hydrology_ms = hyd_start.elapsed().as_secs_f64() * 1_000.0;
 
     Ok(WorldRun {

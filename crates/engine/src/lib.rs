@@ -5,6 +5,7 @@
 pub mod classification;
 pub mod climate;
 pub mod climate_25d;
+pub mod edit_products;
 pub mod elevation;
 pub mod error;
 pub mod grid;
@@ -28,6 +29,10 @@ pub use climate::{
 pub use climate_25d::{
     Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C,
     Temperature25dConfig, simulate_climate, simulate_climate_with_config,
+};
+pub use edit_products::{
+    EditClimatePass, EditProducts, compute_edit_products, compute_edit_products_with_config,
+    stream_edit_climate,
 };
 pub use elevation::WorldElevation;
 pub use error::EngineError;

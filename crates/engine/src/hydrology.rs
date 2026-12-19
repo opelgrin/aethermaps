@@ -208,18 +208,30 @@ pub fn compute_hydrology(
 }
 
 /// Computes full edit-grid hydrology with explicit [`HydrologyConfig`].
+///
+/// When edit-grid classification is also needed, prefer
+/// [`compute_edit_products_with_config`](crate::compute_edit_products_with_config), which shares
+/// a single monthly downscale pass between both products.
 pub fn compute_hydrology_with_config(
     climate: &SimClimate,
     edit_effective_elev_m: &Grid<f32>,
     params: &PlanetParams,
     cfg: &HydrologyConfig,
 ) -> Result<HydrologyMaps, EngineError> {
-    let wb = compute_water_balance_streaming(climate, edit_effective_elev_m, params, cfg)?;
-    route_hydrology_from_water_balance(edit_effective_elev_m, wb, cfg)
+    let mut water = WaterBalanceAccumulator::new(climate, edit_effective_elev_m, params, cfg)?;
+    crate::edit_products::stream_downscaled_months(
+        climate,
+        edit_effective_elev_m,
+        |month, t, p| {
+            water.push_month(month, edit_effective_elev_m, t, p);
+        },
+    )?;
+    route_hydrology_from_water_balance(edit_effective_elev_m, water.finish()?, cfg)
 }
 
 /// Intermediate edit-grid annual water-balance outputs before D8 routing.
-struct WaterBalanceGrids {
+#[derive(Debug)]
+pub(crate) struct WaterBalanceGrids {
     annual_precip_mm: Grid<f32>,
     annual_pet_mm: Grid<f32>,
     annual_runoff_mm: Grid<f32>,
@@ -275,139 +287,212 @@ fn step_soil_bucket(
     }
 }
 
-/// Runs a 2-year periodic soil-moisture spin-up on the tiny simulation grid (`< 0.3 ms`) to
-/// obtain accurate Jan-1 initial soil storage, then streams all 12 months once across the edit grid.
-fn compute_water_balance_streaming(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-    params: &PlanetParams,
-    cfg: &HydrologyConfig,
-) -> Result<WaterBalanceGrids, EngineError> {
-    let sw = climate.sim_elevation_m.width();
-    let sh = climate.sim_elevation_m.height();
-    let sn = sw * sh;
-    let sim_mask = climate.ocean_mask.as_slice();
+/// Per-cell root-zone soil bucket state and running annual water-balance sums (`mm`).
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit physical unit suffix (_mm) per repo convention"
+)]
+pub(crate) struct WaterBalanceCell {
+    storage_mm: f64,
+    sum_precip_mm: f64,
+    sum_pet_mm: f64,
+    sum_runoff_mm: f64,
+    sum_storage_mm: f64,
+}
 
-    let mut dec_by_month = [0.0_f64; MONTHS_PER_YEAR];
-    for (m, dec) in dec_by_month.iter_mut().enumerate() {
-        // Astronomical insolation has zero thermal lag (`lag_days = 0.0`).
-        *dec = solar_declination_rad(m, params.axial_tilt_deg, 0.0);
-    }
+/// Edit-grid soil-moisture bucket and annual water-balance sums, fed one downscaled month at a
+/// time (avoids holding 12 full-res grids in RAM).
+pub(crate) struct WaterBalanceAccumulator {
+    width: usize,
+    height: usize,
+    cfg: HydrologyConfig,
+    dec_by_month: [f64; MONTHS_PER_YEAR],
+    cells: Vec<WaterBalanceCell>,
+}
 
-    // 1. Fast 2-year periodic spin-up on the simulation grid for exact Jan-1 initial soil storage.
-    let mut sim_storage = vec![cfg.soil_capacity_mm * 0.5; sn];
-    for _year in 0..2 {
-        for (m, &dec_rad) in dec_by_month.iter().enumerate() {
-            let t_s = climate.temperature.surface_temp_monthly_c[m].as_slice();
-            let p_s = climate.moisture.precip_synoptic_monthly_mm[m].as_slice();
-            for y in 0..sh {
-                let re = extraterrestrial_radiation_mj_m2_day(
-                    climate.sim_elevation_m.lat_deg(y).to_radians(),
-                    dec_rad,
-                );
-                let row_off = y * sw;
-                for x in 0..sw {
-                    let idx = row_off + x;
-                    if sim_mask[idx] == 0 {
-                        let pet = oudin_pet_month_mm(f64::from(t_s[idx]), re);
-                        let _ =
-                            step_soil_bucket(&mut sim_storage[idx], f64::from(p_s[idx]), pet, cfg);
-                    } else {
-                        sim_storage[idx] = 0.0;
+/// Per-month constants needed to advance one row of [`WaterBalanceCell`]s.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WaterBalanceMonth {
+    dec_rad: f64,
+    cfg: HydrologyConfig,
+}
+
+impl WaterBalanceAccumulator {
+    /// Runs a 2-year periodic soil-moisture spin-up on the tiny simulation grid (`< 0.3 ms`) to
+    /// obtain accurate Jan-1 initial soil storage, then seeds every edit-grid land cell from it.
+    pub(crate) fn new(
+        climate: &SimClimate,
+        edit_effective_elev_m: &Grid<f32>,
+        params: &PlanetParams,
+        cfg: &HydrologyConfig,
+    ) -> Result<Self, EngineError> {
+        let sw = climate.sim_elevation_m.width();
+        let sh = climate.sim_elevation_m.height();
+        let sn = sw * sh;
+        let sim_mask = climate.ocean_mask.as_slice();
+
+        let mut dec_by_month = [0.0_f64; MONTHS_PER_YEAR];
+        for (m, dec) in dec_by_month.iter_mut().enumerate() {
+            // Astronomical insolation has zero thermal lag (`lag_days = 0.0`).
+            *dec = solar_declination_rad(m, params.axial_tilt_deg, 0.0);
+        }
+
+        // 1. Fast 2-year periodic spin-up on the simulation grid for exact Jan-1 initial storage.
+        let mut sim_storage = vec![cfg.soil_capacity_mm * 0.5; sn];
+        for _year in 0..2 {
+            for (m, &dec_rad) in dec_by_month.iter().enumerate() {
+                let t_s = climate.temperature.surface_temp_monthly_c[m].as_slice();
+                let p_s = climate.moisture.precip_synoptic_monthly_mm[m].as_slice();
+                for y in 0..sh {
+                    let re = extraterrestrial_radiation_mj_m2_day(
+                        climate.sim_elevation_m.lat_deg(y).to_radians(),
+                        dec_rad,
+                    );
+                    let row_off = y * sw;
+                    for x in 0..sw {
+                        let idx = row_off + x;
+                        if sim_mask[idx] == 0 {
+                            let pet = oudin_pet_month_mm(f64::from(t_s[idx]), re);
+                            let _ = step_soil_bucket(
+                                &mut sim_storage[idx],
+                                f64::from(p_s[idx]),
+                                pet,
+                                cfg,
+                            );
+                        } else {
+                            sim_storage[idx] = 0.0;
+                        }
                     }
                 }
             }
         }
-    }
-    let sim_init_grid = Grid::from_vec(sw, sh, sim_storage.into_iter().map(to_f32).collect())?;
+        let sim_init_grid = Grid::from_vec(sw, sh, sim_storage.into_iter().map(to_f32).collect())?;
 
-    // 2. Single 12-month streaming pass on the edit grid (avoids holding 12 full-res grids in RAM).
-    let w = edit_effective_elev_m.width();
-    let h = edit_effective_elev_m.height();
-    let n = w * h;
-    let elev_s = edit_effective_elev_m.as_slice();
-
-    let sim_init_ref = &sim_init_grid;
-    let mut storage_mm: Vec<f64> = (0..h)
-        .into_par_iter()
-        .flat_map_iter(|y| {
-            let lat = edit_effective_elev_m.lat_deg(y);
-            let row_off = y * w;
-            (0..w).map(move |x| {
-                if elev_s[row_off + x] >= 0.0 {
-                    let lon = edit_effective_elev_m.lon_deg(x);
-                    f64::from(sim_init_ref.sample_bilinear(lat, lon))
-                        .clamp(0.0, cfg.soil_capacity_mm)
-                } else {
-                    0.0
-                }
-            })
-        })
-        .collect();
-
-    let mut sum_precip = vec![0.0_f64; n];
-    let mut sum_pet = vec![0.0_f64; n];
-    let mut sum_runoff = vec![0.0_f64; n];
-    let mut sum_storage = vec![0.0_f64; n];
-
-    for (month, &dec_rad) in dec_by_month.iter().enumerate() {
-        let temp_grid = climate
-            .temperature
-            .downscale_month_c(month, edit_effective_elev_m)?;
-        let precip_grid = climate
-            .moisture
-            .downscale_precip_month_mm(month, edit_effective_elev_m)?;
-        let t_s = temp_grid.as_slice();
-        let p_s = precip_grid.as_slice();
-
-        storage_mm
-            .par_chunks_mut(w)
-            .zip(sum_precip.par_chunks_mut(w))
-            .zip(sum_pet.par_chunks_mut(w))
-            .zip(sum_runoff.par_chunks_mut(w))
-            .zip(sum_storage.par_chunks_mut(w))
-            .enumerate()
-            .for_each(|(y, ((((st_row, pr_row), pet_row), ro_row), sm_row))| {
-                let re = extraterrestrial_radiation_mj_m2_day(
-                    edit_effective_elev_m.lat_deg(y).to_radians(),
-                    dec_rad,
-                );
+        // 2. Seed edit-grid land storage by bilinear sampling of the spun-up sim-grid storage.
+        let w = edit_effective_elev_m.width();
+        let h = edit_effective_elev_m.height();
+        let elev_s = edit_effective_elev_m.as_slice();
+        let sim_init_ref = &sim_init_grid;
+        let cells: Vec<WaterBalanceCell> = (0..h)
+            .into_par_iter()
+            .flat_map_iter(|y| {
+                let lat = edit_effective_elev_m.lat_deg(y);
                 let row_off = y * w;
-                for x in 0..w {
-                    let idx = row_off + x;
-                    let p_mm = f64::from(p_s[idx]).max(0.0);
-                    pr_row[x] += p_mm;
-                    if elev_s[idx] < 0.0 {
-                        continue;
+                (0..w).map(move |x| {
+                    let storage_mm = if elev_s[row_off + x] >= 0.0 {
+                        let lon = edit_effective_elev_m.lon_deg(x);
+                        f64::from(sim_init_ref.sample_bilinear(lat, lon))
+                            .clamp(0.0, cfg.soil_capacity_mm)
+                    } else {
+                        0.0
+                    };
+                    WaterBalanceCell {
+                        storage_mm,
+                        ..WaterBalanceCell::default()
                     }
-                    let pet_mm = oudin_pet_month_mm(f64::from(t_s[idx]), re);
-                    let ro_mm = step_soil_bucket(&mut st_row[x], p_mm, pet_mm, cfg);
-                    pet_row[x] += pet_mm;
-                    ro_row[x] += ro_mm;
-                    sm_row[x] += st_row[x];
-                }
-            });
+                })
+            })
+            .collect();
+
+        Ok(Self {
+            width: w,
+            height: h,
+            cfg: *cfg,
+            dec_by_month,
+            cells,
+        })
     }
 
-    let inv_soil_norm = 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0));
-    let annual_precip_mm = Grid::from_vec(w, h, sum_precip.into_iter().map(to_f32).collect())?;
-    let annual_pet_mm = Grid::from_vec(w, h, sum_pet.into_iter().map(to_f32).collect())?;
-    let annual_runoff_mm = Grid::from_vec(w, h, sum_runoff.into_iter().map(to_f32).collect())?;
-    let mean_soil_moisture = Grid::from_vec(
-        w,
-        h,
-        sum_storage
-            .into_iter()
-            .map(|s| to_f32((s * inv_soil_norm).clamp(0.0, 1.0)))
-            .collect(),
-    )?;
+    /// Splits out month `month`'s row-update constants and the mutable per-cell state (row-major),
+    /// for fused multi-product streaming passes.
+    pub(crate) fn month_cells_mut(
+        &mut self,
+        month: usize,
+    ) -> (WaterBalanceMonth, &mut [WaterBalanceCell]) {
+        let ctx = WaterBalanceMonth {
+            dec_rad: self.dec_by_month[month],
+            cfg: self.cfg,
+        };
+        (ctx, &mut self.cells)
+    }
 
-    Ok(WaterBalanceGrids {
-        annual_precip_mm,
-        annual_pet_mm,
-        annual_runoff_mm,
-        mean_soil_moisture,
-    })
+    /// Advances every cell by month `month` from full-grid downscaled temperature (`°C`) and
+    /// precipitation (`mm/month`) slices.
+    pub(crate) fn push_month(
+        &mut self,
+        month: usize,
+        edit_effective_elev_m: &Grid<f32>,
+        temp_c: &[f32],
+        precip_mm: &[f32],
+    ) {
+        let w = self.width;
+        let elev_s = edit_effective_elev_m.as_slice();
+        let (ctx, cells) = self.month_cells_mut(month);
+        cells.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let span = y * w..(y + 1) * w;
+            ctx.push_row(
+                edit_effective_elev_m.lat_deg(y),
+                row,
+                &elev_s[span.clone()],
+                &temp_c[span.clone()],
+                &precip_mm[span],
+            );
+        });
+    }
+
+    /// Converts the 12-month sums into annual water-balance rasters.
+    pub(crate) fn finish(self) -> Result<WaterBalanceGrids, EngineError> {
+        let (w, h) = (self.width, self.height);
+        let inv_soil_norm = 1.0 / (MONTHS_PER_YEAR as f64 * self.cfg.soil_capacity_mm.max(1.0));
+        let cells = &self.cells;
+        let collect = |f: &(dyn Fn(&WaterBalanceCell) -> f32 + Sync)| -> Vec<f32> {
+            cells.par_iter().map(f).collect()
+        };
+        Ok(WaterBalanceGrids {
+            annual_precip_mm: Grid::from_vec(w, h, collect(&|c| to_f32(c.sum_precip_mm)))?,
+            annual_pet_mm: Grid::from_vec(w, h, collect(&|c| to_f32(c.sum_pet_mm)))?,
+            annual_runoff_mm: Grid::from_vec(w, h, collect(&|c| to_f32(c.sum_runoff_mm)))?,
+            mean_soil_moisture: Grid::from_vec(
+                w,
+                h,
+                collect(&|c| to_f32((c.sum_storage_mm * inv_soil_norm).clamp(0.0, 1.0))),
+            )?,
+        })
+    }
+}
+
+impl WaterBalanceMonth {
+    /// Advances one row at latitude `lat_deg`: precipitation sums on every cell (ocean
+    /// included), soil bucket, PET, runoff, and storage sums on land only.
+    #[inline]
+    pub(crate) fn push_row(
+        &self,
+        lat_deg: f64,
+        cells_row: &mut [WaterBalanceCell],
+        elev_row_m: &[f32],
+        temp_row_c: &[f32],
+        precip_row_mm: &[f32],
+    ) {
+        let re = extraterrestrial_radiation_mj_m2_day(lat_deg.to_radians(), self.dec_rad);
+        for (((cell, &elev_m), &t_c), &p) in cells_row
+            .iter_mut()
+            .zip(elev_row_m)
+            .zip(temp_row_c)
+            .zip(precip_row_mm)
+        {
+            let p_mm = f64::from(p).max(0.0);
+            cell.sum_precip_mm += p_mm;
+            if elev_m < 0.0 {
+                continue;
+            }
+            let pet_mm = oudin_pet_month_mm(f64::from(t_c), re);
+            let ro_mm = step_soil_bucket(&mut cell.storage_mm, p_mm, pet_mm, &self.cfg);
+            cell.sum_pet_mm += pet_mm;
+            cell.sum_runoff_mm += ro_mm;
+            cell.sum_storage_mm += cell.storage_mm;
+        }
+    }
 }
 
 /// Priority-Flood heap entry ordered by ascending filled elevation, then cell index for exact
@@ -504,14 +589,14 @@ const fn d8_neighbor(x: usize, y: usize, dir: usize, w: usize, h: usize) -> Opti
 
 /// Core Barnes (2014) Priority-Flood + emergent endorheic lake equilibrium + spherical D8 routing.
 ///
-/// Factored separately from [`compute_water_balance_streaming`] so unit tests can directly verify
+/// Factored separately from [`WaterBalanceAccumulator`] so unit tests can directly verify
 /// depression equilibrium, antimeridian river wrapping, and exact water mass conservation on
 /// synthetic elevation + runoff + PET rasters.
 #[expect(
     clippy::too_many_lines,
     reason = "cohesive multi-stage Priority-Flood, basin water balance, and D8 accumulation pipeline"
 )]
-fn route_hydrology_from_water_balance(
+pub(crate) fn route_hydrology_from_water_balance(
     edit_effective_elev_m: &Grid<f32>,
     wb: WaterBalanceGrids,
     cfg: &HydrologyConfig,

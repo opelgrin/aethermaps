@@ -518,7 +518,7 @@ pub struct KoppenAgreement {
 
 /// Compact per-cell seasonal climate summary accumulated across 12 monthly passes.
 #[derive(Debug, Clone, Copy)]
-struct SeasonalStats {
+pub(crate) struct SeasonalStats {
     t_sum: f32,
     t_min: f32,
     t_max: f32,
@@ -936,47 +936,105 @@ pub fn classify_sim_grid(climate: &SimClimate) -> Result<ClassificationMaps, Eng
 /// Smith & Barstad (2004) orographic precipitation.
 ///
 /// Streams one month at a time into compact per-cell seasonal accumulators so memory stays
-/// bounded even at `4096×2048`.
+/// bounded even at `4096×2048`. When hydrology is also needed, prefer
+/// [`compute_edit_products`](crate::compute_edit_products), which shares a single monthly
+/// downscale pass between both products.
 pub fn classify_edit_grid(
     climate: &SimClimate,
     edit_effective_elev_m: &Grid<f32>,
 ) -> Result<ClassificationMaps, EngineError> {
-    let w = edit_effective_elev_m.width();
-    let h = edit_effective_elev_m.height();
-    let n = w * h;
-    let elev_s = edit_effective_elev_m.as_slice();
+    let mut seasonal = EditSeasonalAccumulator::new(edit_effective_elev_m);
+    crate::edit_products::stream_downscaled_months(
+        climate,
+        edit_effective_elev_m,
+        |month, t, p| {
+            seasonal.push_month(month, edit_effective_elev_m, t, p);
+        },
+    )?;
+    seasonal.finish(edit_effective_elev_m)
+}
 
-    let mut accum = vec![SeasonalStats::default(); n];
+/// Per-cell edit-grid [`SeasonalStats`] accumulated one downscaled month at a time.
+pub(crate) struct EditSeasonalAccumulator {
+    stats: Vec<SeasonalStats>,
+}
 
-    for month in 0..MONTHS_PER_YEAR {
-        let temp_grid = climate
-            .temperature
-            .downscale_month_c(month, edit_effective_elev_m)?;
-        let precip_grid = climate
-            .moisture
-            .downscale_precip_month_mm(month, edit_effective_elev_m)?;
-        let t_s = temp_grid.as_slice();
-        let p_s = precip_grid.as_slice();
+impl EditSeasonalAccumulator {
+    /// Allocates empty seasonal accumulators for every cell of `edit_effective_elev_m`.
+    pub(crate) fn new(edit_effective_elev_m: &Grid<f32>) -> Self {
+        Self {
+            stats: vec![SeasonalStats::default(); edit_effective_elev_m.as_slice().len()],
+        }
+    }
 
-        accum
+    /// Accumulates month `month` from full-grid downscaled temperature (`°C`) and precipitation
+    /// (`mm/month`) slices.
+    pub(crate) fn push_month(
+        &mut self,
+        month: usize,
+        edit_effective_elev_m: &Grid<f32>,
+        temp_c: &[f32],
+        precip_mm: &[f32],
+    ) {
+        let w = edit_effective_elev_m.width();
+        let elev_s = edit_effective_elev_m.as_slice();
+        self.stats
             .par_chunks_mut(w)
             .enumerate()
             .for_each(|(y, stats_row)| {
-                let lat_deg = edit_effective_elev_m.lat_deg(y);
-                let is_summer = is_summer_month(month, lat_deg);
-                let row_off = y * w;
-                for (x, stats) in stats_row.iter_mut().enumerate() {
-                    let idx = row_off + x;
-                    if elev_s[idx] >= 0.0 {
-                        stats.push_month(t_s[idx], p_s[idx], is_summer);
-                    }
-                }
+                let row = y * w..(y + 1) * w;
+                Self::push_month_row(
+                    month,
+                    edit_effective_elev_m.lat_deg(y),
+                    stats_row,
+                    &elev_s[row.clone()],
+                    &temp_c[row.clone()],
+                    &precip_mm[row],
+                );
             });
     }
 
-    emit_classification_maps(w, h, elev_s, |_, idx| {
-        (elev_s[idx] >= 0.0).then_some(accum[idx])
-    })
+    /// Accumulates one row of month `month` at latitude `lat_deg` (land cells only).
+    #[inline]
+    pub(crate) fn push_month_row(
+        month: usize,
+        lat_deg: f64,
+        stats_row: &mut [SeasonalStats],
+        elev_row_m: &[f32],
+        temp_row_c: &[f32],
+        precip_row_mm: &[f32],
+    ) {
+        let is_summer = is_summer_month(month, lat_deg);
+        for (((stats, &elev_m), &t_c), &p_mm) in stats_row
+            .iter_mut()
+            .zip(elev_row_m)
+            .zip(temp_row_c)
+            .zip(precip_row_mm)
+        {
+            if elev_m >= 0.0 {
+                stats.push_month(t_c, p_mm, is_summer);
+            }
+        }
+    }
+
+    /// Mutable per-cell accumulators (row-major), for fused multi-product streaming passes.
+    pub(crate) fn stats_mut(&mut self) -> &mut [SeasonalStats] {
+        &mut self.stats
+    }
+
+    /// Classifies every land cell from its 12 accumulated months.
+    pub(crate) fn finish(
+        self,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<ClassificationMaps, EngineError> {
+        let w = edit_effective_elev_m.width();
+        let h = edit_effective_elev_m.height();
+        let elev_s = edit_effective_elev_m.as_slice();
+        let stats = self.stats;
+        emit_classification_maps(w, h, elev_s, |_, idx| {
+            (elev_s[idx] >= 0.0).then_some(stats[idx])
+        })
+    }
 }
 
 /// Computes exact, zone-level, and tolerant Köppen-Geiger agreement between two identically-sized
