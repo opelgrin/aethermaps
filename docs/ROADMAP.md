@@ -72,7 +72,11 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
 - Priority-Flood depression filling + D8 flow routing (using true spherical step distances `R cos(lat) dlon`, `R dlat` and flat-basin epsilon tie-breaking for organic drainage) + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
 - 30-class Köppen-Geiger (`0..=30` with `0 = OCEAN`) + 14-class simplified zones (`0..=14` with `0 = OCEAN`) + 14-class ecological biomes.
 
-### 1.6 Performance & Optimization Pass (Pre-Freeze)
+### 1.6 Scoped Physics Tuning Check (Optional, Pre-Optimization)
+- Once the full 5-stage pipeline (climate, biomes, rivers, and emergent endorheic lakes) is visible end-to-end across Earth and all 3 synthetic worlds, run a strictly time-boxed review for obvious, high-leverage physical wins (e.g. humid subtropical/interior moisture reach, high-latitude summer temperature range, or endorheic lake balance) — with zero Earth-specific lat/lon hacks.
+- **Anti-rabbit-hole rule:** Only keep changes that yield a clear, broad improvement across both Earth and fantasy atlases via `aether-cli diff`. **Exiting with zero changes is explicitly an acceptable outcome.**
+
+### 1.7 Performance & Optimization Pass (Pre-Freeze)
 - Profile the complete Stages 1.1–1.5 pipeline at default (`180×90` sim, `1024×512` edit) and high-res (`360×180` sim, `2048×1024` edit) using per-stage timings in `report.json`.
 - Target measured hotspots without sacrificing determinism: e.g., coarse-grained 12-month `rayon` parallelism with reused matrix/preconditioner factorizations across months in `spherical_pde.rs`, eliminating redundant allocations/clones, and tuning Stage 5 downscaling/Priority-Flood memory & throughput.
 - **Check:** Verify unchanged physical outputs and concrete speedups via `aether-cli diff <baseline> <current>` before freezing Phase 1.
