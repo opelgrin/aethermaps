@@ -117,3 +117,35 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - Profile & optimize `4096×2048` editing, downscaling, and Priority-Flood hydrology memory/latency.
 - Theme polish (dark/light), keyboard shortcuts, comparison split-view (optional A/B planetary preset comparison).
 - Cross-platform Tauri bundler configuration (macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`).
+
+---
+
+## Post-MVP Horizon (Aspirational — Out of Scope for Phases 1–3)
+
+Long-term directions to guide architectural boundaries without expanding MVP scope. None of these are commitments; they are ordered by priority once the Phase 2–3 editor has shipped.
+
+### Near-Term Post-MVP (First Extensions)
+- **Hydraulic & Thermal Erosion:** Multi-threaded CPU or GPU erosion brushes and global passes to carve dendritic valleys, alluvial fans, river deltas, and glacial fjords into the edit heightfield.
+- **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), seasonal snowpack, and meltwater-driven spring flood pulses in hydrology.
+- **GPU Compute (`wgpu`) Live Mode:** Accelerate the 2.5D PDEs and edit-grid downscaling on GPU for near-instant (`<300 ms`) live climate previews while sculpting or real-time `360×180` simulation grids.
+- **Regional Zoom-In Maps (Multi-Scale Worldbuilding):** Select a kingdom-sized crop on the globe and generate a high-resolution local map (`~100 m – 1 km/pixel`) inheriting boundary winds, climate, and incoming river discharge from the global simulation.
+
+### Mid-Term Horizon (Expanded Genesis, Exotic Physics & Artistic Control)
+- **Terrain Genesis & Geology:**
+  - *Interactive Plate Tectonics:* Sketch tectonic plates and velocity vectors to derive subduction trenches, orogenic mountain belts, volcanic island arcs, rift valleys, and continental shelves.
+  - *Soil, Bedrock & Resource Hints:* Derive soil fertility, volcanic/sedimentary geology, and natural resource zones from elevation, tectonics, rivers, and climate.
+- **Exotic Worlds & Alternative Physics Backends:**
+  - *Exoplanet / Alien World Engine:* Plug an alternative backend behind the `SimClimate` contract supporting custom planetary radius, gravity, rotation rate, **retrograde spin**, high obliquity (`> 45°`), and **tidally locked ("eyeball") worlds**.
+- **Worldbuilding & Artistic Control:**
+  - *Artistic Climate & Biome Override Layers:* Non-destructive paintable bias/override masks (e.g., magical deserts, eternal winter, custom rain belts) layered cleanly over the pure-physics baseline.
+  - *Cartographic & Natural-Color Rendering Modes:* Orbital satellite view (animated seasonal greening, snowline, sea ice), parchment/fantasy inked coastlines, relief hatching, and topographic contours.
+
+### Long-Term Horizon (Mature Ecosystem & Emergent World Layers)
+- **Emergent "Living World" Overlays:**
+  - *Wind- & Current-Assisted Maritime Trade Routes:* A* pathfinding weighted by simulated seasonal surface winds and ocean currents to reveal realistic Age-of-Sail shipping lanes, choked straits, and natural harbors.
+  - *Weather Hazards & Suitability Maps:* Tropical cyclone genesis/track corridors (from SST, Coriolis, and trade winds), agricultural suitability, floodplains, and wildfire-prone belts.
+  - *Lightweight Lore & Annotation Layer:* Pins, region/river labels, borders, and travel-time calculators (foot, horse, sail) driven by elevation, biomes, and winds.
+- **Creator, RPG & Game-Dev Ecosystem:**
+  - *Game Engine & GIS Export Presets:* Tiled heightmaps, biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**, plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
+  - *Shareable Interactive Web Atlas:* Export a self-contained static HTML/WebGL globe + climograph viewer for players and readers.
+  - *CLI World Explorer (`aether-cli explore`):* Batch procedural seed sweeps with physical filters (e.g., land fraction, inland seas, monsoon strength) to audition worlds before sculpting.
