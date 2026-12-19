@@ -3,6 +3,7 @@
 //! Stages 1–4 remain tightly integrated inside this module and emit a solver-agnostic
 //! [`SimClimate`] output contract consumed by Stage 5, `aether-cli`, and the editor UI.
 
+pub mod atmosphere;
 pub mod ocean;
 
 use crate::climate::{
@@ -14,6 +15,7 @@ use crate::error::EngineError;
 use crate::params::PlanetParams;
 use crate::spherical_pde::SphericalGeometry;
 
+pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
 pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
 
 /// Internal tuning parameters for the built-in 2.5D climate solver.
@@ -24,6 +26,8 @@ pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
 pub struct Climate25dConfig {
     /// Stage 1.1 ocean gyres and monthly SST parameters.
     pub ocean: Ocean25dConfig,
+    /// Stage 1.2 seasonal surface pressure and Ekman wind parameters.
+    pub atmosphere: Atmosphere25dConfig,
 }
 
 /// Runs the built-in 2.5D climate engine with default solver tuning.
@@ -66,6 +70,15 @@ pub fn simulate_climate_with_config(
 
     let ocean =
         ocean::solve_ocean_stage(&geom, &ocean_mask, params, &solver_config.ocean, observer)?;
+    let atmosphere = atmosphere::solve_atmosphere_stage(
+        &geom,
+        &sim_elevation_m,
+        &ocean_mask,
+        &ocean,
+        params,
+        &solver_config.atmosphere,
+        observer,
+    )?;
 
     Ok(SimClimate {
         meta: SimMetadata {
@@ -78,5 +91,6 @@ pub fn simulate_climate_with_config(
         sim_elevation_m,
         ocean_mask,
         ocean,
+        atmosphere,
     })
 }

@@ -101,6 +101,10 @@ pub(crate) fn sst_color(temp_c: f32) -> [u8; 3] {
 }
 
 /// Diverging ocean gyre streamfunction palette (`norm` in `[-1.0, +1.0]`: blue = CCW, red = CW).
+#[expect(
+    dead_code,
+    reason = "retained for ocean streamfunction diagnostic views"
+)]
 #[must_use]
 pub(crate) fn streamfunction_color(norm: f32) -> [u8; 3] {
     const STOPS: [(f32, [u8; 3]); 5] = [
@@ -111,6 +115,34 @@ pub(crate) fn streamfunction_color(norm: f32) -> [u8; 3] {
         (1.0, [224, 56, 48]),
     ];
     sample_ramp(&STOPS, norm.clamp(-1.0, 1.0))
+}
+
+/// Synoptic sea-level pressure colormap (`990 hPa` deep low → `1013.25 hPa` neutral → `1036 hPa` high).
+#[must_use]
+pub(crate) fn pressure_color(pressure_hpa: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 7] = [
+        (990.0, [28, 44, 132]),
+        (999.0, [42, 108, 196]),
+        (1007.0, [92, 174, 210]),
+        (1013.25, [198, 210, 218]),
+        (1020.0, [236, 182, 92]),
+        (1028.0, [222, 102, 54]),
+        (1036.0, [148, 28, 42]),
+    ];
+    sample_ramp(&STOPS, pressure_hpa)
+}
+
+/// Diverging Jul − Jan pressure swing palette (`-24 hPa` summer monsoon low → `0` → `+24 hPa` summer ocean high).
+#[must_use]
+pub(crate) fn pressure_delta_color(delta_hpa: f32) -> [u8; 3] {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (-24.0, [26, 86, 206]),
+        (-8.0, [68, 162, 214]),
+        (0.0, [28, 36, 50]),
+        (8.0, [226, 148, 66]),
+        (24.0, [214, 52, 46]),
+    ];
+    sample_ramp(&STOPS, delta_hpa.clamp(-24.0, 24.0))
 }
 
 /// Standard Peel/Beck 30-class Köppen-Geiger palette (`0 = OCEAN`, `1..=30 = land classes`).

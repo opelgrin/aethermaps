@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use aether_engine::{
     DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, Grid,
-    NoopObserver, PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SyntheticWorldKind,
-    generate_synthetic_world, simulate_climate,
+    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
+    SyntheticWorldKind, generate_synthetic_world, simulate_climate,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -20,9 +20,60 @@ use clap::{Parser, Subcommand};
 use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
 use crate::fixtures::{EarthFixtures, OceanSstContrast};
 use crate::report::{
-    DiffReport, ImageDiffReport, LandmarkElevationReport, OceanSstContrastReport, ValidationReport,
-    WorldDiff, WorldReport,
+    DiffReport, ImageDiffReport, LandmarkElevationReport, MonsoonCheckReport,
+    OceanSstContrastReport, ValidationReport, WorldDiff, WorldReport,
 };
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StageTimings {
+    ocean_ms: f64,
+    atmosphere_ms: f64,
+}
+
+struct StageTimerObserver {
+    current: Option<(SimStage, Instant)>,
+    timings: StageTimings,
+}
+
+impl StageTimerObserver {
+    fn new() -> Self {
+        Self {
+            current: None,
+            timings: StageTimings::default(),
+        }
+    }
+
+    fn record_current(&mut self, now: Instant) {
+        if let Some((stage, start)) = self.current.take() {
+            let ms = now.duration_since(start).as_secs_f64() * 1_000.0;
+            match stage {
+                SimStage::OceanGyresAndSst => self.timings.ocean_ms += ms,
+                SimStage::SurfacePressureAndWinds => self.timings.atmosphere_ms += ms,
+                SimStage::SurfaceTemperature
+                | SimStage::MoistureAndPrecipitation
+                | SimStage::HydrologyAndBiomes => {}
+            }
+        }
+    }
+
+    fn finish(mut self) -> StageTimings {
+        self.record_current(Instant::now());
+        self.timings
+    }
+}
+
+impl SimObserver for StageTimerObserver {
+    fn on_progress(&mut self, progress: SimProgress) {
+        let now = Instant::now();
+        match self.current {
+            Some((stage, _)) if stage == progress.stage => {}
+            _ => {
+                self.record_current(now);
+                self.current = Some((progress.stage, now));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -124,10 +175,9 @@ fn run_validate(
     // 1. Earth fixture world
     let earth_start = Instant::now();
     let earth = EarthFixtures::load(fixtures_dir)?;
-    let ocean_start = Instant::now();
-    let earth_climate =
-        simulate_climate(&earth.elevation, &params, &sim_config, &mut NoopObserver)?;
-    let earth_ocean_ms = ocean_start.elapsed().as_secs_f64() * 1_000.0;
+    let mut earth_timer = StageTimerObserver::new();
+    let earth_climate = simulate_climate(&earth.elevation, &params, &sim_config, &mut earth_timer)?;
+    let earth_timings = earth_timer.finish();
     let earth_elapsed_ms = earth_start.elapsed().as_secs_f64() * 1_000.0;
 
     let earth_edit = earth.elevation.effective_grid(params.sea_level_offset_m);
@@ -138,7 +188,7 @@ fn run_validate(
         &earth_edit,
         &earth_climate,
         earth_elapsed_ms,
-        earth_ocean_ms,
+        earth_timings,
         "earth_atlas.png",
     );
 
@@ -156,7 +206,7 @@ fn run_validate(
         &earth_climate,
         &AtlasSummary {
             title: &earth_title,
-            subtitle: "STAGE 1.1: STOMMEL OCEAN GYRES + MONTHLY SST + SEA ICE + EARTH REFS",
+            subtitle: "STAGE 1.2: OCEAN GYRES/SST + SEASONAL PRESSURE & EKMAN WINDS + EARTH REFS",
             report: &earth_report,
         },
         Some(EarthOverlayRefs {
@@ -192,6 +242,7 @@ fn run_validate(
 
     let earth_ocean_sst_contrasts =
         evaluate_sst_contrasts(&earth_climate, &earth.reference.ocean_sst_contrasts);
+    let earth_monsoon_checks = evaluate_monsoon_checks(&earth_climate);
 
     worlds.push(earth_report);
 
@@ -200,9 +251,9 @@ fn run_validate(
         let seed = kind.default_seed();
         let w_start = Instant::now();
         let world = generate_synthetic_world(kind, edit_width, edit_height, seed)?;
-        let ocean_start = Instant::now();
-        let climate = simulate_climate(&world, &params, &sim_config, &mut NoopObserver)?;
-        let ocean_ms = ocean_start.elapsed().as_secs_f64() * 1_000.0;
+        let mut timer = StageTimerObserver::new();
+        let climate = simulate_climate(&world, &params, &sim_config, &mut timer)?;
+        let timings = timer.finish();
         let elapsed_ms = w_start.elapsed().as_secs_f64() * 1_000.0;
         let edit = world.effective_grid(params.sea_level_offset_m);
 
@@ -215,12 +266,12 @@ fn run_validate(
             &edit,
             &climate,
             elapsed_ms,
-            ocean_ms,
+            timings,
             &atlas_file,
         );
 
         let subtitle = format!(
-            "STAGE 1.1 OCEAN GYRES & SST (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
+            "STAGE 1.2 OCEAN + PRESSURE & WINDS (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
         );
         render_world_atlas(
             &edit,
@@ -241,8 +292,8 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 2,
-        phase: "phase-1.1".to_string(),
+        schema_version: 3,
+        phase: "phase-1.2".to_string(),
         sim_width,
         sim_height,
         synthetic_edit_width: edit_width,
@@ -252,6 +303,7 @@ fn run_validate(
         worlds,
         earth_landmarks,
         earth_ocean_sst_contrasts,
+        earth_monsoon_checks,
     };
 
     let report_path = out_dir.join("report.json");
@@ -267,14 +319,14 @@ fn run_validate(
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocean {:>5.1} ms) | land={:>5.1}% | sst=[{:>5.1}, {:>4.1}] C (mean {:>4.1} C) | {}",
+            "  - {:<15} {:>6.1} ms (ocean {:>5.1}, atm {:>4.1}) | slp=[{:>4.0}, {:>4.0}] hPa | max_wind={:>4.1} m/s | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
-            w.land_fraction * 100.0,
-            w.sst_min_c,
-            w.sst_max_c,
-            w.sst_mean_c,
+            w.atmosphere_elapsed_ms,
+            w.pressure_min_hpa,
+            w.pressure_max_hpa,
+            w.max_wind_speed_mps,
             w.atlas_file
         );
     }
@@ -288,6 +340,20 @@ fn run_validate(
         println!(
             "    - {:<20} A={:>5.1}C B={:>5.1}C | delta={:>+5.1}C (ref {:>+5.1}C) [{status}]",
             c.pair, c.point_a_sst_mean_c, c.point_b_sst_mean_c, c.modeled_delta_c, c.ref_delta_c
+        );
+    }
+    println!("  Earth seasonal monsoon reversal checks:");
+    for m in &report.earth_monsoon_checks {
+        let status = if m.reverses_seasonally { "OK" } else { "WEAK" };
+        println!(
+            "    - {:<22} Jan=({:>+5.1},{:>+5.1}) Jul=({:>+5.1},{:>+5.1}) m/s | dP={:>+5.1} hPa | angle={:>5.1} deg [{status}]",
+            m.region,
+            m.u_jan_mps,
+            m.v_jan_mps,
+            m.u_jul_mps,
+            m.v_jul_mps,
+            m.p_jul_hpa - m.p_jan_hpa,
+            m.reversal_angle_deg
         );
     }
 
@@ -360,6 +426,52 @@ fn sample_nearest_ocean(field: &Grid<f32>, ocean_mask: &Grid<u8>, lat: f64, lon:
     *field.get(cx, cy)
 }
 
+/// Evaluates seasonal Jan-vs-Jul monsoon wind reversal in key Earth monsoon corridors.
+fn evaluate_monsoon_checks(climate: &SimClimate) -> Vec<MonsoonCheckReport> {
+    const CHECKS: [(&str, f64, f64); 3] = [
+        ("india_arabian_sea", 15.0, 70.0),
+        ("india_pune", 18.5, 74.5),
+        ("east_asia_south_china", 22.0, 114.0),
+    ];
+
+    let atm = &climate.atmosphere;
+    CHECKS
+        .iter()
+        .map(|&(region, lat, lon)| {
+            let u_jan = atm.wind_u_monthly_mps[0].sample_bilinear(lat, lon);
+            let v_jan = atm.wind_v_monthly_mps[0].sample_bilinear(lat, lon);
+            let u_jul = atm.wind_u_monthly_mps[6].sample_bilinear(lat, lon);
+            let v_jul = atm.wind_v_monthly_mps[6].sample_bilinear(lat, lon);
+            let p_jan_hpa = atm.pressure_monthly_pa[0].sample_bilinear(lat, lon) * 0.01;
+            let p_jul_hpa = atm.pressure_monthly_pa[6].sample_bilinear(lat, lon) * 0.01;
+
+            let mag_jan = u_jan.hypot(v_jan);
+            let mag_jul = u_jul.hypot(v_jul);
+            let reversal_angle_deg = if mag_jan > 1.0e-3 && mag_jul > 1.0e-3 {
+                let cos_a =
+                    ((u_jan * u_jul + v_jan * v_jul) / (mag_jan * mag_jul)).clamp(-1.0, 1.0);
+                cos_a.acos().to_degrees()
+            } else {
+                0.0
+            };
+
+            MonsoonCheckReport {
+                region: region.to_string(),
+                lat,
+                lon,
+                u_jan_mps: u_jan,
+                v_jan_mps: v_jan,
+                u_jul_mps: u_jul,
+                v_jul_mps: v_jul,
+                p_jan_hpa,
+                p_jul_hpa,
+                reversal_angle_deg,
+                reverses_seasonally: reversal_angle_deg >= 90.0 && p_jul_hpa < p_jan_hpa,
+            }
+        })
+        .collect()
+}
+
 /// Summarizes one world from its effective edit grid and simulated climate state.
 #[expect(
     clippy::too_many_arguments,
@@ -372,7 +484,7 @@ fn summarize_world(
     edit_grid: &Grid<f32>,
     climate: &SimClimate,
     elapsed_ms: f64,
-    ocean_elapsed_ms: f64,
+    timings: StageTimings,
     atlas_file: &str,
 ) -> WorldReport {
     let sim_grid = &climate.sim_elevation_m;
@@ -428,12 +540,32 @@ fn summarize_world(
         sst_max_c = 0.0;
     }
 
+    // Atmosphere pressure & near-surface wind statistics across all 12 months
+    let mut pressure_min_hpa = f32::INFINITY;
+    let mut pressure_max_hpa = f32::NEG_INFINITY;
+    let mut max_wind_speed_mps = 0.0_f32;
+    for m in 0..aether_engine::MONTHS_PER_YEAR {
+        let (pmin, pmax) = climate.atmosphere.pressure_monthly_pa[m].min_max();
+        pressure_min_hpa = pressure_min_hpa.min(pmin * 0.01);
+        pressure_max_hpa = pressure_max_hpa.max(pmax * 0.01);
+        for (&u, &v) in climate.atmosphere.wind_u_monthly_mps[m]
+            .as_slice()
+            .iter()
+            .zip(climate.atmosphere.wind_v_monthly_mps[m].as_slice().iter())
+        {
+            max_wind_speed_mps = max_wind_speed_mps.max(u.hypot(v));
+        }
+    }
+
     let all_finite = edit_grid.is_all_finite() && climate.is_valid();
     let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
     let has_both = land_fraction > 0.01 && land_fraction < 0.99;
     let sst_bounded = sst_above_freeze && sst_max_c <= 45.0 && max_ocean_speed_mps < 5.0;
-    let invariants_passed = all_finite && mean_conserved && bounded && has_both && sst_bounded;
+    let atm_bounded =
+        pressure_min_hpa >= 880.0 && pressure_max_hpa <= 1_100.0 && max_wind_speed_mps < 40.0;
+    let invariants_passed =
+        all_finite && mean_conserved && bounded && has_both && sst_bounded && atm_bounded;
 
     WorldReport {
         name: name.to_string(),
@@ -444,7 +576,8 @@ fn summarize_world(
         sim_width: sim_grid.width(),
         sim_height: sim_grid.height(),
         elapsed_ms,
-        ocean_elapsed_ms,
+        ocean_elapsed_ms: timings.ocean_ms,
+        atmosphere_elapsed_ms: timings.atmosphere_ms,
         min_elevation_m,
         max_elevation_m,
         mean_elevation_m,
@@ -455,6 +588,9 @@ fn summarize_world(
         sst_max_c,
         sst_mean_c,
         max_ocean_speed_mps,
+        pressure_min_hpa,
+        pressure_max_hpa,
+        max_wind_speed_mps,
         all_finite,
         invariants_passed,
         atlas_file: atlas_file.to_string(),
@@ -504,11 +640,13 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             elapsed_ms_b: wb.elapsed_ms,
             elapsed_delta_ms: wb.elapsed_ms - wa.elapsed_ms,
             ocean_elapsed_delta_ms: wb.ocean_elapsed_ms - wa.ocean_elapsed_ms,
+            atmosphere_elapsed_delta_ms: wb.atmosphere_elapsed_ms - wa.atmosphere_elapsed_ms,
             land_fraction_delta: wb.land_fraction - wa.land_fraction,
             mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
             max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
             min_elevation_delta_m: wb.min_elevation_m - wa.min_elevation_m,
             sst_mean_delta_c: wb.sst_mean_c - wa.sst_mean_c,
+            max_wind_speed_delta_mps: wb.max_wind_speed_mps - wa.max_wind_speed_mps,
             invariants_passed_a: wa.invariants_passed,
             invariants_passed_b: wb.invariants_passed,
         });
@@ -634,9 +772,18 @@ mod tests {
                 ..PlanetParams::default()
             };
             let edit = world.effective_grid(offset_m);
-            let climate = simulate_climate(&world, &params, &sim_cfg, &mut NoopObserver).unwrap();
-            let report =
-                summarize_world("w", "synthetic", None, &edit, &climate, 0.0, 0.0, "w.png");
+            let mut timer = StageTimerObserver::new();
+            let climate = simulate_climate(&world, &params, &sim_cfg, &mut timer).unwrap();
+            let report = summarize_world(
+                "w",
+                "synthetic",
+                None,
+                &edit,
+                &climate,
+                0.0,
+                timer.finish(),
+                "w.png",
+            );
 
             assert!(
                 report.invariants_passed,

@@ -193,12 +193,38 @@ impl OceanClimate {
     }
 }
 
+/// Solver-agnostic seasonal surface pressure and near-surface wind fields on the simulation grid.
+///
+/// Follows the universal coordinate & sign conventions:
+/// - `wind_u_monthly_mps > 0` is Eastward (`+x`)
+/// - `wind_v_monthly_mps > 0` is Northward (`-y`, toward the North Pole)
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtmosphereClimate {
+    /// Monthly sea-level-equivalent surface pressure (`Pa`) for months `0..12` (`Jan..Dec`).
+    pub pressure_monthly_pa: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly eastward (`+x`) near-surface wind velocity (`m/s`) for months `0..12`.
+    pub wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly northward (`-y`) near-surface wind velocity (`m/s`) for months `0..12`.
+    pub wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+}
+
+impl AtmosphereClimate {
+    /// Returns `true` if every atmosphere raster is finite and matches `(width, height)`.
+    #[must_use]
+    pub fn is_valid_for(&self, width: usize, height: usize) -> bool {
+        let shape_ok =
+            |g: &Grid<f32>| g.width() == width && g.height() == height && g.is_all_finite();
+        self.pressure_monthly_pa.iter().all(shape_ok)
+            && self.wind_u_monthly_mps.iter().all(shape_ok)
+            && self.wind_v_monthly_mps.iter().all(shape_ok)
+    }
+}
+
 /// Solver-agnostic climate state on the simulation grid.
 ///
 /// This struct is the stable outer boundary between climate physics backends and downstream
 /// consumers (Stage 5 hydrology/classification, `aether-cli`, and editor UI). Additional stage
-/// outputs (atmosphere winds, surface temperature, moisture/precipitation) attach here as Stages
-/// 1.2–1.4 land.
+/// outputs (surface temperature, moisture/precipitation) attach here as Stages 1.3–1.4 land.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimClimate {
     /// Engine provenance, grid dimensions, and planetary parameters.
@@ -207,8 +233,10 @@ pub struct SimClimate {
     pub sim_elevation_m: Grid<f32>,
     /// Binary ocean mask on the sim grid (`1 = ocean`, `0 = land`, consistent with `sim_elevation_m < 0.0`).
     pub ocean_mask: Grid<u8>,
-    /// Stage 1 ocean currents and monthly sea surface temperature.
+    /// Stage 1.1 ocean currents and monthly sea surface temperature.
     pub ocean: OceanClimate,
+    /// Stage 1.2 seasonal surface pressure and near-surface winds.
+    pub atmosphere: AtmosphereClimate,
 }
 
 impl SimClimate {
@@ -223,6 +251,7 @@ impl SimClimate {
             && self.ocean_mask.width() == w
             && self.ocean_mask.height() == h
             && self.ocean.is_valid_for(w, h)
+            && self.atmosphere.is_valid_for(w, h)
     }
 }
 

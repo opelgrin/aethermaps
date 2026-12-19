@@ -17,9 +17,11 @@ pub(crate) struct ValidationReport {
     pub earth_landmarks: Vec<LandmarkElevationReport>,
     #[serde(default)]
     pub earth_ocean_sst_contrasts: Vec<OceanSstContrastReport>,
+    #[serde(default)]
+    pub earth_monsoon_checks: Vec<MonsoonCheckReport>,
 }
 
-/// Per-world timing, elevation/ocean statistics, and invariant results.
+/// Per-world timing, elevation/ocean/atmosphere statistics, and invariant results.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorldReport {
     pub name: String,
@@ -32,6 +34,8 @@ pub(crate) struct WorldReport {
     pub elapsed_ms: f64,
     #[serde(default)]
     pub ocean_elapsed_ms: f64,
+    #[serde(default)]
+    pub atmosphere_elapsed_ms: f64,
     pub min_elevation_m: f32,
     pub max_elevation_m: f32,
     pub mean_elevation_m: f64,
@@ -46,6 +50,12 @@ pub(crate) struct WorldReport {
     pub sst_mean_c: f64,
     #[serde(default)]
     pub max_ocean_speed_mps: f32,
+    #[serde(default)]
+    pub pressure_min_hpa: f32,
+    #[serde(default)]
+    pub pressure_max_hpa: f32,
+    #[serde(default)]
+    pub max_wind_speed_mps: f32,
     pub all_finite: bool,
     pub invariants_passed: bool,
     pub atlas_file: String,
@@ -62,6 +72,22 @@ pub(crate) struct OceanSstContrastReport {
     pub modeled_delta_c: f32,
     pub ref_delta_c: f64,
     pub sign_matches: bool,
+}
+
+/// Seasonal wind & pressure reversal diagnostic for major Earth monsoon regions (Stage 1.2 check).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct MonsoonCheckReport {
+    pub region: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub u_jan_mps: f32,
+    pub v_jan_mps: f32,
+    pub u_jul_mps: f32,
+    pub v_jul_mps: f32,
+    pub p_jan_hpa: f32,
+    pub p_jul_hpa: f32,
+    pub reversal_angle_deg: f32,
+    pub reverses_seasonally: bool,
 }
 
 /// Sampled Earth landmark elevation readout.
@@ -117,11 +143,13 @@ pub(crate) struct WorldDiff {
     pub elapsed_ms_b: f64,
     pub elapsed_delta_ms: f64,
     pub ocean_elapsed_delta_ms: f64,
+    pub atmosphere_elapsed_delta_ms: f64,
     pub land_fraction_delta: f64,
     pub mean_elevation_delta_m: f64,
     pub max_elevation_delta_m: f32,
     pub min_elevation_delta_m: f32,
     pub sst_mean_delta_c: f64,
+    pub max_wind_speed_delta_mps: f32,
     pub invariants_passed_a: bool,
     pub invariants_passed_b: bool,
 }

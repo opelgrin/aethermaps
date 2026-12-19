@@ -9,8 +9,8 @@ use image::{Rgba, RgbaImage};
 use crate::fixtures::{LandmarkRef, OceanSstContrast};
 use crate::font::{draw_text, draw_text_centered, draw_text_right};
 use crate::palette::{
-    apply_shade, diff_heat_color, elevation_color, koppen_color, slope_relief_color, sst_color,
-    streamfunction_color,
+    apply_shade, diff_heat_color, elevation_color, koppen_color, pressure_color,
+    pressure_delta_color, slope_relief_color, sst_color,
 };
 use crate::report::WorldReport;
 
@@ -26,6 +26,7 @@ const LANDMARK_RING: Rgba<u8> = Rgba([16, 18, 24, 255]);
 const LANDMARK_DOT: Rgba<u8> = Rgba([255, 240, 82, 255]);
 const LAND_MASK_COLOR: Rgba<u8> = Rgba([44, 50, 62, 255]);
 const VECTOR_COLOR: Rgba<u8> = Rgba([244, 248, 255, 255]);
+const WIND_VECTOR_COLOR: Rgba<u8> = Rgba([16, 20, 30, 255]);
 const SST_PAIR_DOT: Rgba<u8> = Rgba([255, 255, 255, 255]);
 const SST_PAIR_RING: Rgba<u8> = Rgba([12, 16, 24, 255]);
 
@@ -47,6 +48,13 @@ const ELEV_MAX_M: f32 = 6_000.0;
 /// SST colorbar bounds in Celsius.
 const SST_MIN_C: f32 = -2.0;
 const SST_MAX_C: f32 = 32.0;
+
+/// Sea-level pressure colorbar bounds in hPa.
+const PRESS_MIN_HPA: f32 = 990.0;
+const PRESS_MAX_HPA: f32 = 1_036.0;
+
+/// Jul − Jan pressure swing colorbar half-range in hPa.
+const PRESS_DELTA_MAX_HPA: f32 = 24.0;
 
 /// Banner text plus the world's validation stats shown in the atlas.
 #[derive(Debug, Clone, Copy)]
@@ -98,12 +106,12 @@ pub(crate) fn render_world_atlas(
     );
 
     let stats_line = format!(
-        "LAND: {:.1}% | SST: {:.1}C..{:.1}C (MEAN {:.1}C) | MAX FLOW: {:.2} M/S",
+        "LAND: {:.1}% | SST MEAN: {:.1}C | SLP: {:.0}..{:.0} HPA | MAX WIND: {:.1} M/S",
         report.land_fraction * 100.0,
-        report.sst_min_c,
-        report.sst_max_c,
         report.sst_mean_c,
-        report.max_ocean_speed_mps
+        report.pressure_min_hpa,
+        report.pressure_max_hpa,
+        report.max_wind_speed_mps
     );
     draw_text_right(
         &mut img,
@@ -129,54 +137,79 @@ pub(crate) fn render_world_atlas(
     // Panel (1, 0): Annual Mean SST + Surface Ocean Currents
     let (ox, oy) = open_panel(&mut img, 1, 0, "2. ANNUAL MEAN SST + OCEAN CURRENTS");
     render_sst_map(&mut img, ox, oy, &annual_sst, &climate.ocean_mask);
-    draw_current_vectors(
+    draw_vector_field(
         &mut img,
-        ox,
-        oy,
-        &climate.ocean.current_u_mps,
-        &climate.ocean.current_v_mps,
-        &climate.ocean_mask,
+        (ox, oy),
+        (&climate.ocean.current_u_mps, &climate.ocean.current_v_mps),
+        Some(&climate.ocean_mask),
+        (0.015, 0.35),
+        VECTOR_COLOR,
     );
     if let Some(refs) = earth_refs {
         draw_sst_contrast_points(&mut img, ox, oy, refs.sst_contrasts);
     }
     draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (2, 0): January SST + Sea Ice
-    let (ox, oy) = open_panel(&mut img, 2, 0, "3. JANUARY SST + SEA ICE (<= -1.8C)");
-    render_sst_map(
+    // Panel (2, 0): January Sea-Level Pressure + Surface Winds
+    let (ox, oy) = open_panel(&mut img, 2, 0, "3. JANUARY PRESSURE (HPA) + WINDS");
+    render_pressure_map(
         &mut img,
         ox,
         oy,
-        &climate.ocean.sst_monthly_c[0],
+        &climate.atmosphere.pressure_monthly_pa[0],
         &climate.ocean_mask,
     );
-    draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+    draw_vector_field(
+        &mut img,
+        (ox, oy),
+        (
+            &climate.atmosphere.wind_u_monthly_mps[0],
+            &climate.atmosphere.wind_v_monthly_mps[0],
+        ),
+        None,
+        (0.4, 10.0),
+        WIND_VECTOR_COLOR,
+    );
+    draw_pressure_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (0, 1): July SST + Sea Ice
-    let (ox, oy) = open_panel(&mut img, 0, 1, "4. JULY SST + SEA ICE (<= -1.8C)");
-    render_sst_map(
+    // Panel (0, 1): July Sea-Level Pressure + Surface Winds
+    let (ox, oy) = open_panel(&mut img, 0, 1, "4. JULY PRESSURE (HPA) + WINDS");
+    render_pressure_map(
         &mut img,
         ox,
         oy,
-        &climate.ocean.sst_monthly_c[6],
+        &climate.atmosphere.pressure_monthly_pa[6],
         &climate.ocean_mask,
     );
-    draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
+    draw_vector_field(
+        &mut img,
+        (ox, oy),
+        (
+            &climate.atmosphere.wind_u_monthly_mps[6],
+            &climate.atmosphere.wind_v_monthly_mps[6],
+        ),
+        None,
+        (0.4, 10.0),
+        WIND_VECTOR_COLOR,
+    );
+    draw_pressure_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
-    // Panel (1, 1): Ocean Gyre Streamfunction
+    // Panel (1, 1): Jul − Jan Pressure Swing (Monsoon Thermal Contrast)
     let (ox, oy) = open_panel(
         &mut img,
         1,
         1,
-        "5. OCEAN GYRE STREAMFUNCTION (RED=CW, BLUE=CCW)",
+        "5. JUL - JAN PRESSURE SWING (MONSOON CONTRAST)",
     );
-    if let Some(psi) = &climate.ocean.streamfunction_m2ps {
-        let max_abs_psi = render_streamfunction_map(&mut img, ox, oy, psi, &climate.ocean_mask);
-        draw_psi_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W, max_abs_psi);
-    } else {
-        draw_caption(&mut img, ox, oy, "STREAMFUNCTION NOT PROVIDED BY BACKEND");
-    }
+    render_pressure_delta_map(
+        &mut img,
+        ox,
+        oy,
+        &climate.atmosphere.pressure_monthly_pa[0],
+        &climate.atmosphere.pressure_monthly_pa[6],
+        &climate.ocean_mask,
+    );
+    draw_pressure_delta_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
     // Panel (2, 1): Earth Ref Köppen + Landmarks OR Fantasy Orographic Slope Relief
     if let Some(refs) = earth_refs {
@@ -443,40 +476,54 @@ fn render_sst_map(img: &mut RgbaImage, ox: u32, oy: u32, sst_c: &Grid<f32>, ocea
     );
 }
 
-fn render_streamfunction_map(
+fn render_pressure_map(
     img: &mut RgbaImage,
     ox: u32,
     oy: u32,
-    psi: &Grid<f32>,
+    pressure_pa: &Grid<f32>,
     ocean_mask: &Grid<u8>,
-) -> f32 {
-    let mut max_abs = 0.0_f32;
-    for (&v, &m) in psi.as_slice().iter().zip(ocean_mask.as_slice().iter()) {
-        if m != 0 {
-            max_abs = max_abs.max(v.abs());
-        }
-    }
-    let scale = if max_abs > 1.0e-6 { 1.0 / max_abs } else { 0.0 };
-
+) {
     render_map(
         img,
         ox,
         oy,
-        (psi.width(), psi.height()),
+        (pressure_pa.width(), pressure_pa.height()),
         |px, py, sx, sy| {
+            let p_hpa = *pressure_pa.get(sx, sy) * 0.01;
+            let mut pixel = opaque(pressure_color(p_hpa));
             let is_ocean = *ocean_mask.get(sx, sy) != 0;
-            let mut pixel = if is_ocean {
-                // Soft power-curve compression so weaker eastern return flows stay visible
-                // alongside intense western boundary currents.
-                let norm = (*psi.get(sx, sy) * scale).clamp(-1.0, 1.0);
-                let boosted = norm.signum() * norm.abs().powf(0.75);
-                opaque(streamfunction_color(boosted))
-            } else {
-                LAND_MASK_COLOR
-            };
             let (east_m, south_m) = east_south(ocean_mask, sx, sy);
             if is_ocean != (east_m != 0) || is_ocean != (south_m != 0) {
-                pixel = blend(pixel, COAST_COLOR, 0.78);
+                pixel = blend(pixel, COAST_COLOR, 0.85);
+            }
+            if is_graticule_pixel(px, py) {
+                pixel = blend(pixel, GRATICULE_COLOR, 0.14);
+            }
+            pixel
+        },
+    );
+}
+
+fn render_pressure_delta_map(
+    img: &mut RgbaImage,
+    ox: u32,
+    oy: u32,
+    p_jan_pa: &Grid<f32>,
+    p_jul_pa: &Grid<f32>,
+    ocean_mask: &Grid<u8>,
+) {
+    render_map(
+        img,
+        ox,
+        oy,
+        (p_jan_pa.width(), p_jan_pa.height()),
+        |px, py, sx, sy| {
+            let delta_hpa = (*p_jul_pa.get(sx, sy) - *p_jan_pa.get(sx, sy)) * 0.01;
+            let mut pixel = opaque(pressure_delta_color(delta_hpa));
+            let is_ocean = *ocean_mask.get(sx, sy) != 0;
+            let (east_m, south_m) = east_south(ocean_mask, sx, sy);
+            if is_ocean != (east_m != 0) || is_ocean != (south_m != 0) {
+                pixel = blend(pixel, COAST_COLOR, 0.88);
             }
             if is_graticule_pixel(px, py) {
                 pixel = blend(pixel, GRATICULE_COLOR, 0.16);
@@ -484,17 +531,15 @@ fn render_streamfunction_map(
             pixel
         },
     );
-
-    max_abs
 }
 
-fn draw_current_vectors(
+fn draw_vector_field(
     img: &mut RgbaImage,
-    ox: u32,
-    oy: u32,
-    u_mps: &Grid<f32>,
-    v_mps: &Grid<f32>,
-    ocean_mask: &Grid<u8>,
+    (ox, oy): (u32, u32),
+    (u_mps, v_mps): (&Grid<f32>, &Grid<f32>),
+    ocean_mask: Option<&Grid<u8>>,
+    (min_speed, ref_speed): (f64, f64),
+    color: Rgba<u8>,
 ) {
     const COLS: u32 = 28;
     const ROWS: u32 = 14;
@@ -507,18 +552,20 @@ fn draw_current_vectors(
         for c in 0..COLS {
             let px = ((c * 2 + 1) * MAP_W) / (COLS * 2);
             let sx = ((px as usize) * gw) / (MAP_W as usize);
-            if *ocean_mask.get(sx, sy) == 0 {
+            if let Some(mask) = ocean_mask
+                && *mask.get(sx, sy) == 0
+            {
                 continue;
             }
             let u = f64::from(*u_mps.get(sx, sy));
             let v = f64::from(*v_mps.get(sx, sy));
             let speed = u.hypot(v);
-            if speed < 0.015 {
+            if speed < min_speed {
                 continue;
             }
 
             // Screen y increases southward, while `+v` points northward (`-y`).
-            let len = (4.5 + 9.5 * (speed / 0.35).min(1.0)).min(14.0);
+            let len = (4.5 + 9.5 * (speed / ref_speed).min(1.0)).min(14.0);
             let dx = (u / speed) * len;
             let dy = (-v / speed) * len;
 
@@ -532,7 +579,7 @@ fn draw_current_vectors(
                 (f64::from(px) + 0.65 * dx).round() as i32,
                 (f64::from(py) + 0.65 * dy).round() as i32,
             );
-            draw_panel_line(img, (ox, oy), (x0, y0), (x1, y1), VECTOR_COLOR, 0.85);
+            draw_panel_line(img, (ox, oy), (x0, y0), (x1, y1), color, 0.88);
 
             // Arrowhead wings at ±145° from forward direction
             let ux = u / speed;
@@ -551,7 +598,7 @@ fn draw_current_vectors(
                     (f64::from(x1) + wx * head).round() as i32,
                     (f64::from(y1) + wy * head).round() as i32,
                 );
-                draw_panel_line(img, (ox, oy), (x1, y1), (hx, hy), VECTOR_COLOR, 0.85);
+                draw_panel_line(img, (ox, oy), (x1, y1), (hx, hy), color, 0.88);
             }
         }
     }
@@ -735,12 +782,12 @@ fn draw_sst_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     draw_text_right(img, ox + width, ly, "32C", 1, TEXT_MUTED);
 }
 
-fn draw_psi_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32, max_abs_psi: f32) {
+fn draw_pressure_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
     let bar_h = 10_u32;
     for px in 0..width {
         let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
-        let norm = t * 2.0 - 1.0;
-        let c = opaque(streamfunction_color(norm));
+        let p_hpa = PRESS_MIN_HPA + t * (PRESS_MAX_HPA - PRESS_MIN_HPA);
+        let c = opaque(pressure_color(p_hpa));
         for py in 0..bar_h {
             img.put_pixel(ox + px, oy + py, c);
         }
@@ -748,17 +795,27 @@ fn draw_psi_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32, max_abs_
     stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
 
     let ly = oy + bar_h + 4;
-    let mag_k = max_abs_psi / 1_000.0;
-    draw_text(img, ox, ly, &format!("-{mag_k:.0}K (CCW)"), 1, TEXT_MUTED);
+    draw_text(img, ox, ly, "990 HPA (LOW)", 1, TEXT_MUTED);
+    draw_text_centered(img, ox + width / 2, ly, "1013 HPA", 1, TEXT_ACCENT);
+    draw_text_right(img, ox + width, ly, "1036 HPA (HIGH)", 1, TEXT_MUTED);
+}
+
+fn draw_pressure_delta_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
+    let bar_h = 10_u32;
+    for px in 0..width {
+        let t = px as f32 / (width.saturating_sub(1).max(1) as f32);
+        let delta = -PRESS_DELTA_MAX_HPA + t * (2.0 * PRESS_DELTA_MAX_HPA);
+        let c = opaque(pressure_delta_color(delta));
+        for py in 0..bar_h {
+            img.put_pixel(ox + px, oy + py, c);
+        }
+    }
+    stroke_rect(img, ox, oy, width, bar_h, BORDER_COLOR);
+
+    let ly = oy + bar_h + 4;
+    draw_text(img, ox, ly, "-24 HPA (JUL LOW)", 1, TEXT_MUTED);
     draw_text_centered(img, ox + width / 2, ly, "0", 1, TEXT_ACCENT);
-    draw_text_right(
-        img,
-        ox + width,
-        ly,
-        &format!("+{mag_k:.0}K (CW)"),
-        1,
-        TEXT_MUTED,
-    );
+    draw_text_right(img, ox + width, ly, "+24 HPA (JUL HIGH)", 1, TEXT_MUTED);
 }
 
 fn draw_elevation_colorbar(img: &mut RgbaImage, ox: u32, oy: u32, width: u32) {
