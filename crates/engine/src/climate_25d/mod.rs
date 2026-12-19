@@ -1,0 +1,160 @@
+//! Built-in 2.5D climate simulation backend (`aether-2.5d`).
+//!
+//! Stages 1–4 remain tightly integrated inside this module and emit a solver-agnostic
+//! [`SimClimate`] output contract consumed by Stage 5, `aether-cli`, and the editor UI.
+
+pub mod atmosphere;
+pub mod moisture;
+pub mod ocean;
+pub mod temperature;
+
+use crate::climate::{
+    CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, SimClimate, SimConfig, SimMetadata,
+    SimObserver,
+};
+use crate::elevation::WorldElevation;
+use crate::error::EngineError;
+use crate::params::PlanetParams;
+use crate::spherical_pde::SphericalGeometry;
+
+pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
+pub use moisture::Moisture25dConfig;
+pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
+pub use temperature::Temperature25dConfig;
+
+/// Smoothly saturates a velocity vector to at most `max_speed_mps` while preserving direction
+/// (`max · tanh(|u| / max)`); a non-positive `max_speed_mps` disables the cap.
+#[inline]
+#[must_use]
+pub(crate) fn saturate_speed(u: f64, v: f64, max_speed_mps: f64) -> (f64, f64) {
+    let speed = u.hypot(v);
+    if speed > 1.0e-12 && max_speed_mps > 0.0 {
+        let scale = max_speed_mps * (speed / max_speed_mps).tanh() / speed;
+        (u * scale, v * scale)
+    } else {
+        (u, v)
+    }
+}
+
+/// Mean of `field` over ocean cells (`mask != 0`) for each latitude row of a width-`w` grid;
+/// `None` on all-land rows so each caller picks its own fallback.
+pub(crate) fn zonal_ocean_mean(w: usize, mask: &[u8], field: &[f32]) -> Vec<Option<f64>> {
+    mask.chunks_exact(w)
+        .zip(field.chunks_exact(w))
+        .map(|(mask_row, field_row)| {
+            let (sum, count) = mask_row
+                .iter()
+                .zip(field_row)
+                .filter(|&(&is_ocean, _)| is_ocean != 0)
+                .fold((0.0_f64, 0_usize), |(sum, count), (_, &v)| {
+                    (sum + f64::from(v), count + 1)
+                });
+            (count > 0).then(|| sum / count as f64)
+        })
+        .collect()
+}
+
+/// Internal tuning parameters for the built-in 2.5D climate solver.
+///
+/// Kept separate from [`PlanetParams`] and `.aether` user parameters so future solver updates
+/// or alternative physics backends remain decoupled from user world files.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Climate25dConfig {
+    /// Stage 1.1 ocean gyres and monthly SST parameters.
+    pub ocean: Ocean25dConfig,
+    /// Stage 1.2 seasonal surface pressure and Ekman wind parameters.
+    pub atmosphere: Atmosphere25dConfig,
+    /// Stage 1.3 seasonal surface temperature and lapse-rate parameters.
+    pub temperature: Temperature25dConfig,
+    /// Stage 1.4 synoptic moisture and Smith–Barstad orography parameters.
+    pub moisture: Moisture25dConfig,
+}
+
+/// Runs the built-in 2.5D climate engine with default solver tuning.
+pub fn simulate_climate(
+    elevation: &WorldElevation,
+    params: &PlanetParams,
+    sim_config: &SimConfig,
+    observer: &mut dyn SimObserver,
+) -> Result<SimClimate, EngineError> {
+    simulate_climate_with_config(
+        elevation,
+        params,
+        sim_config,
+        &Climate25dConfig::default(),
+        observer,
+    )
+}
+
+/// Runs the built-in 2.5D climate engine with explicit internal tuning parameters.
+pub fn simulate_climate_with_config(
+    elevation: &WorldElevation,
+    params: &PlanetParams,
+    sim_config: &SimConfig,
+    solver_config: &Climate25dConfig,
+    observer: &mut dyn SimObserver,
+) -> Result<SimClimate, EngineError> {
+    params.validate()?;
+    sim_config.validate()?;
+    if observer.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+
+    let geom = SphericalGeometry::new(sim_config.sim_width, sim_config.sim_height)?;
+    let sim_elevation_m = elevation.downsample_for_sim(
+        sim_config.sim_width,
+        sim_config.sim_height,
+        params.sea_level_offset_m,
+    )?;
+    let ocean_mask = sim_elevation_m.map(|&elev_m| u8::from(elev_m < 0.0));
+
+    let ocean =
+        ocean::solve_ocean_stage(&geom, &ocean_mask, params, &solver_config.ocean, observer)?;
+    let atmosphere = atmosphere::solve_atmosphere_stage(
+        &geom,
+        &sim_elevation_m,
+        &ocean_mask,
+        &ocean,
+        params,
+        &solver_config.atmosphere,
+        observer,
+    )?;
+    let temperature = temperature::solve_temperature_stage(
+        &geom,
+        &sim_elevation_m,
+        &ocean_mask,
+        &ocean,
+        &atmosphere,
+        params,
+        &solver_config.temperature,
+        observer,
+    )?;
+    let moisture = moisture::solve_moisture_stage(
+        &geom,
+        &sim_elevation_m,
+        &ocean_mask,
+        &ocean,
+        &atmosphere,
+        &temperature,
+        params,
+        &solver_config.atmosphere,
+        &solver_config.moisture,
+        observer,
+    )?;
+
+    Ok(SimClimate {
+        meta: SimMetadata {
+            engine_id: CLIMATE_ENGINE_25D_ID.to_string(),
+            engine_version: CLIMATE_ENGINE_25D_VERSION.to_string(),
+            sim_width: sim_config.sim_width,
+            sim_height: sim_config.sim_height,
+            params: *params,
+        },
+        sim_elevation_m,
+        ocean_mask,
+        ocean,
+        atmosphere,
+        temperature,
+        moisture,
+    })
+}

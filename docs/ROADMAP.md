@@ -37,12 +37,14 @@ This roadmap sequences work to de-risk both halves of the project early:
 
 **Goal:** Build and visually verify all 5 physical stages in `crates/engine`, hit the Macro-Plausibility Gate, and **freeze physics**.
 
+**Engine boundary:** Keep Stages 1–4 tightly integrated internally inside the 2.5D climate module (avoid premature per-stage traits), but expose a clean, solver-agnostic output contract (`SimClimate` on the sim grid + edit-grid downscaling interface) that Stage 5 hydrology/classification, `crates/cli`, and the Phase 2 editor consume. Keep 2.5D tuning constants out of `PlanetParams` and `.aether` user parameters so alternative physics backends can plug in cleanly at the outer boundary later.
+
 Build one stage at a time; after each stage, run `aether-cli validate` and visually inspect `earth_atlas.png` and `fantasy_*_atlas.png`:
 
 ### 1.1 Stage 1 — Ocean Gyres & Monthly SST
-- Implement spherical Stommel-Munk barotropic vorticity solver on the configurable sim grid (default `180×90`) ocean mask (`effective_elevation_m < 0`).
+- Implement a spherical barotropic vorticity solver on the configurable sim grid (default `180×90`) ocean mask (`effective_elevation_m < 0`): start with 2nd-order Stommel drag + harmonic diffusion (adding the 4th-order biharmonic Munk $\nabla^4\psi$ term only if needed) and handle polar metric stiffness (`cos(lat)` convergence near `±90°`).
 - Derive surface ocean currents `(u_o, v_o)` with western boundary intensification.
-- Solve monthly steady-state SST advection-diffusion-restoring (`12 × sim_width × sim_height`) with freezing floor (`-1.8°C`).
+- Solve monthly steady-state SST advection-diffusion-restoring (`12 × sim_width × sim_height`) with freezing floor (`-1.8°C`), plus an optional simple eastern-boundary coastal upwelling cooling term if pure gyre advection under-cools Humboldt/Benguela contrasts.
 - **Check:** All 4 `ocean_sst_contrasts` in `fixtures/earth_reference.json` have the right sign and clear thermal contrast; currents visibly form clockwise NH / counterclockwise SH subtropical gyres.
 
 ### 1.2 Stage 2 — Seasonal Surface Pressure & Winds
@@ -60,13 +62,24 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
   - Clausius-Clapeyron ocean evaporation (cold currents evaporate weakly → coastal deserts).
   - Latitude-dependent baroclinic storm-track eddy diffusivity `K_eddy(lat)` (carries rain into continental interiors!).
   - ITCZ convergence uplift + subtropical high subsidence suppression + inland evapotranspiration recycling.
-- High-res edit-grid **Smith & Barstad (2004)** linear orographic precipitation downscaling (`u · ∇h` with cloud conversion/fallout smoothing).
+  - Coarse elevation-aware condensation/depletion over major plateaus and mountain belts so continental-scale rain shadows (e.g. Gobi, `cordillera` lee) genuinely deplete downwind vapor.
+- High-res edit-grid **Smith & Barstad (2004)** linear orographic precipitation downscaling (`u · ∇h` with cloud conversion/fallout smoothing) using bounded, non-negative modulation that sharpens local ridge-scale contrast without distorting macro precipitation balance.
 - **Check:** Amazon wet (`>1500 mm/yr`), Sahara/Atacama/Gobi arid, India summer monsoon (`Jul >> Jan`), Seville summer-dry, Central US interior humid (`>400 mm/yr`), crisp rain shadow on the `cordillera` fantasy world!
+- **Coupled calibration pass:** Once Stages 1.1–1.4 are wired together (since Stage 2 winds feed Stages 3 & 4), run one brief, time-boxed calibration pass strictly against the Macro-Plausibility Gate—with zero Earth-specific lat/lon hacks. Re-measure Stage 1.1 high-latitude SST and winter sea-ice extent here once Stage 1.3 coastal temperatures (`europe_paris`, `labrador_schefferville`, `arctic_nunavut`) and Stage 1.4 evaporation are active.
 
 ### 1.5 Stage 5 — Hydrology, Lakes, Köppen-Geiger & Biomes
-- Monthly soil moisture bucket (`P - PET`) → annual runoff + lake evaporative demand.
-- Priority-Flood depression filling + D8 flow routing + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
+- Monthly soil moisture bucket (`P - PET`) → annual runoff + lake evaporative demand. Balance speed and RAM pragmatically: cache intermediate layers where it speeds up simulation or layer switching at default/detailed resolutions, while using streaming or tiled monthly evaluation where full-resolution 12-month allocations would blow up memory (especially at `4096×2048`).
+- Priority-Flood depression filling + D8 flow routing (using true spherical step distances `R cos(lat) dlon`, `R dlat` and flat-basin epsilon tie-breaking for organic drainage) + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
 - 30-class Köppen-Geiger (`0..=30` with `0 = OCEAN`) + 14-class simplified zones (`0..=14` with `0 = OCEAN`) + 14-class ecological biomes.
+
+### 1.6 Scoped Physics Tuning Check (Optional, Pre-Optimization)
+- Once the full 5-stage pipeline (climate, biomes, rivers, and emergent endorheic lakes) is visible end-to-end across Earth and all 3 synthetic worlds, run a strictly time-boxed review for obvious, high-leverage physical wins (e.g. humid subtropical/interior moisture reach, high-latitude summer temperature range, or endorheic lake balance) — with zero Earth-specific lat/lon hacks.
+- **Anti-rabbit-hole rule:** Only keep changes that yield a clear, broad improvement across both Earth and fantasy atlases via `aether-cli diff`. **Exiting with zero changes is explicitly an acceptable outcome.**
+
+### 1.7 Performance & Optimization Pass (Pre-Freeze)
+- Profile the complete Stages 1.1–1.5 pipeline at default (`180×90` sim, `1024×512` edit) and high-res (`360×180` sim, `2048×1024` edit) using per-stage timings in `report.json`.
+- Target measured hotspots without sacrificing determinism: e.g., coarse-grained 12-month `rayon` parallelism with reused matrix/preconditioner factorizations across months in `spherical_pde.rs`, eliminating redundant allocations/clones, and tuning Stage 5 downscaling/Priority-Flood memory & throughput.
+- **Check:** Verify unchanged physical outputs and concrete speedups via `aether-cli diff <baseline> <current>` before freezing Phase 1.
 
 ### Phase 1 Freeze Gate (Verify Before Moving to Phase 2)
 See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-criteria) for detailed criteria.
@@ -99,12 +112,12 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - Brush radius/strength/falloff + land/ocean lock + Undo/Redo stack (≥ 50 steps).
 
 ### 2.4 Climate Simulation, Inspection & Exports
-- **Simulate Climate** button running asynchronously on a Rust worker thread with stage progress bar & cancellation on edit.
+- **Simulate Climate** button running asynchronously on a Rust worker thread with stage progress bar & cancellation on edit, plus a **Simulation Grid Resolution** selector (e.g., Fast `180×90`, Detailed `360×180`, Ultra `540×270` / `720×360` with runtime hints) independent of the edit grid resolution.
 - Variable switcher (Elevation, Biomes, Köppen, Temperature, Precipitation, Winds, Ocean Currents/SST, Soil Moisture, Runoff) + **12-month timeline scrubber** (play/pause).
 - 4 bounded planetary sliders (Temp Offset, Axial Tilt, Sea Level, Moisture Factor).
 - Hover status bar (`lat, lon, elevation, active value`) + click-to-pin **annual climograph** (temperature line + precip bars + Köppen/Biome badge + elevation/river discharge).
 - Viewport bookmarks (save/jump to regional crops).
-- **Project Save/Load (`.aether`)** + **Creator & Game-Dev Export Pack** (high-res PNG full or cropped with overlays, 16-bit PNG heightmap + sidecar JSON, Biome/Köppen/River mask PNGs).
+- **Project Save/Load (`.aether`)** (recording `engine_id` / `engine_version` in `manifest.json`) + **Creator & Game-Dev Export Pack** (high-res PNG full or cropped with overlays, 16-bit PNG heightmap + sidecar JSON, Biome/Köppen/River mask PNGs).
 
 ---
 
@@ -113,3 +126,36 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - Profile & optimize `4096×2048` editing, downscaling, and Priority-Flood hydrology memory/latency.
 - Theme polish (dark/light), keyboard shortcuts, comparison split-view (optional A/B planetary preset comparison).
 - Cross-platform Tauri bundler configuration (macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`).
+
+---
+
+## Post-MVP Horizon (Aspirational — Out of Scope for Phases 1–3)
+
+Long-term directions to guide architectural boundaries without expanding MVP scope. None of these are commitments; they are ordered by priority once the Phase 2–3 editor has shipped.
+
+### Near-Term Post-MVP (First Extensions)
+- **Hydraulic & Thermal Erosion:** Multi-threaded CPU or GPU erosion brushes and global passes to carve dendritic valleys, alluvial fans, river deltas, and glacial fjords into the edit heightfield.
+- **Lake–Climate Feedback (Inland Seas & Lake-Effect Coupling):** Couple Stage 5 emergent lakes back into climate without runaway oscillation by (a) partial re-solve of Stages 3 & 4 only using area-weighted fractional sim-grid lake cover `f_lake` capped by actual hydrological evaporation (so giant elevated inland seas—and smaller lakes at high sim resolutions like `720×360`—resolve natively), and (b) a fast edit-grid upwind plume for sub-grid regional lake-effect precipitation and shore thermal moderation `(1 - f_lake)`.
+- **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), seasonal snowpack, and meltwater-driven spring flood pulses in hydrology.
+- **GPU Compute (`wgpu`) Live Mode:** Accelerate the 2.5D PDEs and edit-grid downscaling on GPU for near-instant (`<300 ms`) live climate previews while sculpting or real-time `360×180` simulation grids.
+- **Regional Zoom-In Maps (Multi-Scale Worldbuilding):** Select a kingdom-sized crop on the globe and generate a high-resolution local map (`~100 m – 1 km/pixel`) inheriting boundary winds, climate, and incoming river discharge from the global simulation.
+
+### Mid-Term Horizon (Expanded Genesis, Exotic Physics & Artistic Control)
+- **Terrain Genesis & Geology:**
+  - *Interactive Plate Tectonics:* Sketch tectonic plates and velocity vectors to derive subduction trenches, orogenic mountain belts, volcanic island arcs, rift valleys, and continental shelves.
+  - *Soil, Bedrock & Resource Hints:* Derive soil fertility, volcanic/sedimentary geology, and natural resource zones from elevation, tectonics, rivers, and climate.
+- **Exotic Worlds & Alternative Physics Backends:**
+  - *Exoplanet / Alien World Engine:* Plug an alternative backend behind the `SimClimate` contract supporting custom planetary radius, gravity, rotation rate, **retrograde spin**, high obliquity (`> 45°`), and **tidally locked ("eyeball") worlds**.
+- **Worldbuilding & Artistic Control:**
+  - *Artistic Climate & Biome Override Layers:* Non-destructive paintable bias/override masks (e.g., magical deserts, eternal winter, custom rain belts) layered cleanly over the pure-physics baseline.
+  - *Cartographic & Natural-Color Rendering Modes:* Orbital satellite view (animated seasonal greening, snowline, sea ice), parchment/fantasy inked coastlines, relief hatching, and topographic contours.
+
+### Long-Term Horizon (Mature Ecosystem & Emergent World Layers)
+- **Emergent "Living World" Overlays:**
+  - *Wind- & Current-Assisted Maritime Trade Routes:* A* pathfinding weighted by simulated seasonal surface winds and ocean currents to reveal realistic Age-of-Sail shipping lanes, choked straits, and natural harbors.
+  - *Weather Hazards & Suitability Maps:* Tropical cyclone genesis/track corridors (from SST, Coriolis, and trade winds), agricultural suitability, floodplains, and wildfire-prone belts.
+  - *Lightweight Lore & Annotation Layer:* Pins, region/river labels, borders, and travel-time calculators (foot, horse, sail) driven by elevation, biomes, and winds.
+- **Creator, RPG & Game-Dev Ecosystem:**
+  - *Game Engine & GIS Export Presets:* Tiled heightmaps, biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**, plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
+  - *Shareable Interactive Web Atlas:* Export a self-contained static HTML/WebGL globe + climograph viewer for players and readers.
+  - *CLI World Explorer (`aether-cli explore`):* Batch procedural seed sweeps with physical filters (e.g., land fraction, inland seas, monsoon strength) to audition worlds before sculpting.

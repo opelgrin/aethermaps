@@ -2,18 +2,51 @@
 
 //! Pure, deterministic terrain, climate, and hydrology engine for AetherMaps.
 
+pub mod classification;
+pub mod climate;
+pub mod climate_25d;
+pub mod edit_products;
 pub mod elevation;
 pub mod error;
 pub mod grid;
+pub mod hydrology;
 pub mod noise;
 pub mod params;
+mod solar;
+pub mod spherical_pde;
 pub mod terrain;
 
+pub use classification::{
+    Biome, ClassificationMaps, ClimateZone, KoppenAgreement, KoppenClass, classify_biome,
+    classify_edit_grid, classify_koppen, classify_sim_grid, koppen_agreement,
+};
+pub use climate::{
+    AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
+    MoistureClimate, NoopObserver, OceanClimate, OrographicDownscaleParams,
+    STANDARD_LAPSE_RATE_C_PER_M, SimClimate, SimConfig, SimMetadata, SimObserver, SimProgress,
+    SimStage, TemperatureClimate,
+};
+pub use climate_25d::{
+    Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C,
+    Temperature25dConfig, simulate_climate, simulate_climate_with_config,
+};
+pub use edit_products::{
+    EditClimatePass, EditProducts, compute_edit_products, compute_edit_products_with_config,
+    stream_edit_climate,
+};
 pub use elevation::WorldElevation;
 pub use error::EngineError;
 pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
+pub use hydrology::{
+    D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
+    compute_hydrology, compute_hydrology_with_config,
+};
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;
+pub use spherical_pde::{
+    AdvectionForm, CellKind, PdeSolution, PdeSolveStats, PdeSolverConfig, SphericalGeometry,
+    SphericalPdeSpec, solve_spherical_pde,
+};
 pub use terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
     generate_synthetic_world,
