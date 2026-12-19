@@ -311,6 +311,26 @@ pub(crate) struct WaterBalanceAccumulator {
     cells: Vec<WaterBalanceCell>,
 }
 
+/// Land-weighted bilinear sample of sim-grid soil storage (`mm`) at `(lat_deg, lon_deg)`.
+///
+/// `storage_mm` must hold `0.0` on sim ocean cells and `land_weight` must be `1.0` on land and
+/// `0.0` on ocean, so `sample(storage) / sample(land_weight)` is the bilinear blend over land
+/// corners only. Returns `fallback_mm` when no land corner contributes.
+fn land_weighted_storage_mm(
+    storage_mm: &Grid<f32>,
+    land_weight: &Grid<f32>,
+    lat_deg: f64,
+    lon_deg: f64,
+    fallback_mm: f64,
+) -> f64 {
+    let land_w = f64::from(land_weight.sample_bilinear(lat_deg, lon_deg));
+    if land_w > 1.0e-6 {
+        f64::from(storage_mm.sample_bilinear(lat_deg, lon_deg)) / land_w
+    } else {
+        fallback_mm
+    }
+}
+
 /// Per-month constants needed to advance one row of [`WaterBalanceCell`]s.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WaterBalanceMonth {
@@ -368,12 +388,19 @@ impl WaterBalanceAccumulator {
             }
         }
         let sim_init_grid = Grid::from_vec(sw, sh, sim_storage.into_iter().map(to_f32).collect())?;
+        let sim_land_weight = climate.ocean_mask.map(|&is_ocean| f32::from(is_ocean == 0));
 
-        // 2. Seed edit-grid land storage by bilinear sampling of the spun-up sim-grid storage.
+        // 2. Seed edit-grid land storage by land-weighted bilinear sampling of the spun-up sim-grid
+        //    storage: sim ocean cells hold no soil water, so they are excluded from the blend
+        //    (`Σ w·S_land / Σ w_land`) instead of dragging coastal land storage toward zero.
+        //    Edit-grid land with no sim land in its stencil (sub-grid islands) falls back to the
+        //    spin-up's half-capacity seed.
         let w = edit_effective_elev_m.width();
         let h = edit_effective_elev_m.height();
         let elev_s = edit_effective_elev_m.as_slice();
         let sim_init_ref = &sim_init_grid;
+        let sim_land_ref = &sim_land_weight;
+        let fallback_storage_mm = cfg.soil_capacity_mm * 0.5;
         let cells: Vec<WaterBalanceCell> = (0..h)
             .into_par_iter()
             .flat_map_iter(|y| {
@@ -382,8 +409,14 @@ impl WaterBalanceAccumulator {
                 (0..w).map(move |x| {
                     let storage_mm = if elev_s[row_off + x] >= 0.0 {
                         let lon = edit_effective_elev_m.lon_deg(x);
-                        f64::from(sim_init_ref.sample_bilinear(lat, lon))
-                            .clamp(0.0, cfg.soil_capacity_mm)
+                        land_weighted_storage_mm(
+                            sim_init_ref,
+                            sim_land_ref,
+                            lat,
+                            lon,
+                            fallback_storage_mm,
+                        )
+                        .clamp(0.0, cfg.soil_capacity_mm)
                     } else {
                         0.0
                     };
@@ -921,11 +954,12 @@ pub(crate) fn route_hydrology_from_water_balance(
         // Collect all external upstream inflows entering this basin and its spill exit cell(s).
         let bid = basin.id;
         let mut external_inflow_m3ps = 0.0_f64;
-        let mut exit_cells: Vec<usize> = Vec::new();
+        // Each exit is `(downstream cell, discharge the basin cell sends through it)`.
+        let mut exit_cells: Vec<(usize, f64)> = Vec::new();
         for &c in &basin.cells {
             let ds = downstream_idx[c];
             if ds == usize::MAX || elev_s[ds] < 0.0 || basin_id[ds] != bid {
-                exit_cells.push(ds);
+                exit_cells.push((ds, q_acc[c]));
             }
             let cx = c % w;
             let cy = c / w;
@@ -1210,10 +1244,11 @@ fn accumulate_discharge_with_evap(
     }
 }
 
-/// Splits a discharge reduction `total_m3ps` evenly across a basin's spill `exits` and
-/// propagates each share downstream.
+/// Splits a discharge reduction `total_m3ps` across a basin's spill `exits`
+/// (`(downstream cell, discharge through that exit)`) in proportion to each exit's discharge,
+/// and propagates each share downstream. Falls back to an even split when no exit carries flow.
 fn subtract_split_across_exits(
-    exits: &[usize],
+    exits: &[(usize, f64)],
     total_m3ps: f64,
     elev_s: &[f32],
     downstream_idx: &[usize],
@@ -1222,9 +1257,14 @@ fn subtract_split_across_exits(
     if total_m3ps <= 0.0 || exits.is_empty() {
         return;
     }
-    let per_exit = total_m3ps / exits.len() as f64;
-    for &ds in exits {
-        subtract_downstream_q(ds, per_exit, elev_s, downstream_idx, q_acc);
+    let exit_q_sum: f64 = exits.iter().map(|&(_, q)| q.max(0.0)).sum();
+    for &(ds, exit_q) in exits {
+        let share = if exit_q_sum > 0.0 {
+            total_m3ps * (exit_q.max(0.0) / exit_q_sum)
+        } else {
+            total_m3ps / exits.len() as f64
+        };
+        subtract_downstream_q(ds, share, elev_s, downstream_idx, q_acc);
     }
 }
 
@@ -1414,6 +1454,59 @@ mod tests {
             balance_err < 1.0e-6,
             "water conservation error too large: {balance_err}"
         );
+    }
+
+    #[test]
+    fn coastal_soil_seed_ignores_sim_ocean_cells() {
+        // West half land holding 100 mm, east half ocean (storage 0, weight 0).
+        let (sw, sh) = (8, 4);
+        let storage = Grid::from_fn(sw, sh, |x, _| if x < 4 { 100.0_f32 } else { 0.0 }).unwrap();
+        let land = Grid::from_fn(sw, sh, |x, _| if x < 4 { 1.0_f32 } else { 0.0 }).unwrap();
+
+        // Point between the last land column (x = 3) and the first ocean column (x = 4).
+        let lat = storage.lat_deg(1);
+        let lon = f64::midpoint(storage.lon_deg(3), storage.lon_deg(4));
+        assert!(
+            storage.sample_bilinear(lat, lon) < 60.0,
+            "plain bilinear blends ocean zeros into coastal storage"
+        );
+        let seeded = land_weighted_storage_mm(&storage, &land, lat, lon, 75.0);
+        assert!((seeded - 100.0).abs() < 1.0e-4, "got {seeded}");
+
+        // Fully ocean stencil falls back to the provided seed.
+        let open_ocean_lon = f64::midpoint(storage.lon_deg(5), storage.lon_deg(6));
+        let fallback = land_weighted_storage_mm(&storage, &land, lat, open_ocean_lon, 75.0);
+        assert!((fallback - 75.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn exit_reduction_is_split_in_proportion_to_exit_discharge() {
+        // Two independent land chains `0 -> 1` and `2 -> 3`, each draining to ocean cell `4`.
+        let elev_s = [10.0_f32, 5.0, 10.0, 5.0, -10.0];
+        let downstream_idx = [1, 4, 3, 4, usize::MAX];
+        let mut q_acc = vec![90.0, 90.0, 10.0, 10.0, 0.0];
+
+        // Exits `1` and `3` carry 90 and 10 m³/s; removing 50 m³/s should take 45 and 5.
+        subtract_split_across_exits(
+            &[(1, 90.0), (3, 10.0)],
+            50.0,
+            &elev_s,
+            &downstream_idx,
+            &mut q_acc,
+        );
+        assert!((q_acc[1] - 45.0).abs() < 1.0e-12, "got {}", q_acc[1]);
+        assert!((q_acc[3] - 5.0).abs() < 1.0e-12, "got {}", q_acc[3]);
+
+        // Zero-flow exits fall back to an even split.
+        let mut q_even = vec![0.0, 8.0, 0.0, 8.0, 0.0];
+        subtract_split_across_exits(
+            &[(1, 0.0), (3, 0.0)],
+            4.0,
+            &elev_s,
+            &downstream_idx,
+            &mut q_even,
+        );
+        assert!((q_even[1] - 6.0).abs() < 1.0e-12 && (q_even[3] - 6.0).abs() < 1.0e-12);
     }
 
     #[test]

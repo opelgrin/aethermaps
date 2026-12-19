@@ -273,7 +273,7 @@ pub(crate) fn solve_atmosphere_stage(
             // 3. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere.
             let smooth_dt = prepared_helmholtz
                 .solve_rhs_sequential(&source_grid, Some(&guess_grid), smooth_solver_cfg)?
-                .field;
+                .into_converged_field("atmosphere.thermal_smoothing")?;
 
             // 4. Combine zonal pressure belts with smoothed thermal anomaly (blending zonal-contrast
             //    and raw components so adjacent continents and oceans form compensating highs/lows).

@@ -240,11 +240,13 @@ pub(crate) fn solve_ocean_stage(
             let source = Grid::from_vec(w, h, source_data)?;
             let guess = Grid::from_vec(w, h, guess_data)?;
 
-            let sol = prepared_sst.solve_rhs_sequential(&source, Some(&guess), solver_cfg)?;
+            let sol = prepared_sst
+                .solve_rhs_sequential(&source, Some(&guess), solver_cfg)?
+                .into_converged_field("ocean.sst")?;
 
             // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`); keep land cells `0.0`.
             let mut clamped = Vec::with_capacity(n);
-            for (&raw, &is_ocean) in sol.field.as_slice().iter().zip(mask_s.iter()) {
+            for (&raw, &is_ocean) in sol.as_slice().iter().zip(mask_s.iter()) {
                 if is_ocean != 0 {
                     clamped.push(raw.max(SEAWATER_FREEZING_C));
                 } else {
@@ -349,7 +351,7 @@ fn solve_stommel_streamfunction(
         },
     )?;
 
-    Ok(sol.field)
+    sol.into_converged_field("ocean.stommel_streamfunction")
 }
 
 /// Derives surface ocean velocities `(u_o, v_o)` (`m/s`) from streamfunction `ψ` (`m²/s`):

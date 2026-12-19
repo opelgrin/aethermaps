@@ -218,7 +218,7 @@ pub(crate) fn solve_temperature_stage(
                 solver_cfg,
             )?;
 
-            let sealevel_grid = sol.field;
+            let sealevel_grid = sol.into_converged_field("temperature.land_advection")?;
             let surface_data: Vec<f32> = sealevel_grid
                 .as_slice()
                 .iter()

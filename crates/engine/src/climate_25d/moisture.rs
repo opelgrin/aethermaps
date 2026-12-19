@@ -418,13 +418,14 @@ pub(crate) fn solve_moisture_stage(
                     initial_guess: Some(&q_guess_grid),
                 },
                 solver_cfg,
-            )?;
+            )?
+            .into_converged_field("moisture.transport")?;
 
             // Convert to strictly non-negative monthly `q (mm)`, `E (mm/month)`, `P (mm/month)`.
             let mut q_out = Vec::with_capacity(n);
             let mut evap_out = Vec::with_capacity(n);
             let mut precip_out = Vec::with_capacity(n);
-            let q_s = sol.field.as_slice();
+            let q_s = sol.as_slice();
             let gnet_s = gamma_net_grid.as_slice();
             for i in 0..n {
                 let q_mm = f64::from(q_s[i]).max(0.0);

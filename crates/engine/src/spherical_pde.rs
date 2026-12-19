@@ -289,7 +289,8 @@ impl PdeSolverConfig {
 pub struct PdeSolveStats {
     /// Number of BiCGSTAB iterations executed.
     pub iterations: usize,
-    /// Final relative L2 residual (`||b - A x||_2 / ||b||_2`, or `0.0` when `||b||_2 == 0`).
+    /// Final relative L2 residual (`||b - A x||_2 / ||b||_2`, or the absolute residual
+    /// `||b - A x||_2` when `||b||_2 == 0`).
     pub relative_residual: f64,
     /// `true` when the solver reached its target tolerance within `max_iterations`.
     pub converged: bool,
@@ -302,6 +303,22 @@ pub struct PdeSolution {
     pub field: Grid<f32>,
     /// Solver convergence statistics.
     pub stats: PdeSolveStats,
+}
+
+impl PdeSolution {
+    /// Returns the solved field, or [`EngineError::SolverNotConverged`] (tagged with `context`)
+    /// if the solver stopped before reaching its residual tolerance.
+    pub fn into_converged_field(self, context: &'static str) -> Result<Grid<f32>, EngineError> {
+        if self.stats.converged {
+            Ok(self.field)
+        } else {
+            Err(EngineError::SolverNotConverged {
+                context,
+                iterations: self.stats.iterations,
+                relative_residual: self.stats.relative_residual,
+            })
+        }
+    }
 }
 
 /// Internal 5-point spherical sparse operator stored as aligned row-major diagonals.
@@ -1133,7 +1150,16 @@ fn solve_bicgstab(
     };
 
     let b_norm = deterministic_norm2(rhs, w, &mut row_sums, use_inner_par);
+    // With `b = 0` the relative term vanishes and `absolute_tolerance` alone decides convergence,
+    // so a non-zero initial guess is still driven to the true (zero) solution.
     let tol = (config.relative_tolerance * b_norm).max(config.absolute_tolerance);
+    let reported_residual = |r_norm: f64| {
+        if b_norm > 0.0 {
+            r_norm / b_norm
+        } else {
+            r_norm
+        }
+    };
 
     let mut ax = vec![0.0_f64; n];
     sys.matvec(x, &mut ax, use_inner_par);
@@ -1144,10 +1170,10 @@ fn solve_bicgstab(
     }
 
     let mut r_norm = deterministic_norm2(&r, w, &mut row_sums, use_inner_par);
-    if r_norm <= tol || b_norm == 0.0 {
+    if r_norm <= tol {
         return PdeSolveStats {
             iterations: 0,
-            relative_residual: if b_norm > 0.0 { r_norm / b_norm } else { 0.0 },
+            relative_residual: reported_residual(r_norm),
             converged: true,
         };
     }
@@ -1208,10 +1234,9 @@ fn solve_bicgstab(
             for i in 0..n {
                 x[i] += alpha * y[i];
             }
-            r_norm = s_norm;
             return PdeSolveStats {
                 iterations,
-                relative_residual: r_norm / b_norm,
+                relative_residual: reported_residual(s_norm),
                 converged: true,
             };
         }
@@ -1235,7 +1260,7 @@ fn solve_bicgstab(
         if r_norm <= tol {
             return PdeSolveStats {
                 iterations,
-                relative_residual: r_norm / b_norm,
+                relative_residual: reported_residual(r_norm),
                 converged: true,
             };
         }
@@ -1245,11 +1270,7 @@ fn solve_bicgstab(
 
     PdeSolveStats {
         iterations,
-        relative_residual: if b_norm > 0.0 {
-            r_norm / b_norm
-        } else {
-            r_norm
-        },
+        relative_residual: reported_residual(r_norm),
         converged: r_norm <= tol,
     }
 }
@@ -1784,5 +1805,87 @@ mod tests {
             PdeSolverConfig::default(),
         );
         assert!(matches!(err, Err(EngineError::NonFiniteValue { .. })));
+    }
+
+    #[test]
+    fn zero_rhs_drives_nonzero_initial_guess_to_zero_solution() {
+        let geom = SphericalGeometry::new(16, 8).unwrap();
+        let cells = Grid::new(16, 8, CellKind::Active).unwrap();
+        let zero = constant_f32(16, 8, 0.0);
+        let k = constant_f32(16, 8, 1.0e5);
+        let r = constant_f32(16, 8, 1.0e-6);
+        let guess = Grid::from_fn(16, 8, |x, y| 5.0 + (x + 3 * y) as f32).unwrap();
+
+        let sol = solve_spherical_pde(
+            &geom,
+            &SphericalPdeSpec {
+                advection_form: AdvectionForm::Advective,
+                cells: &cells,
+                u_mps: &zero,
+                v_mps: &zero,
+                diffusivity_m2ps: &k,
+                reaction_inv_s: &r,
+                source_per_s: &zero,
+                initial_guess: Some(&guess),
+            },
+            PdeSolverConfig::default(),
+        )
+        .unwrap();
+
+        assert!(sol.stats.converged);
+        assert!(
+            sol.stats.iterations > 0,
+            "initial guess must not be accepted as-is"
+        );
+        let max_abs = sol
+            .field
+            .as_slice()
+            .iter()
+            .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(
+            max_abs < 1.0e-3,
+            "expected zero solution, max |q| = {max_abs}"
+        );
+    }
+
+    #[test]
+    fn into_converged_field_reports_unconverged_solves() {
+        let geom = SphericalGeometry::new(16, 8).unwrap();
+        let cells = Grid::new(16, 8, CellKind::Active).unwrap();
+        let u = constant_f32(16, 8, 8.0);
+        let v = constant_f32(16, 8, -3.0);
+        let k = constant_f32(16, 8, 1.0e5);
+        let r = constant_f32(16, 8, 1.0e-6);
+        let source = Grid::from_fn(16, 8, |x, y| 1.0e-6 * ((x * 7 + y * 3) % 5) as f32).unwrap();
+
+        let sol = solve_spherical_pde(
+            &geom,
+            &SphericalPdeSpec {
+                advection_form: AdvectionForm::Advective,
+                cells: &cells,
+                u_mps: &u,
+                v_mps: &v,
+                diffusivity_m2ps: &k,
+                reaction_inv_s: &r,
+                source_per_s: &source,
+                initial_guess: None,
+            },
+            // Unreachable tolerance forces the iteration budget to run out.
+            PdeSolverConfig {
+                relative_tolerance: 1.0e-300,
+                absolute_tolerance: 0.0,
+                max_iterations: 1,
+            },
+        )
+        .unwrap();
+
+        assert!(!sol.stats.converged);
+        assert!(matches!(
+            sol.into_converged_field("test.unconverged"),
+            Err(EngineError::SolverNotConverged {
+                context: "test.unconverged",
+                ..
+            })
+        ));
     }
 }

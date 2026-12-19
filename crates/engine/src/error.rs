@@ -36,6 +36,16 @@ pub enum EngineError {
         actual_height: usize,
     },
 
+    /// An iterative PDE solve stopped before reaching its residual tolerance.
+    #[error(
+        "PDE solve did not converge in {context}: {iterations} iterations, relative residual {relative_residual:e}"
+    )]
+    SolverNotConverged {
+        context: &'static str,
+        iterations: usize,
+        relative_residual: f64,
+    },
+
     /// Simulation was cancelled by the caller's observer.
     #[error("simulation cancelled")]
     Cancelled,
