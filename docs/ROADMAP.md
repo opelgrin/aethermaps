@@ -72,6 +72,11 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
 - Priority-Flood depression filling + D8 flow routing (using true spherical step distances `R cos(lat) dlon`, `R dlat` and flat-basin epsilon tie-breaking for organic drainage) + **emergent endorheic lakes** (basin fills only to evaporation equilibrium if `inflow < spill_evap`, otherwise spills to river network) + river discharge (`m³/s`).
 - 30-class Köppen-Geiger (`0..=30` with `0 = OCEAN`) + 14-class simplified zones (`0..=14` with `0 = OCEAN`) + 14-class ecological biomes.
 
+### 1.6 Performance & Optimization Pass (Pre-Freeze)
+- Profile the complete Stages 1.1–1.5 pipeline at default (`180×90` sim, `1024×512` edit) and high-res (`360×180` sim, `2048×1024` edit) using per-stage timings in `report.json`.
+- Target measured hotspots without sacrificing determinism: e.g., coarse-grained 12-month `rayon` parallelism with reused matrix/preconditioner factorizations across months in `spherical_pde.rs`, eliminating redundant allocations/clones, and tuning Stage 5 downscaling/Priority-Flood memory & throughput.
+- **Check:** Verify unchanged physical outputs and concrete speedups via `aether-cli diff <baseline> <current>` before freezing Phase 1.
+
 ### Phase 1 Freeze Gate (Verify Before Moving to Phase 2)
 See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-criteria) for detailed criteria.
 - [ ] Performance: Meets interactive reference targets at default resolution (`180×90` sim, `1024×512` edit, `--release`), with timings recorded in `report.json` for `aether-cli diff` regression tracking.
