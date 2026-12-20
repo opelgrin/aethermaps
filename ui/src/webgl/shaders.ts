@@ -1,0 +1,395 @@
+import {
+  OCEAN_FILL_RGB,
+  OCEAN_TINT_STOPS,
+  SEA_ICE_THRESHOLD_C,
+  SST_ICE_RGB,
+  type Rgb,
+  type Stop,
+} from "../lib/palette.generated";
+
+// Shared GLSL ES 3.00 surface compositor reused identically by the 2D equirectangular canvas
+// and the 3D WebGL globe preview, reading the exact same R32F / R8UI / LUT GPU textures.
+
+function glslFloat(n: number): string {
+  return Number.isInteger(n) ? `${n}.0` : `${n}`;
+}
+
+function glslRgb(rgb: Rgb): string {
+  return `vec3(${(rgb[0] / 255).toFixed(6)}, ${(rgb[1] / 255).toFixed(6)}, ${(rgb[2] / 255).toFixed(6)})`;
+}
+
+/** Generates a GLSL piecewise-linear ramp function matching `aether_engine::palette::sample_ramp`. */
+function buildRampGlsl(fnName: string, paramName: string, stops: readonly Stop[]): string {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (!first || !last) {
+    return `vec3 ${fnName}(float ${paramName}) { return ${glslRgb(OCEAN_FILL_RGB)}; }`;
+  }
+  const lines = [
+    `vec3 ${fnName}(float ${paramName}) {`,
+    `  if (${paramName} <= ${glslFloat(first[0])}) return ${glslRgb(first[1])};`,
+  ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (!a || !b) continue;
+    const span = Math.max(b[0] - a[0], 1e-6);
+    const tExpr = `clamp((${paramName} - (${glslFloat(a[0])})) / ${glslFloat(span)}, 0.0, 1.0)`;
+    lines.push(
+      `  if (${paramName} <= ${glslFloat(b[0])}) return mix(${glslRgb(a[1])}, ${glslRgb(b[1])}, ${tExpr});`,
+    );
+  }
+  lines.push(`  return ${glslRgb(last[1])};`, `}`);
+  return lines.join("\n");
+}
+
+const BATHYMETRY_TINT_GLSL = buildRampGlsl("bathymetryTint", "elevM", OCEAN_TINT_STOPS);
+const SEA_ICE_THRESHOLD_GLSL = glslFloat(SEA_ICE_THRESHOLD_C);
+const SST_ICE_RGB_GLSL = glslRgb(SST_ICE_RGB);
+
+const SHARED_SURFACE_GLSL = /* glsl */ `
+precision highp float;
+precision highp int;
+precision highp usampler2D;
+
+uniform sampler2D u_elevTex;
+uniform ivec2 u_elevSize;
+
+uniform sampler2D u_dataFloatTex;
+uniform usampler2D u_dataUintTex;
+uniform ivec2 u_dataSize;
+
+uniform usampler2D u_lakeTex;
+uniform int u_hasLakes;
+
+uniform sampler2D u_lutTex;
+
+uniform int u_layerMode;       // 0 = elevation split LUT, 1 = continuous f32, 2 = categorical u8
+uniform float u_minVal;
+uniform float u_maxVal;
+uniform int u_logScale;
+uniform int u_maskOcean;
+uniform int u_maskLand;
+uniform int u_seaIceHighlight;
+
+uniform int u_showHillshade;
+uniform int u_showCoastlines;
+uniform int u_showIsolines;
+uniform int u_showLakes;
+uniform int u_showGraticule;
+uniform int u_floatLinear;
+
+const float PI = 3.14159265359;
+const float EARTH_RADIUS_M = 6371000.0;
+
+// Bilinear sampling of R32F rasters with seamless longitude wrap-around modulo width and clamped
+// poles. Uses hardware OES_texture_float_linear when available (1 tap instead of 4 texelFetch).
+float sampleR32FBilinear(sampler2D tex, vec2 uv, ivec2 size) {
+  float uWrapped = fract(uv.x);
+  float vClamped = clamp(uv.y, 0.0, 1.0);
+  if (u_floatLinear == 1) {
+    return texture(tex, vec2(uWrapped, vClamped)).r;
+  }
+
+  float w = float(size.x);
+  float h = float(size.y);
+
+  float fx = uWrapped * w - 0.5;
+  float fy = clamp(vClamped * h - 0.5, 0.0, h - 1.0);
+
+  int x0 = int(floor(fx));
+  int y0 = int(floor(fy));
+  float tx = fx - float(x0);
+  float ty = fy - float(y0);
+
+  int wx0 = ((x0 % size.x) + size.x) % size.x;
+  int wx1 = (wx0 + 1) % size.x;
+  int cy0 = clamp(y0, 0, size.y - 1);
+  int cy1 = clamp(y0 + 1, 0, size.y - 1);
+
+  float v00 = texelFetch(tex, ivec2(wx0, cy0), 0).r;
+  float v10 = texelFetch(tex, ivec2(wx1, cy0), 0).r;
+  float v01 = texelFetch(tex, ivec2(wx0, cy1), 0).r;
+  float v11 = texelFetch(tex, ivec2(wx1, cy1), 0).r;
+
+  return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+}
+
+uint sampleR8UINearest(usampler2D tex, vec2 uv, ivec2 size) {
+  int x = int(floor(fract(uv.x) * float(size.x))) % size.x;
+  int y = clamp(int(floor(clamp(uv.y, 0.0, 0.999999) * float(size.y))), 0, size.y - 1);
+  return texelFetch(tex, ivec2(x, y), 0).r;
+}
+
+${BATHYMETRY_TINT_GLSL}
+
+vec3 sampleElevationLut(float elevM) {
+  if (elevM < 0.0) {
+    float t = clamp((elevM + 6000.0) / 6000.0, 0.0, 1.0);
+    float u = (0.5 + t * 127.0) / 256.0;
+    return texture(u_lutTex, vec2(u, 0.5)).rgb;
+  }
+  float t = clamp(elevM / 6500.0, 0.0, 1.0);
+  float u = (128.5 + t * 127.0) / 256.0;
+  return texture(u_lutTex, vec2(u, 0.5)).rgb;
+}
+
+float computeHillshade(vec2 uv, float elevM) {
+  float w = float(u_elevSize.x);
+  float h = float(u_elevSize.y);
+  float du = 1.0 / w;
+  float dv = 1.0 / h;
+
+  float eW = sampleR32FBilinear(u_elevTex, uv - vec2(du, 0.0), u_elevSize);
+  float eE = sampleR32FBilinear(u_elevTex, uv + vec2(du, 0.0), u_elevSize);
+  float eN = sampleR32FBilinear(u_elevTex, uv - vec2(0.0, dv), u_elevSize);
+  float eS = sampleR32FBilinear(u_elevTex, uv + vec2(0.0, dv), u_elevSize);
+
+  float latRad = (0.5 - clamp(uv.y, 0.002, 0.998)) * PI;
+  float cosLat = max(cos(latRad), 0.14);
+  float dxM = 2.0 * EARTH_RADIUS_M * cosLat * (2.0 * PI / w);
+  float dyM = 2.0 * EARTH_RADIUS_M * (PI / h);
+
+  // Subtle vertical exaggeration tuned for global planetary relief legibility
+  float exag = elevM >= 0.0 ? 22.0 : 9.0;
+  float dzdx = ((eE - eW) / max(dxM, 1.0)) * exag;
+  float dzdy = ((eN - eS) / max(dyM, 1.0)) * exag;
+
+  vec3 normal = normalize(vec3(-dzdx, -dzdy, 1.0));
+  vec3 sunDir = normalize(vec3(-0.62, 0.58, 0.52));
+  float ndl = dot(normal, sunDir);
+  float strength = (u_layerMode == 0) ? 0.42 : 0.24;
+  return clamp(1.0 + (ndl - 0.52) * strength * 1.45, 0.62, 1.32);
+}
+
+vec3 evaluateSurface(vec2 uv) {
+  float elevM = sampleR32FBilinear(u_elevTex, uv, u_elevSize);
+  bool isLand = elevM >= 0.0;
+
+  vec3 color;
+  if (u_layerMode == 0) {
+    color = sampleElevationLut(elevM);
+  } else if (u_layerMode == 2) {
+    uint classId = sampleR8UINearest(u_dataUintTex, uv, u_dataSize);
+    if (!isLand || classId == 0u) {
+      color = bathymetryTint(elevM);
+    } else {
+      color = texelFetch(u_lutTex, ivec2(int(min(classId, 255u)), 0), 0).rgb;
+    }
+  } else {
+    float val = sampleR32FBilinear(u_dataFloatTex, uv, u_dataSize);
+    if (u_maskOcean == 1 && !isLand) {
+      color = bathymetryTint(elevM);
+    } else if (u_maskLand == 1 && isLand) {
+      color = mix(vec3(0.14, 0.17, 0.21), vec3(0.24, 0.27, 0.31), clamp(elevM / 4500.0, 0.0, 1.0));
+    } else if (u_seaIceHighlight == 1 && val <= ${SEA_ICE_THRESHOLD_GLSL}) {
+      color = ${SST_ICE_RGB_GLSL};
+    } else {
+      float mapped = u_logScale == 1 ? log(max(val, 1.0)) / log(10.0) : val;
+      float t = clamp((mapped - u_minVal) / max(u_maxVal - u_minVal, 1e-6), 0.0, 1.0);
+      float lutU = (0.5 + t * 255.0) / 256.0;
+      color = texture(u_lutTex, vec2(lutU, 0.5)).rgb;
+      if (!isLand && u_maskLand == 0) {
+        // Blend subtle bathymetric depth cue into global continuous fields over ocean
+        color = mix(color, bathymetryTint(elevM), 0.16);
+      }
+    }
+  }
+
+  // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture
+  uint lakeId = 0u;
+  if (u_showLakes == 1 && u_hasLakes == 1 && isLand) {
+    lakeId = sampleR8UINearest(u_lakeTex, uv, u_elevSize);
+    if (lakeId == 1u) {
+      color = vec3(0.18, 0.55, 0.82); // Freshwater exorheic lake
+    } else if (lakeId == 2u) {
+      color = vec3(0.20, 0.72, 0.67); // Endorheic salt/inland lake
+    }
+  }
+
+  // GPU hillshading from R32F elevation gradient (skip standing lake water surface)
+  if (u_showHillshade == 1 && lakeId == 0u) {
+    color *= computeHillshade(uv, elevM);
+  }
+
+  // Elevation isolines over land (minor 500 m, major 1500 m), screen-space anti-aliased
+  if (u_showIsolines == 1 && isLand && elevM > 25.0 && lakeId == 0u) {
+    float fwElev = max(fwidth(elevM), 1.0);
+    float dMinor = abs(fract(elevM / 500.0 + 0.5) - 0.5) * 500.0;
+    float dMajor = abs(fract(elevM / 1500.0 + 0.5) - 0.5) * 1500.0;
+    float minorLine = 1.0 - smoothstep(0.0, 1.15 * fwElev, dMinor);
+    float majorLine = 1.0 - smoothstep(0.0, 1.45 * fwElev, dMajor);
+    color = mix(color, vec3(0.08, 0.09, 0.11), minorLine * 0.24 + majorLine * 0.34);
+  }
+
+  // Crisp 0 m coastline contour via screen-space derivative
+  if (u_showCoastlines == 1) {
+    float fwElev = max(fwidth(elevM), 1.0);
+    float coast = 1.0 - smoothstep(0.0, 1.3 * fwElev, abs(elevM));
+    color = mix(color, vec3(0.06, 0.11, 0.17), coast * 0.85);
+  }
+
+  // Subtle 30-degree geographic graticule (lon/lat gridlines)
+  if (u_showGraticule == 1) {
+    float lonDeg = fract(uv.x) * 360.0 - 180.0;
+    float latDeg = 90.0 - clamp(uv.y, 0.0, 1.0) * 180.0;
+    float fwLon = max(fwidth(uv.x) * 360.0, 0.01);
+    float fwLat = max(fwidth(latDeg), 0.01);
+
+    float dLon30 = abs(fract(lonDeg / 30.0 + 0.5) - 0.5) * 30.0;
+    float dLat30 = abs(fract(latDeg / 30.0 + 0.5) - 0.5) * 30.0;
+    float gLon = 1.0 - smoothstep(0.0, 1.1 * fwLon, dLon30);
+    float gLat = 1.0 - smoothstep(0.0, 1.1 * fwLat, dLat30);
+
+    float eqLine = 1.0 - smoothstep(0.0, 1.3 * fwLat, abs(latDeg));
+    float grat = max(gLon, gLat) * 0.13 + eqLine * 0.12;
+    color = mix(color, vec3(0.78, 0.88, 0.96), clamp(grat, 0.0, 0.28));
+  }
+
+  return clamp(color, 0.0, 1.0);
+}
+`;
+
+export const SURFACE_2D_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec2 a_pos;
+out vec2 v_ndc;
+
+void main() {
+  v_ndc = a_pos;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+export const SURFACE_2D_FRAG = /* glsl */ `#version 300 es
+${SHARED_SURFACE_GLSL}
+
+uniform vec2 u_centerDeg;   // (centerLon, centerLat)
+uniform vec2 u_halfSpanDeg; // (halfLonDeg, halfLatDeg)
+
+in vec2 v_ndc;
+out vec4 fragColor;
+
+void main() {
+  float lonDeg = u_centerDeg.x + v_ndc.x * u_halfSpanDeg.x;
+  float latDeg = u_centerDeg.y + v_ndc.y * u_halfSpanDeg.y;
+
+  if (latDeg > 90.0 || latDeg < -90.0) {
+    // Polar outer frame border & deep space canvas backdrop
+    float dist = max(latDeg - 90.0, -90.0 - latDeg);
+    float border = 1.0 - smoothstep(0.0, max(fwidth(latDeg) * 1.6, 0.15), dist);
+    vec3 bg = vec3(0.024, 0.036, 0.062);
+    fragColor = vec4(mix(bg, vec3(0.22, 0.34, 0.48), border * 0.7), 1.0);
+    return;
+  }
+
+  vec2 uv = vec2((lonDeg + 180.0) / 360.0, (90.0 - latDeg) / 180.0);
+  vec3 color = evaluateSurface(uv);
+  fragColor = vec4(color, 1.0);
+}
+`;
+
+export const GLOBE_3D_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_uv;
+
+uniform mat4 u_viewProj;
+uniform vec3 u_cameraPos;
+
+out vec2 v_uv;
+out vec3 v_normal;
+out vec3 v_viewDir;
+
+void main() {
+  v_uv = a_uv;
+  v_normal = normalize(a_pos);
+  v_viewDir = normalize(u_cameraPos - a_pos);
+  gl_Position = u_viewProj * vec4(a_pos, 1.0);
+}
+`;
+
+export const GLOBE_3D_FRAG = /* glsl */ `#version 300 es
+${SHARED_SURFACE_GLSL}
+
+in vec2 v_uv;
+in vec3 v_normal;
+in vec3 v_viewDir;
+
+out vec4 fragColor;
+
+void main() {
+  vec3 base = evaluateSurface(v_uv);
+  vec3 N = normalize(v_normal);
+  vec3 V = normalize(v_viewDir);
+
+  // Soft orbital lighting (high ambient so all longitudes stay crisp for inspection)
+  vec3 lightDir = normalize(V * 0.75 + vec3(-0.45, 0.45, 0.25));
+  float ndl = max(dot(N, lightDir), 0.0);
+  float diffuse = 0.74 + 0.32 * ndl;
+
+  // Subtle atmospheric Fresnel limb glow
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4);
+  vec3 atmos = vec3(0.32, 0.66, 0.98) * fresnel * 0.55;
+
+  fragColor = vec4(clamp(base * diffuse + atmos, 0.0, 1.0), 1.0);
+}
+`;
+
+// 2D GPU ribbon overlay shader (rivers, winds, ocean currents) with seamless horizontal wrap offset.
+export const OVERLAY_2D_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec2 a_lonLat;     // (lonDeg, latDeg)
+layout(location = 1) in vec2 a_perpDeg;    // perpendicular offset in degrees at zoom=1
+layout(location = 2) in vec4 a_color;      // RGBA
+
+uniform vec2 u_centerDeg;
+uniform vec2 u_halfSpanDeg;
+uniform float u_lonShift;                  // -360, 0, or +360 for seamless wrap-around
+uniform float u_widthScale;                // scales ribbon width cleanly with zoom
+
+out vec4 v_color;
+
+void main() {
+  vec2 shifted = vec2(a_lonLat.x + u_lonShift, a_lonLat.y) + a_perpDeg * u_widthScale;
+  vec2 ndc = (shifted - u_centerDeg) / u_halfSpanDeg;
+  v_color = a_color;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+}
+`;
+
+export const OVERLAY_3D_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec2 a_lonLat;     // (lonDeg, latDeg)
+layout(location = 1) in vec2 a_perpDeg;    // perpendicular tangent offset in degrees
+layout(location = 2) in vec4 a_color;
+
+uniform mat4 u_viewProj;
+uniform float u_radius;
+uniform float u_widthScale;
+
+out vec4 v_color;
+
+const float DEG_TO_RAD = 0.01745329252;
+
+vec3 spherePos(vec2 lonLat, float r) {
+  float lon = lonLat.x * DEG_TO_RAD;
+  float lat = clamp(lonLat.y, -89.5, 89.5) * DEG_TO_RAD;
+  float c = cos(lat);
+  return vec3(r * c * sin(lon), r * sin(lat), r * c * cos(lon));
+}
+
+void main() {
+  vec2 p = a_lonLat + a_perpDeg * u_widthScale;
+  vec3 worldPos = spherePos(p, u_radius);
+  v_color = a_color;
+  gl_Position = u_viewProj * vec4(worldPos, 1.0);
+}
+`;
+
+export const OVERLAY_FRAG = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec4 v_color;
+out vec4 fragColor;
+
+void main() {
+  fragColor = v_color;
+}
+`;

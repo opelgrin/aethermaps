@@ -1,0 +1,476 @@
+//! Thin Tauri v2 desktop shell exposing the engine's [`WorldSession`] over binary IPC with a
+//! lock-free background simulation worker.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use aether_engine::{
+    BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErrorPayload,
+    ExportReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams,
+    RiverNetwork, SimConfig, SimSummary, ViewportBookmark, WorldMeta, WorldSession, WorldState,
+};
+#[cfg(not(target_os = "macos"))]
+use tauri::Manager;
+use tauri::ipc::{InvokeBody, Request, Response};
+#[cfg(not(target_os = "macos"))]
+use tauri::menu::AboutMetadata;
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, State};
+
+/// Event name emitted to the frontend with [`aether_engine::SimProgressEvent`] payloads.
+pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
+/// Event name emitted to the frontend when a native OS menu bar item is triggered.
+pub const MENU_ACTION_EVENT: &str = "menu-action";
+/// Header carrying JSON-encoded [`HeightmapImportConfig`] alongside raw PNG bytes.
+const IMPORT_CONFIG_HEADER: &str = "x-aether-config";
+
+type SessionState<'a> = State<'a, Arc<WorldSession>>;
+
+/// Error returned by every command: serialized as `{ code, message }` so the UI can branch on the
+/// stable `code` and only display `message`.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct CommandError(ErrorPayload);
+
+impl CommandError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self(ErrorPayload::new(CODE_BAD_REQUEST, message))
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self(ErrorPayload::new(CODE_INTERNAL, message))
+    }
+}
+
+impl From<EngineError> for CommandError {
+    fn from(err: EngineError) -> Self {
+        Self(ErrorPayload::from(err))
+    }
+}
+
+type CommandResult<T> = Result<T, CommandError>;
+
+/// Runs blocking engine work for one IPC command on the blocking thread pool.
+async fn run_session_task<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&WorldSession) -> Result<T, EngineError> + Send + 'static,
+{
+    let shared = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || f(&shared).map_err(CommandError::from))
+        .await
+        .map_err(|err| CommandError::internal(format!("worker task failed: {err}")))?
+}
+
+/// Read-or-metadata command that leaves any in-flight simulation running.
+async fn world_cmd<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
+{
+    run_session_task(state, move |session| session.with_world(f)).await
+}
+
+/// Terrain-replacing command that cancels any in-flight simulation first.
+async fn terrain_cmd<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
+{
+    run_session_task(state, move |session| session.mutate_terrain(f)).await
+}
+
+#[tauri::command]
+async fn get_world_meta(state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    world_cmd(&state, |w| Ok(w.meta())).await
+}
+
+#[tauri::command]
+async fn fetch_layer_binary(
+    state: SessionState<'_>,
+    layer: String,
+    month: Option<usize>,
+) -> CommandResult<Response> {
+    let layer_id = LayerId::from_str(&layer)?;
+    let bytes = world_cmd(&state, move |w| {
+        w.layer_binary(layer_id, month)
+            .map(|bin| bin.to_wire_bytes())
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn run_simulation(
+    app: AppHandle,
+    state: SessionState<'_>,
+    params: PlanetParams,
+    sim_width: Option<usize>,
+    sim_height: Option<usize>,
+) -> CommandResult<SimSummary> {
+    let sim_config = SimConfig::from_optional(sim_width, sim_height)?;
+    run_session_task(&state, move |session| {
+        session.run_simulation(params, sim_config, |event| {
+            let _ = app.emit(SIM_PROGRESS_EVENT, event);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_planet_params(
+    state: SessionState<'_>,
+    params: PlanetParams,
+    sim_width: Option<usize>,
+    sim_height: Option<usize>,
+) -> CommandResult<WorldMeta> {
+    let sim_config = SimConfig::from_optional(sim_width, sim_height)?;
+    world_cmd(&state, move |w| w.set_planet_params(params, sim_config)).await
+}
+
+#[tauri::command]
+async fn fetch_river_network(
+    state: SessionState<'_>,
+    min_discharge_m3ps: Option<f32>,
+) -> CommandResult<RiverNetwork> {
+    world_cmd(&state, move |w| w.river_network(min_discharge_m3ps)).await
+}
+
+#[tauri::command]
+async fn inspect_point(
+    state: SessionState<'_>,
+    lat: f64,
+    lon: f64,
+) -> CommandResult<CellClimateReport> {
+    world_cmd(&state, move |w| w.inspect_point(lat, lon)).await
+}
+
+#[tauri::command]
+async fn apply_brush(state: SessionState<'_>, stroke: BrushStroke) -> CommandResult<Response> {
+    let bytes = terrain_cmd(&state, move |w| {
+        w.apply_brush_patch(stroke)
+            .map(|patch| patch.to_wire_bytes())
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+/// Shared Undo/Redo handler: returns the dirty patch bytes, or an empty body if nothing changed.
+async fn undo_redo(state: SessionState<'_>, redo: bool) -> CommandResult<Response> {
+    let bytes = terrain_cmd(&state, move |w| {
+        let patch = if redo { w.redo_patch() } else { w.undo_patch() };
+        Ok(patch.map_or_else(Vec::new, |patch| patch.to_wire_bytes()))
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn undo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
+    undo_redo(state, false).await
+}
+
+#[tauri::command]
+async fn redo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
+    undo_redo(state, true).await
+}
+
+#[tauri::command]
+async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> CommandResult<WorldMeta> {
+    terrain_cmd(&state, move |w| w.create_world(&spec)).await
+}
+
+/// Imports an 8-bit or 16-bit PNG heightmap sent as raw binary IPC bytes (`InvokeBody::Raw`)
+/// with JSON [`HeightmapImportConfig`] passed in the `x-aether-config` request header.
+#[tauri::command]
+async fn import_heightmap(
+    state: SessionState<'_>,
+    request: Request<'_>,
+) -> CommandResult<WorldMeta> {
+    let raw_cfg = request
+        .headers()
+        .get(IMPORT_CONFIG_HEADER)
+        .ok_or_else(|| {
+            CommandError::bad_request(format!("missing `{IMPORT_CONFIG_HEADER}` header"))
+        })?
+        .to_str()
+        .map_err(|_| {
+            CommandError::bad_request(format!("invalid UTF-8 in `{IMPORT_CONFIG_HEADER}` header"))
+        })?;
+    let cfg: HeightmapImportConfig = serde_json::from_str(raw_cfg).map_err(|err| {
+        CommandError::bad_request(format!("invalid heightmap import config JSON: {err}"))
+    })?;
+
+    let png_bytes = match request.body() {
+        InvokeBody::Raw(bytes) => bytes.clone(),
+        InvokeBody::Json(_) => {
+            return Err(CommandError::bad_request(
+                "import_heightmap requires raw binary PNG payload",
+            ));
+        }
+    };
+
+    terrain_cmd(&state, move |w| w.import_heightmap(&png_bytes, &cfg)).await
+}
+
+#[tauri::command]
+async fn rename_world(state: SessionState<'_>, name: String) -> CommandResult<WorldMeta> {
+    world_cmd(&state, move |w| Ok(w.rename_world(name))).await
+}
+
+#[tauri::command]
+async fn set_bookmarks(
+    state: SessionState<'_>,
+    bookmarks: Vec<ViewportBookmark>,
+) -> CommandResult<WorldMeta> {
+    world_cmd(&state, move |w| w.set_bookmarks(bookmarks)).await
+}
+
+#[tauri::command]
+async fn save_project_path(state: SessionState<'_>, path: String) -> CommandResult<usize> {
+    world_cmd(&state, move |w| w.save_project_path(&PathBuf::from(&path))).await
+}
+
+#[tauri::command]
+async fn load_project_path(state: SessionState<'_>, path: String) -> CommandResult<WorldMeta> {
+    terrain_cmd(&state, move |w| w.load_project_path(&PathBuf::from(&path))).await
+}
+
+#[tauri::command]
+async fn export_file(state: SessionState<'_>, req: ExportRequest) -> CommandResult<ExportReport> {
+    world_cmd(&state, move |w| w.export_file(&req)).await
+}
+
+/// Menu id for the Windows/Linux "Exit"/"Quit" item (handled natively, never sent to the UI).
+#[cfg(not(target_os = "macos"))]
+const MENU_QUIT_ID: &str = "app.quit";
+
+/// Builds the native menu following each platform's conventions.
+///
+/// Every custom action id is shared across platforms and forwarded to the UI via
+/// [`MENU_ACTION_EVENT`]; only placement, labels and a few accelerators differ:
+/// - **macOS:** app menu (About/Hide/Quit), Edit with native Cut/Copy/Paste/Select All (required
+///   for clipboard shortcuts inside the webview), full screen, Window and Help menus.
+/// - **Windows / Linux:** window menu bar with Alt mnemonics, Exit (Windows) or Quit Ctrl+Q
+///   (Linux) at the end of File, Ctrl+Y redo on Windows, and About under Help.
+fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let new_item = MenuItemBuilder::with_id("file.new", "&New Project…")
+        .accelerator("CmdOrCtrl+N")
+        .build(app)?;
+    let open_item = MenuItemBuilder::with_id("file.open", "&Open Project…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+    let save_item = MenuItemBuilder::with_id("file.save", "&Save")
+        .accelerator("CmdOrCtrl+S")
+        .build(app)?;
+    let save_as_item = MenuItemBuilder::with_id("file.save_as", "Save &As…")
+        .accelerator("CmdOrCtrl+Shift+S")
+        .build(app)?;
+    let export_item = MenuItemBuilder::with_id("file.export", "&Export Pack…")
+        .accelerator("CmdOrCtrl+Shift+E")
+        .build(app)?;
+
+    let file_builder = SubmenuBuilder::new(app, "&File")
+        .item(&new_item)
+        .item(&open_item)
+        .separator()
+        .item(&save_item)
+        .item(&save_as_item)
+        .separator()
+        .item(&export_item);
+
+    #[cfg(not(target_os = "macos"))]
+    let file_builder = {
+        #[cfg(target_os = "windows")]
+        let quit_item = MenuItemBuilder::with_id(MENU_QUIT_ID, "E&xit").build(app)?;
+        #[cfg(not(target_os = "windows"))]
+        let quit_item = MenuItemBuilder::with_id(MENU_QUIT_ID, "&Quit")
+            .accelerator("Ctrl+Q")
+            .build(app)?;
+        file_builder.separator().item(&quit_item)
+    };
+    let file_menu = file_builder.build()?;
+
+    // Windows users expect Ctrl+Y; macOS and GNOME/KDE use Shift+Cmd/Ctrl+Z.
+    #[cfg(target_os = "windows")]
+    let redo_accelerator = "Ctrl+Y";
+    #[cfg(not(target_os = "windows"))]
+    let redo_accelerator = "CmdOrCtrl+Shift+Z";
+
+    let undo_item = MenuItemBuilder::with_id("edit.undo", "&Undo Terrain")
+        .accelerator("CmdOrCtrl+Z")
+        .build(app)?;
+    let redo_item = MenuItemBuilder::with_id("edit.redo", "&Redo Terrain")
+        .accelerator(redo_accelerator)
+        .build(app)?;
+
+    let edit_builder = SubmenuBuilder::new(app, "&Edit")
+        .item(&undo_item)
+        .item(&redo_item);
+
+    // WKWebView only receives ⌘X/⌘C/⌘V/⌘A when the menu routes them to the first responder.
+    #[cfg(target_os = "macos")]
+    let edit_builder = edit_builder
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?);
+    let edit_menu = edit_builder.build()?;
+
+    let sim_item = MenuItemBuilder::with_id("world.simulate", "&Simulate Climate")
+        .accelerator("CmdOrCtrl+Return")
+        .build(app)?;
+    let view_globe =
+        MenuItemBuilder::with_id("view.toggle_globe", "Toggle 2D / 3D &Globe").build(app)?;
+    let view_zen =
+        MenuItemBuilder::with_id("view.toggle_zen", "Toggle &Zen Focus Mode").build(app)?;
+
+    let view_builder = SubmenuBuilder::new(app, "&View")
+        .item(&sim_item)
+        .separator()
+        .item(&view_globe)
+        .item(&view_zen);
+
+    #[cfg(target_os = "macos")]
+    let view_builder = view_builder
+        .separator()
+        .item(&PredefinedMenuItem::fullscreen(app, None)?);
+    let view_menu = view_builder.build()?;
+
+    let shortcuts_item =
+        MenuItemBuilder::with_id("help.shortcuts", "&Keyboard Shortcuts").build(app)?;
+    let help_builder = SubmenuBuilder::new(app, "&Help").item(&shortcuts_item);
+
+    // Windows/GTK only show the About dialog when metadata is provided.
+    #[cfg(not(target_os = "macos"))]
+    let help_builder = {
+        let package = app.package_info();
+        let metadata = AboutMetadata {
+            name: Some(package.name.clone()),
+            version: Some(package.version.to_string()),
+            ..Default::default()
+        };
+        help_builder.separator().item(&PredefinedMenuItem::about(
+            app,
+            Some("&About AetherMaps"),
+            Some(metadata),
+        )?)
+    };
+    let help_menu = help_builder.build()?;
+
+    #[cfg(target_os = "macos")]
+    let menu = {
+        let app_menu = SubmenuBuilder::new(app, "AetherMaps")
+            .item(&PredefinedMenuItem::about(app, None, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::hide(app, None)?)
+            .item(&PredefinedMenuItem::hide_others(app, None)?)
+            .item(&PredefinedMenuItem::show_all(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, None)?)
+            .build()?;
+        let window_menu = SubmenuBuilder::new(app, "Window")
+            .item(&PredefinedMenuItem::minimize(app, None)?)
+            .item(&PredefinedMenuItem::zoom(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::bring_all_to_front(app, None)?)
+            .build()?;
+        window_menu.set_as_windows_menu_for_nsapp()?;
+        help_menu.set_as_help_menu_for_nsapp()?;
+        MenuBuilder::new(app)
+            .item(&app_menu)
+            .item(&file_menu)
+            .item(&edit_menu)
+            .item(&view_menu)
+            .item(&window_menu)
+            .item(&help_menu)
+            .build()?
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let menu = MenuBuilder::new(app)
+        .item(&file_menu)
+        .item(&edit_menu)
+        .item(&view_menu)
+        .item(&help_menu)
+        .build()?;
+
+    Ok(menu)
+}
+
+/// Boots the Tauri v2 desktop application.
+pub fn run() {
+    let world = WorldState::new_default_demo().expect("default demo world should initialize");
+    let app_state = Arc::new(WorldSession::new(world));
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(app_state)
+        .setup(|app| {
+            let menu = build_native_menu(app.handle())?;
+            app.set_menu(menu)?;
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            // Closing the window (rather than `exit`) keeps any future close-requested guard
+            // (e.g. unsaved-changes prompt) in the loop, matching Alt+F4 / title-bar close.
+            #[cfg(not(target_os = "macos"))]
+            if event.id() == MENU_QUIT_ID {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.close();
+                }
+                return;
+            }
+            let _ = app.emit(MENU_ACTION_EVENT, event.id().as_ref());
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_world_meta,
+            fetch_layer_binary,
+            fetch_river_network,
+            run_simulation,
+            set_planet_params,
+            inspect_point,
+            apply_brush,
+            undo_terrain,
+            redo_terrain,
+            create_world,
+            import_heightmap,
+            rename_world,
+            set_bookmarks,
+            save_project_path,
+            load_project_path,
+            export_file,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AetherMaps desktop shell");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_errors_serialize_as_code_and_message() {
+        let cancelled =
+            serde_json::to_value(CommandError::from(EngineError::Cancelled)).expect("serializes");
+        assert_eq!(
+            cancelled,
+            serde_json::json!({ "code": "cancelled", "message": "simulation cancelled" })
+        );
+
+        let bad = serde_json::to_value(CommandError::bad_request("nope")).expect("serializes");
+        assert_eq!(
+            bad,
+            serde_json::json!({ "code": "bad_request", "message": "nope" })
+        );
+    }
+
+    #[test]
+    fn unknown_layer_names_surface_a_typed_code() {
+        let err = CommandError::from(LayerId::from_str("bogus").expect_err("unknown layer"));
+        let value = serde_json::to_value(err).expect("serializes");
+        assert_eq!(value["code"], "unknown_layer");
+    }
+}

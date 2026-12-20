@@ -1,0 +1,845 @@
+import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+
+import type {
+  DirtyPatch,
+  GeoCropBounds,
+  LayerId,
+  RiverNetwork,
+  ViewportBookmark,
+} from "../bridge";
+import { LAYER_SPECS } from "../bridge";
+import type { ActiveTool } from "../lib/hotkeys";
+import {
+  clampDistance3D,
+  clampLatDeg,
+  clampZoom2D,
+  distanceFromZoom2D,
+  latLonToScreen2D,
+  latLonToScreen3D,
+  screenToLatLon2D,
+  screenToLatLon3D,
+  worldHalfSpan2D,
+  wrapLonDeg,
+  zoomFromDistance3D,
+} from "../webgl/camera";
+import { buildLayerLut } from "../webgl/luts";
+import { MapRenderer } from "../webgl/MapRenderer";
+import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
+import type {
+  Camera2D,
+  Camera3D,
+  OverlayOptions,
+  VectorFieldData,
+  ViewMode,
+} from "../webgl/types";
+import { MapHudOverlay } from "./MapHudOverlay";
+
+export interface HoverSample {
+  lat: number;
+  lon: number;
+  value: number;
+  elevationM: number | null;
+}
+
+export interface BrushStampEvent {
+  lat: number;
+  lon: number;
+  strokeId: number;
+  flattenAnchorM: number | null;
+}
+
+export interface ViewportCameraSnapshot {
+  centerLatDeg: number;
+  centerLonDeg: number;
+  zoom: number;
+  cropBounds: GeoCropBounds;
+}
+
+export interface WebGLMapCanvasHandle {
+  zoomIn: () => void;
+  zoomOut: () => void;
+  resetCamera: () => void;
+  applyElevationPatch: (patch: DirtyPatch) => void;
+  captureCameraSnapshot: () => ViewportCameraSnapshot;
+  jumpToBookmark: (bm: ViewportBookmark) => void;
+}
+
+interface WebGLMapCanvasProps {
+  ref?: React.Ref<WebGLMapCanvasHandle>;
+  viewMode: ViewMode;
+  activeTool: ActiveTool;
+  brushRadiusKm: number;
+  spacePanActive: boolean;
+  layer: LayerId;
+  month: number | null;
+  editWidth: number;
+  editHeight: number;
+  dataWidth: number;
+  dataHeight: number;
+  elevationBuffer: ArrayBuffer | null;
+  dataBuffer: ArrayBuffer | null;
+  lakeMaskBuffer: ArrayBuffer | null;
+  rivers: RiverNetwork | null;
+  windField: VectorFieldData | null;
+  oceanCurrentField: VectorFieldData | null;
+  overlays: OverlayOptions;
+  pinnedPoint: { lat: number; lon: number } | null;
+  /** Optional left/right pixel insets so floating HUD controls never overlap floating panels. */
+  hudInsetLeftPx?: number;
+  hudInsetRightPx?: number;
+  hudTransitionDisabled?: boolean;
+  /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
+  bottomCenterSlot?: React.ReactNode;
+  onHover: (sample: HoverSample | null) => void;
+  onSelectPoint: (lat: number, lon: number) => void;
+  onBrushStamp?: (stamp: BrushStampEvent) => void;
+}
+
+interface DragState {
+  pointerId: number;
+  mode: "pan" | "brush";
+  strokeId: number;
+  flattenAnchorM: number | null;
+  lastStampX: number;
+  lastStampY: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  movedPx: number;
+}
+
+const KM_PER_DEG_LAT = 111.195;
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
+
+export const WebGLMapCanvas = memo(function WebGLMapCanvas({
+  ref,
+  viewMode,
+  activeTool,
+  brushRadiusKm,
+  spacePanActive,
+  layer,
+  month,
+  editWidth,
+  editHeight,
+  dataWidth,
+  dataHeight,
+  elevationBuffer,
+  dataBuffer,
+  lakeMaskBuffer,
+  rivers,
+  windField,
+  oceanCurrentField,
+  overlays,
+  pinnedPoint,
+  hudInsetLeftPx = 12,
+  hudInsetRightPx = 12,
+  hudTransitionDisabled = false,
+  bottomCenterSlot,
+  onHover,
+  onSelectPoint,
+  onBrushStamp,
+}: WebGLMapCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const reticleRef = useRef<HTMLDivElement | null>(null);
+  const rendererRef = useRef<MapRenderer | null>(null);
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const nextStrokeIdRef = useRef<number>(1);
+  const patchRafRef = useRef<number | null>(null);
+
+  const [viewport, setViewport] = useState<{ width: number; height: number; dpr: number }>({
+    width: 0,
+    height: 0,
+    dpr: 1,
+  });
+  const [cam2d, setCam2d] = useState<Camera2D>(DEFAULT_CAMERA_2D);
+  const [cam3d, setCam3d] = useState<Camera3D>(DEFAULT_CAMERA_3D);
+  const [glError, setGlError] = useState<string | null>(null);
+  const [contextVersion, setContextVersion] = useState(0);
+  const [isPanning, setIsPanning] = useState(false);
+
+  const isBrushMode = viewMode === "2d" && activeTool !== "inspect" && !spacePanActive;
+  const spec = LAYER_SPECS[layer];
+  const lutPreview = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+
+  // Memoize typed-array views per buffer identity (zero allocations on 120 Hz pointermove)
+  const elevView = useMemo(
+    () =>
+      elevationBuffer && editWidth > 0 && editHeight > 0 && elevationBuffer.byteLength === editWidth * editHeight * 4
+        ? new Float32Array(elevationBuffer)
+        : null,
+    [elevationBuffer, editWidth, editHeight],
+  );
+
+  const dataView = useMemo(() => {
+    if (!dataBuffer || dataWidth <= 0 || dataHeight <= 0) return null;
+    if (spec.dtype === "u8") {
+      return dataBuffer.byteLength === dataWidth * dataHeight ? new Uint8Array(dataBuffer) : null;
+    }
+    return dataBuffer.byteLength === dataWidth * dataHeight * 4
+      ? new Float32Array(dataBuffer)
+      : null;
+  }, [dataBuffer, dataWidth, dataHeight, spec.dtype]);
+
+  // Keep latest render parameters accessible to rAF-batched elevation patches & wheel handler
+  const renderParamsRef = useRef({ viewMode, viewport, cam2d, cam3d, overlays });
+  useEffect(() => {
+    renderParamsRef.current = { viewMode, viewport, cam2d, cam3d, overlays };
+  }, [viewMode, viewport, cam2d, cam3d, overlays]);
+
+  const zoomStep = useCallback(
+    (multiplier: number) => {
+      if (viewMode === "2d") {
+        setCam2d((prev) => ({
+          ...prev,
+          zoom: clampZoom2D(prev.zoom * multiplier),
+        }));
+      } else {
+        setCam3d((prev) => ({
+          ...prev,
+          distance: clampDistance3D(prev.distance / multiplier),
+        }));
+      }
+    },
+    [viewMode],
+  );
+
+  const handleZoomIn = useCallback(() => zoomStep(1.45), [zoomStep]);
+  const handleZoomOut = useCallback(() => zoomStep(1 / 1.45), [zoomStep]);
+
+  const resetCamera = useCallback(() => {
+    if (viewMode === "2d") {
+      setCam2d(DEFAULT_CAMERA_2D);
+    } else {
+      setCam3d(DEFAULT_CAMERA_3D);
+    }
+  }, [viewMode]);
+
+  const applyElevationPatch = useCallback(
+    (patch: DirtyPatch) => {
+      const renderer = rendererRef.current;
+      if (!renderer) return;
+      const { x, y, width, height } = patch.rect;
+      if (
+        editWidth <= 0 ||
+        editHeight <= 0 ||
+        x < 0 ||
+        y < 0 ||
+        width <= 0 ||
+        height <= 0 ||
+        x + width > editWidth ||
+        y + height > editHeight ||
+        patch.elevation.length !== width * height
+      ) {
+        return;
+      }
+
+      // Patch CPU elevation buffer in-place so hover readouts & Flatten anchor stay live
+      if (elevView) {
+        for (let dy = 0; dy < height; dy++) {
+          const dstRow = (y + dy) * editWidth + x;
+          const srcRow = dy * width;
+          elevView.set(patch.elevation.subarray(srcRow, srcRow + width), dstRow);
+        }
+      }
+
+      // Partial GPU texture upload via texSubImage2D + rAF-coalesced frame redraw
+      renderer.updateElevationRect(x, y, width, height, patch.elevation);
+      if (patchRafRef.current === null) {
+        patchRafRef.current = window.requestAnimationFrame(() => {
+          patchRafRef.current = null;
+          const curRenderer = rendererRef.current;
+          if (!curRenderer) return;
+          const {
+            viewMode: mode,
+            viewport: vp,
+            cam2d: c2,
+            cam3d: c3,
+            overlays: ov,
+          } = renderParamsRef.current;
+          const pixelW = Math.max(1, Math.floor(vp.width * vp.dpr));
+          const pixelH = Math.max(1, Math.floor(vp.height * vp.dpr));
+          curRenderer.render(mode, pixelW, pixelH, c2, c3, ov);
+        });
+      }
+    },
+    [editHeight, editWidth, elevView],
+  );
+
+  const captureCameraSnapshot = useCallback((): ViewportCameraSnapshot => {
+    const aspect = viewport.height > 0 ? viewport.width / viewport.height : 2.0;
+    const centerLat =
+      viewMode === "3d" ? clampLatDeg(cam3d.pitch * RAD_TO_DEG, 85) : cam2d.centerLat;
+    const centerLon =
+      viewMode === "3d" ? wrapLonDeg(cam3d.yaw * RAD_TO_DEG) : cam2d.centerLon;
+    const zoom =
+      viewMode === "3d"
+        ? zoomFromDistance3D(cam3d.distance)
+        : cam2d.zoom;
+
+    const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, zoom);
+    const latMin = Math.max(-90, centerLat - halfLatDeg);
+    const latMax = Math.min(90, centerLat + halfLatDeg);
+    let lonMin = -180;
+    let lonMax = 180;
+    if (halfLonDeg < 179.5) {
+      lonMin = wrapLonDeg(centerLon - halfLonDeg);
+      lonMax = wrapLonDeg(centerLon + halfLonDeg);
+    }
+    return {
+      centerLatDeg: centerLat,
+      centerLonDeg: centerLon,
+      zoom,
+      cropBounds: {
+        lat_min_deg: Number(latMin.toFixed(2)),
+        lat_max_deg: Number(latMax.toFixed(2)),
+        lon_min_deg: Number(lonMin.toFixed(2)),
+        lon_max_deg: Number(lonMax.toFixed(2)),
+      },
+    };
+  }, [
+    cam2d.centerLat,
+    cam2d.centerLon,
+    cam2d.zoom,
+    cam3d.distance,
+    cam3d.pitch,
+    cam3d.yaw,
+    viewMode,
+    viewport.height,
+    viewport.width,
+  ]);
+
+  const jumpToBookmark = useCallback((bm: ViewportBookmark) => {
+    const centerLat = clampLatDeg(bm.center_lat_deg, 85);
+    const centerLon = wrapLonDeg(bm.center_lon_deg);
+    const zoom = clampZoom2D(bm.zoom);
+    setCam2d({ centerLat, centerLon, zoom });
+    setCam3d({
+      yaw: centerLon * DEG_TO_RAD,
+      pitch: Math.max(-1.45, Math.min(1.45, centerLat * DEG_TO_RAD)),
+      distance: distanceFromZoom2D(zoom),
+    });
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      zoomIn: handleZoomIn,
+      zoomOut: handleZoomOut,
+      resetCamera,
+      applyElevationPatch,
+      captureCameraSnapshot,
+      jumpToBookmark,
+    }),
+    [
+      applyElevationPatch,
+      captureCameraSnapshot,
+      handleZoomIn,
+      handleZoomOut,
+      jumpToBookmark,
+      resetCamera,
+    ],
+  );
+
+  // Initialize single WebGL2 renderer + handle GPU context loss/restore cleanly
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const initRenderer = () => {
+      try {
+        rendererRef.current?.dispose();
+        // `?glReadback=1` keeps the drawing buffer readable for Playwright pixel assertions.
+        const preserveDrawingBuffer = new URLSearchParams(window.location.search).has("glReadback");
+        const renderer = new MapRenderer(canvas, { preserveDrawingBuffer });
+        rendererRef.current = renderer;
+        setGlError(null);
+        setContextVersion((v) => v + 1);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        queueMicrotask(() => setGlError(msg));
+      }
+    };
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      rendererRef.current = null;
+      setGlError("WebGL2 graphics context was lost — waiting for recovery…");
+    };
+
+    const handleContextRestored = () => {
+      initRenderer();
+    };
+
+    canvas.addEventListener("webglcontextlost", handleContextLost);
+    canvas.addEventListener("webglcontextrestored", handleContextRestored);
+    initRenderer();
+
+    return () => {
+      canvas.removeEventListener("webglcontextlost", handleContextLost);
+      canvas.removeEventListener("webglcontextrestored", handleContextRestored);
+      if (patchRafRef.current !== null) {
+        window.cancelAnimationFrame(patchRafRef.current);
+        patchRafRef.current = null;
+      }
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+    };
+  }, []);
+
+  // Track container dimensions & devicePixelRatio changes cleanly (also refreshes cached rect)
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const updateSize = () => {
+      const rect = container.getBoundingClientRect();
+      canvasRectRef.current = canvasRef.current?.getBoundingClientRect() ?? rect;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      setViewport({
+        width: Math.max(1, Math.floor(rect.width)),
+        height: Math.max(1, Math.floor(rect.height)),
+        dpr,
+      });
+    };
+
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(container);
+    window.addEventListener("resize", updateSize);
+
+    let dprMedia: MediaQueryList | null = null;
+    const subscribeDpr = () => {
+      dprMedia?.removeEventListener("change", onDprChange);
+      if (typeof window.matchMedia === "function") {
+        dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        dprMedia.addEventListener("change", onDprChange);
+      }
+    };
+    const onDprChange = () => {
+      updateSize();
+      subscribeDpr();
+    };
+    subscribeDpr();
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", updateSize);
+      dprMedia?.removeEventListener("change", onDprChange);
+    };
+  }, []);
+
+  // Non-passive wheel listener so preventDefault() never triggers passive-event console errors
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      canvasRectRef.current = rect;
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const factor = Math.exp(-event.deltaY * 0.0014);
+      if (renderParamsRef.current.viewMode === "2d") {
+        const nx = (event.clientX - rect.left) / rect.width;
+        const ny = (event.clientY - rect.top) / rect.height;
+        const aspect = rect.width / rect.height;
+
+        setCam2d((prev) => {
+          const nextZoom = clampZoom2D(prev.zoom * factor);
+          const before = screenToLatLon2D(nx, ny, aspect, prev);
+          const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, nextZoom);
+          const ndcX = nx * 2 - 1;
+          const ndcY = 1 - ny * 2;
+          return {
+            zoom: nextZoom,
+            centerLon: wrapLonDeg(before.lon - ndcX * halfLonDeg),
+            centerLat: clampLatDeg(before.lat - ndcY * halfLatDeg, 85),
+          };
+        });
+      } else {
+        setCam3d((prev) => ({
+          ...prev,
+          distance: clampDistance3D(prev.distance / factor),
+        }));
+      }
+    };
+
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // Sync elevation texture to GPU
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer || !elevationBuffer || editWidth <= 0 || editHeight <= 0) return;
+    renderer.setElevation(elevationBuffer, editWidth, editHeight);
+  }, [elevationBuffer, editWidth, editHeight, contextVersion]);
+
+  // Sync active data texture + LUT to GPU (passing memoized lutPreview to avoid double build)
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer || !dataBuffer || dataWidth <= 0 || dataHeight <= 0) return;
+    renderer.setDataLayer(dataBuffer, dataWidth, dataHeight, lutPreview);
+  }, [dataBuffer, dataWidth, dataHeight, lutPreview, contextVersion]);
+
+  // Sync lake mask texture to GPU
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setLakeMask(lakeMaskBuffer, editWidth, editHeight);
+  }, [lakeMaskBuffer, editWidth, editHeight, contextVersion]);
+
+  // Sync vector overlays to GPU VBOs
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setRivers(rivers);
+  }, [rivers, contextVersion]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setWindField(
+      windField?.u ?? null,
+      windField?.v ?? null,
+      windField?.width ?? 0,
+      windField?.height ?? 0,
+    );
+  }, [windField, contextVersion]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setOceanCurrentField(
+      oceanCurrentField?.u ?? null,
+      oceanCurrentField?.v ?? null,
+      oceanCurrentField?.width ?? 0,
+      oceanCurrentField?.height ?? 0,
+    );
+  }, [oceanCurrentField, contextVersion]);
+
+  // Render whenever camera, view mode, overlays, textures, or viewport size changes
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const renderer = rendererRef.current;
+    if (!canvas || !renderer || viewport.width <= 0 || viewport.height <= 0) return;
+
+    const pixelW = Math.max(1, Math.floor(viewport.width * viewport.dpr));
+    const pixelH = Math.max(1, Math.floor(viewport.height * viewport.dpr));
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+
+    renderer.render(viewMode, pixelW, pixelH, cam2d, cam3d, overlays);
+  }, [
+    viewMode,
+    viewport,
+    cam2d,
+    cam3d,
+    overlays,
+    elevationBuffer,
+    dataBuffer,
+    lakeMaskBuffer,
+    rivers,
+    windField,
+    oceanCurrentField,
+    layer,
+    month,
+    contextVersion,
+  ]);
+
+  const sampleAtClientPos = useCallback(
+    (clientX: number, clientY: number): HoverSample | null => {
+      const canvas = canvasRef.current;
+      if (!canvas || !dataView || dataWidth <= 0 || dataHeight <= 0) {
+        return null;
+      }
+      const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return null;
+      }
+      const nx = (clientX - rect.left) / rect.width;
+      const ny = (clientY - rect.top) / rect.height;
+      const aspect = rect.width / rect.height;
+
+      let lat: number;
+      let lon: number;
+      if (viewMode === "2d") {
+        const hit = screenToLatLon2D(nx, ny, aspect, cam2d);
+        if (!hit.inside) return null;
+        lat = hit.lat;
+        lon = hit.lon;
+      } else {
+        const hit = screenToLatLon3D(nx, ny, aspect, cam3d);
+        if (!hit.hit) return null;
+        lat = hit.lat;
+        lon = hit.lon;
+      }
+
+      const u = (wrapLonDeg(lon) + 180) / 360;
+      const v = Math.max(0, Math.min(0.999999, (90 - lat) / 180));
+
+      const dx = Math.max(0, Math.min(dataWidth - 1, Math.floor(u * dataWidth)));
+      const dy = Math.max(0, Math.min(dataHeight - 1, Math.floor(v * dataHeight)));
+      const value = dataView[dy * dataWidth + dx] ?? 0;
+
+      let elevationM: number | null = null;
+      if (elevView && editWidth > 0 && editHeight > 0) {
+        const ex = Math.max(0, Math.min(editWidth - 1, Math.floor(u * editWidth)));
+        const ey = Math.max(0, Math.min(editHeight - 1, Math.floor(v * editHeight)));
+        elevationM = elevView[ey * editWidth + ex] ?? null;
+      }
+
+      return { lat, lon, value, elevationM };
+    },
+    [cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
+  );
+
+  // Brush reticle screen radius derived from physical km radius at current zoom
+  let brushRadiusPx = 0;
+  if (isBrushMode && viewport.width > 0 && viewport.height > 0) {
+    const aspect = viewport.width / viewport.height;
+    const { halfLatDeg } = worldHalfSpan2D(aspect, cam2d.zoom);
+    const radiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
+    brushRadiusPx = Math.max(8, Math.min(260, (radiusDeg / halfLatDeg) * (viewport.height * 0.5)));
+  }
+
+  // Hide brush reticle DOM element cleanly when leaving brush mode
+  useEffect(() => {
+    const el = reticleRef.current;
+    if (el && (!isBrushMode || brushRadiusPx <= 0)) {
+      el.style.display = "none";
+    }
+  }, [isBrushMode, brushRadiusPx]);
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (canvas) {
+      canvasRectRef.current = canvas.getBoundingClientRect();
+    }
+    const isAuxPan = event.button === 1 || event.button === 2;
+    if (event.button !== 0 && !isAuxPan) return;
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const shouldBrush = event.button === 0 && isBrushMode;
+    const strokeId = shouldBrush ? nextStrokeIdRef.current++ : 0;
+    const sample = shouldBrush ? sampleAtClientPos(event.clientX, event.clientY) : null;
+    const flattenAnchorM = sample?.elevationM ?? null;
+
+    dragRef.current = {
+      pointerId: event.pointerId,
+      mode: shouldBrush ? "brush" : "pan",
+      strokeId,
+      flattenAnchorM,
+      lastStampX: event.clientX,
+      lastStampY: event.clientY,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      movedPx: 0,
+    };
+
+    if (!shouldBrush) {
+      setIsPanning(true);
+    } else if (sample && onBrushStamp) {
+      onBrushStamp({
+        lat: sample.lat,
+        lon: sample.lon,
+        strokeId,
+        flattenAnchorM,
+      });
+    }
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+      // Imperative DOM reticle positioning: zero React state updates on 120 Hz pointermove
+      const reticle = reticleRef.current;
+      if (reticle && isBrushMode && brushRadiusPx > 0) {
+        const localX = event.clientX - rect.left;
+        const localY = event.clientY - rect.top;
+        reticle.style.display = "block";
+        reticle.style.transform = `translate3d(${localX - brushRadiusPx}px, ${localY - brushRadiusPx}px, 0)`;
+      }
+
+      const drag = dragRef.current;
+      if (drag && drag.pointerId === event.pointerId) {
+        const dx = event.clientX - drag.lastX;
+        const dy = event.clientY - drag.lastY;
+        drag.lastX = event.clientX;
+        drag.lastY = event.clientY;
+        drag.movedPx += Math.hypot(dx, dy);
+
+        if (drag.mode === "brush" && onBrushStamp) {
+          const distSinceStamp = Math.hypot(
+            event.clientX - drag.lastStampX,
+            event.clientY - drag.lastStampY,
+          );
+          const minStepPx = Math.max(4, brushRadiusPx * 0.22);
+          if (distSinceStamp >= minStepPx) {
+            const sample = sampleAtClientPos(event.clientX, event.clientY);
+            if (sample) {
+              drag.lastStampX = event.clientX;
+              drag.lastStampY = event.clientY;
+              onBrushStamp({
+                lat: sample.lat,
+                lon: sample.lon,
+                strokeId: drag.strokeId,
+                flattenAnchorM: drag.flattenAnchorM,
+              });
+            }
+          }
+        } else if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
+          const aspect = rect.width / rect.height;
+          if (viewMode === "2d") {
+            setCam2d((prev) => {
+              const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
+              const dLon = (-dx / rect.width) * (2 * halfLonDeg);
+              const dLat = (dy / rect.height) * (2 * halfLatDeg);
+              return {
+                ...prev,
+                centerLon: wrapLonDeg(prev.centerLon + dLon),
+                centerLat: clampLatDeg(prev.centerLat + dLat, 85),
+              };
+            });
+          } else {
+            setCam3d((prev) => {
+              const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
+              return {
+                ...prev,
+                yaw: prev.yaw - dx * sensitivity,
+                pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
+              };
+            });
+          }
+        }
+      }
+    }
+
+    onHover(sampleAtClientPos(event.clientX, event.clientY));
+  };
+
+  const handlePointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    const wasInspectClick = drag.mode === "pan" && event.button === 0 && drag.movedPx < 5;
+    dragRef.current = null;
+    setIsPanning(false);
+
+    if (wasInspectClick) {
+      const sample = sampleAtClientPos(event.clientX, event.clientY);
+      if (sample) {
+        onSelectPoint(sample.lat, sample.lon);
+      }
+    }
+  };
+
+  // Project pinned inspection marker to normalized viewport coordinates
+  const markerScreen = useMemo(() => {
+    if (!pinnedPoint || viewport.width <= 0 || viewport.height <= 0) {
+      return null;
+    }
+    const aspect = viewport.width / viewport.height;
+    return viewMode === "2d"
+      ? latLonToScreen2D(pinnedPoint.lat, pinnedPoint.lon, aspect, cam2d)
+      : latLonToScreen3D(pinnedPoint.lat, pinnedPoint.lon, aspect, cam3d);
+  }, [pinnedPoint, viewport.width, viewport.height, viewMode, cam2d, cam3d]);
+
+  const cursorClass = isPanning
+    ? "cursor-grabbing"
+    : spacePanActive
+      ? "cursor-grab"
+      : isBrushMode
+        ? "cursor-none"
+        : "cursor-crosshair";
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative h-full w-full overflow-hidden bg-slate-950 select-none"
+    >
+      <canvas
+        ref={canvasRef}
+        data-testid="map-webgl-canvas"
+        data-view-mode={viewMode}
+        data-rendered-layer={dataBuffer ? layer : ""}
+        data-camera-lon={cam2d.centerLon.toFixed(1)}
+        data-camera-zoom={cam2d.zoom.toFixed(2)}
+        className={`block h-full w-full ${cursorClass}`}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={() => {
+          if (reticleRef.current) {
+            reticleRef.current.style.display = "none";
+          }
+          onHover(null);
+        }}
+      />
+
+      {glError && (
+        <div
+          role="alert"
+          className="absolute inset-4 flex items-center justify-center rounded-lg border border-rose-800 bg-rose-950/90 p-6 text-sm text-rose-200"
+        >
+          WebGL2 initialization failed: {glError}
+        </div>
+      )}
+
+      {/* Physically Scaled Sculpting Brush Cursor Reticle (positioned imperatively via transform) */}
+      <div
+        ref={reticleRef}
+        data-testid="brush-reticle"
+        className="pointer-events-none absolute top-0 left-0 rounded-full border border-sky-300/90 bg-sky-400/10 shadow-[0_0_0_1px_rgba(2,6,23,0.7)] will-change-transform"
+        style={{
+          display: "none",
+          width: `${brushRadiusPx * 2}px`,
+          height: `${brushRadiusPx * 2}px`,
+        }}
+      >
+        <div className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
+      </div>
+
+      {markerScreen?.visible && (
+        <div
+          data-testid="pinned-marker"
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+          style={{
+            left: `${markerScreen.nx * 100}%`,
+            top: `${markerScreen.ny * 100}%`,
+          }}
+        >
+          <div className="h-3.5 w-3.5 rounded-full border-2 border-white bg-amber-400 shadow-[0_0_8px_rgba(0,0,0,0.85)]" />
+        </div>
+      )}
+
+      <MapHudOverlay
+        layerLabel={spec.label}
+        viewMode={viewMode}
+        zoom2d={cam2d.zoom}
+        lutPreview={lutPreview}
+        hudInsetLeftPx={hudInsetLeftPx}
+        hudInsetRightPx={hudInsetRightPx}
+        hudTransitionDisabled={hudTransitionDisabled}
+        bottomCenterSlot={bottomCenterSlot}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+        onResetCamera={resetCamera}
+      />
+    </div>
+  );
+});

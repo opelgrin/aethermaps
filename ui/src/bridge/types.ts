@@ -1,0 +1,646 @@
+export type LayerId =
+  | "elevation"
+  | "biome"
+  | "koppen"
+  | "zone"
+  | "temperature"
+  | "precipitation"
+  | "soil_moisture"
+  | "runoff"
+  | "discharge"
+  | "lake_mask"
+  | "sst"
+  | "ocean_current_u"
+  | "ocean_current_v"
+  | "wind_u"
+  | "wind_v"
+  | "pressure";
+
+export type LayerDtype = "f32" | "u8";
+export type LayerGridKind = "edit" | "sim";
+
+export interface LayerSpec {
+  id: LayerId;
+  label: string;
+  dtype: LayerDtype;
+  grid: LayerGridKind;
+  unit: string;
+  supportsMonth: boolean;
+  requiresSimulation: boolean;
+}
+
+export const LAYER_SPECS: Record<LayerId, LayerSpec> = {
+  elevation: {
+    id: "elevation",
+    label: "Elevation",
+    dtype: "f32",
+    grid: "edit",
+    unit: "m",
+    supportsMonth: false,
+    requiresSimulation: false,
+  },
+  biome: {
+    id: "biome",
+    label: "Biomes",
+    dtype: "u8",
+    grid: "edit",
+    unit: "class",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  koppen: {
+    id: "koppen",
+    label: "Köppen-Geiger",
+    dtype: "u8",
+    grid: "edit",
+    unit: "class",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  zone: {
+    id: "zone",
+    label: "Climate Zones",
+    dtype: "u8",
+    grid: "edit",
+    unit: "class",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  temperature: {
+    id: "temperature",
+    label: "Temperature",
+    dtype: "f32",
+    grid: "edit",
+    unit: "°C",
+    supportsMonth: true,
+    requiresSimulation: true,
+  },
+  precipitation: {
+    id: "precipitation",
+    label: "Precipitation",
+    dtype: "f32",
+    grid: "edit",
+    unit: "mm",
+    supportsMonth: true,
+    requiresSimulation: true,
+  },
+  soil_moisture: {
+    id: "soil_moisture",
+    label: "Soil Moisture",
+    dtype: "f32",
+    grid: "edit",
+    unit: "frac",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  runoff: {
+    id: "runoff",
+    label: "Runoff",
+    dtype: "f32",
+    grid: "edit",
+    unit: "mm/yr",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  discharge: {
+    id: "discharge",
+    label: "River Discharge",
+    dtype: "f32",
+    grid: "edit",
+    unit: "m³/s",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  lake_mask: {
+    id: "lake_mask",
+    label: "Lakes",
+    dtype: "u8",
+    grid: "edit",
+    unit: "mask",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  sst: {
+    id: "sst",
+    label: "Ocean SST",
+    dtype: "f32",
+    grid: "sim",
+    unit: "°C",
+    supportsMonth: true,
+    requiresSimulation: true,
+  },
+  ocean_current_u: {
+    id: "ocean_current_u",
+    label: "Ocean Current U",
+    dtype: "f32",
+    grid: "sim",
+    unit: "m/s",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  ocean_current_v: {
+    id: "ocean_current_v",
+    label: "Ocean Current V",
+    dtype: "f32",
+    grid: "sim",
+    unit: "m/s",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
+  wind_u: {
+    id: "wind_u",
+    label: "Wind U",
+    dtype: "f32",
+    grid: "sim",
+    unit: "m/s",
+    supportsMonth: true,
+    requiresSimulation: true,
+  },
+  wind_v: {
+    id: "wind_v",
+    label: "Wind V",
+    dtype: "f32",
+    grid: "sim",
+    unit: "m/s",
+    supportsMonth: true,
+    requiresSimulation: true,
+  },
+  pressure: {
+    id: "pressure",
+    label: "Surface Pressure",
+    dtype: "f32",
+    grid: "sim",
+    unit: "Pa",
+    supportsMonth: true,
+    requiresSimulation: true,
+  },
+};
+
+export const DISPLAY_LAYERS: readonly LayerSpec[] = [
+  LAYER_SPECS.elevation,
+  LAYER_SPECS.biome,
+  LAYER_SPECS.koppen,
+  LAYER_SPECS.temperature,
+  LAYER_SPECS.precipitation,
+  LAYER_SPECS.soil_moisture,
+  LAYER_SPECS.runoff,
+  LAYER_SPECS.discharge,
+  LAYER_SPECS.sst,
+] as const;
+
+export interface PlanetParams {
+  global_temp_offset_c: number;
+  axial_tilt_deg: number;
+  sea_level_offset_m: number;
+  moisture_factor: number;
+}
+
+export const DEFAULT_PLANET_PARAMS: PlanetParams = {
+  global_temp_offset_c: 0.0,
+  axial_tilt_deg: 23.44,
+  sea_level_offset_m: 0.0,
+  moisture_factor: 1.0,
+};
+
+/** Physical parameter bounds matching `crates/engine/src/params.rs`. */
+export const PLANET_PARAM_BOUNDS = {
+  global_temp_offset_c: { min: -8.0, max: 8.0, step: 0.5 },
+  axial_tilt_deg: { min: 10.0, max: 35.0, step: 0.5 },
+  sea_level_offset_m: { min: -500.0, max: 500.0, step: 10.0 },
+  moisture_factor: { min: 0.5, max: 1.5, step: 0.05 },
+} as const;
+
+export function slugifyFilename(name: string, fallback = "world"): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return slug || fallback;
+}
+
+export interface GeoCropBounds {
+  lat_min_deg: number;
+  lat_max_deg: number;
+  lon_min_deg: number;
+  lon_max_deg: number;
+}
+
+export interface ViewportBookmark {
+  id: string;
+  name: string;
+  center_lat_deg: number;
+  center_lon_deg: number;
+  zoom: number;
+  crop_bounds: GeoCropBounds | null;
+}
+
+export interface SimGridPreset {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  hint: string;
+}
+
+export const SIM_GRID_PRESETS: readonly SimGridPreset[] = [
+  { id: "fast", label: "Fast (180×90)", width: 180, height: 90, hint: "~0.2 s · Interactive" },
+  { id: "detailed", label: "Detailed (360×180)", width: 360, height: 180, hint: "~1.2 s · Sharp" },
+  { id: "ultra", label: "Ultra (540×270)", width: 540, height: 270, hint: "~3.5 s · High-Res" },
+  { id: "extreme", label: "Extreme (720×360)", width: 720, height: 360, hint: "~8 s · Reference" },
+];
+
+export interface WorldMeta {
+  name: string;
+  engine_id: string;
+  engine_version: string;
+  edit_width: number;
+  edit_height: number;
+  sim_width: number;
+  sim_height: number;
+  params: PlanetParams;
+  has_simulation: boolean;
+  simulation_stale: boolean;
+  terrain_revision: number;
+  min_elevation_m: number;
+  max_elevation_m: number;
+  land_fraction: number;
+  undo_depth: number;
+  redo_depth: number;
+  bookmarks: ViewportBookmark[];
+}
+
+export type SimStage =
+  | "OceanGyresAndSst"
+  | "SurfacePressureAndWinds"
+  | "SurfaceTemperature"
+  | "MoistureAndPrecipitation"
+  | "HydrologyAndBiomes";
+
+export interface SimProgress {
+  stage: SimStage;
+  stage_label: string;
+  fraction: number;
+  message: string;
+}
+
+export type ProgressCb = (progress: SimProgress) => void;
+
+export interface SimSummary {
+  sim_width: number;
+  sim_height: number;
+  edit_width: number;
+  edit_height: number;
+  elapsed_ms: number;
+  temp_mean_c: number;
+  global_mean_precip_mm_yr: number;
+  freshwater_lake_count: number;
+  endorheic_lake_count: number;
+  max_discharge_m3ps: number;
+  koppen_class_count: number;
+  biome_class_count: number;
+}
+
+export type BrushKind =
+  | "raise"
+  | "lower"
+  | "set_altitude"
+  | "flatten"
+  | "smooth"
+  | "mountain_ridge";
+
+export type BrushFalloff = "smooth" | "linear" | "sharp";
+
+export type BrushLock = "none" | "land_only" | "ocean_only";
+
+export interface BrushStroke {
+  kind: BrushKind;
+  lat_deg: number;
+  lon_deg: number;
+  radius_km: number;
+  strength: number;
+  falloff?: BrushFalloff;
+  target_elevation_m?: number;
+  lock?: BrushLock;
+  stroke_id?: number;
+  seed?: number;
+}
+
+export interface DirtyRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  terrain_revision: number;
+}
+
+export interface DirtyPatch {
+  rect: DirtyRect;
+  /** Row-major `f32` effective elevation values covering `rect` (`width * height` floats). */
+  elevation: Float32Array;
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+export type NewWorldSpec =
+  | {
+      mode: "blank_ocean";
+      name: string;
+      width: number;
+      height: number;
+      depth_m?: number;
+      sim_width?: number;
+      sim_height?: number;
+      params?: PlanetParams;
+    }
+  | {
+      mode: "procedural";
+      name: string;
+      width: number;
+      height: number;
+      seed: number;
+      sim_width?: number;
+      sim_height?: number;
+      params?: PlanetParams;
+    }
+  | {
+      mode: "synthetic";
+      preset: "cordillera" | "supercontinent" | "archipelago";
+      name?: string;
+      width: number;
+      height: number;
+      seed?: number;
+      sim_width?: number;
+      sim_height?: number;
+      params?: PlanetParams;
+    };
+
+export interface HeightmapImportConfig {
+  name: string;
+  target_width: number;
+  target_height: number;
+  min_elevation_m: number;
+  max_elevation_m: number;
+  sea_level_norm: number;
+  auto_bathymetry: boolean;
+  seed?: number;
+}
+
+export interface CellClimateReport {
+  lat_deg: number;
+  lon_deg: number;
+  elevation_m: number;
+  is_land: boolean;
+  has_simulation: boolean;
+  koppen_code: string | null;
+  zone_code: string | null;
+  biome_code: string | null;
+  lake_kind: string | null;
+  discharge_m3ps: number | null;
+  annual_precip_mm: number | null;
+  annual_runoff_mm: number | null;
+  mean_soil_moisture: number | null;
+  mean_temp_c: number | null;
+  monthly_temp_c: number[] | null;
+  monthly_precip_mm: number[] | null;
+}
+
+export type ExportFormat =
+  | "png_render"
+  | "heightmap16_bit"
+  | "categorical_masks"
+  | "game_data_bundle";
+
+export type BundleEncoding = "raw_binary" | "png16_bit";
+export type BundleResolution = "edit_grid" | "sim_grid";
+
+export type ExportMonthlyLayer =
+  | "temperature"
+  | "precipitation"
+  | "soil_moisture"
+  | "runoff"
+  | "wind_u"
+  | "wind_v"
+  | "sst"
+  | "sea_ice_mask"
+  | "ocean_current_u"
+  | "ocean_current_v";
+
+export interface ExportOverlayConfig {
+  hillshade: boolean;
+  coastlines: boolean;
+  lakes: boolean;
+  rivers: boolean;
+  include_legend: boolean;
+}
+
+export interface ExportRequest {
+  format: ExportFormat;
+  destination_path: string;
+  layer?: LayerId;
+  month?: number | null;
+  include_monthly_sequence?: boolean;
+  overlays?: ExportOverlayConfig;
+  crop?: GeoCropBounds | null;
+  bundle_encoding?: BundleEncoding;
+  bundle_resolution?: BundleResolution;
+  as_zip?: boolean;
+  include_rivers_json?: boolean;
+  monthly_layers?: ExportMonthlyLayer[];
+}
+
+export interface ExportReport {
+  format: ExportFormat;
+  output_path: string;
+  files_written: string[];
+  total_bytes: number;
+}
+
+export interface ExportOutcome {
+  label: string;
+  fileCount: number;
+  bytes: number;
+}
+
+export interface SaveProjectOutcome {
+  path: string | null;
+  filename: string;
+  bytes: number;
+}
+
+export interface RiverPolyline {
+  /** Ordered vertices `[lon_deg, lat_deg, discharge_m3ps]` from upstream to downstream. */
+  vertices: [number, number, number][];
+}
+
+export interface RiverNetwork {
+  min_discharge_m3ps: number;
+  max_discharge_m3ps: number;
+  polylines: RiverPolyline[];
+}
+
+/**
+ * Stable machine-readable error codes. Engine codes mirror `EngineError::code()` in
+ * `crates/engine/src/error.rs`; shell codes mirror `CODE_*` there; client codes are raised by the
+ * bridges themselves. UI logic must branch on these, never on message text.
+ */
+export const ERROR_CODES = {
+  // Engine (`EngineError::code`).
+  invalidDimensions: "invalid_dimensions",
+  bufferLengthMismatch: "buffer_length_mismatch",
+  invalidParameter: "invalid_parameter",
+  nonFiniteValue: "non_finite_value",
+  gridDimensionMismatch: "grid_dimension_mismatch",
+  solverNotConverged: "solver_not_converged",
+  cancelled: "cancelled",
+  sessionPoisoned: "session_poisoned",
+  simulationRequired: "simulation_required",
+  unknownLayer: "unknown_layer",
+  invalidImage: "invalid_image",
+  invalidProject: "invalid_project",
+  exportFailed: "export_failed",
+  notImplemented: "not_implemented",
+  // Shell (`CODE_*`).
+  badRequest: "bad_request",
+  notFound: "not_found",
+  internal: "internal",
+  // Client side.
+  unknown: "unknown",
+  streamInterrupted: "stream_interrupted",
+  unsupported: "unsupported",
+} as const;
+
+export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
+
+/** Error thrown by every `EngineBridge` method: a stable `code` plus a human-readable `message`. */
+export class BridgeError extends Error {
+  /** Known codes are listed in `ERROR_CODES`; a newer backend may send others. */
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BridgeError";
+    this.code = code;
+  }
+}
+
+/**
+ * Normalizes anything thrown across the engine boundary into a `BridgeError`. Understands the
+ * `{ code, message }` payload Tauri rejects with, legacy plain-string rejections, and `Error`s.
+ */
+export function toBridgeError(err: unknown): BridgeError {
+  if (err instanceof BridgeError) return err;
+  if (typeof err === "object" && err !== null) {
+    const { code, message } = err as { code?: unknown; message?: unknown };
+    if (typeof code === "string" && typeof message === "string") {
+      return new BridgeError(code, message);
+    }
+  }
+  if (err instanceof Error) return new BridgeError(ERROR_CODES.unknown, err.message);
+  return new BridgeError(ERROR_CODES.unknown, String(err));
+}
+
+/** Human-readable text for any thrown value (never inspect it to make decisions; use the code). */
+export function errorText(err: unknown): string {
+  return toBridgeError(err).message;
+}
+
+export function hasErrorCode(err: unknown, code: ErrorCode): boolean {
+  return err instanceof BridgeError ? err.code === code : toBridgeError(err).code === code;
+}
+
+export interface EngineBridge {
+  getWorldMeta(): Promise<WorldMeta>;
+  fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster>;
+  fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork>;
+  applyBrush(stroke: BrushStroke): Promise<DirtyPatch>;
+  undoTerrain(): Promise<DirtyPatch | null>;
+  redoTerrain(): Promise<DirtyPatch | null>;
+  createWorld(spec: NewWorldSpec): Promise<WorldMeta>;
+  importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
+  renameWorld(name: string): Promise<WorldMeta>;
+  setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta>;
+  saveProject(existingPath?: string | null): Promise<SaveProjectOutcome | null>;
+  openProjectDialog(): Promise<{ meta: WorldMeta; path: string | null } | null>;
+  loadProjectFromPath?(path: string): Promise<WorldMeta>;
+  loadProjectFromBytes(bytes: ArrayBuffer): Promise<WorldMeta>;
+  runSimulation(
+    params: PlanetParams,
+    onProgress: ProgressCb,
+    simGrid?: { width: number; height: number },
+  ): Promise<SimSummary>;
+  setPlanetParams(
+    params: PlanetParams,
+    simGrid?: { width: number; height: number },
+  ): Promise<WorldMeta>;
+  inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
+  exportInteractive(req: ExportRequest): Promise<ExportOutcome | null>;
+  onNativeMenuAction?(cb: (actionId: string) => void): Promise<() => void>;
+}
+
+const DIRTY_PATCH_HEADER_BYTES = 28;
+const LAYER_WIRE_HEADER_BYTES = 8;
+
+/** A raster layer with the exact dimensions the engine encoded it at. */
+export interface LayerRaster {
+  buffer: ArrayBuffer;
+  width: number;
+  height: number;
+}
+
+/**
+ * Decodes the `[width:u32, height:u32, raster bytes...]` frame emitted by Rust
+ * `LayerBinary::to_wire_bytes()`. Dimensions always describe the payload itself, never the
+ * (possibly since-changed) configured grid.
+ */
+export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
+  if (frame.byteLength < LAYER_WIRE_HEADER_BYTES) {
+    throw new Error(`Layer binary payload too small (${frame.byteLength} bytes)`);
+  }
+  const view = new DataView(frame);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  const payloadBytes = frame.byteLength - LAYER_WIRE_HEADER_BYTES;
+  const cells = width * height;
+  if (payloadBytes !== cells && payloadBytes !== cells * 4) {
+    throw new Error(
+      `Layer byte length mismatch: ${payloadBytes} bytes for a ${width}×${height} raster`,
+    );
+  }
+  return { buffer: frame.slice(LAYER_WIRE_HEADER_BYTES), width, height };
+}
+
+/**
+ * Decodes the 28-byte little-endian binary header + zero-copy `Float32Array` elevation patch
+ * emitted by `DirtyPatch::to_wire_bytes()` in Rust.
+ */
+export function decodeDirtyPatchWire(buffer: ArrayBuffer): DirtyPatch {
+  if (buffer.byteLength < DIRTY_PATCH_HEADER_BYTES) {
+    throw new Error(`DirtyPatch binary payload too small (${buffer.byteLength} bytes)`);
+  }
+  const view = new DataView(buffer);
+  const x = view.getUint32(0, true);
+  const y = view.getUint32(4, true);
+  const width = view.getUint32(8, true);
+  const height = view.getUint32(12, true);
+  const revLo = view.getUint32(16, true);
+  const revHi = view.getUint32(20, true);
+  const terrain_revision = revHi * 4_294_967_296 + revLo;
+  const flags = view.getUint32(24, true);
+  const canUndo = (flags & 1) !== 0;
+  const canRedo = (flags & 2) !== 0;
+
+  const expectedFloats = width * height;
+  const expectedBytes = DIRTY_PATCH_HEADER_BYTES + expectedFloats * 4;
+  if (buffer.byteLength !== expectedBytes) {
+    throw new Error(
+      `DirtyPatch byte length mismatch: expected ${expectedBytes}, got ${buffer.byteLength}`,
+    );
+  }
+  const elevation = new Float32Array(buffer, DIRTY_PATCH_HEADER_BYTES, expectedFloats);
+  return {
+    rect: { x, y, width, height, terrain_revision },
+    elevation,
+    canUndo,
+    canRedo,
+  };
+}

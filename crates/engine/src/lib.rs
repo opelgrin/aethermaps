@@ -8,13 +8,20 @@ pub mod climate_25d;
 pub mod edit_products;
 pub mod elevation;
 pub mod error;
+pub mod export;
 pub mod grid;
 pub mod hydrology;
+pub mod import;
 pub mod noise;
+pub mod palette;
 pub mod params;
+pub mod project;
+pub mod sculpt;
+pub mod session;
 mod solar;
 pub mod spherical_pde;
 pub mod terrain;
+pub mod world_state;
 
 pub use classification::{
     Biome, ClassificationMaps, ClimateZone, KoppenAgreement, KoppenClass, classify_biome,
@@ -27,22 +34,40 @@ pub use climate::{
     SimStage, TemperatureClimate,
 };
 pub use climate_25d::{
-    Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C,
-    Temperature25dConfig, simulate_climate, simulate_climate_with_config,
+    Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEA_ICE_THRESHOLD_C,
+    SEAWATER_FREEZING_C, Temperature25dConfig, simulate_climate, simulate_climate_with_config,
 };
 pub use edit_products::{
-    EditClimatePass, EditProducts, compute_edit_products, compute_edit_products_with_config,
-    stream_edit_climate,
+    DownscaledMonths, EditClimatePass, EditProducts, compute_edit_products,
+    compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
 };
 pub use elevation::WorldElevation;
-pub use error::EngineError;
-pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
-pub use hydrology::{
-    D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
-    compute_hydrology, compute_hydrology_with_config,
+pub use error::{CODE_BAD_REQUEST, CODE_INTERNAL, CODE_NOT_FOUND, EngineError, ErrorPayload};
+pub use export::{
+    BundleEncoding, BundleResolution, CachedEditClimate, ExportBytesResult, ExportFormat,
+    ExportMonthlyLayer, ExportOverlayConfig, ExportReport, ExportRequest, ExportSource,
+    export_download_to_file, export_to_bytes, export_to_path, sanitize_filename,
 };
+pub use grid::{
+    EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,
+};
+pub use hydrology::{
+    D8_OFFSETS, DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
+    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, compute_hydrology,
+    compute_hydrology_with_config,
+};
+pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;
+pub use project::{
+    AETHER_PROJECT_SCHEMA_VERSION, CropPixels, GeoCropBounds, ProjectManifest, ViewportBookmark,
+    decode_project_archive, encode_project_archive, load_project_file, save_project_file,
+};
+pub use sculpt::{
+    BrushFalloff, BrushKind, BrushLock, BrushStroke, DirtyPatch, DirtyRect, MAX_UNDO_STEPS,
+    TileUndoStack, apply_brush_to_grid, encode_effective_rect_f32,
+};
+pub use session::WorldSession;
 pub use spherical_pde::{
     AdvectionForm, CellKind, PdeSolution, PdeSolveStats, PdeSolverConfig, SphericalGeometry,
     SphericalPdeSpec, solve_spherical_pde,
@@ -50,6 +75,11 @@ pub use spherical_pde::{
 pub use terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
     generate_synthetic_world,
+};
+pub use world_state::{
+    CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
+    NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, WorldMeta,
+    WorldState, execute_simulation,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

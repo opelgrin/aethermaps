@@ -36,7 +36,7 @@ pub(crate) fn into_monthly<T>(months: Vec<T>) -> Result<[T; MONTHS_PER_YEAR], En
 }
 
 /// Validates a calendar month index (`0..12`).
-const fn check_month(month: usize) -> Result<(), EngineError> {
+pub(crate) const fn check_month(month: usize) -> Result<(), EngineError> {
     if month < MONTHS_PER_YEAR {
         Ok(())
     } else {
@@ -99,6 +99,26 @@ impl SimConfig {
         Self {
             sim_width,
             sim_height,
+        }
+    }
+
+    /// Builds an optional, validated config from wire/CLI `(sim_width, sim_height)` pairs that
+    /// must be supplied together: both → `Some`, neither → `None` (keep the current config).
+    pub fn from_optional(
+        sim_width: Option<usize>,
+        sim_height: Option<usize>,
+    ) -> Result<Option<Self>, EngineError> {
+        match (sim_width, sim_height) {
+            (Some(w), Some(h)) => {
+                let cfg = Self::new(w, h);
+                cfg.validate()?;
+                Ok(Some(cfg))
+            }
+            (None, None) => Ok(None),
+            (w, h) => Err(EngineError::InvalidDimensions {
+                width: w.unwrap_or(0),
+                height: h.unwrap_or(0),
+            }),
         }
     }
 
@@ -288,6 +308,33 @@ impl TemperatureClimate {
         mean_monthly_grid(&self.surface_temp_monthly_c)
     }
 
+    /// Computes the annual mean sea-level-equivalent air temperature (`°C`) on the simulation grid.
+    #[must_use]
+    pub fn annual_mean_sealevel_temp_c(&self) -> Grid<f32> {
+        mean_monthly_grid(&self.sealevel_temp_monthly_c)
+    }
+
+    /// Downscales the annual mean surface temperature (`°C`) onto `edit_effective_elev_m` in one
+    /// parallel pass (exact linear average of the 12 monthly bilinear samples minus lapse rate,
+    /// without allocating or caching 12 full-resolution monthly grids).
+    pub fn downscale_annual_mean_c(
+        &self,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<Grid<f32>, EngineError> {
+        let sl_mean = self.annual_mean_sealevel_temp_c();
+        let lapse = self.lapse_rate_c_per_m;
+        Grid::from_par_fn(
+            edit_effective_elev_m.width(),
+            edit_effective_elev_m.height(),
+            |x, y| {
+                let lat = edit_effective_elev_m.lat_deg(y);
+                let lon = edit_effective_elev_m.lon_deg(x);
+                let t_sl = sl_mean.sample_bilinear(lat, lon);
+                apply_lapse_rate_c(t_sl, *edit_effective_elev_m.get(x, y), lapse)
+            },
+        )
+    }
+
     /// Downscales month `month` (`0..12`) on demand onto `edit_effective_elev_m` using bilinear
     /// interpolation of sea-level-equivalent temperature minus elevation lapse rate over land.
     pub fn downscale_month_c(
@@ -413,6 +460,30 @@ impl MoistureClimate {
             &self.transport_wind_v_monthly_mps[month],
             edit_effective_elev_m,
             &self.orographic_params,
+        )
+    }
+
+    /// Samples Smith–Barstad orographically downscaled monthly precipitation (`mm/month`) at a
+    /// single edit-grid cell `(x, y)` in `O(1)` time with zero heap allocations.
+    pub fn sample_precip_point_mm(
+        &self,
+        month: usize,
+        x: usize,
+        y: usize,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<f32, EngineError> {
+        check_month(month)?;
+        Ok(
+            crate::climate_25d::moisture::sample_orographic_precip_cell_mm(
+                &self.precip_synoptic_monthly_mm[month],
+                &self.transport_wind_u_monthly_mps[month],
+                &self.transport_wind_v_monthly_mps[month],
+                edit_effective_elev_m,
+                x,
+                y,
+                edit_effective_elev_m.dy_m().max(25_000.0),
+                &self.orographic_params,
+            ),
         )
     }
 

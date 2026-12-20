@@ -83,10 +83,10 @@ Build one stage at a time; after each stage, run `aether-cli validate` and visua
 
 ### Phase 1 Freeze Gate (Verify Before Moving to Phase 2)
 See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-criteria) for detailed criteria.
-- [ ] Performance: Meets interactive reference targets at default resolution (`180×90` sim, `1024×512` edit, `--release`), with timings recorded in `report.json` for `aether-cli diff` regression tracking.
-- [ ] Numerical sanity: Zero NaNs/Infs, exact longitude periodicity, global mean annual precip in `[700, 1200] mm/yr`, and a non-default sim-grid sanity run (e.g. `360×180`, no NaNs/blow-up).
-- [ ] Earth checks: Macro landmarks & SST contrasts pass qualitative checks; tolerant Köppen agreement **≥ 70%** (~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
-- [ ] All 3 synthetic fantasy worlds visually approved by the user.
+- [x] Performance: Meets interactive reference targets at default resolution (`180×90` sim, `1024×512` edit, `--release`), with timings recorded in `report.json` for `aether-cli diff` regression tracking.
+- [x] Numerical sanity: Zero NaNs/Infs, exact longitude periodicity, global mean annual precip in `[700, 1200] mm/yr`, and a non-default sim-grid sanity run (e.g. `360×180`, no NaNs/blow-up).
+- [x] Earth checks: Macro landmarks & SST contrasts pass qualitative checks; tolerant Köppen agreement **≥ 70%** (~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
+- [x] All 3 synthetic fantasy worlds visually approved by the user.
 - **Action on pass:** Tag `phase-1-climate-frozen` and move straight to Phase 2.
 
 ---

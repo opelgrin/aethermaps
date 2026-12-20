@@ -1,0 +1,644 @@
+//! `.aether` project archive persistence and viewport bookmarks.
+//!
+//! A `.aether` project file is a standard ZIP archive containing:
+//! - `manifest.json`: schema version, `engine_id` / `engine_version`, grid dimensions,
+//!   [`PlanetParams`], and saved [`ViewportBookmark`]s.
+//! - `elevation.f32.zst`: Zstandard-compressed row-major little-endian `f32` sculpted elevation
+//!   heightfield (`m`, `y = 0` North `+90°`, `x = 0` West `-180°`).
+//!
+//! Climate and hydrology outputs are intentionally excluded so project files stay compact
+//! (`~0.5–4 MB`) and deterministically recompute on load.
+
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::climate::SimConfig;
+use crate::elevation::WorldElevation;
+use crate::error::EngineError;
+use crate::grid::Grid;
+use crate::params::PlanetParams;
+
+/// Current `.aether` project manifest schema version.
+pub const AETHER_PROJECT_SCHEMA_VERSION: u32 = 1;
+
+const MANIFEST_ENTRY: &str = "manifest.json";
+const ELEVATION_ENTRY: &str = "elevation.f32.zst";
+const ZSTD_LEVEL: i32 = 3;
+/// Maximum allowed `manifest.json` decompressed size (`4 MiB`) to prevent ZIP bombs.
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum supported edit-grid width in `.aether` archives (`8192×4096`).
+const MAX_PROJECT_EDIT_WIDTH: usize = 8_192;
+/// Maximum supported edit-grid height in `.aether` archives.
+const MAX_PROJECT_EDIT_HEIGHT: usize = 4_096;
+
+/// Geographic bounding box (`deg`) used for regional viewport crops and exports.
+///
+/// Supports seamless antimeridian wrapping when `lon_min_deg > lon_max_deg`
+/// (e.g. `lon_min_deg = 160.0, lon_max_deg = -150.0` spans `50°` across `±180°`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeoCropBounds {
+    /// Southern latitude bound (`deg`, `[-90, 90]`, strictly `< lat_max_deg`).
+    pub lat_min_deg: f64,
+    /// Northern latitude bound (`deg`, `[-90, 90]`, strictly `> lat_min_deg`).
+    pub lat_max_deg: f64,
+    /// Western longitude bound (`deg`, `[-180, 180]`).
+    pub lon_min_deg: f64,
+    /// Eastern longitude bound (`deg`, `[-180, 180]`).
+    pub lon_max_deg: f64,
+}
+
+/// Resolved pixel crop rectangle on a `(grid_w, grid_h)` equirectangular raster.
+///
+/// Horizontal coordinates wrap modulo `grid_w` when `x0 + width > grid_w`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CropPixels {
+    /// Starting west column (`0..grid_w`).
+    pub x0: usize,
+    /// Starting north row (`0..grid_h`).
+    pub y0: usize,
+    /// Crop width in columns (`1..=grid_w`).
+    pub width: usize,
+    /// Crop height in rows (`1..=grid_h`).
+    pub height: usize,
+}
+
+impl GeoCropBounds {
+    /// Full-globe geographic bounds (`[-90°, 90°] × [-180°, 180°]`).
+    #[must_use]
+    pub const fn full_globe() -> Self {
+        Self {
+            lat_min_deg: -90.0,
+            lat_max_deg: 90.0,
+            lon_min_deg: -180.0,
+            lon_max_deg: 180.0,
+        }
+    }
+
+    /// Validates that bounds are finite and non-empty.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if !self.lat_min_deg.is_finite()
+            || !self.lat_max_deg.is_finite()
+            || !self.lon_min_deg.is_finite()
+            || !self.lon_max_deg.is_finite()
+        {
+            return Err(EngineError::NonFiniteValue {
+                context: "GeoCropBounds",
+            });
+        }
+        if self.lat_min_deg < -90.0
+            || self.lat_max_deg > 90.0
+            || self.lat_min_deg >= self.lat_max_deg
+        {
+            return Err(EngineError::ExportFailed {
+                detail: format!(
+                    "invalid crop latitude bounds [{}, {}] (expected -90 <= min < max <= 90)",
+                    self.lat_min_deg, self.lat_max_deg
+                ),
+            });
+        }
+        if self.lon_min_deg < -180.0
+            || self.lon_min_deg > 180.0
+            || self.lon_max_deg < -180.0
+            || self.lon_max_deg > 180.0
+        {
+            return Err(EngineError::ExportFailed {
+                detail: format!(
+                    "invalid crop longitude bounds [{}, {}] (expected within [-180, 180])",
+                    self.lon_min_deg, self.lon_max_deg
+                ),
+            });
+        }
+        if (self.lon_max_deg - self.lon_min_deg).abs() <= 1e-6 {
+            return Err(EngineError::ExportFailed {
+                detail: format!(
+                    "degenerate crop longitude bounds [{}, {}] (min and max must differ)",
+                    self.lon_min_deg, self.lon_max_deg
+                ),
+            });
+        }
+        let span = self.lon_span_deg();
+        if span <= 1e-6 || span > 360.0 + 1e-6 {
+            return Err(EngineError::ExportFailed {
+                detail: format!("invalid crop longitude span ({span} deg)"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Eastward angular span in degrees in `(0, 360]` (`0.0` if degenerate `min == max`).
+    #[must_use]
+    pub fn lon_span_deg(&self) -> f64 {
+        let raw = self.lon_max_deg - self.lon_min_deg;
+        if raw.abs() <= 1e-9 {
+            0.0
+        } else if raw > 0.0 {
+            raw
+        } else {
+            raw + 360.0
+        }
+    }
+
+    /// Maps these geographic bounds to integer pixel crop coordinates on a `(grid_w, grid_h)` grid.
+    pub fn to_pixels(&self, grid_w: usize, grid_h: usize) -> Result<CropPixels, EngineError> {
+        self.validate()?;
+        if grid_w == 0 || grid_h == 0 {
+            return Err(EngineError::InvalidDimensions {
+                width: grid_w,
+                height: grid_h,
+            });
+        }
+
+        // y = 0 is North (+90°), y = grid_h - 1 is South (-90°).
+        let y_top_f = ((90.0 - self.lat_max_deg) * grid_h as f64) / 180.0;
+        let y_bot_f = ((90.0 - self.lat_min_deg) * grid_h as f64) / 180.0;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped non-negative pixel row index within grid_h"
+        )]
+        let y0 = ((y_top_f + 1e-9).floor().clamp(0.0, (grid_h - 1) as f64)) as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped positive pixel row end within grid_h"
+        )]
+        let y1 = ((y_bot_f - 1e-9)
+            .ceil()
+            .clamp((y0 + 1) as f64, grid_h as f64)) as usize;
+        let height = (y1 - y0).max(1);
+
+        let lon_span = self.lon_span_deg();
+        let (x0, width) = if lon_span >= 359.999 {
+            (0, grid_w)
+        } else {
+            let x0_f = ((self.lon_min_deg + 180.0).rem_euclid(360.0) / 360.0) * grid_w as f64;
+            let w_f = (lon_span / 360.0) * grid_w as f64;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped non-negative column index within grid_w"
+            )]
+            let x0_u = (x0_f.floor().clamp(0.0, (grid_w - 1) as f64)) as usize % grid_w;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped positive column width within grid_w"
+            )]
+            let w_u = (w_f.round().clamp(1.0, grid_w as f64)) as usize;
+            (x0_u, w_u)
+        };
+
+        Ok(CropPixels {
+            x0,
+            y0,
+            width,
+            height,
+        })
+    }
+}
+
+/// Saved camera bookmark & optional regional crop stored in `.aether` projects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportBookmark {
+    /// Stable client-generated identifier.
+    pub id: String,
+    /// User-facing bookmark label (e.g. `"Northern Cordillera"`).
+    pub name: String,
+    /// 2D camera center latitude (`deg`, `[-90, 90]`).
+    pub center_lat_deg: f64,
+    /// 2D camera center longitude (`deg`, `[-180, 180)`).
+    pub center_lon_deg: f64,
+    /// 2D zoom magnification (`>= 0.85`).
+    pub zoom: f64,
+    /// Optional geographic crop bounds for regional exports.
+    pub crop_bounds: Option<GeoCropBounds>,
+}
+
+impl ViewportBookmark {
+    /// Validates bookmark coordinates and optional crop bounds.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err(EngineError::InvalidProject {
+                detail: "bookmark id and name must be non-empty".to_string(),
+            });
+        }
+        if !self.center_lat_deg.is_finite()
+            || !self.center_lon_deg.is_finite()
+            || !self.zoom.is_finite()
+            || self.zoom <= 0.0
+        {
+            return Err(EngineError::InvalidProject {
+                detail: format!("invalid bookmark camera state in `{}`", self.name),
+            });
+        }
+        if let Some(crop) = &self.crop_bounds {
+            crop.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// JSON metadata written to `manifest.json` inside `.aether` archives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectManifest {
+    /// Format schema version (`1`).
+    pub schema_version: u32,
+    /// Human-readable world name.
+    pub name: String,
+    /// Climate solver identifier (e.g. `"aether-2.5d"`).
+    pub engine_id: String,
+    /// Climate solver semantic version.
+    pub engine_version: String,
+    /// Edit heightfield width in cells.
+    pub edit_width: usize,
+    /// Edit heightfield height in cells.
+    pub edit_height: usize,
+    /// Preferred climate simulation grid width in cells.
+    pub sim_width: usize,
+    /// Preferred climate simulation grid height in cells.
+    pub sim_height: usize,
+    /// Planetary climate parameters.
+    pub params: PlanetParams,
+    /// Saved viewport bookmarks / regional crops.
+    #[serde(default)]
+    pub bookmarks: Vec<ViewportBookmark>,
+}
+
+/// Streams `manifest` and `elevation` into any `Write + Seek` ZIP target without buffering
+/// duplicate full-grid copies in RAM.
+fn write_project_archive_to<W: Write + Seek>(
+    target: W,
+    manifest: &ProjectManifest,
+    elevation: &WorldElevation,
+) -> Result<W, EngineError> {
+    manifest.params.validate()?;
+    SimConfig::new(manifest.sim_width, manifest.sim_height).validate()?;
+    for bm in &manifest.bookmarks {
+        bm.validate()?;
+    }
+
+    let grid = elevation.sculpted_grid();
+    if grid.width() != manifest.edit_width || grid.height() != manifest.edit_height {
+        return Err(EngineError::GridDimensionMismatch {
+            context: "encode_project_archive",
+            expected_width: manifest.edit_width,
+            expected_height: manifest.edit_height,
+            actual_width: grid.width(),
+            actual_height: grid.height(),
+        });
+    }
+
+    let manifest_json =
+        serde_json::to_vec_pretty(manifest).map_err(|err| EngineError::InvalidProject {
+            detail: format!("failed to serialize project manifest: {err}"),
+        })?;
+
+    let mut writer = ZipWriter::new(target);
+
+    let json_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    writer
+        .start_file(MANIFEST_ENTRY, json_opts)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("zip start manifest failed: {err}"),
+        })?;
+    writer
+        .write_all(&manifest_json)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("zip write manifest failed: {err}"),
+        })?;
+
+    // Stream zstd-compressed little-endian f32 elevation chunks directly into the Stored ZIP entry.
+    let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer
+        .start_file(ELEVATION_ENTRY, bin_opts)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("zip start elevation failed: {err}"),
+        })?;
+    {
+        let mut encoder = zstd::stream::Encoder::new(&mut writer, ZSTD_LEVEL).map_err(|err| {
+            EngineError::InvalidProject {
+                detail: format!("failed to initialize zstd encoder: {err}"),
+            }
+        })?;
+        let mut chunk_buf = Vec::with_capacity(64 * 1024);
+        for slice in grid.as_slice().chunks(16 * 1024) {
+            chunk_buf.clear();
+            for &v in slice {
+                chunk_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            encoder
+                .write_all(&chunk_buf)
+                .map_err(|err| EngineError::InvalidProject {
+                    detail: format!("zstd write elevation failed: {err}"),
+                })?;
+        }
+        encoder
+            .finish()
+            .map_err(|err| EngineError::InvalidProject {
+                detail: format!("zstd finish elevation failed: {err}"),
+            })?;
+    }
+
+    writer.finish().map_err(|err| EngineError::InvalidProject {
+        detail: format!("zip finish failed: {err}"),
+    })
+}
+
+/// Decodes and validates a `.aether` ZIP archive from any `Read + Seek` source with strict
+/// decompression bounds to prevent ZIP / zstd bombs.
+fn read_project_archive_from<R: Read + Seek>(
+    source: R,
+) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+    let mut archive = ZipArchive::new(source).map_err(|err| EngineError::InvalidProject {
+        detail: format!("not a valid .aether zip archive: {err}"),
+    })?;
+
+    let manifest_bytes = {
+        let entry = archive
+            .by_name(MANIFEST_ENTRY)
+            .map_err(|err| EngineError::InvalidProject {
+                detail: format!("missing `{MANIFEST_ENTRY}` in .aether archive: {err}"),
+            })?;
+        let mut buf = Vec::new();
+        entry
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| EngineError::InvalidProject {
+                detail: format!("failed reading `{MANIFEST_ENTRY}`: {err}"),
+            })?;
+        if buf.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(EngineError::InvalidProject {
+                detail: format!(
+                    "`{MANIFEST_ENTRY}` exceeds {MAX_MANIFEST_BYTES} byte safety limit"
+                ),
+            });
+        }
+        buf
+    };
+
+    let manifest: ProjectManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|err| EngineError::InvalidProject {
+            detail: format!("invalid `{MANIFEST_ENTRY}` JSON: {err}"),
+        })?;
+
+    if manifest.schema_version != AETHER_PROJECT_SCHEMA_VERSION {
+        return Err(EngineError::InvalidProject {
+            detail: format!(
+                "unsupported .aether schema_version {} (expected {AETHER_PROJECT_SCHEMA_VERSION})",
+                manifest.schema_version
+            ),
+        });
+    }
+    if manifest.edit_width == 0
+        || manifest.edit_height == 0
+        || manifest.edit_width > MAX_PROJECT_EDIT_WIDTH
+        || manifest.edit_height > MAX_PROJECT_EDIT_HEIGHT
+    {
+        return Err(EngineError::InvalidDimensions {
+            width: manifest.edit_width,
+            height: manifest.edit_height,
+        });
+    }
+    manifest.params.validate()?;
+    SimConfig::new(manifest.sim_width, manifest.sim_height).validate()?;
+    for bm in &manifest.bookmarks {
+        bm.validate()?;
+    }
+
+    let expected_cells = manifest
+        .edit_width
+        .checked_mul(manifest.edit_height)
+        .ok_or(EngineError::InvalidDimensions {
+            width: manifest.edit_width,
+            height: manifest.edit_height,
+        })?;
+    let expected_bytes = expected_cells
+        .checked_mul(4)
+        .ok_or(EngineError::InvalidDimensions {
+            width: manifest.edit_width,
+            height: manifest.edit_height,
+        })?;
+
+    let mut data = Vec::with_capacity(expected_cells);
+    {
+        let entry =
+            archive
+                .by_name(ELEVATION_ENTRY)
+                .map_err(|err| EngineError::InvalidProject {
+                    detail: format!("missing `{ELEVATION_ENTRY}` in .aether archive: {err}"),
+                })?;
+        let decoder =
+            zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
+                detail: format!("failed to open zstd stream for `{ELEVATION_ENTRY}`: {err}"),
+            })?;
+        let mut limited = decoder.take(expected_bytes as u64 + 1);
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut leftover = [0_u8; 4];
+        let mut leftover_len = 0_usize;
+        let mut total_read = 0_usize;
+
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|err| EngineError::InvalidProject {
+                    detail: format!("failed to decompress `{ELEVATION_ENTRY}`: {err}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+            if total_read > expected_bytes {
+                return Err(EngineError::InvalidProject {
+                    detail: format!(
+                        "`{ELEVATION_ENTRY}` decompressed payload exceeds expected {expected_bytes} bytes"
+                    ),
+                });
+            }
+
+            let mut slice = &buf[..n];
+            if leftover_len > 0 {
+                let need = 4 - leftover_len;
+                if slice.len() < need {
+                    leftover[leftover_len..leftover_len + slice.len()].copy_from_slice(slice);
+                    leftover_len += slice.len();
+                    continue;
+                }
+                leftover[leftover_len..4].copy_from_slice(&slice[..need]);
+                data.push(f32::from_le_bytes(leftover));
+                leftover_len = 0;
+                slice = &slice[need..];
+            }
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for &chunk in chunks {
+                data.push(f32::from_le_bytes(chunk));
+            }
+            if !rem.is_empty() {
+                leftover[..rem.len()].copy_from_slice(rem);
+                leftover_len = rem.len();
+            }
+        }
+
+        if total_read != expected_bytes || leftover_len != 0 {
+            return Err(EngineError::BufferLengthMismatch {
+                expected: expected_bytes,
+                actual: total_read,
+            });
+        }
+    }
+
+    let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
+    let elevation = WorldElevation::new(grid)?;
+    Ok((manifest, elevation))
+}
+
+/// Serializes `manifest` and `elevation` into a `.aether` ZIP archive in memory.
+pub fn encode_project_archive(
+    manifest: &ProjectManifest,
+    elevation: &WorldElevation,
+) -> Result<Vec<u8>, EngineError> {
+    let cursor = write_project_archive_to(Cursor::new(Vec::new()), manifest, elevation)?;
+    Ok(cursor.into_inner())
+}
+
+/// Decodes and validates a `.aether` ZIP archive into its [`ProjectManifest`] and [`WorldElevation`].
+pub fn decode_project_archive(
+    bytes: &[u8],
+) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+    read_project_archive_from(Cursor::new(bytes))
+}
+
+/// Streams a `.aether` archive directly to `path`, creating parent directories as needed.
+pub fn save_project_file(
+    path: &Path,
+    manifest: &ProjectManifest,
+    elevation: &WorldElevation,
+) -> Result<usize, EngineError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| EngineError::InvalidProject {
+            detail: format!("failed to create directory `{}`: {err}", parent.display()),
+        })?;
+    }
+    let file = File::create(path).map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to create `{}`: {err}", path.display()),
+    })?;
+    let mut writer = write_project_archive_to(BufWriter::new(file), manifest, elevation)?;
+    writer.flush().map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to flush `{}`: {err}", path.display()),
+    })?;
+    let len = fs::metadata(path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+    Ok(len)
+}
+
+/// Streams and decodes a `.aether` archive directly from `path`.
+pub fn load_project_file(path: &Path) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+    let file = File::open(path).map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to open `{}`: {err}", path.display()),
+    })?;
+    read_project_archive_from(BufReader::new(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::climate::{CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION};
+    use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
+
+    #[test]
+    fn aether_archive_round_trips_elevation_params_and_bookmarks_bit_identically() {
+        let elev = generate_synthetic_world(SyntheticWorldKind::Cordillera, 128, 64, 77)
+            .expect("synthetic world");
+        let manifest = ProjectManifest {
+            schema_version: AETHER_PROJECT_SCHEMA_VERSION,
+            name: "Valoria".to_string(),
+            engine_id: CLIMATE_ENGINE_25D_ID.to_string(),
+            engine_version: CLIMATE_ENGINE_25D_VERSION.to_string(),
+            edit_width: 128,
+            edit_height: 64,
+            sim_width: 360,
+            sim_height: 180,
+            params: PlanetParams {
+                global_temp_offset_c: 1.5,
+                axial_tilt_deg: 26.0,
+                sea_level_offset_m: -40.0,
+                moisture_factor: 1.15,
+            },
+            bookmarks: vec![ViewportBookmark {
+                id: "bm-1".to_string(),
+                name: "Western Cordillera".to_string(),
+                center_lat_deg: 22.5,
+                center_lon_deg: -115.0,
+                zoom: 3.2,
+                crop_bounds: Some(GeoCropBounds {
+                    lat_min_deg: -10.0,
+                    lat_max_deg: 55.0,
+                    lon_min_deg: -150.0,
+                    lon_max_deg: -80.0,
+                }),
+            }],
+        };
+
+        let bytes = encode_project_archive(&manifest, &elev).expect("encode .aether");
+        // Zstd should compress smoothly varying f32 terrain noticeably smaller than raw 32 KB.
+        assert!(bytes.len() < 128 * 64 * 4);
+
+        let (decoded_manifest, decoded_elev) =
+            decode_project_archive(&bytes).expect("decode .aether");
+        assert_eq!(decoded_manifest, manifest);
+        assert_eq!(
+            decoded_elev.sculpted_grid().as_slice(),
+            elev.sculpted_grid().as_slice()
+        );
+    }
+
+    #[test]
+    fn geo_crop_bounds_maps_normal_and_antimeridian_crops_cleanly() {
+        let normal = GeoCropBounds {
+            lat_min_deg: 0.0,
+            lat_max_deg: 45.0,
+            lon_min_deg: -90.0,
+            lon_max_deg: 0.0,
+        };
+        let px = normal.to_pixels(360, 180).expect("normal crop");
+        assert_eq!(px.x0, 90);
+        assert_eq!(px.width, 90);
+        assert_eq!(px.y0, 45);
+        assert_eq!(px.height, 45);
+
+        // Antimeridian crossing: +160° E to -160° W = 40° wide.
+        let crossing = GeoCropBounds {
+            lat_min_deg: -20.0,
+            lat_max_deg: 20.0,
+            lon_min_deg: 160.0,
+            lon_max_deg: -160.0,
+        };
+        let cpx = crossing.to_pixels(360, 180).expect("antimeridian crop");
+        assert_eq!(cpx.x0, 340);
+        assert_eq!(cpx.width, 40);
+        assert_eq!(cpx.y0, 70);
+        assert_eq!(cpx.height, 40);
+    }
+
+    #[test]
+    fn decode_rejects_corrupt_bytes() {
+        let err = decode_project_archive(b"not-a-zip").expect_err("must reject invalid zip");
+        assert!(matches!(err, EngineError::InvalidProject { .. }));
+    }
+
+    #[test]
+    fn geo_crop_bounds_rejects_degenerate_equal_longitudes() {
+        let bad = GeoCropBounds {
+            lat_min_deg: 0.0,
+            lat_max_deg: 10.0,
+            lon_min_deg: 20.0,
+            lon_max_deg: 20.0,
+        };
+        assert!(bad.validate().is_err());
+    }
+}

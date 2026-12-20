@@ -211,16 +211,17 @@ pub(crate) fn solve_moisture_stage(
             let t_surf_s = temperature.surface_temp_monthly_c[month].as_slice();
 
             // Smooth lower-tropospheric (~850 hPa) steering pressure `P_trop`:
-            // Preserves tropical ITCZ, trade winds, and subtropical monsoons (`|lat| <= 26°`),
-            // while damping shallow mid-latitude cold-core continental winter highs and summer
-            // heat lows that decay with height via thermal wind, and deepening the winter
-            // baroclinic trough.
+            // Preserves tropical ITCZ, trade winds, and subtropical monsoons (`|lat| ≲ 26°`),
+            // while smoothly damping shallow mid-latitude cold-core continental winter highs and
+            // summer heat lows that decay with height via thermal wind, and deepening the winter
+            // baroclinic trough. Uses C∞ sigmoids so `∇·u_q ∝ ∇²P_trop` never develops grid-scale
+            // Dirac-delta convergence bands at high simulation resolutions (`360×180`..`720×360`).
             let mut p_trop_data = Vec::with_capacity(n);
             for y in 0..h {
                 let lat_rad = geom.lat_rad(y);
                 let lat_deg = lat_rad.to_degrees();
                 let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, atm_cfg);
-                let mid_lat_w = ((lat_deg.abs() - 26.0) / 12.0).clamp(0.0, 1.0);
+                let mid_lat_w = f64::midpoint(1.0, ((lat_deg.abs() - 32.0) / 5.5).tanh());
                 // Winter-hemisphere baroclinic thermal-wind deepening of subpolar westerly trough
                 let nh_winter_trough = -cfg.winter_westerly_trough_pa
                     * (-nh_summer)
@@ -234,11 +235,12 @@ pub(crate) fn solve_moisture_stage(
                 for x in 0..w {
                     let p_sfc = f64::from(p_s[row_off + x]);
                     let dp_anom = p_sfc - p_zonal;
-                    let damped_anom = if dp_anom >= 0.0 {
-                        dp_anom * (1.0 - cfg.cold_high_aloft_damping * mid_lat_w)
-                    } else {
-                        dp_anom * (1.0 - cfg.warm_low_aloft_damping * mid_lat_w)
-                    };
+                    // Smooth blend between high-pressure and low-pressure aloft damping so
+                    // `dp_anom = 0` isobars have continuous derivatives under `∇·u_q`.
+                    let pos_weight = f64::midpoint(1.0, (dp_anom / 140.0).tanh());
+                    let damp_coeff = cfg.warm_low_aloft_damping
+                        + (cfg.cold_high_aloft_damping - cfg.warm_low_aloft_damping) * pos_weight;
+                    let damped_anom = dp_anom * (1.0 - damp_coeff * mid_lat_w);
                     p_trop_data.push(to_f32(p_zonal + damped_anom + thermal_wind_pa));
                 }
             }
@@ -282,13 +284,12 @@ pub(crate) fn solve_moisture_stage(
 
                 // Effective latitude relative to the seasonally migrating Hadley cell (`|lat - shift|`).
                 let abs_lat_eff = (lat_deg - storm_shift).abs();
-                // Subtropical Hadley subsidence is strongest around 16°–36° and tapers in mid-latitude
-                // baroclinic frontal belts (where shallow winter continental highs are overrun by fronts).
-                let hadley_sub_weight = if abs_lat_eff <= 34.0 {
-                    1.0
-                } else {
-                    (1.0 - ((abs_lat_eff - 34.0) / 14.0).clamp(0.0, 1.0)) * 0.78 + 0.22
-                };
+                // Subtropical Hadley subsidence is strongest around 16°–36° and tapers smoothly
+                // into mid-latitude baroclinic frontal belts.
+                let hadley_sub_weight =
+                    0.22 + 0.78 * f64::midpoint(1.0, -((abs_lat_eff - 41.0) / 5.5).tanh());
+                // Smooth mid-latitude warm-land thermal-convection latitude gate (~26°).
+                let thermal_lat_gate = f64::midpoint(1.0, ((abs_lat_eff - 26.0) / 3.5).tanh());
 
                 let row_off = y * w;
 
@@ -333,11 +334,10 @@ pub(crate) fn solve_moisture_stage(
                     let dp_sfc_hpa = (f64::from(p_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
                     let dp_trop_hpa =
                         (f64::from(p_trop_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
-                    let eff_dp = if dp_sfc_hpa < 0.0 {
-                        dp_sfc_hpa.min(dp_trop_hpa)
-                    } else {
-                        dp_trop_hpa * hadley_sub_weight
-                    };
+                    let sfc_low_weight = f64::midpoint(1.0, -(dp_sfc_hpa / 1.5).tanh());
+                    let low_dp = dp_sfc_hpa.min(dp_trop_hpa);
+                    let high_dp = dp_trop_hpa * hadley_sub_weight;
+                    let eff_dp = high_dp + (low_dp - high_dp) * sfc_low_weight;
                     let pressure_factor = (-cfg.pressure_subsidence_per_hpa * eff_dp)
                         .exp()
                         .clamp(0.14, 2.3);
@@ -355,10 +355,10 @@ pub(crate) fn solve_moisture_stage(
                         (0.0, 1.0)
                     };
 
-                    let thermal_conv = if mask_s[idx] == 0 && dp_sfc_hpa < 4.0 && abs_lat_eff > 26.0
-                    {
+                    let thermal_conv = if mask_s[idx] == 0 {
                         let warm = ((f64::from(t_surf_s[idx]) - 14.0) / 16.0).clamp(0.0, 1.0);
-                        1.0 + 0.85 * warm * warm
+                        let press_gate = f64::midpoint(1.0, ((4.0 - dp_sfc_hpa) / 2.0).tanh());
+                        1.0 + 0.85 * warm * warm * thermal_lat_gate * press_gate
                     } else {
                         1.0
                     };
@@ -477,6 +477,93 @@ pub(crate) fn solve_moisture_stage(
     })
 }
 
+/// Pointwise Smith & Barstad (2004) orographic precipitation downscaling (`mm/month`) at a single
+/// edit-grid cell `(x, y)` in `O(1)` time with zero heap allocations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pointwise kernel takes precomputed physical gradient step alongside immutable fields"
+)]
+#[must_use]
+pub(crate) fn sample_orographic_precip_cell_mm(
+    precip_synoptic_mm: &Grid<f32>,
+    wind_u_mps: &Grid<f32>,
+    wind_v_mps: &Grid<f32>,
+    edit_effective_elev_m: &Grid<f32>,
+    x: usize,
+    y: usize,
+    grad_step_m: f64,
+    params: &OrographicDownscaleParams,
+) -> f32 {
+    const CONV_FRACS: [f64; 5] = [0.0, 0.25, 0.55, 0.90, 1.35];
+    const SHADOW_DISTS_M: [f64; 4] = [60_000.0, 120_000.0, 190_000.0, 270_000.0];
+
+    let lat = edit_effective_elev_m.lat_deg(y);
+    let lon = edit_effective_elev_m.lon_deg(x);
+    let p_syn = f64::from(precip_synoptic_mm.sample_bilinear(lat, lon)).max(0.0);
+    let elev_m = f64::from(*edit_effective_elev_m.get(x, y));
+
+    // Ocean cells receive pure synoptic precipitation without terrain modulation.
+    if elev_m < 0.0 || p_syn <= 0.0 {
+        return to_f32(p_syn);
+    }
+
+    let u = f64::from(wind_u_mps.sample_bilinear(lat, lon));
+    let v = f64::from(wind_v_mps.sample_bilinear(lat, lon));
+    let speed = u.hypot(v);
+    if speed < 0.25 {
+        return to_f32(p_syn);
+    }
+
+    let cos_lat = lat.to_radians().cos().max(0.08);
+    let dlon_per_m = DEG_LAT_PER_M / cos_lat;
+    // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
+    let upwind_dlon_per_m = -(u / speed) * dlon_per_m;
+    let upwind_dlat_per_m = -(v / speed) * DEG_LAT_PER_M;
+
+    // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
+    let fallout_m = (speed * params.fallout_time_s).clamp(25_000.0, 110_000.0);
+
+    // Exponentially weighted upwind convolution of `u · ∇h` (models cloud formation + fallout drift).
+    let mut w_sum = 0.0_f64;
+    let mut wt_sum = 0.0_f64;
+    for &frac in &CONV_FRACS {
+        let s_m = frac * fallout_m;
+        let s_lat = (lat + upwind_dlat_per_m * s_m).clamp(-89.5, 89.5);
+        let s_lon = lon + upwind_dlon_per_m * s_m;
+
+        let w_orog =
+            sample_orographic_vertical_vel(edit_effective_elev_m, s_lat, s_lon, u, v, grad_step_m);
+        let weight = (-frac).exp();
+        w_sum += weight * w_orog;
+        wt_sum += weight;
+    }
+    let w_eff = w_sum / wt_sum;
+
+    // Upwind ridge barrier height for rain-shadow moisture stripping (ignore gentle < 300 m plains).
+    let mut max_upwind_excess_m = 0.0_f64;
+    for &dist_m in &SHADOW_DISTS_M {
+        let s_lat = (lat + upwind_dlat_per_m * dist_m).clamp(-89.5, 89.5);
+        let s_lon = lon + upwind_dlon_per_m * dist_m;
+        let h_up = f64::from(edit_effective_elev_m.sample_bilinear(s_lat, s_lon).max(0.0));
+        max_upwind_excess_m = max_upwind_excess_m.max(h_up - elev_m);
+    }
+    let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
+
+    let lift = if w_eff > 0.0 {
+        1.0 + params.windward_boost_gain * (w_eff / params.upslope_scale_mps).tanh()
+    } else {
+        1.0
+    };
+    // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
+    let lee_excess = (-w_eff - 0.012).max(0.0);
+    let lee = (-params.leeward_suppress_gain * (lee_excess / params.upslope_scale_mps)).exp();
+    let shadow =
+        (-params.shadow_suppress_gain * (barrier_excess_m / params.shadow_height_scale_m)).exp();
+
+    let factor = (lift * lee * shadow).clamp(params.min_factor, params.max_factor);
+    to_f32((p_syn * factor).max(0.0))
+}
+
 /// Downscales one month of synoptic precipitation (`mm/month`) onto `edit_effective_elev_m`
 /// using Smith & Barstad (2004) linear orographic uplift (`u · ∇h`) with advective cloud
 /// conversion/fallout smoothing and upwind barrier rain-shadow stripping.
@@ -487,9 +574,6 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     edit_effective_elev_m: &Grid<f32>,
     params: &OrographicDownscaleParams,
 ) -> Result<Grid<f32>, EngineError> {
-    const CONV_FRACS: [f64; 5] = [0.0, 0.25, 0.55, 0.90, 1.35];
-    const SHADOW_DISTS_M: [f64; 4] = [60_000.0, 120_000.0, 190_000.0, 270_000.0];
-
     let w = edit_effective_elev_m.width();
     let h = edit_effective_elev_m.height();
 
@@ -499,78 +583,16 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     let grad_step_m = dy_m.max(25_000.0);
 
     Grid::from_par_fn(w, h, |x, y| {
-        let lat = edit_effective_elev_m.lat_deg(y);
-        let lon = edit_effective_elev_m.lon_deg(x);
-        let p_syn = f64::from(precip_synoptic_mm.sample_bilinear(lat, lon)).max(0.0);
-        let elev_m = f64::from(*edit_effective_elev_m.get(x, y));
-
-        // Ocean cells receive pure synoptic precipitation without terrain modulation.
-        if elev_m < 0.0 || p_syn <= 0.0 {
-            return to_f32(p_syn);
-        }
-
-        let u = f64::from(wind_u_mps.sample_bilinear(lat, lon));
-        let v = f64::from(wind_v_mps.sample_bilinear(lat, lon));
-        let speed = u.hypot(v);
-        if speed < 0.25 {
-            return to_f32(p_syn);
-        }
-
-        let cos_lat = lat.to_radians().cos().max(0.08);
-        let dlon_per_m = DEG_LAT_PER_M / cos_lat;
-        // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
-        let upwind_dlon_per_m = -(u / speed) * dlon_per_m;
-        let upwind_dlat_per_m = -(v / speed) * DEG_LAT_PER_M;
-
-        // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
-        let fallout_m = (speed * params.fallout_time_s).clamp(25_000.0, 110_000.0);
-
-        // Exponentially weighted upwind convolution of `u · ∇h` (models cloud formation + fallout drift).
-        let mut w_sum = 0.0_f64;
-        let mut wt_sum = 0.0_f64;
-        for &frac in &CONV_FRACS {
-            let s_m = frac * fallout_m;
-            let s_lat = (lat + upwind_dlat_per_m * s_m).clamp(-89.5, 89.5);
-            let s_lon = lon + upwind_dlon_per_m * s_m;
-
-            let w_orog = sample_orographic_vertical_vel(
-                edit_effective_elev_m,
-                s_lat,
-                s_lon,
-                u,
-                v,
-                grad_step_m,
-            );
-            let weight = (-frac).exp();
-            w_sum += weight * w_orog;
-            wt_sum += weight;
-        }
-        let w_eff = w_sum / wt_sum;
-
-        // Upwind ridge barrier height for rain-shadow moisture stripping (ignore gentle < 300 m plains).
-        let mut max_upwind_excess_m = 0.0_f64;
-        for &dist_m in &SHADOW_DISTS_M {
-            let s_lat = (lat + upwind_dlat_per_m * dist_m).clamp(-89.5, 89.5);
-            let s_lon = lon + upwind_dlon_per_m * dist_m;
-            let h_up = f64::from(edit_effective_elev_m.sample_bilinear(s_lat, s_lon).max(0.0));
-            max_upwind_excess_m = max_upwind_excess_m.max(h_up - elev_m);
-        }
-        let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
-
-        let lift = if w_eff > 0.0 {
-            1.0 + params.windward_boost_gain * (w_eff / params.upslope_scale_mps).tanh()
-        } else {
-            1.0
-        };
-        // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
-        let lee_excess = (-w_eff - 0.012).max(0.0);
-        let lee = (-params.leeward_suppress_gain * (lee_excess / params.upslope_scale_mps)).exp();
-        let shadow = (-params.shadow_suppress_gain
-            * (barrier_excess_m / params.shadow_height_scale_m))
-            .exp();
-
-        let factor = (lift * lee * shadow).clamp(params.min_factor, params.max_factor);
-        to_f32((p_syn * factor).max(0.0))
+        sample_orographic_precip_cell_mm(
+            precip_synoptic_mm,
+            wind_u_mps,
+            wind_v_mps,
+            edit_effective_elev_m,
+            x,
+            y,
+            grad_step_m,
+            params,
+        )
     })
 }
 
@@ -756,6 +778,66 @@ mod tests {
         assert!(
             p_wet > p_dry * 2.5,
             "expected monotonic moisture scaling: dry={p_dry:.1}, wet={p_wet:.1}"
+        );
+    }
+
+    #[test]
+    fn high_res_precipitation_is_smooth_across_subtropical_transition_latitudes() {
+        // Flat rectangular continent spanning ±55° × ±45° so there are zero mountain slopes or
+        // coastline edges inside ±20°..±44°; any spike there must come from atmospheric/moisture
+        // latitude kinks rather than terrain.
+        let edit = Grid::from_fn(256, 128, |x, y| {
+            let lat = crate::grid::lat_deg_for_row(y, 128);
+            let lon = crate::grid::lon_deg_for_col(x, 256);
+            if lat.abs() <= 55.0 && lon.abs() <= 45.0 {
+                200.0_f32
+            } else {
+                -3_000.0_f32
+            }
+        })
+        .unwrap();
+        let world = crate::elevation::WorldElevation::new(edit).unwrap();
+        // High-res simulation grid (`360×180`, 1° spacing) where any C0 kink in P_trop would
+        // differentiate into a sharp 1-row Dirac-delta precipitation spike at ±26° or ±38°.
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(360, 180),
+            &mut NoopObserver,
+        )
+        .unwrap();
+
+        let ann = sim.moisture.annual_precip_synoptic_mm();
+        let (w, h) = (ann.width(), ann.height());
+        let mut max_rel_spike = 0.0_f64;
+        let mut worst_info = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for lon_deg in [-25.0_f64, 0.0_f64, 25.0_f64] {
+            let (x, _) = ann.nearest_cell(30.0, lon_deg);
+            for y in 1..h - 1 {
+                let lat = ann.lat_deg(y);
+                let abs_lat = lat.abs();
+                if !(20.0..=44.0).contains(&abs_lat) {
+                    continue;
+                }
+                let p_prev = f64::from(*ann.get(x, y - 1));
+                let p_cur = f64::from(*ann.get(x, y));
+                let p_next = f64::from(*ann.get(x, y + 1));
+                let neighbor_avg = f64::midpoint(p_prev, p_next);
+                let rel_spike = (p_cur - neighbor_avg).abs() / neighbor_avg.max(150.0);
+                if rel_spike > max_rel_spike {
+                    max_rel_spike = rel_spike;
+                    worst_info = (lat, lon_deg, p_prev, p_cur, p_next);
+                }
+            }
+        }
+        assert!(
+            max_rel_spike < 0.15 && w == 360,
+            "detected sharp meridional precipitation spike across ±20°..±44°: max_rel_spike={max_rel_spike:.3} at lat={:.2}, lon={:.1} ({:.1}, {:.1}, {:.1})",
+            worst_info.0,
+            worst_info.1,
+            worst_info.2,
+            worst_info.3,
+            worst_info.4
         );
     }
 }
