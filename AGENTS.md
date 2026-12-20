@@ -29,5 +29,7 @@ Run before finishing any implementation task:
 - **UI (Phase 2+):** `pnpm --dir ui typecheck`, `pnpm --dir ui lint`, `pnpm --dir ui test`.
 - Use physical unit suffixes (`_c`, `_m`, `_mm`, `_mps`, `_pa`, `_rad`), `rayon` for parallel loops, strict TypeScript (no untyped `any`), and tests for physical invariants (symmetry, periodicity, conservation, no NaNs, contrast sign) rather than brittle magic numbers.
 
+- **Colours:** `crates/engine/src/palette.rs` is the only definition of colour ramps/tables. After editing one, run `just palette-ts` (`cargo run -p aether-cli -- palette-ts`) to regenerate `ui/src/lib/palette.generated.ts`; never edit that file by hand. `cargo test --workspace` fails when it is stale.
+
 ## Phase Discipline
 Check [`docs/ROADMAP.md`](docs/ROADMAP.md) for the active phase and freeze gates. Don't jump ahead or reopen frozen physics unless fixing a real bug or visual regression.

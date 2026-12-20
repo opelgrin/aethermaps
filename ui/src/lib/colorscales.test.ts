@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { buildLayerLut } from "../webgl/luts";
 import { colorForValue } from "./colorscales";
+import { GOLDEN_SAMPLES, type Rgb } from "./palette.generated";
 
 describe("cartographic colorscales and GPU LUT generation", () => {
   it("maps elevation, biome, koppen, and zone values matching Rust aether_engine::palette", () => {
@@ -30,5 +31,30 @@ describe("cartographic colorscales and GPU LUT generation", () => {
     const sstLut = buildLayerLut("sst", true);
     expect(sstLut.mode).toBe(1);
     expect(sstLut.seaIceHighlight).toBe(true);
+  });
+
+  // `GOLDEN_SAMPLES` is evaluated by the Rust engine palette (the exact functions behind PNG
+  // exports), so this fails if the TypeScript sampler diverges from it.
+  const goldenCases: [string, (value: number) => Rgb][] = [
+    ["elevation", (v) => colorForValue("elevation", v, false)],
+    ["temperature", (v) => colorForValue("temperature", v, false)],
+    ["precipitation", (v) => colorForValue("precipitation", v, false)],
+    ["precipitationMonthly", (v) => colorForValue("precipitation", v, true)],
+    ["soilMoisture", (v) => colorForValue("soil_moisture", v, false)],
+    ["runoff", (v) => colorForValue("runoff", v, false)],
+    ["discharge", (v) => colorForValue("discharge", v, false)],
+    ["sst", (v) => colorForValue("sst", v, false)],
+  ];
+
+  it.each(goldenCases)("%s matches the engine's sampled colours", (key, sample) => {
+    const golden = GOLDEN_SAMPLES[key];
+    expect(golden?.length).toBeGreaterThan(0);
+    for (const [input, expected] of golden ?? []) {
+      expect(sample(input), `${key}(${input})`).toEqual(expected);
+    }
+  });
+
+  it("covers every golden layer", () => {
+    expect(Object.keys(GOLDEN_SAMPLES).sort()).toEqual(goldenCases.map(([k]) => k).sort());
   });
 });

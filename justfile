@@ -38,6 +38,10 @@ desktop-dev:
 desktop-build:
     ./ui/node_modules/.bin/tauri build --no-bundle
 
+# Regenerate ui/src/lib/palette.generated.ts from crates/engine/src/palette.rs (run after editing a colour)
+palette-ts:
+    cargo run -p aether-cli -- palette-ts
+
 # Run frontend typecheck, lint, unit tests, and production build
 ui-check:
     pnpm --dir ui typecheck

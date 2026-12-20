@@ -1,5 +1,6 @@
 import type { LayerId } from "../bridge";
 import { colorForValue } from "../lib/colorscales";
+import { DISCHARGE_LOG10_MAX } from "../lib/palette.generated";
 
 export const LUT_WIDTH = 256;
 
@@ -118,7 +119,7 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
       break;
     case "discharge":
       minVal = 0;
-      maxVal = 5.2; // log10(m^3/s)
+      maxVal = DISCHARGE_LOG10_MAX; // log10(m^3/s)
       logScale = true;
       maskOcean = true;
       legendMinLabel = "1 m³/s";
