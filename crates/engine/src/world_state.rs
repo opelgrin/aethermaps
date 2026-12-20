@@ -23,7 +23,8 @@ use crate::edit_products::{EditProducts, stream_edit_climate};
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::export::{
-    ExportBytesResult, ExportReport, ExportRequest, ExportSource, export_to_bytes, export_to_path,
+    ExportBytesResult, ExportReport, ExportRequest, ExportSource, export_download_to_file,
+    export_to_bytes, export_to_path,
 };
 use crate::grid::Grid;
 use crate::hydrology::{HydrologyConfig, LakeKind, RiverNetwork};
@@ -1429,6 +1430,16 @@ impl WorldState {
     /// browser download.
     pub fn export_to_bytes(&self, req: &ExportRequest) -> Result<ExportBytesResult, EngineError> {
         self.with_export_source(|src| export_to_bytes(src, req))
+    }
+
+    /// Streams an export download artifact (single PNG or `.zip`) directly to `dest_path`,
+    /// returning `(suggested_filename, content_type)` without buffering large ZIP archives in RAM.
+    pub fn export_download_to_file(
+        &self,
+        req: &ExportRequest,
+        dest_path: &Path,
+    ) -> Result<(String, &'static str), EngineError> {
+        self.with_export_source(|src| export_download_to_file(src, req, dest_path))
     }
 }
 

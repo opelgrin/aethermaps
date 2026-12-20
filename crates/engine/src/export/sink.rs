@@ -1,0 +1,420 @@
+//! Output sinks (directory, ZIP file, ZIP memory), crop extractors, and PNG encoders.
+
+use std::fs::{self, File};
+use std::io::{Cursor, Seek, Write};
+use std::path::{Path, PathBuf};
+
+use image::{GrayImage, ImageBuffer, ImageFormat, Luma, RgbImage};
+use rayon::prelude::*;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::error::EngineError;
+use crate::grid::Grid;
+use crate::hydrology::LakeKind;
+use crate::project::CropPixels;
+
+use super::{BundleResolution, ExportFormat, ExportReport};
+
+/// Abstract output target writing either to a directory on disk or a ZIP stream.
+pub(super) enum OutputSink {
+    Directory {
+        root: PathBuf,
+        written: Vec<String>,
+        total_bytes: u64,
+    },
+    ZipFile {
+        writer: ZipWriter<File>,
+        written: Vec<String>,
+        total_bytes: u64,
+    },
+    ZipMemory {
+        writer: ZipWriter<Cursor<Vec<u8>>>,
+        written: Vec<String>,
+        total_bytes: u64,
+    },
+}
+
+fn write_zip_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    written: &mut Vec<String>,
+    total_bytes: &mut u64,
+    rel_path: &str,
+    bytes: &[u8],
+    precompressed: bool,
+) -> Result<(), EngineError> {
+    let opts = SimpleFileOptions::default().compression_method(if precompressed {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    });
+    writer
+        .start_file(rel_path, opts)
+        .map_err(|err| EngineError::ExportFailed {
+            detail: format!("zip start `{rel_path}` failed: {err}"),
+        })?;
+    writer
+        .write_all(bytes)
+        .map_err(|err| EngineError::ExportFailed {
+            detail: format!("zip write `{rel_path}` failed: {err}"),
+        })?;
+    written.push(rel_path.to_string());
+    *total_bytes += bytes.len() as u64;
+    Ok(())
+}
+
+impl OutputSink {
+    pub(super) fn new_dir(root: &Path) -> Result<Self, EngineError> {
+        fs::create_dir_all(root).map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to create directory `{}`: {err}", root.display()),
+        })?;
+        Ok(Self::Directory {
+            root: root.to_path_buf(),
+            written: Vec::new(),
+            total_bytes: 0,
+        })
+    }
+
+    pub(super) fn new_zip_file(path: &Path) -> Result<Self, EngineError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| EngineError::ExportFailed {
+                detail: format!("failed to create directory `{}`: {err}", parent.display()),
+            })?;
+        }
+        let file = File::create(path).map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to create `{}`: {err}", path.display()),
+        })?;
+        Ok(Self::ZipFile {
+            writer: ZipWriter::new(file),
+            written: Vec::new(),
+            total_bytes: 0,
+        })
+    }
+
+    pub(super) fn new_zip_memory() -> Self {
+        Self::ZipMemory {
+            writer: ZipWriter::new(Cursor::new(Vec::new())),
+            written: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    pub(super) fn write_entry(
+        &mut self,
+        rel_path: &str,
+        bytes: &[u8],
+        precompressed: bool,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Directory {
+                root,
+                written,
+                total_bytes,
+            } => {
+                let full = root.join(rel_path);
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent).map_err(|err| EngineError::ExportFailed {
+                        detail: format!(
+                            "failed to create subdirectory `{}`: {err}",
+                            parent.display()
+                        ),
+                    })?;
+                }
+                fs::write(&full, bytes).map_err(|err| EngineError::ExportFailed {
+                    detail: format!("failed to write `{}`: {err}", full.display()),
+                })?;
+                written.push(rel_path.to_string());
+                *total_bytes += bytes.len() as u64;
+                Ok(())
+            }
+            Self::ZipFile {
+                writer,
+                written,
+                total_bytes,
+            } => write_zip_entry(writer, written, total_bytes, rel_path, bytes, precompressed),
+            Self::ZipMemory {
+                writer,
+                written,
+                total_bytes,
+            } => write_zip_entry(writer, written, total_bytes, rel_path, bytes, precompressed),
+        }
+    }
+
+    pub(super) fn finish_to_report(
+        self,
+        format: ExportFormat,
+        output_path: &Path,
+    ) -> Result<ExportReport, EngineError> {
+        match self {
+            Self::Directory {
+                written,
+                total_bytes,
+                ..
+            } => Ok(ExportReport {
+                format,
+                output_path: output_path.display().to_string(),
+                files_written: written,
+                total_bytes,
+            }),
+            Self::ZipFile {
+                writer,
+                written,
+                total_bytes,
+            } => {
+                writer.finish().map_err(|err| EngineError::ExportFailed {
+                    detail: format!("zip finish failed: {err}"),
+                })?;
+                let zip_len = fs::metadata(output_path).map_or(total_bytes, |m| m.len());
+                Ok(ExportReport {
+                    format,
+                    output_path: output_path.display().to_string(),
+                    files_written: written,
+                    total_bytes: zip_len,
+                })
+            }
+            Self::ZipMemory { .. } => Err(EngineError::ExportFailed {
+                detail: "internal error: memory sink finalized as disk report".to_string(),
+            }),
+        }
+    }
+
+    pub(super) fn finish_to_bytes(self) -> Result<Vec<u8>, EngineError> {
+        match self {
+            Self::ZipMemory { writer, .. } => {
+                let cursor = writer.finish().map_err(|err| EngineError::ExportFailed {
+                    detail: format!("zip finish failed: {err}"),
+                })?;
+                Ok(cursor.into_inner())
+            }
+            Self::Directory { .. } | Self::ZipFile { .. } => Err(EngineError::ExportFailed {
+                detail: "internal error: disk sink finalized as memory bytes".to_string(),
+            }),
+        }
+    }
+}
+
+pub(super) fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to create directory `{}`: {err}", parent.display()),
+        })?;
+    }
+    fs::write(path, bytes).map_err(|err| EngineError::ExportFailed {
+        detail: format!("failed to write `{}`: {err}", path.display()),
+    })
+}
+
+pub(super) fn sample_sim_field_to_target(
+    sim_grid: &Grid<f32>,
+    target_grid: &Grid<f32>,
+    crop: CropPixels,
+    resolution: BundleResolution,
+) -> (Vec<f32>, f32, f32) {
+    match resolution {
+        BundleResolution::SimGrid => extract_cropped_f32(sim_grid, crop),
+        BundleResolution::EditGrid => {
+            let tw = target_grid.width();
+            let mut out = vec![0.0_f32; crop.width * crop.height];
+            out.par_chunks_exact_mut(crop.width)
+                .enumerate()
+                .for_each(|(dy, row)| {
+                    let y = crop.y0 + dy;
+                    let lat = target_grid.lat_deg(y);
+                    for (dx, dst) in row.iter_mut().enumerate() {
+                        let x = (crop.x0 + dx) % tw;
+                        let lon = target_grid.lon_deg(x);
+                        *dst = sim_grid.sample_bilinear(lat, lon);
+                    }
+                });
+            let (min_v, max_v) = slice_min_max(&out);
+            (out, min_v, max_v)
+        }
+    }
+}
+
+pub(super) fn extract_cropped_f32(grid: &Grid<f32>, crop: CropPixels) -> (Vec<f32>, f32, f32) {
+    let gw = grid.width();
+    let mut out = Vec::with_capacity(crop.width * crop.height);
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for dy in 0..crop.height {
+        let y = crop.y0 + dy;
+        for dx in 0..crop.width {
+            let x = (crop.x0 + dx) % gw;
+            let v = *grid.get(x, y);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            out.push(v);
+        }
+    }
+    if !min_v.is_finite() {
+        min_v = 0.0;
+        max_v = 0.0;
+    }
+    (out, min_v, max_v)
+}
+
+pub(super) fn extract_cropped_u8(grid: &Grid<u8>, crop: CropPixels) -> Vec<u8> {
+    let gw = grid.width();
+    let mut out = Vec::with_capacity(crop.width * crop.height);
+    for dy in 0..crop.height {
+        let y = crop.y0 + dy;
+        for dx in 0..crop.width {
+            let x = (crop.x0 + dx) % gw;
+            out.push(*grid.get(x, y));
+        }
+    }
+    out
+}
+
+pub(super) fn build_water_mask_cropped(
+    elev: &Grid<f32>,
+    lake_mask: &Grid<u8>,
+    crop: CropPixels,
+) -> Vec<u8> {
+    let gw = elev.width();
+    let mut out = Vec::with_capacity(crop.width * crop.height);
+    for dy in 0..crop.height {
+        let y = crop.y0 + dy;
+        for dx in 0..crop.width {
+            let x = (crop.x0 + dx) % gw;
+            let e = *elev.get(x, y);
+            let id = if e < 0.0 {
+                0 // Ocean
+            } else {
+                match LakeKind::from_id(*lake_mask.get(x, y)).unwrap_or(LakeKind::None) {
+                    LakeKind::None => 1,       // Land
+                    LakeKind::Freshwater => 2, // Freshwater lake
+                    LakeKind::Endorheic => 3,  // Endorheic lake
+                }
+            };
+            out.push(id);
+        }
+    }
+    out
+}
+
+pub(super) fn build_river_mask_cropped(
+    discharge: &Grid<f32>,
+    crop: CropPixels,
+    min_discharge_m3ps: f32,
+) -> Vec<u8> {
+    let gw = discharge.width();
+    let min_ln = min_discharge_m3ps.ln();
+    let mut out = Vec::with_capacity(crop.width * crop.height);
+    for dy in 0..crop.height {
+        let y = crop.y0 + dy;
+        for dx in 0..crop.width {
+            let x = (crop.x0 + dx) % gw;
+            let q = *discharge.get(x, y);
+            let val = if q < min_discharge_m3ps {
+                0
+            } else {
+                let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped u8 intensity in 64..=255"
+                )]
+                let scaled = (64.0 + norm * 191.0).round() as u8;
+                scaled
+            };
+            out.push(val);
+        }
+    }
+    out
+}
+
+pub(super) fn encode_f32_as_png16(
+    data: &[f32],
+    width: usize,
+    height: usize,
+    min_v: f32,
+    max_v: f32,
+) -> Result<Vec<u8>, EngineError> {
+    let span = f64::from(max_v - min_v);
+    let min_f64 = f64::from(min_v);
+    let pixels: Vec<u16> = data
+        .par_iter()
+        .map(|&v| {
+            let norm = if span > 1e-9 {
+                ((f64::from(v) - min_f64) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped 16-bit normalized pixel value in 0..=65535"
+            )]
+            let q = (norm * f64::from(u16::MAX)).round() as u16;
+            q
+        })
+        .collect();
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "grid dimensions fit in u32"
+    )]
+    let img: ImageBuffer<Luma<u16>, Vec<u16>> =
+        ImageBuffer::from_raw(width as u32, height as u32, pixels).ok_or_else(|| {
+            EngineError::ExportFailed {
+                detail: "failed to construct 16-bit grayscale image buffer".to_string(),
+            }
+        })?;
+    let mut cursor = Cursor::new(Vec::new());
+    img.write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to encode 16-bit PNG: {err}"),
+        })?;
+    Ok(cursor.into_inner())
+}
+
+pub(super) fn encode_u8_as_png8(
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, EngineError> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "grid dimensions fit in u32"
+    )]
+    let img = GrayImage::from_raw(width as u32, height as u32, data.to_vec()).ok_or_else(|| {
+        EngineError::ExportFailed {
+            detail: "failed to construct 8-bit mask image buffer".to_string(),
+        }
+    })?;
+    let mut cursor = Cursor::new(Vec::new());
+    img.write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to encode 8-bit PNG: {err}"),
+        })?;
+    Ok(cursor.into_inner())
+}
+
+pub(super) fn encode_rgb_png(img: &RgbImage) -> Result<Vec<u8>, EngineError> {
+    let mut cursor = Cursor::new(Vec::new());
+    img.write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to encode RGB PNG: {err}"),
+        })?;
+    Ok(cursor.into_inner())
+}
+
+fn slice_min_max(data: &[f32]) -> (f32, f32) {
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in data {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    if min_v.is_finite() {
+        (min_v, max_v)
+    } else {
+        (0.0, 0.0)
+    }
+}
