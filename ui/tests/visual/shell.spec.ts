@@ -6,6 +6,10 @@ const SCREENSHOT_DIR = path.resolve(
   import.meta.dirname,
   "../../../target/agent-reports/ui-visual",
 );
+const EARTH_FIXTURE_PNG = path.resolve(
+  import.meta.dirname,
+  "../../../fixtures/earth_elevation_512x256.png",
+);
 
 async function countCanvasNonBgPixels(
   canvas: ReturnType<import("@playwright/test").Page["getByTestId"]>,
@@ -30,12 +34,12 @@ async function countCanvasNonBgPixels(
   });
 }
 
-test.describe("Floating Studio Shell + Climograph & Monthly Inspector", () => {
+test.describe("Phase 2.3 Terrain Sculpting, Undo/Redo, New World & PNG Import", () => {
   test.beforeAll(() => {
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
   });
 
-  test("renders Floating layout, climograph + monthly detail synced with timeline, brush bar, Zen mode, and 3D Globe", async ({
+  test("sculpts terrain with live dirty-rect brushes, tests undo/redo, imports 16-bit PNG heightmap, and simulates", async ({
     page,
   }) => {
     await page.goto("/");
@@ -45,66 +49,129 @@ test.describe("Floating Studio Shell + Climograph & Monthly Inspector", () => {
     await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
     expect(await countCanvasNonBgPixels(canvas)).toBeGreaterThan(5_000);
 
-    // Run real climate + hydrology simulation
+    // 1. Open New World modal -> Blank Ocean -> Create
+    await page.getByTestId("new-world-btn").click();
+    await expect(page.getByTestId("new-world-modal")).toBeVisible();
+    await page.getByTestId("new-world-tab-blank").click();
+    await page.getByTestId("create-world-submit-btn").click();
+    await expect(page.getByTestId("new-world-modal")).toHaveCount(0);
+    await expect(page.getByTestId("world-meta-badge")).toContainText("Blank Ocean");
+    await expect(page.getByTestId("undo-btn")).toBeDisabled();
+
+    // 2. Sculpt a custom continent + mountain ridge directly on the Blank Ocean using real Rust brushes!
+    await page.keyboard.press("1"); // Raise brush
+    await page.keyboard.press("]"); // Enlarge radius (~440 km)
+    await page.keyboard.press("]"); // (~550 km)
+    await page.keyboard.press("]"); // (~690 km)
+    await page.keyboard.press("]"); // (~860 km)
+    await expect(page.getByTestId("brush-options-bar")).toBeVisible();
+
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      // Paint several passes to raise land above sea level (-2500m -> land)
+      for (let pass = 0; pass < 7; pass++) {
+        await page.mouse.move(box.x + box.width * 0.45, box.y + box.height * 0.48);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width * 0.56, box.y + box.height * 0.48, { steps: 10 });
+        await page.mouse.up();
+      }
+      // Stamp a Mountain Ridge down the center
+      await page.keyboard.press("6");
+      for (let pass = 0; pass < 3; pass++) {
+        await page.mouse.move(box.x + box.width * 0.50, box.y + box.height * 0.42);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width * 0.50, box.y + box.height * 0.55, { steps: 8 });
+        await page.mouse.up();
+      }
+    }
+
+    await expect(page.getByTestId("undo-btn")).toBeEnabled();
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "sculpt_01_custom_continent.png"),
+      animations: "disabled",
+    });
+
+    // Verify Undo & Redo toggle cleanly
+    await page.getByTestId("undo-btn").click();
+    await expect(page.getByTestId("redo-btn")).toBeEnabled();
+    await page.getByTestId("redo-btn").click();
+    await expect(page.getByTestId("redo-btn")).toBeDisabled();
+
+    // 3. Simulate real climate & hydrology on our freshly sculpted continent!
+    await page.keyboard.press("v");
     await page.getByTestId("simulate-button").click();
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
 
-    // Enable ocean gyres and click a coastal/rainy land point on the eastern slope to see rich climograph bars
-    await page.getByTestId("overlay-btn-oceanCurrents").click();
-    const box = await canvas.boundingBox();
-    expect(box).not.toBeNull();
     if (box) {
-      await page.mouse.click(box.x + box.width * 0.61, box.y + box.height * 0.56);
+      await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.48);
     }
-    await expect(page.getByTestId("cell-inspector")).toContainText("Köppen:");
     await expect(page.getByTestId("cell-climograph")).toBeVisible();
+    await expect(page.getByTestId("inspector-period-bar")).toBeVisible();
 
-    // 1. Annual view with Climograph
-    await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "studio_01_annual_climograph.png"),
-      animations: "disabled",
-    });
+    // Verify persistent Annual <-> Month toggle & steppers (and last-month memory)
+    await page.getByTestId("climograph-month-6").click(); // Jul
+    await expect(page.getByTestId("inspector-selected-month")).toBeVisible();
+    await expect(page.getByTestId("inspector-month-label")).toHaveText("Jul");
+    await page.getByTestId("inspector-period-annual").click();
+    await expect(page.getByTestId("inspector-selected-month")).toHaveCount(0);
+    await expect(page.getByTestId("inspector-period-bar")).toBeVisible();
+    await page.getByTestId("inspector-period-month").click();
+    await expect(page.getByTestId("inspector-selected-month")).toBeVisible();
+    await expect(page.getByTestId("inspector-month-label")).toHaveText("Jul");
+    await page.getByTestId("inspector-month-next").click();
+    await expect(page.getByTestId("inspector-month-label")).toHaveText("Aug");
 
-    // 2. Click July bar directly inside the Climograph -> syncs timeline + shows Jul Detail card + switches Temperature to July
-    await page.getByTestId("layer-btn-temperature").click();
-    await expect(canvas).toHaveAttribute("data-rendered-layer", "temperature");
-    await page.getByTestId("climograph-month-6").click();
-    await expect(page.getByTestId("inspector-selected-month")).toContainText("Jul Detail");
-    await expect(page.getByTestId("month-btn-6")).toHaveClass(/text-sky-300/);
-
-    await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "studio_02_jul_monthly_detail.png"),
-      animations: "disabled",
-    });
-
-    // 3. Brush mode (`6` Mountain Ridge) + Zen mode (`Tab`)
-    await page.getByTestId("layer-btn-biome").click();
-    await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
-    await page.keyboard.press("6");
-    await expect(page.getByTestId("brush-options-bar")).toBeVisible();
-    await page.keyboard.press("Tab");
-    await expect(page.getByTestId("left-panel")).toHaveCount(0);
-    await expect(page.getByTestId("right-panel")).toHaveCount(0);
-    if (box) {
-      await page.mouse.move(box.x + box.width * 0.52, box.y + box.height * 0.45);
+    // Verify resizable right panel drag handle + double-click reset
+    const rightPanel = page.getByTestId("right-panel");
+    const initialRightBox = await rightPanel.boundingBox();
+    expect(initialRightBox).not.toBeNull();
+    const rightHandle = page.getByTestId("resize-right-panel");
+    const handleBox = await rightHandle.boundingBox();
+    expect(handleBox).not.toBeNull();
+    if (initialRightBox && handleBox) {
+      const hx = handleBox.x + handleBox.width / 2;
+      const hy = handleBox.y + handleBox.height / 2;
+      await page.mouse.move(hx, hy);
+      await page.mouse.down();
+      await page.mouse.move(hx - 80, hy, { steps: 6 });
+      await page.mouse.up();
+      const widenedBox = await rightPanel.boundingBox();
+      expect(widenedBox).not.toBeNull();
+      expect((widenedBox?.width ?? 0) - initialRightBox.width).toBeGreaterThan(60);
     }
-    await expect(page.getByTestId("brush-reticle")).toBeVisible();
 
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "studio_03_zen_brushing.png"),
+      path: path.join(SCREENSHOT_DIR, "sculpt_02_simulated_custom_world.png"),
       animations: "disabled",
     });
 
-    // 4. Restore panels + 3D Globe (`G`)
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("v");
-    await page.keyboard.press("g");
-    await expect(canvas).toHaveAttribute("data-view-mode", "3d");
-    expect(await countCanvasNonBgPixels(canvas)).toBeGreaterThan(3_000);
+    if (initialRightBox) {
+      await rightHandle.dblclick();
+      const resetBox = await rightPanel.boundingBox();
+      expect(Math.abs((resetBox?.width ?? 0) - initialRightBox.width)).toBeLessThan(3);
+    }
+
+    // 4. Import a real 16-bit PNG heightmap (`fixtures/earth_elevation_512x256.png`) via New World modal!
+    await page.getByTestId("new-world-btn").click();
+    await page.getByTestId("new-world-tab-import").click();
+    await page.getByTestId("heightmap-file-input").setInputFiles(EARTH_FIXTURE_PNG);
+    await expect(page.getByTestId("heightmap-preview-canvas")).toBeVisible();
+    // Uncheck auto-bathymetry since Earth fixture already has full ocean bathymetry
+    await page.getByTestId("auto-bathymetry-checkbox").uncheck();
 
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "studio_04_floating_3d_globe.png"),
+      path: path.join(SCREENSHOT_DIR, "sculpt_03_import_modal_preview.png"),
+      animations: "disabled",
+    });
+
+    await page.getByTestId("create-world-submit-btn").click();
+    await expect(page.getByTestId("new-world-modal")).toHaveCount(0);
+    await expect(page.getByTestId("world-meta-badge")).toContainText("earth_elevation_512x256");
+
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "sculpt_04_imported_earth_heightmap.png"),
       animations: "disabled",
     });
   });

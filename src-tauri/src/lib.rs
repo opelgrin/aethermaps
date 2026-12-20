@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aether_engine::{
-    BrushStroke, CellClimateReport, DirtyRect, ExportRequest, LayerId, PlanetParams, RiverNetwork,
-    SimConfig, SimObserver, SimProgress, SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    BrushStroke, CellClimateReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec,
+    PlanetParams, RiverNetwork, SimConfig, SimObserver, SimProgress, SimProgressEvent, SimSummary,
+    WorldMeta, WorldState,
 };
 use tauri::{AppHandle, Emitter, State, ipc::Response};
 
@@ -164,13 +165,84 @@ fn inspect_point(
     clippy::needless_pass_by_value,
     reason = "tauri::command macro extracts State by value"
 )]
-fn apply_brush(state: State<'_, Arc<AppState>>, stroke: BrushStroke) -> Result<DirtyRect, String> {
+fn apply_brush(state: State<'_, Arc<AppState>>, stroke: BrushStroke) -> Result<Response, String> {
     state.cancel_sim.store(true, Ordering::SeqCst);
     let mut world = state
         .world
         .lock()
         .map_err(|_| "world state lock poisoned".to_string())?;
-    world.apply_brush(stroke).map_err(|err| err.to_string())
+    let patch = world
+        .apply_brush_patch(stroke)
+        .map_err(|err| err.to_string())?;
+    Ok(Response::new(patch.to_wire_bytes()))
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro extracts State by value"
+)]
+fn undo_terrain(state: State<'_, Arc<AppState>>) -> Result<Response, String> {
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let mut world = state
+        .world
+        .lock()
+        .map_err(|_| "world state lock poisoned".to_string())?;
+    let bytes = world
+        .undo_patch()
+        .map_or_else(Vec::new, |patch| patch.to_wire_bytes());
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro extracts State by value"
+)]
+fn redo_terrain(state: State<'_, Arc<AppState>>) -> Result<Response, String> {
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let mut world = state
+        .world
+        .lock()
+        .map_err(|_| "world state lock poisoned".to_string())?;
+    let bytes = world
+        .redo_patch()
+        .map_or_else(Vec::new, |patch| patch.to_wire_bytes());
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro extracts State and NewWorldSpec by value"
+)]
+fn create_world(state: State<'_, Arc<AppState>>, spec: NewWorldSpec) -> Result<WorldMeta, String> {
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let mut world = state
+        .world
+        .lock()
+        .map_err(|_| "world state lock poisoned".to_string())?;
+    world.create_world(&spec).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro extracts State and owned args by value"
+)]
+fn import_heightmap(
+    state: State<'_, Arc<AppState>>,
+    png_bytes: Vec<u8>,
+    cfg: HeightmapImportConfig,
+) -> Result<WorldMeta, String> {
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let mut world = state
+        .world
+        .lock()
+        .map_err(|_| "world state lock poisoned".to_string())?;
+    world
+        .import_heightmap(&png_bytes, &cfg)
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -200,6 +272,10 @@ pub fn run() {
             run_simulation,
             inspect_point,
             apply_brush,
+            undo_terrain,
+            redo_terrain,
+            create_world,
+            import_heightmap,
             export_file,
         ])
         .run(tauri::generate_context!())

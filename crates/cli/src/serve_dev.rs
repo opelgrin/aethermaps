@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use aether_engine::{
-    BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, EngineError, ExportRequest,
-    LayerId, NoopObserver, PlanetParams, SimConfig, SimObserver, SimProgress, SimProgressEvent,
-    SimSummary, SyntheticWorldKind, WorldState,
+    BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, DirtyPatch, EngineError,
+    ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
+    SimConfig, SimObserver, SimProgress, SimProgressEvent, SimSummary, SyntheticWorldKind,
+    WorldState,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
@@ -205,6 +206,18 @@ fn handle_request(request: Request, state: &Arc<ServerState>) {
         }
         (Method::Post, "/api/world/brush") => {
             handle_brush(request, state);
+        }
+        (Method::Post, "/api/world/undo") => {
+            handle_undo_redo(request, state, false);
+        }
+        (Method::Post, "/api/world/redo") => {
+            handle_undo_redo(request, state, true);
+        }
+        (Method::Post, "/api/world/new") => {
+            handle_new_world(request, state);
+        }
+        (Method::Post, "/api/world/import-heightmap") => {
+            handle_import_heightmap(request, query, state);
         }
         (Method::Post, "/api/world/export") => {
             handle_export(request, state);
@@ -402,13 +415,124 @@ fn handle_brush(mut request: Request, state: &Arc<ServerState>) {
         respond_error(request, 500, "world state lock poisoned");
         return;
     };
-    let result = world.apply_brush(stroke);
+    let result = world.apply_brush_patch(stroke);
     drop(world);
 
     match result {
-        Ok(rect) => respond_json(request, 200, &rect),
+        Ok(patch) => respond_dirty_patch(request, &patch),
         Err(err) => respond_engine_error(request, &err),
     }
+}
+
+fn handle_undo_redo(request: Request, state: &Arc<ServerState>, is_redo: bool) {
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let Ok(mut world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let patch = if is_redo {
+        world.redo_patch()
+    } else {
+        world.undo_patch()
+    };
+    drop(world);
+
+    if let Some(patch) = patch {
+        respond_dirty_patch(request, &patch);
+    } else {
+        let mut resp = Response::empty(StatusCode(204));
+        add_cors_headers(&mut resp);
+        let _ = request.respond(resp);
+    }
+}
+
+fn handle_new_world(mut request: Request, state: &Arc<ServerState>) {
+    let spec: NewWorldSpec = match read_json_body(&mut request) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let Ok(mut world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let result = world.create_world(&spec);
+    drop(world);
+
+    match result {
+        Ok(meta) => respond_json(request, 200, &meta),
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn handle_import_heightmap(mut request: Request, query: Option<&str>, state: &Arc<ServerState>) {
+    let target_width = match parse_optional_query_usize(query, "width") {
+        Ok(Some(w)) => w,
+        Ok(None) => aether_engine::DEFAULT_EDIT_WIDTH,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let target_height = match parse_optional_query_usize(query, "height") {
+        Ok(Some(h)) => h,
+        Ok(None) => aether_engine::DEFAULT_EDIT_HEIGHT,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let min_elevation_m = parse_optional_query_f32(query, "min_elevation_m").unwrap_or(-5_000.0);
+    let max_elevation_m = parse_optional_query_f32(query, "max_elevation_m").unwrap_or(6_000.0);
+    let sea_level_norm = parse_optional_query_f32(query, "sea_level_norm").unwrap_or(0.45);
+    let auto_bathymetry =
+        query_param(query, "auto_bathymetry").is_some_and(|v| v == "true" || v == "1");
+    let name = query_param(query, "name")
+        .map(percent_decode_simple)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Imported Heightmap".to_string());
+
+    let mut png_bytes = Vec::new();
+    if let Err(err) = request.as_reader().read_to_end(&mut png_bytes) {
+        respond_error(request, 400, &format!("failed to read PNG body: {err}"));
+        return;
+    }
+
+    let cfg = HeightmapImportConfig {
+        name,
+        target_width,
+        target_height,
+        min_elevation_m,
+        max_elevation_m,
+        sea_level_norm,
+        auto_bathymetry,
+        seed: 0xBA74_1AE7,
+    };
+
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let Ok(mut world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let result = world.import_heightmap(&png_bytes, &cfg);
+    drop(world);
+
+    match result {
+        Ok(meta) => respond_json(request, 200, &meta),
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn respond_dirty_patch(request: Request, patch: &DirtyPatch) {
+    let mut resp = Response::from_data(patch.to_wire_bytes()).with_status_code(StatusCode(200));
+    add_cors_headers(&mut resp);
+    push_header(&mut resp, "Content-Type", "application/octet-stream");
+    push_header(&mut resp, "Cache-Control", "no-store");
+    let _ = request.respond(resp);
 }
 
 fn handle_export(mut request: Request, state: &Arc<ServerState>) {
@@ -535,6 +659,34 @@ fn parse_required_query_f64(query: Option<&str>, key: &str) -> Result<f64, Strin
         .map_err(|_| format!("invalid float query parameter `{key}`: `{raw}`"))
 }
 
+fn parse_optional_query_f32(query: Option<&str>, key: &str) -> Option<f32> {
+    query_param(query, key)?.parse::<f32>().ok()
+}
+
+fn percent_decode_simple(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn json_response<T: Serialize>(status: u16, value: &T) -> Response<io::Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
@@ -569,7 +721,8 @@ fn respond_engine_error(request: Request, err: &EngineError) {
         | EngineError::BufferLengthMismatch { .. }
         | EngineError::InvalidParameter { .. }
         | EngineError::NonFiniteValue { .. }
-        | EngineError::GridDimensionMismatch { .. } => 400,
+        | EngineError::GridDimensionMismatch { .. }
+        | EngineError::InvalidImage { .. } => 400,
         EngineError::SolverNotConverged { .. } => 500,
     };
     respond_error(request, status, &err.to_string());

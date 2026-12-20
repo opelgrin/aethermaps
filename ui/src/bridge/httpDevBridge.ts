@@ -1,10 +1,13 @@
+import { decodeDirtyPatchWire } from "./types";
 import type {
   BrushStroke,
   CellClimateReport,
-  DirtyRect,
+  DirtyPatch,
   EngineBridge,
   ExportRequest,
+  HeightmapImportConfig,
   LayerId,
+  NewWorldSpec,
   PlanetParams,
   ProgressCb,
   RiverNetwork,
@@ -57,14 +60,69 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as RiverNetwork;
   }
 
-  async applyBrush(stroke: BrushStroke): Promise<DirtyRect> {
+  async applyBrush(stroke: BrushStroke): Promise<DirtyPatch> {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/brush`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(stroke),
     });
     await assertOk(resp);
-    return (await resp.json()) as DirtyRect;
+    return decodeDirtyPatchWire(await resp.arrayBuffer());
+  }
+
+  async undoTerrain(): Promise<DirtyPatch | null> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/undo`, {
+      method: "POST",
+    });
+    if (resp.status === 204) return null;
+    await assertOk(resp);
+    const buf = await resp.arrayBuffer();
+    return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  }
+
+  async redoTerrain(): Promise<DirtyPatch | null> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/redo`, {
+      method: "POST",
+    });
+    if (resp.status === 204) return null;
+    await assertOk(resp);
+    const buf = await resp.arrayBuffer();
+    return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  }
+
+  async createWorld(spec: NewWorldSpec): Promise<WorldMeta> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/new`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec),
+    });
+    await assertOk(resp);
+    return (await resp.json()) as WorldMeta;
+  }
+
+  async importHeightmap(
+    pngBytes: ArrayBuffer,
+    cfg: HeightmapImportConfig,
+  ): Promise<WorldMeta> {
+    const params = new URLSearchParams({
+      name: cfg.name,
+      width: String(cfg.target_width),
+      height: String(cfg.target_height),
+      min_elevation_m: String(cfg.min_elevation_m),
+      max_elevation_m: String(cfg.max_elevation_m),
+      sea_level_norm: String(cfg.sea_level_norm),
+      auto_bathymetry: String(cfg.auto_bathymetry),
+    });
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/world/import-heightmap?${params.toString()}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "image/png" },
+        body: pngBytes,
+      },
+    );
+    await assertOk(resp);
+    return (await resp.json()) as WorldMeta;
   }
 
   async runSimulation(params: PlanetParams, onProgress: ProgressCb): Promise<SimSummary> {

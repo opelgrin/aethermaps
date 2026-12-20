@@ -58,6 +58,10 @@ pub enum EngineError {
     #[error("unknown layer identifier: `{name}`")]
     UnknownLayer { name: String },
 
+    /// Malformed or unsupported heightmap image input.
+    #[error("invalid heightmap image: {detail}")]
+    InvalidImage { detail: String },
+
     /// Requested an editor operation scheduled for a later milestone.
     #[error("{feature} is not yet implemented")]
     NotImplemented { feature: &'static str },

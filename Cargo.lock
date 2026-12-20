@@ -36,6 +36,7 @@ dependencies = [
 name = "aether-engine"
 version = "0.1.0"
 dependencies = [
+ "image",
  "rayon",
  "serde",
  "thiserror 2.0.21",

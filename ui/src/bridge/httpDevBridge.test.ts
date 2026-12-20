@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_PLANET_PARAMS, HttpDevBridge } from "./index";
+import { DEFAULT_PLANET_PARAMS, decodeDirtyPatchWire, HttpDevBridge } from "./index";
 import type { SimProgress, SimSummary, WorldMeta } from "./types";
 
 describe("HttpDevBridge", () => {
@@ -20,6 +20,8 @@ describe("HttpDevBridge", () => {
       min_elevation_m: -3000,
       max_elevation_m: 4500,
       land_fraction: 0.28,
+      undo_depth: 0,
+      redo_depth: 0,
     };
 
     const rawElev = new Float32Array([-1200, -50, 250, 3100, -500, 0, 120, 900]);
@@ -118,5 +120,24 @@ describe("HttpDevBridge", () => {
     await expect(bridge.fetchLayerBinary("biome")).rejects.toThrow(
       "climate simulation has not been run yet",
     );
+  });
+
+  it("decodes binary DirtyPatch frames zero-copy", () => {
+    const buf = new ArrayBuffer(28 + 2 * 2 * 4);
+    const view = new DataView(buf);
+    view.setUint32(0, 10, true); // x
+    view.setUint32(4, 20, true); // y
+    view.setUint32(8, 2, true); // width
+    view.setUint32(12, 2, true); // height
+    view.setUint32(16, 42, true); // revision low
+    view.setUint32(20, 0, true); // revision high
+    view.setUint32(24, 0b01, true); // canUndo=true, canRedo=false
+    new Float32Array(buf, 28, 4).set([-100, 0, 250, 1500]);
+
+    const patch = decodeDirtyPatchWire(buf);
+    expect(patch.rect).toEqual({ x: 10, y: 20, width: 2, height: 2, terrain_revision: 42 });
+    expect(patch.canUndo).toBe(true);
+    expect(patch.canRedo).toBe(false);
+    expect(Array.from(patch.elevation)).toEqual([-100, 0, 250, 1500]);
   });
 });

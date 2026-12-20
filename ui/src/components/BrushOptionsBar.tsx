@@ -39,9 +39,6 @@ export function BrushOptionsBar({
     >
       <div className="flex items-center gap-1.5 font-semibold text-sky-300">
         <span>{meta?.shortLabel ?? brushKind}</span>
-        <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] font-medium text-amber-300">
-          2.3
-        </span>
       </div>
 
       <div className="h-3.5 w-px bg-slate-800" />

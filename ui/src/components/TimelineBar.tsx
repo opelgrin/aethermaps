@@ -18,7 +18,7 @@ export function TimelineBar({
   return (
     <div
       data-testid="timeline-bar"
-      className="pointer-events-auto flex items-center gap-1 rounded-xl border border-slate-700/70 bg-slate-950/84 px-2 py-1 shadow-2xl backdrop-blur-md"
+      className="pointer-events-auto mx-auto flex w-max items-center gap-1 rounded-xl border border-slate-700/70 bg-slate-950/84 px-2 py-1 shadow-2xl backdrop-blur-md"
     >
       <button
         type="button"

@@ -22,7 +22,12 @@ use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::hydrology::{HydrologyConfig, LakeKind, RiverNetwork};
+use crate::import::{HeightmapImportConfig, import_heightmap_png};
 use crate::params::PlanetParams;
+use crate::sculpt::{
+    BrushStroke, DirtyPatch, DirtyRect, TileUndoStack, apply_brush_to_grid,
+    encode_effective_rect_f32,
+};
 use crate::terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
     generate_synthetic_world,
@@ -261,6 +266,49 @@ pub struct WorldMeta {
     pub max_elevation_m: f32,
     /// Area-weighted land fraction (`0.0..=1.0`).
     pub land_fraction: f64,
+    /// Number of recorded Undo steps (`> 0` means undo is available).
+    pub undo_depth: usize,
+    /// Number of recorded Redo steps (`> 0` means redo is available).
+    pub redo_depth: usize,
+}
+
+/// Request specification for creating a fresh world in the editor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum NewWorldSpec {
+    /// Uniform ocean basin ready to sculpt from scratch.
+    BlankOcean {
+        /// Human-readable world name.
+        name: String,
+        /// Edit grid width (e.g. `1024`, `2048`, `4096`).
+        width: usize,
+        /// Edit grid height (e.g. `512`, `1024`, `2048`).
+        height: usize,
+        /// Initial seabed depth (`m`, defaults to `-2500.0`).
+        depth_m: Option<f32>,
+    },
+    /// Deterministic FBM + ridged multifractal procedural planet.
+    Procedural {
+        /// Human-readable world name.
+        name: String,
+        /// Edit grid width.
+        width: usize,
+        /// Edit grid height.
+        height: usize,
+        /// Deterministic terrain seed.
+        seed: u64,
+    },
+    /// Named synthetic fantasy preset (`cordillera`, `supercontinent`, `archipelago`).
+    Synthetic {
+        /// Preset archetype slug (`"cordillera"`, `"supercontinent"`, or `"archipelago"`).
+        preset: String,
+        /// Edit grid width.
+        width: usize,
+        /// Edit grid height.
+        height: usize,
+        /// Optional deterministic seed override.
+        seed: Option<u64>,
+    },
 }
 
 /// Serializable progress event emitted during [`WorldState::run_simulation`].
@@ -314,72 +362,6 @@ pub struct SimSummary {
     pub koppen_class_count: usize,
     /// Distinct non-ocean ecological biomes present on the edit grid.
     pub biome_class_count: usize,
-}
-
-/// Terrain sculpting brush modes (wired end-to-end; sculpting algorithms land in Milestone 2.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrushKind {
-    /// Raise elevation smoothly inside the brush radius.
-    Raise,
-    /// Lower elevation smoothly inside the brush radius.
-    Lower,
-    /// Blend elevation toward an explicit target altitude.
-    SetAltitude,
-    /// Flatten/plateau terrain toward the brush center elevation.
-    Flatten,
-    /// Smooth local terrain relief.
-    Smooth,
-    /// Stamp directional ridged mountains.
-    MountainRidge,
-}
-
-/// Optional coastline lock for sculpting brushes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrushLock {
-    /// Edit both land and ocean freely.
-    #[default]
-    None,
-    /// Only modify land cells (`effective_elevation_m >= 0`).
-    LandOnly,
-    /// Only modify ocean cells (`effective_elevation_m < 0`).
-    OceanOnly,
-}
-
-/// Single terrain sculpting brush stroke submitted from the UI canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct BrushStroke {
-    /// Sculpting brush operation.
-    pub kind: BrushKind,
-    /// Brush center latitude (`deg`, `[-90, 90]`).
-    pub lat_deg: f64,
-    /// Brush center longitude (`deg`, `[-180, 180]`).
-    pub lon_deg: f64,
-    /// Brush radius on the planetary surface (`km`).
-    pub radius_km: f32,
-    /// Normalized brush strength (`0.0..=1.0`).
-    pub strength: f32,
-    /// Optional target altitude (`m`) for [`BrushKind::SetAltitude`].
-    pub target_elevation_m: Option<f32>,
-    /// Optional land/ocean lock.
-    #[serde(default)]
-    pub lock: BrushLock,
-}
-
-/// Rectangular edit-grid region modified by a brush stroke for incremental GPU texture uploads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirtyRect {
-    /// Left column index (`0..edit_width`).
-    pub x: usize,
-    /// Top row index (`0..edit_height`).
-    pub y: usize,
-    /// Width of the dirty region in cells.
-    pub width: usize,
-    /// Height of the dirty region in cells.
-    pub height: usize,
-    /// Updated terrain revision counter.
-    pub terrain_revision: u64,
 }
 
 /// Point climate & terrain inspection payload returned for hover/click climograph panels.
@@ -535,6 +517,7 @@ pub struct WorldState {
     terrain_revision: u64,
     simulation_stale: bool,
     cache: Option<SimulationCache>,
+    history: TileUndoStack,
 }
 
 impl WorldState {
@@ -549,6 +532,7 @@ impl WorldState {
             terrain_revision: 1,
             simulation_stale: true,
             cache: None,
+            history: TileUndoStack::default(),
         }
     }
 
@@ -615,7 +599,99 @@ impl WorldState {
             min_elevation_m,
             max_elevation_m,
             land_fraction,
+            undo_depth: self.history.undo_depth(),
+            redo_depth: self.history.redo_depth(),
         }
+    }
+
+    /// Replaces the active world from a [`NewWorldSpec`], clearing simulation caches and undo history.
+    pub fn create_world(&mut self, spec: &NewWorldSpec) -> Result<WorldMeta, EngineError> {
+        let (name, elevation) = match spec {
+            NewWorldSpec::BlankOcean {
+                name,
+                width,
+                height,
+                depth_m,
+            } => {
+                let depth = depth_m.unwrap_or(-2_500.0);
+                if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
+                    return Err(EngineError::InvalidParameter {
+                        name: "depth_m",
+                        value: depth,
+                        min: -9_500.0,
+                        max: -1.0,
+                    });
+                }
+                let grid = Grid::new(*width, *height, depth)?;
+                (name.clone(), WorldElevation::new(grid)?)
+            }
+            NewWorldSpec::Procedural {
+                name,
+                width,
+                height,
+                seed,
+            } => {
+                let cfg = ProceduralTerrainConfig {
+                    seed: *seed,
+                    width: *width,
+                    height: *height,
+                    ..ProceduralTerrainConfig::default()
+                };
+                (name.clone(), generate_procedural_world(&cfg)?)
+            }
+            NewWorldSpec::Synthetic {
+                preset,
+                width,
+                height,
+                seed,
+            } => {
+                let kind = match preset.as_str() {
+                    "cordillera" => SyntheticWorldKind::Cordillera,
+                    "supercontinent" => SyntheticWorldKind::Supercontinent,
+                    "archipelago" => SyntheticWorldKind::Archipelago,
+                    _ => {
+                        return Err(EngineError::InvalidImage {
+                            detail: format!("unknown synthetic world preset `{preset}`"),
+                        });
+                    }
+                };
+                let actual_seed = seed.unwrap_or_else(|| kind.default_seed());
+                (
+                    kind.display_name().to_string(),
+                    generate_synthetic_world(kind, *width, *height, actual_seed)?,
+                )
+            }
+        };
+
+        self.replace_elevation(name, elevation);
+        Ok(self.meta())
+    }
+
+    /// Imports an 8-bit or 16-bit PNG heightmap with sea-level calibration and optional
+    /// auto-bathymetry, replacing the active world.
+    pub fn import_heightmap(
+        &mut self,
+        png_bytes: &[u8],
+        cfg: &HeightmapImportConfig,
+    ) -> Result<WorldMeta, EngineError> {
+        let elevation = import_heightmap_png(png_bytes, cfg)?;
+        let title = if cfg.name.trim().is_empty() {
+            "Imported Heightmap".to_string()
+        } else {
+            cfg.name.trim().to_string()
+        };
+        self.replace_elevation(title, elevation);
+        Ok(self.meta())
+    }
+
+    fn replace_elevation(&mut self, name: String, elevation: WorldElevation) {
+        self.name = name;
+        self.elevation = elevation;
+        self.params = PlanetParams::default();
+        self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.simulation_stale = true;
+        self.cache = None;
+        self.history.clear();
     }
 
     /// Runs the full 5-stage climate, classification, and hydrology simulation, caching the
@@ -976,10 +1052,88 @@ impl WorldState {
         })
     }
 
-    /// Applies a terrain sculpting brush stroke (implemented in Milestone 2.3).
-    pub const fn apply_brush(&mut self, _stroke: BrushStroke) -> Result<DirtyRect, EngineError> {
-        Err(EngineError::NotImplemented {
-            feature: "terrain sculpting brushes (Milestone 2.3)",
+    /// Applies a terrain sculpting brush stroke, recording a tile-diff undo entry and returning
+    /// the incremental [`DirtyPatch`] for direct GPU `texSubImage2D` upload.
+    pub fn apply_brush_patch(&mut self, stroke: BrushStroke) -> Result<DirtyPatch, EngineError> {
+        let sea_offset = self.params.sea_level_offset_m;
+        let (x, y, width, height) = apply_brush_to_grid(
+            self.elevation.sculpted_grid_mut(),
+            sea_offset,
+            stroke,
+            &mut self.history,
+        )?;
+        self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.simulation_stale = true;
+        let rect = DirtyRect {
+            x,
+            y,
+            width,
+            height,
+            terrain_revision: self.terrain_revision,
+        };
+        let elevation_bytes =
+            encode_effective_rect_f32(self.elevation.sculpted_grid(), sea_offset, rect);
+        Ok(DirtyPatch {
+            rect,
+            elevation_bytes,
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+        })
+    }
+
+    /// Applies a terrain sculpting brush stroke and returns its [`DirtyRect`].
+    pub fn apply_brush(&mut self, stroke: BrushStroke) -> Result<DirtyRect, EngineError> {
+        self.apply_brush_patch(stroke).map(|patch| patch.rect)
+    }
+
+    /// Undoes the most recent terrain sculpting stroke, returning its incremental [`DirtyPatch`]
+    /// if history was non-empty.
+    pub fn undo_patch(&mut self) -> Option<DirtyPatch> {
+        let (x, y, width, height) = self.history.undo(self.elevation.sculpted_grid_mut())?;
+        self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.simulation_stale = true;
+        let rect = DirtyRect {
+            x,
+            y,
+            width,
+            height,
+            terrain_revision: self.terrain_revision,
+        };
+        let elevation_bytes = encode_effective_rect_f32(
+            self.elevation.sculpted_grid(),
+            self.params.sea_level_offset_m,
+            rect,
+        );
+        Some(DirtyPatch {
+            rect,
+            elevation_bytes,
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+        })
+    }
+
+    /// Reapplies the most recently undone sculpting stroke, returning its incremental [`DirtyPatch`].
+    pub fn redo_patch(&mut self) -> Option<DirtyPatch> {
+        let (x, y, width, height) = self.history.redo(self.elevation.sculpted_grid_mut())?;
+        self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.simulation_stale = true;
+        let rect = DirtyRect {
+            x,
+            y,
+            width,
+            height,
+            terrain_revision: self.terrain_revision,
+        };
+        let elevation_bytes = encode_effective_rect_f32(
+            self.elevation.sculpted_grid(),
+            self.params.sea_level_offset_m,
+            rect,
+        );
+        Some(DirtyPatch {
+            rect,
+            elevation_bytes,
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
         })
     }
 
@@ -1227,8 +1381,8 @@ mod tests {
     }
 
     #[test]
-    fn brush_and_export_return_typed_not_implemented_and_invalid_sim_fails() {
-        let mut state = WorldState::new_procedural("test", 32, 16, 1).expect("world builds");
+    fn brush_undo_redo_and_new_world_work_end_to_end() {
+        let mut state = WorldState::new_procedural("test", 64, 32, 1).expect("world builds");
         assert!(matches!(
             state.run_simulation(
                 PlanetParams::default(),
@@ -1237,18 +1391,56 @@ mod tests {
             ),
             Err(EngineError::InvalidDimensions { .. })
         ));
-        assert!(matches!(
-            state.apply_brush(BrushStroke {
-                kind: BrushKind::Raise,
+
+        let before = state
+            .layer_binary(LayerId::Elevation, None)
+            .expect("elevation before");
+
+        let patch = state
+            .apply_brush_patch(BrushStroke {
+                kind: crate::sculpt::BrushKind::Raise,
                 lat_deg: 0.0,
                 lon_deg: 0.0,
-                radius_km: 100.0,
-                strength: 0.5,
+                radius_km: 600.0,
+                strength: 0.8,
+                falloff: crate::sculpt::BrushFalloff::Smooth,
                 target_elevation_m: None,
-                lock: BrushLock::None,
-            }),
-            Err(EngineError::NotImplemented { .. })
-        ));
+                lock: crate::sculpt::BrushLock::None,
+                stroke_id: Some(7),
+                seed: None,
+            })
+            .expect("brush succeeds");
+        assert!(patch.can_undo);
+        assert!(!patch.can_redo);
+        assert_eq!(
+            patch.elevation_bytes.len(),
+            patch.rect.width * patch.rect.height * 4
+        );
+
+        let undone = state.undo_patch().expect("undo returns dirty patch");
+        assert!(!undone.can_undo);
+        assert!(undone.can_redo);
+        let after_undo = state
+            .layer_binary(LayerId::Elevation, None)
+            .expect("elevation after undo");
+        assert_eq!(before.bytes, after_undo.bytes);
+
+        let redone = state.redo_patch().expect("redo returns dirty patch");
+        assert!(redone.can_undo);
+        assert!(!redone.can_redo);
+
+        let blank_meta = state
+            .create_world(&NewWorldSpec::BlankOcean {
+                name: "Blank Sea".to_string(),
+                width: 32,
+                height: 16,
+                depth_m: Some(-3_000.0),
+            })
+            .expect("blank ocean builds");
+        assert_eq!(blank_meta.edit_width, 32);
+        assert_eq!(blank_meta.undo_depth, 0);
+        assert!(blank_meta.land_fraction < 1e-6);
+
         assert!(matches!(
             state.export_file(&ExportRequest {
                 format: ExportFormat::PngRender,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Maximize2, Minus, Plus } from "lucide-react";
 
-import type { LayerId, RiverNetwork } from "../bridge";
+import type { DirtyPatch, LayerId, RiverNetwork } from "../bridge";
 import { LAYER_SPECS } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
 import {
@@ -25,10 +25,18 @@ export interface HoverSample {
   elevationM: number | null;
 }
 
+export interface BrushStampEvent {
+  lat: number;
+  lon: number;
+  strokeId: number;
+  flattenAnchorM: number | null;
+}
+
 export interface WebGLMapCanvasHandle {
   zoomIn: () => void;
   zoomOut: () => void;
   resetCamera: () => void;
+  applyElevationPatch: (patch: DirtyPatch) => void;
 }
 
 interface VectorFieldData {
@@ -61,17 +69,22 @@ interface WebGLMapCanvasProps {
   /** Optional left/right pixel insets so floating HUD controls never overlap floating panels. */
   hudInsetLeftPx?: number;
   hudInsetRightPx?: number;
+  hudTransitionDisabled?: boolean;
   /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
   bottomCenterSlot?: React.ReactNode;
   onHover: (sample: HoverSample | null) => void;
   onSelectPoint: (lat: number, lon: number) => void;
-  onBrushAttempt?: (lat: number, lon: number) => void;
+  onBrushStamp?: (stamp: BrushStampEvent) => void;
   onZoomChange?: (label: string) => void;
 }
 
 interface DragState {
   pointerId: number;
   mode: "pan" | "brush";
+  strokeId: number;
+  flattenAnchorM: number | null;
+  lastStampX: number;
+  lastStampY: number;
   startX: number;
   startY: number;
   lastX: number;
@@ -103,16 +116,18 @@ export function WebGLMapCanvas({
   pinnedPoint,
   hudInsetLeftPx = 12,
   hudInsetRightPx = 12,
+  hudTransitionDisabled = false,
   bottomCenterSlot,
   onHover,
   onSelectPoint,
-  onBrushAttempt,
+  onBrushStamp,
   onZoomChange,
 }: WebGLMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<MapRenderer | null>(null);
   const dragRef = useRef<DragState | null>(null);
+  const nextStrokeIdRef = useRef<number>(1);
 
   const [viewport, setViewport] = useState<{ width: number; height: number; dpr: number }>({
     width: 0,
@@ -154,14 +169,52 @@ export function WebGLMapCanvas({
     }
   }, [viewMode]);
 
+  const applyElevationPatch = useCallback(
+    (patch: DirtyPatch) => {
+      const renderer = rendererRef.current;
+      const canvas = canvasRef.current;
+      if (!renderer || !canvas) return;
+      const { x, y, width, height } = patch.rect;
+
+      // Patch CPU elevation buffer in-place so hover readouts & Flatten anchor stay live
+      if (elevationBuffer && editWidth > 0 && editHeight > 0) {
+        const dst = new Float32Array(elevationBuffer);
+        for (let dy = 0; dy < height; dy++) {
+          const dstRow = (y + dy) * editWidth + x;
+          const srcRow = dy * width;
+          dst.set(patch.elevation.subarray(srcRow, srcRow + width), dstRow);
+        }
+      }
+
+      // Fast partial GPU texture upload via texSubImage2D + immediate frame redraw
+      renderer.updateElevationRect(x, y, width, height, patch.elevation);
+      const pixelW = Math.max(1, Math.floor(viewport.width * viewport.dpr));
+      const pixelH = Math.max(1, Math.floor(viewport.height * viewport.dpr));
+      renderer.render(viewMode, pixelW, pixelH, cam2d, cam3d, overlays);
+    },
+    [
+      cam2d,
+      cam3d,
+      editHeight,
+      editWidth,
+      elevationBuffer,
+      overlays,
+      viewMode,
+      viewport.dpr,
+      viewport.height,
+      viewport.width,
+    ],
+  );
+
   useImperativeHandle(
     ref,
     () => ({
       zoomIn: () => zoomStep(1.45),
       zoomOut: () => zoomStep(1 / 1.45),
       resetCamera,
+      applyElevationPatch,
     }),
-    [resetCamera, zoomStep],
+    [applyElevationPatch, resetCamera, zoomStep],
   );
 
   useEffect(() => {
@@ -364,10 +417,17 @@ export function WebGLMapCanvas({
 
     event.currentTarget.setPointerCapture(event.pointerId);
     const shouldBrush = event.button === 0 && isBrushMode;
+    const strokeId = shouldBrush ? nextStrokeIdRef.current++ : 0;
+    const sample = shouldBrush ? sampleAtClientPos(event.clientX, event.clientY) : null;
+    const flattenAnchorM = sample?.elevationM ?? null;
 
     dragRef.current = {
       pointerId: event.pointerId,
       mode: shouldBrush ? "brush" : "pan",
+      strokeId,
+      flattenAnchorM,
+      lastStampX: event.clientX,
+      lastStampY: event.clientY,
       startX: event.clientX,
       startY: event.clientY,
       lastX: event.clientX,
@@ -377,11 +437,13 @@ export function WebGLMapCanvas({
 
     if (!shouldBrush) {
       setIsPanning(true);
-    } else {
-      const sample = sampleAtClientPos(event.clientX, event.clientY);
-      if (sample && onBrushAttempt) {
-        onBrushAttempt(sample.lat, sample.lon);
-      }
+    } else if (sample && onBrushStamp) {
+      onBrushStamp({
+        lat: sample.lat,
+        lon: sample.lon,
+        strokeId,
+        flattenAnchorM,
+      });
     }
   };
 
@@ -402,7 +464,26 @@ export function WebGLMapCanvas({
         drag.lastY = event.clientY;
         drag.movedPx += Math.hypot(dx, dy);
 
-        if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
+        if (drag.mode === "brush" && onBrushStamp) {
+          const distSinceStamp = Math.hypot(
+            event.clientX - drag.lastStampX,
+            event.clientY - drag.lastStampY,
+          );
+          const minStepPx = Math.max(4, brushRadiusPx * 0.22);
+          if (distSinceStamp >= minStepPx) {
+            const sample = sampleAtClientPos(event.clientX, event.clientY);
+            if (sample) {
+              drag.lastStampX = event.clientX;
+              drag.lastStampY = event.clientY;
+              onBrushStamp({
+                lat: sample.lat,
+                lon: sample.lon,
+                strokeId: drag.strokeId,
+                flattenAnchorM: drag.flattenAnchorM,
+              });
+            }
+          }
+        } else if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
           const aspect = rect.width / rect.height;
           if (viewMode === "2d") {
             setCam2d((prev) => {
@@ -484,15 +565,13 @@ export function WebGLMapCanvas({
   };
 
   // Brush reticle screen radius derived from physical km radius at current zoom
-  const brushRadiusPx = useMemo(() => {
-    if (!isBrushMode || viewport.width <= 0 || viewport.height <= 0) {
-      return 0;
-    }
+  let brushRadiusPx = 0;
+  if (isBrushMode && viewport.width > 0 && viewport.height > 0) {
     const aspect = viewport.width / viewport.height;
     const { halfLatDeg } = worldHalfSpan2D(aspect, cam2d.zoom);
     const radiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
-    return Math.max(8, Math.min(260, (radiusDeg / halfLatDeg) * (viewport.height * 0.5)));
-  }, [brushRadiusKm, cam2d.zoom, isBrushMode, viewport.height, viewport.width]);
+    brushRadiusPx = Math.max(8, Math.min(260, (radiusDeg / halfLatDeg) * (viewport.height * 0.5)));
+  }
 
   // Project pinned inspection marker to normalized viewport coordinates
   const markerScreen = useMemo(() => {
@@ -594,7 +673,9 @@ export function WebGLMapCanvas({
       {/* Unified Bottom HUD Strip (Legend | Optional Timeline | Zoom Controls) — zero overlap */}
       <div
         style={{ left: `${hudInsetLeftPx}px`, right: `${hudInsetRightPx}px` }}
-        className="pointer-events-none absolute bottom-3 flex items-end justify-between gap-2 transition-[left,right] duration-150"
+        className={`pointer-events-none absolute bottom-3 flex items-end justify-between gap-2 ${
+          hudTransitionDisabled ? "" : "transition-[left,right] duration-150"
+        }`}
       >
         {/* Active Layer Colorscale Legend */}
         <div
@@ -625,7 +706,7 @@ export function WebGLMapCanvas({
 
         {/* Center Slot (e.g. TimelineBar) */}
         {bottomCenterSlot && (
-          <div className="pointer-events-auto flex min-w-0 justify-center overflow-x-auto">
+          <div className="pointer-events-auto min-w-0 max-w-full overflow-x-auto">
             {bottomCenterSlot}
           </div>
         )}

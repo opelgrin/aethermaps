@@ -146,6 +146,20 @@ export class MapRenderer {
     this.hasElevation = true;
   }
 
+  updateElevationRect(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    subData: Float32Array,
+  ): void {
+    if (!this.hasElevation || width <= 0 || height <= 0) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.elevTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RED, gl.FLOAT, subData);
+  }
+
   setDataLayer(
     layer: LayerId,
     buffer: ArrayBuffer,

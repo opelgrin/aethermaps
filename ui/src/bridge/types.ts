@@ -217,6 +217,8 @@ export interface WorldMeta {
   min_elevation_m: number;
   max_elevation_m: number;
   land_fraction: number;
+  undo_depth: number;
+  redo_depth: number;
 }
 
 export type SimStage =
@@ -258,6 +260,8 @@ export type BrushKind =
   | "smooth"
   | "mountain_ridge";
 
+export type BrushFalloff = "smooth" | "linear" | "sharp";
+
 export type BrushLock = "none" | "land_only" | "ocean_only";
 
 export interface BrushStroke {
@@ -266,8 +270,11 @@ export interface BrushStroke {
   lon_deg: number;
   radius_km: number;
   strength: number;
+  falloff?: BrushFalloff;
   target_elevation_m?: number;
   lock?: BrushLock;
+  stroke_id?: number;
+  seed?: number;
 }
 
 export interface DirtyRect {
@@ -276,6 +283,48 @@ export interface DirtyRect {
   width: number;
   height: number;
   terrain_revision: number;
+}
+
+export interface DirtyPatch {
+  rect: DirtyRect;
+  /** Row-major `f32` effective elevation values covering `rect` (`width * height` floats). */
+  elevation: Float32Array;
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+export type NewWorldSpec =
+  | {
+      mode: "blank_ocean";
+      name: string;
+      width: number;
+      height: number;
+      depth_m?: number;
+    }
+  | {
+      mode: "procedural";
+      name: string;
+      width: number;
+      height: number;
+      seed: number;
+    }
+  | {
+      mode: "synthetic";
+      preset: "cordillera" | "supercontinent" | "archipelago";
+      width: number;
+      height: number;
+      seed?: number;
+    };
+
+export interface HeightmapImportConfig {
+  name: string;
+  target_width: number;
+  target_height: number;
+  min_elevation_m: number;
+  max_elevation_m: number;
+  sea_level_norm: number;
+  auto_bathymetry: boolean;
+  seed?: number;
 }
 
 export interface CellClimateReport {
@@ -321,8 +370,50 @@ export interface EngineBridge {
   getWorldMeta(): Promise<WorldMeta>;
   fetchLayerBinary(layer: LayerId, month?: number): Promise<ArrayBuffer>;
   fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork>;
-  applyBrush(stroke: BrushStroke): Promise<DirtyRect>;
+  applyBrush(stroke: BrushStroke): Promise<DirtyPatch>;
+  undoTerrain(): Promise<DirtyPatch | null>;
+  redoTerrain(): Promise<DirtyPatch | null>;
+  createWorld(spec: NewWorldSpec): Promise<WorldMeta>;
+  importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   runSimulation(params: PlanetParams, onProgress: ProgressCb): Promise<SimSummary>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
   exportFile(req: ExportRequest): Promise<void>;
+}
+
+const DIRTY_PATCH_HEADER_BYTES = 28;
+
+/**
+ * Decodes the 28-byte little-endian binary header + zero-copy `Float32Array` elevation patch
+ * emitted by `DirtyPatch::to_wire_bytes()` in Rust.
+ */
+export function decodeDirtyPatchWire(buffer: ArrayBuffer): DirtyPatch {
+  if (buffer.byteLength < DIRTY_PATCH_HEADER_BYTES) {
+    throw new Error(`DirtyPatch binary payload too small (${buffer.byteLength} bytes)`);
+  }
+  const view = new DataView(buffer);
+  const x = view.getUint32(0, true);
+  const y = view.getUint32(4, true);
+  const width = view.getUint32(8, true);
+  const height = view.getUint32(12, true);
+  const revLo = view.getUint32(16, true);
+  const revHi = view.getUint32(20, true);
+  const terrain_revision = revHi * 4_294_967_296 + revLo;
+  const flags = view.getUint32(24, true);
+  const canUndo = (flags & 1) !== 0;
+  const canRedo = (flags & 2) !== 0;
+
+  const expectedFloats = width * height;
+  const expectedBytes = DIRTY_PATCH_HEADER_BYTES + expectedFloats * 4;
+  if (buffer.byteLength !== expectedBytes) {
+    throw new Error(
+      `DirtyPatch byte length mismatch: expected ${expectedBytes}, got ${buffer.byteLength}`,
+    );
+  }
+  const elevation = new Float32Array(buffer, DIRTY_PATCH_HEADER_BYTES, expectedFloats);
+  return {
+    rect: { x, y, width, height, terrain_revision },
+    elevation,
+    canUndo,
+    canRedo,
+  };
 }

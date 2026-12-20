@@ -10,8 +10,10 @@ pub mod elevation;
 pub mod error;
 pub mod grid;
 pub mod hydrology;
+pub mod import;
 pub mod noise;
 pub mod params;
+pub mod sculpt;
 mod solar;
 pub mod spherical_pde;
 pub mod terrain;
@@ -42,8 +44,13 @@ pub use hydrology::{
     D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
     RiverNetwork, RiverPolyline, compute_hydrology, compute_hydrology_with_config,
 };
+pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;
+pub use sculpt::{
+    BrushFalloff, BrushKind, BrushLock, BrushStroke, DirtyPatch, DirtyRect, MAX_UNDO_STEPS,
+    TileUndoStack, apply_brush_to_grid, encode_effective_rect_f32,
+};
 pub use spherical_pde::{
     AdvectionForm, CellKind, PdeSolution, PdeSolveStats, PdeSolverConfig, SphericalGeometry,
     SphericalPdeSpec, solve_spherical_pde,
@@ -53,9 +60,8 @@ pub use terrain::{
     generate_synthetic_world,
 };
 pub use world_state::{
-    BrushKind, BrushLock, BrushStroke, CellClimateReport, DirtyRect, ExportFormat, ExportRequest,
-    LayerBinary, LayerDtype, LayerGridKind, LayerId, SimProgressEvent, SimSummary, WorldMeta,
-    WorldState,
+    CellClimateReport, ExportFormat, ExportRequest, LayerBinary, LayerDtype, LayerGridKind,
+    LayerId, NewWorldSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).
