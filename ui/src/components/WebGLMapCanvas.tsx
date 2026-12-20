@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Maximize2, Minus, Plus } from "lucide-react";
 
 import type { LayerId, RiverNetwork } from "../bridge";
 import { LAYER_SPECS } from "../bridge";
+import type { ActiveTool } from "../lib/hotkeys";
 import {
   clampLatDeg,
   latLonToScreen2D,
@@ -24,6 +25,12 @@ export interface HoverSample {
   elevationM: number | null;
 }
 
+export interface WebGLMapCanvasHandle {
+  zoomIn: () => void;
+  zoomOut: () => void;
+  resetCamera: () => void;
+}
+
 interface VectorFieldData {
   u: ArrayBuffer;
   v: ArrayBuffer;
@@ -32,7 +39,11 @@ interface VectorFieldData {
 }
 
 interface WebGLMapCanvasProps {
+  ref?: React.Ref<WebGLMapCanvasHandle>;
   viewMode: ViewMode;
+  activeTool: ActiveTool;
+  brushRadiusKm: number;
+  spacePanActive: boolean;
   layer: LayerId;
   month: number | null;
   editWidth: number;
@@ -47,12 +58,20 @@ interface WebGLMapCanvasProps {
   oceanCurrentField: VectorFieldData | null;
   overlays: OverlayOptions;
   pinnedPoint: { lat: number; lon: number } | null;
+  /** Optional left/right pixel insets so floating HUD controls never overlap floating panels. */
+  hudInsetLeftPx?: number;
+  hudInsetRightPx?: number;
+  /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
+  bottomCenterSlot?: React.ReactNode;
   onHover: (sample: HoverSample | null) => void;
   onSelectPoint: (lat: number, lon: number) => void;
+  onBrushAttempt?: (lat: number, lon: number) => void;
+  onZoomChange?: (label: string) => void;
 }
 
 interface DragState {
   pointerId: number;
+  mode: "pan" | "brush";
   startX: number;
   startY: number;
   lastX: number;
@@ -60,8 +79,14 @@ interface DragState {
   movedPx: number;
 }
 
+const KM_PER_DEG_LAT = 111.195;
+
 export function WebGLMapCanvas({
+  ref,
   viewMode,
+  activeTool,
+  brushRadiusKm,
+  spacePanActive,
   layer,
   month,
   editWidth,
@@ -76,8 +101,13 @@ export function WebGLMapCanvas({
   oceanCurrentField,
   overlays,
   pinnedPoint,
+  hudInsetLeftPx = 12,
+  hudInsetRightPx = 12,
+  bottomCenterSlot,
   onHover,
   onSelectPoint,
+  onBrushAttempt,
+  onZoomChange,
 }: WebGLMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -92,10 +122,56 @@ export function WebGLMapCanvas({
   const [cam2d, setCam2d] = useState<Camera2D>(DEFAULT_CAMERA_2D);
   const [cam3d, setCam3d] = useState<Camera3D>(DEFAULT_CAMERA_3D);
   const [glError, setGlError] = useState<string | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [cursorLocal, setCursorLocal] = useState<{ x: number; y: number } | null>(null);
 
+  const isBrushMode = viewMode === "2d" && activeTool !== "inspect" && !spacePanActive;
   const spec = LAYER_SPECS[layer];
   const lutPreview = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+
+  const zoomStep = useCallback(
+    (multiplier: number) => {
+      if (viewMode === "2d") {
+        setCam2d((prev) => ({
+          ...prev,
+          zoom: Math.max(0.85, Math.min(16, prev.zoom * multiplier)),
+        }));
+      } else {
+        setCam3d((prev) => ({
+          ...prev,
+          distance: Math.max(1.32, Math.min(4.8, prev.distance / multiplier)),
+        }));
+      }
+    },
+    [viewMode],
+  );
+
+  const resetCamera = useCallback(() => {
+    if (viewMode === "2d") {
+      setCam2d(DEFAULT_CAMERA_2D);
+    } else {
+      setCam3d(DEFAULT_CAMERA_3D);
+    }
+  }, [viewMode]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      zoomIn: () => zoomStep(1.45),
+      zoomOut: () => zoomStep(1 / 1.45),
+      resetCamera,
+    }),
+    [resetCamera, zoomStep],
+  );
+
+  useEffect(() => {
+    if (!onZoomChange) return;
+    onZoomChange(
+      viewMode === "2d"
+        ? `${cam2d.zoom.toFixed(1)}× · ${cam2d.centerLon.toFixed(0)}°E`
+        : "3D Orbit",
+    );
+  }, [cam2d.centerLon, cam2d.zoom, onZoomChange, viewMode]);
 
   // Initialize single WebGL2 renderer instance on mount
   useEffect(() => {
@@ -282,52 +358,73 @@ export function WebGLMapCanvas({
   );
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (event.button !== 0) return;
+    // Allow middle-button (1) or right-button (2) to always pan even while a brush is selected
+    const isAuxPan = event.button === 1 || event.button === 2;
+    if (event.button !== 0 && !isAuxPan) return;
+
     event.currentTarget.setPointerCapture(event.pointerId);
+    const shouldBrush = event.button === 0 && isBrushMode;
+
     dragRef.current = {
       pointerId: event.pointerId,
+      mode: shouldBrush ? "brush" : "pan",
       startX: event.clientX,
       startY: event.clientY,
       lastX: event.clientX,
       lastY: event.clientY,
       movedPx: 0,
     };
-    setIsDragging(true);
+
+    if (!shouldBrush) {
+      setIsPanning(true);
+    } else {
+      const sample = sampleAtClientPos(event.clientX, event.clientY);
+      if (sample && onBrushAttempt) {
+        onBrushAttempt(sample.lat, sample.lon);
+      }
+    }
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    const drag = dragRef.current;
     const canvas = canvasRef.current;
-    if (drag && drag.pointerId === event.pointerId && canvas) {
-      const dx = event.clientX - drag.lastX;
-      const dy = event.clientY - drag.lastY;
-      drag.lastX = event.clientX;
-      drag.lastY = event.clientY;
-      drag.movedPx += Math.hypot(dx, dy);
-
+    if (canvas) {
       const rect = canvas.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const aspect = rect.width / rect.height;
-        if (viewMode === "2d") {
-          setCam2d((prev) => {
-            const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
-            const dLon = (-dx / rect.width) * (2 * halfLonDeg);
-            const dLat = (dy / rect.height) * (2 * halfLatDeg);
-            return {
-              ...prev,
-              centerLon: wrapLonDeg(prev.centerLon + dLon),
-              centerLat: clampLatDeg(prev.centerLat + dLat, 85),
-            };
-          });
-        } else {
-          setCam3d((prev) => {
-            const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
-            return {
-              ...prev,
-              yaw: prev.yaw - dx * sensitivity,
-              pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
-            };
-          });
+      setCursorLocal({
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      });
+
+      const drag = dragRef.current;
+      if (drag && drag.pointerId === event.pointerId) {
+        const dx = event.clientX - drag.lastX;
+        const dy = event.clientY - drag.lastY;
+        drag.lastX = event.clientX;
+        drag.lastY = event.clientY;
+        drag.movedPx += Math.hypot(dx, dy);
+
+        if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
+          const aspect = rect.width / rect.height;
+          if (viewMode === "2d") {
+            setCam2d((prev) => {
+              const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
+              const dLon = (-dx / rect.width) * (2 * halfLonDeg);
+              const dLat = (dy / rect.height) * (2 * halfLatDeg);
+              return {
+                ...prev,
+                centerLon: wrapLonDeg(prev.centerLon + dLon),
+                centerLat: clampLatDeg(prev.centerLat + dLat, 85),
+              };
+            });
+          } else {
+            setCam3d((prev) => {
+              const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
+              return {
+                ...prev,
+                yaw: prev.yaw - dx * sensitivity,
+                pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
+              };
+            });
+          }
         }
       }
     }
@@ -341,11 +438,11 @@ export function WebGLMapCanvas({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const wasClick = drag.movedPx < 5;
+    const wasInspectClick = drag.mode === "pan" && event.button === 0 && drag.movedPx < 5;
     dragRef.current = null;
-    setIsDragging(false);
+    setIsPanning(false);
 
-    if (wasClick) {
+    if (wasInspectClick) {
       const sample = sampleAtClientPos(event.clientX, event.clientY);
       if (sample) {
         onSelectPoint(sample.lat, sample.lon);
@@ -381,32 +478,21 @@ export function WebGLMapCanvas({
     } else {
       setCam3d((prev) => ({
         ...prev,
-        distance: Math.max(1.32, Math.min(4.6, prev.distance / factor)),
+        distance: Math.max(1.32, Math.min(4.8, prev.distance / factor)),
       }));
     }
   };
 
-  const zoomStep = (multiplier: number) => {
-    if (viewMode === "2d") {
-      setCam2d((prev) => ({
-        ...prev,
-        zoom: Math.max(0.85, Math.min(16, prev.zoom * multiplier)),
-      }));
-    } else {
-      setCam3d((prev) => ({
-        ...prev,
-        distance: Math.max(1.32, Math.min(4.6, prev.distance / multiplier)),
-      }));
+  // Brush reticle screen radius derived from physical km radius at current zoom
+  const brushRadiusPx = useMemo(() => {
+    if (!isBrushMode || viewport.width <= 0 || viewport.height <= 0) {
+      return 0;
     }
-  };
-
-  const resetCamera = () => {
-    if (viewMode === "2d") {
-      setCam2d(DEFAULT_CAMERA_2D);
-    } else {
-      setCam3d(DEFAULT_CAMERA_3D);
-    }
-  };
+    const aspect = viewport.width / viewport.height;
+    const { halfLatDeg } = worldHalfSpan2D(aspect, cam2d.zoom);
+    const radiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
+    return Math.max(8, Math.min(260, (radiusDeg / halfLatDeg) * (viewport.height * 0.5)));
+  }, [brushRadiusKm, cam2d.zoom, isBrushMode, viewport.height, viewport.width]);
 
   // Project pinned inspection marker to normalized viewport coordinates
   const markerScreen = useMemo(() => {
@@ -434,6 +520,14 @@ export function WebGLMapCanvas({
     return `linear-gradient(to right, ${stops.join(", ")})`;
   }, [lutPreview]);
 
+  const cursorClass = isPanning
+    ? "cursor-grabbing"
+    : spacePanActive
+      ? "cursor-grab"
+      : isBrushMode
+        ? "cursor-none"
+        : "cursor-crosshair";
+
   return (
     <div
       ref={containerRef}
@@ -446,12 +540,16 @@ export function WebGLMapCanvas({
         data-rendered-layer={dataBuffer ? layer : ""}
         data-camera-lon={cam2d.centerLon.toFixed(1)}
         data-camera-zoom={cam2d.zoom.toFixed(2)}
-        className={`block h-full w-full ${isDragging ? "cursor-grabbing" : "cursor-crosshair"}`}
+        className={`block h-full w-full ${cursorClass}`}
+        onContextMenu={(e) => e.preventDefault()}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        onPointerLeave={() => onHover(null)}
+        onPointerLeave={() => {
+          setCursorLocal(null);
+          onHover(null);
+        }}
         onWheel={handleWheel}
       />
 
@@ -461,6 +559,22 @@ export function WebGLMapCanvas({
           className="absolute inset-4 flex items-center justify-center rounded-lg border border-rose-800 bg-rose-950/90 p-6 text-sm text-rose-200"
         >
           WebGL2 initialization failed: {glError}
+        </div>
+      )}
+
+      {/* Physically Scaled Sculpting Brush Cursor Reticle */}
+      {isBrushMode && cursorLocal && brushRadiusPx > 0 && (
+        <div
+          data-testid="brush-reticle"
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-sky-300/90 bg-sky-400/10 shadow-[0_0_0_1px_rgba(2,6,23,0.7)]"
+          style={{
+            left: `${cursorLocal.x}px`,
+            top: `${cursorLocal.y}px`,
+            width: `${brushRadiusPx * 2}px`,
+            height: `${brushRadiusPx * 2}px`,
+          }}
+        >
+          <div className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
         </div>
       )}
 
@@ -477,66 +591,75 @@ export function WebGLMapCanvas({
         </div>
       )}
 
-      {/* Active Layer Colorscale Legend */}
+      {/* Unified Bottom HUD Strip (Legend | Optional Timeline | Zoom Controls) — zero overlap */}
       <div
-        data-testid="map-legend"
-        className="pointer-events-none absolute bottom-3 left-3 flex flex-col gap-1 rounded-md border border-slate-800/90 bg-slate-950/80 px-3 py-2 text-[11px] text-slate-200 shadow-lg backdrop-blur-xs"
+        style={{ left: `${hudInsetLeftPx}px`, right: `${hudInsetRightPx}px` }}
+        className="pointer-events-none absolute bottom-3 flex items-end justify-between gap-2 transition-[left,right] duration-150"
       >
-        <div className="flex items-center justify-between gap-4 font-medium">
-          <span>{spec.label}</span>
-          <span className="font-mono text-[10px] text-slate-400 uppercase">
-            {viewMode === "2d"
-              ? `${cam2d.zoom.toFixed(1)}× · ${cam2d.centerLon.toFixed(0)}°E`
-              : "3D Globe"}
-          </span>
+        {/* Active Layer Colorscale Legend */}
+        <div
+          data-testid="map-legend"
+          className="flex shrink-0 flex-col gap-1 rounded-lg border border-slate-700/70 bg-slate-950/82 px-2.5 py-1.5 text-[11px] text-slate-200 shadow-xl backdrop-blur-md"
+        >
+          <div className="flex items-center justify-between gap-3 font-medium">
+            <span>{spec.label}</span>
+            <span className="font-mono text-[10px] text-slate-400 uppercase">
+              {viewMode === "2d" ? `${cam2d.zoom.toFixed(1)}×` : "3D"}
+            </span>
+          </div>
+          {legendGradientCss ? (
+            <>
+              <div
+                className="h-1.5 w-32 rounded-xs border border-slate-700/80"
+                style={{ background: legendGradientCss }}
+              />
+              <div className="flex justify-between font-mono text-[9px] text-slate-400">
+                <span>{lutPreview.legendMinLabel}</span>
+                <span>{lutPreview.legendMaxLabel}</span>
+              </div>
+            </>
+          ) : (
+            <div className="text-[10px] text-slate-400">{lutPreview.legendMinLabel}</div>
+          )}
         </div>
-        {legendGradientCss ? (
-          <>
-            <div
-              className="h-2 w-44 rounded-xs border border-slate-700/80"
-              style={{ background: legendGradientCss }}
-            />
-            <div className="flex justify-between font-mono text-[10px] text-slate-400">
-              <span>{lutPreview.legendMinLabel}</span>
-              <span>{lutPreview.legendMaxLabel}</span>
-            </div>
-          </>
-        ) : (
-          <div className="text-[10px] text-slate-400">
-            {lutPreview.legendMinLabel} · Click map to inspect
+
+        {/* Center Slot (e.g. TimelineBar) */}
+        {bottomCenterSlot && (
+          <div className="pointer-events-auto flex min-w-0 justify-center overflow-x-auto">
+            {bottomCenterSlot}
           </div>
         )}
-      </div>
 
-      {/* Viewport Navigation Controls */}
-      <div className="absolute right-3 bottom-3 flex items-center gap-1 rounded-md border border-slate-800/90 bg-slate-950/80 p-1 shadow-lg backdrop-blur-xs">
-        <button
-          type="button"
-          title="Zoom in"
-          data-testid="zoom-in-btn"
-          onClick={() => zoomStep(1.45)}
-          className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-        >
-          <Plus className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="Zoom out"
-          data-testid="zoom-out-btn"
-          onClick={() => zoomStep(1 / 1.45)}
-          className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-        >
-          <Minus className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          title="Reset camera"
-          data-testid="reset-view-btn"
-          onClick={resetCamera}
-          className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-        >
-          <Maximize2 className="h-3.5 w-3.5" />
-        </button>
+        {/* Viewport Navigation Controls */}
+        <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-700/70 bg-slate-950/82 p-1 shadow-xl backdrop-blur-md">
+          <button
+            type="button"
+            title="Zoom in (+)"
+            data-testid="zoom-in-btn"
+            onClick={() => zoomStep(1.45)}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Zoom out (-)"
+            data-testid="zoom-out-btn"
+            onClick={() => zoomStep(1 / 1.45)}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Reset camera (0)"
+            data-testid="reset-view-btn"
+            onClick={resetCamera}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
     </div>
   );
