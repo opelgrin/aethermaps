@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 
 import { MONTH_LABELS } from "../lib/colorscales";
 
@@ -25,7 +25,7 @@ const PLOT_H = CHART_H - PAD_TOP - PAD_BOTTOM;
  * - Amber-coral monthly temperature line (left axis, °C) with 0 °C freezing reference
  * - Bidirectional sync with the editor's active month timeline (click a month to scrub)
  */
-export function Climograph({
+export const Climograph = memo(function Climograph({
   monthlyTempC,
   monthlyPrecipMm,
   selectedMonth,
@@ -34,29 +34,48 @@ export function Climograph({
 }: ClimographProps) {
   const [hoveredMonth, setHoveredMonth] = useState<number | null>(null);
 
-  if (monthlyTempC.length !== 12 || monthlyPrecipMm.length !== 12) {
+  const layout = useMemo(() => {
+    if (monthlyTempC.length !== 12 || monthlyPrecipMm.length !== 12) {
+      return null;
+    }
+    const minT = Math.min(...monthlyTempC);
+    const maxT = Math.max(...monthlyTempC);
+    const tMinBound = Math.min(-10, Math.floor((minT - 4) / 10) * 10);
+    const tMaxBound = Math.max(30, Math.ceil((maxT + 4) / 10) * 10);
+    const tSpan = Math.max(tMaxBound - tMinBound, 10);
+
+    const maxP = Math.max(...monthlyPrecipMm, 50);
+    const pMaxBound = Math.ceil(maxP / 50) * 50;
+
+    const colW = PLOT_W / 12;
+    const xForMonth = (m: number) => PAD_LEFT + (m + 0.5) * colW;
+    const yForTemp = (t: number) => PAD_TOP + (1 - (t - tMinBound) / tSpan) * PLOT_H;
+    const yForPrecip = (p: number) => PAD_TOP + (1 - Math.max(0, p) / pMaxBound) * PLOT_H;
+
+    const linePoints = monthlyTempC
+      .map((t, m) => `${xForMonth(m).toFixed(1)},${yForTemp(t).toFixed(1)}`)
+      .join(" ");
+
+    const zeroY = tMinBound <= 0 && tMaxBound >= 0 ? yForTemp(0) : null;
+    return {
+      tMinBound,
+      tMaxBound,
+      pMaxBound,
+      colW,
+      xForMonth,
+      yForTemp,
+      yForPrecip,
+      linePoints,
+      zeroY,
+    };
+  }, [monthlyTempC, monthlyPrecipMm]);
+
+  if (!layout) {
     return null;
   }
 
-  const minT = Math.min(...monthlyTempC);
-  const maxT = Math.max(...monthlyTempC);
-  const tMinBound = Math.min(-10, Math.floor((minT - 4) / 10) * 10);
-  const tMaxBound = Math.max(30, Math.ceil((maxT + 4) / 10) * 10);
-  const tSpan = Math.max(tMaxBound - tMinBound, 10);
-
-  const maxP = Math.max(...monthlyPrecipMm, 50);
-  const pMaxBound = Math.ceil(maxP / 50) * 50;
-
-  const colW = PLOT_W / 12;
-  const xForMonth = (m: number) => PAD_LEFT + (m + 0.5) * colW;
-  const yForTemp = (t: number) => PAD_TOP + (1 - (t - tMinBound) / tSpan) * PLOT_H;
-  const yForPrecip = (p: number) => PAD_TOP + (1 - Math.max(0, p) / pMaxBound) * PLOT_H;
-
-  const linePoints = monthlyTempC
-    .map((t, m) => `${xForMonth(m).toFixed(1)},${yForTemp(t).toFixed(1)}`)
-    .join(" ");
-
-  const zeroY = tMinBound <= 0 && tMaxBound >= 0 ? yForTemp(0) : null;
+  const { tMinBound, tMaxBound, pMaxBound, colW, xForMonth, yForTemp, yForPrecip, linePoints, zeroY } =
+    layout;
   const focusMonth = hoveredMonth ?? selectedMonth;
   const focusTemp = focusMonth !== null ? (monthlyTempC[focusMonth] ?? null) : null;
   const focusPrecip = focusMonth !== null ? (monthlyPrecipMm[focusMonth] ?? null) : null;
@@ -282,4 +301,4 @@ export function Climograph({
       </div>
     </div>
   );
-}
+});

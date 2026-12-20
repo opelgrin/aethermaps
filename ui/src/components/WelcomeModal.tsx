@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 
 import type { NewWorldSpec } from "../bridge";
+import { ModalDialog } from "./ui/ModalDialog";
 
 export interface RecentProjectEntry {
   name: string;
@@ -118,15 +119,15 @@ export function WelcomeModal({
   if (!open) return null;
 
   return (
-    <div
-      data-testid="welcome-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[2px]"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      testId="welcome-modal"
+      ariaLabel="Welcome to AetherMaps"
+      maxWidthClass="max-w-2xl"
+      backdropClassName="bg-slate-950/55 backdrop-blur-[2px]"
+      panelClassName="rounded-2xl bg-slate-900/96"
     >
-      <div
-        className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900/96 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
         {/* Atmospheric Studio Header */}
         <div className="relative flex items-center justify-between border-b border-slate-800 bg-gradient-to-r from-sky-950/75 via-slate-900 to-slate-900 px-6 py-4">
           <div className="flex items-center gap-3">
@@ -353,7 +354,6 @@ export function WelcomeModal({
             Continue to Canvas (Esc)
           </button>
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }

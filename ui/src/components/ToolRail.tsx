@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { ReactNode } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
@@ -38,7 +39,7 @@ const BRUSH_ICONS: Record<BrushKind, ReactNode> = {
   mountain_ridge: <Mountain className="h-4 w-4" />,
 };
 
-export function ToolRail({
+export const ToolRail = memo(function ToolRail({
   viewMode,
   activeTool,
   leftPanelOpen,
@@ -124,7 +125,7 @@ export function ToolRail({
       </nav>
     </Tooltip.Provider>
   );
-}
+});
 
 interface RailButtonProps {
   testId: string;

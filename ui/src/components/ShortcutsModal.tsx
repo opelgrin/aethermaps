@@ -1,6 +1,7 @@
 import { Keyboard, X } from "lucide-react";
 
 import { SHORTCUT_GUIDE } from "../lib/hotkeys";
+import { ModalDialog } from "./ui/ModalDialog";
 
 interface ShortcutsModalProps {
   open: boolean;
@@ -19,15 +20,15 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
   }
 
   return (
-    <div
-      data-testid="shortcuts-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      testId="shortcuts-modal"
+      ariaLabel="Keyboard Shortcuts"
+      maxWidthClass="max-w-lg"
+      backdropClassName="bg-slate-950/70 backdrop-blur-xs"
+      panelClassName="rounded-xl bg-slate-900 p-5"
     >
-      <div
-        className="w-full max-w-lg rounded-xl border border-slate-700/80 bg-slate-900 p-5 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
             <Keyboard className="h-4 w-4 text-sky-400" />
@@ -65,7 +66,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
             </section>
           ))}
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }

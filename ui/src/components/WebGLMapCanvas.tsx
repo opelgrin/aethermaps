@@ -183,7 +183,9 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
   // Keep latest render parameters accessible to rAF-batched elevation patches & wheel handler
   const renderParamsRef = useRef({ viewMode, viewport, cam2d, cam3d, overlays });
-  renderParamsRef.current = { viewMode, viewport, cam2d, cam3d, overlays };
+  useEffect(() => {
+    renderParamsRef.current = { viewMode, viewport, cam2d, cam3d, overlays };
+  }, [viewMode, viewport, cam2d, cam3d, overlays]);
 
   const zoomStep = useCallback(
     (multiplier: number) => {

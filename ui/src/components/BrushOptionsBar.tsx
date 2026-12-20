@@ -1,9 +1,10 @@
-import * as Slider from "@radix-ui/react-slider";
+import { memo } from "react";
 import { X } from "lucide-react";
 
 import type { BrushKind, BrushLock } from "../bridge";
 import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { BrushFalloff, BrushSettings } from "../lib/hotkeys";
+import { StudioSlider } from "./ui/StudioSlider";
 
 interface BrushOptionsBarProps {
   brushKind: BrushKind;
@@ -24,7 +25,7 @@ const LOCK_OPTIONS: readonly { value: BrushLock; label: string }[] = [
   { value: "ocean_only", label: "Ocean" },
 ];
 
-export function BrushOptionsBar({
+export const BrushOptionsBar = memo(function BrushOptionsBar({
   brushKind,
   settings,
   onChange,
@@ -43,84 +44,46 @@ export function BrushOptionsBar({
 
       <div className="h-3.5 w-px bg-slate-800" />
 
-      {/* Radius Slider */}
-      <div className="flex items-center gap-1.5">
-        <span className="text-[11px] text-slate-400">Size</span>
-        <Slider.Root
-          className="relative flex h-4 w-16 touch-none items-center select-none"
-          value={[settings.radiusKm]}
-          min={40}
-          max={1800}
-          step={20}
-          onValueChange={(vals) => {
-            const next = vals[0];
-            if (next !== undefined) onChange({ ...settings, radiusKm: next });
-          }}
-        >
-          <Slider.Track className="relative h-1.5 grow rounded-full bg-slate-800">
-            <Slider.Range className="absolute h-full rounded-full bg-sky-500" />
-          </Slider.Track>
-          <Slider.Thumb
-            aria-label="Brush radius"
-            className="block h-3 w-3 rounded-full border border-sky-300 bg-slate-950 shadow"
-          />
-        </Slider.Root>
-        <span className="w-11 font-mono text-[11px] text-slate-200">{settings.radiusKm}km</span>
-      </div>
+      <StudioSlider
+        label="Size"
+        layout="inline"
+        value={settings.radiusKm}
+        min={40}
+        max={1800}
+        step={20}
+        valueText={`${settings.radiusKm}km`}
+        trackWidthClass="w-16"
+        valueWidthClass="w-11"
+        onChange={(radiusKm) => onChange({ ...settings, radiusKm })}
+      />
 
-      {/* Strength Slider */}
-      <div className="flex items-center gap-1.5">
-        <span className="text-[11px] text-slate-400">Str</span>
-        <Slider.Root
-          className="relative flex h-4 w-14 touch-none items-center select-none"
-          value={[settings.strength]}
-          min={0.05}
-          max={1.0}
-          step={0.05}
-          onValueChange={(vals) => {
-            const next = vals[0];
-            if (next !== undefined) onChange({ ...settings, strength: next });
-          }}
-        >
-          <Slider.Track className="relative h-1.5 grow rounded-full bg-slate-800">
-            <Slider.Range className="absolute h-full rounded-full bg-sky-500" />
-          </Slider.Track>
-          <Slider.Thumb
-            aria-label="Brush strength"
-            className="block h-3 w-3 rounded-full border border-sky-300 bg-slate-950 shadow"
-          />
-        </Slider.Root>
-        <span className="w-7 font-mono text-[11px] text-slate-200">
-          {Math.round(settings.strength * 100)}%
-        </span>
-      </div>
+      <StudioSlider
+        label="Str"
+        layout="inline"
+        value={settings.strength}
+        min={0.05}
+        max={1.0}
+        step={0.05}
+        valueText={`${Math.round(settings.strength * 100)}%`}
+        trackWidthClass="w-14"
+        valueWidthClass="w-7"
+        onChange={(strength) => onChange({ ...settings, strength })}
+      />
 
       {brushKind === "set_altitude" && (
-        <div className="flex items-center gap-2">
-          <span className="text-[11px] text-slate-400">Target</span>
-          <Slider.Root
-            className="relative flex h-4 w-20 touch-none items-center select-none"
-            value={[settings.targetElevationM]}
-            min={-4000}
-            max={6000}
-            step={100}
-            onValueChange={(vals) => {
-              const next = vals[0];
-              if (next !== undefined) onChange({ ...settings, targetElevationM: next });
-            }}
-          >
-            <Slider.Track className="relative h-1.5 grow rounded-full bg-slate-800">
-              <Slider.Range className="absolute h-full rounded-full bg-amber-400" />
-            </Slider.Track>
-            <Slider.Thumb
-              aria-label="Target altitude"
-              className="block h-3 w-3 rounded-full border border-amber-300 bg-slate-950 shadow"
-            />
-          </Slider.Root>
-          <span className="w-14 font-mono text-[11px] text-amber-200">
-            {settings.targetElevationM} m
-          </span>
-        </div>
+        <StudioSlider
+          label="Target"
+          layout="inline"
+          accent="amber"
+          value={settings.targetElevationM}
+          min={-4000}
+          max={6000}
+          step={100}
+          valueText={`${settings.targetElevationM} m`}
+          trackWidthClass="w-20"
+          valueWidthClass="w-14 text-amber-200"
+          onChange={(targetElevationM) => onChange({ ...settings, targetElevationM })}
+        />
       )}
 
       {/* Falloff */}
@@ -169,4 +132,4 @@ export function BrushOptionsBar({
       </button>
     </div>
   );
-}
+});

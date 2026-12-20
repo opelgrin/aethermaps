@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Pause, Play } from "lucide-react";
 
 import { MONTH_LABELS } from "../lib/colorscales";
@@ -9,7 +10,7 @@ interface TimelineBarProps {
   onTogglePlay: () => void;
 }
 
-export function TimelineBar({
+export const TimelineBar = memo(function TimelineBar({
   selectedMonth,
   playing,
   onSelectMonth,
@@ -69,4 +70,4 @@ export function TimelineBar({
       </div>
     </div>
   );
-}
+});

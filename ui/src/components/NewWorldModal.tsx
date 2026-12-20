@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import * as Slider from "@radix-ui/react-slider";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Dices, FolderOpen, ImageUp, Mountain, Sparkles, Waves, X } from "lucide-react";
 
-import { DEFAULT_PLANET_PARAMS, SIM_GRID_PRESETS } from "../bridge";
+import { DEFAULT_PLANET_PARAMS, PLANET_PARAM_BOUNDS, SIM_GRID_PRESETS } from "../bridge";
 import type { HeightmapImportConfig, NewWorldSpec, PlanetParams } from "../bridge";
+import { ModalDialog } from "./ui/ModalDialog";
+import { StudioSlider } from "./ui/StudioSlider";
 
 export interface NewProjectOptions {
   autoSimulate: boolean;
@@ -80,10 +81,10 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
   {
     id: "high_tilt",
     label: "High Seasonality",
-    desc: "0 °C · 36° axial tilt · extreme summers",
+    desc: "0 °C · 35° axial tilt · extreme summers",
     params: {
       global_temp_offset_c: 0.0,
-      axial_tilt_deg: 36.0,
+      axial_tilt_deg: PLANET_PARAM_BOUNDS.axial_tilt_deg.max,
       sea_level_offset_m: 0.0,
       moisture_factor: 1.0,
     },
@@ -115,18 +116,18 @@ export function NewWorldModal({
   );
   const [nameTouched, setNameTouched] = useState(false);
   const [archetype, setArchetype] = useState<ProceduralArchetype>("procedural");
-  const [seed, setSeed] = useState(42_001);
+  const [seedText, setSeedText] = useState("42001");
 
   // Blank ocean state
-  const [blankDepthM, setBlankDepthM] = useState(-2500);
+  const [blankDepthText, setBlankDepthText] = useState("-2500");
 
   // PNG Heightmap import state
   const [pngBytes, setPngBytes] = useState<ArrayBuffer | null>(null);
   const [pngFilename, setPngFilename] = useState<string | null>(null);
   const [previewBitmap, setPreviewBitmap] = useState<ImageData | null>(null);
   const [seaLevelNorm, setSeaLevelNorm] = useState(0.45);
-  const [minElevM, setMinElevM] = useState(-5000);
-  const [maxElevM, setMaxElevM] = useState(6000);
+  const [minElevText, setMinElevText] = useState("-5000");
+  const [maxElevText, setMaxElevText] = useState("6000");
   const [autoBathymetry, setAutoBathymetry] = useState(true);
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -243,6 +244,11 @@ export function NewWorldModal({
 
     try {
       if (tab === "blank") {
+        const blankDepthM = Number(blankDepthText);
+        if (!Number.isFinite(blankDepthM) || blankDepthM >= 0 || blankDepthM < -9500) {
+          setLocalError("Initial seabed depth must be between -9500 m and -1 m.");
+          return;
+        }
         await onCreateWorld(
           {
             mode: "blank_ocean",
@@ -257,6 +263,11 @@ export function NewWorldModal({
           options,
         );
       } else if (tab === "procedural") {
+        const parsedSeed = Number.parseInt(seedText, 10);
+        if (!Number.isFinite(parsedSeed) || parsedSeed < 0) {
+          setLocalError("Seed must be a non-negative integer.");
+          return;
+        }
         if (archetype === "procedural") {
           await onCreateWorld(
             {
@@ -264,7 +275,7 @@ export function NewWorldModal({
               name: resolvedName,
               width,
               height,
-              seed,
+              seed: parsedSeed,
               sim_width: simGrid.width,
               sim_height: simGrid.height,
               params: initialParams,
@@ -279,7 +290,7 @@ export function NewWorldModal({
               name: resolvedName,
               width,
               height,
-              seed,
+              seed: parsedSeed,
               sim_width: simGrid.width,
               sim_height: simGrid.height,
               params: initialParams,
@@ -290,6 +301,20 @@ export function NewWorldModal({
       } else {
         if (!pngBytes) {
           setLocalError("Choose an 8-bit or 16-bit PNG heightmap file first.");
+          return;
+        }
+        const minElevM = Number(minElevText);
+        const maxElevM = Number(maxElevText);
+        if (!Number.isFinite(minElevM) || minElevM < -10000 || minElevM > -10) {
+          setLocalError("Min Depth must be between -10000 m and -10 m.");
+          return;
+        }
+        if (!Number.isFinite(maxElevM) || maxElevM < 10 || maxElevM > 10000) {
+          setLocalError("Max Peak must be between 10 m and 10000 m.");
+          return;
+        }
+        if (minElevM >= maxElevM) {
+          setLocalError("Min Depth must be strictly lower than Max Peak.");
           return;
         }
         await onImportHeightmap(
@@ -313,15 +338,13 @@ export function NewWorldModal({
   };
 
   return (
-    <div
-      data-testid="new-world-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      testId="new-world-modal"
+      ariaLabel="New Project"
+      maxWidthClass="max-w-3xl"
     >
-      <div
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-slate-900 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div>
@@ -410,14 +433,14 @@ export function NewWorldModal({
                     <div className="flex gap-1.5">
                       <input
                         type="number"
-                        value={seed}
-                        onChange={(e) => setSeed(Math.max(0, Number(e.target.value) || 0))}
+                        value={seedText}
+                        onChange={(e) => setSeedText(e.target.value)}
                         className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
                       />
                       <button
                         type="button"
                         title="Randomize seed"
-                        onClick={() => setSeed(Math.floor(Math.random() * 999_999) + 1)}
+                        onClick={() => setSeedText(String(Math.floor(Math.random() * 999_999) + 1))}
                         className="rounded-md border border-slate-700 bg-slate-800 px-2.5 text-slate-200 hover:bg-slate-700"
                       >
                         <Dices className="h-3.5 w-3.5" />
@@ -465,8 +488,8 @@ export function NewWorldModal({
                       </label>
                       <input
                         type="number"
-                        value={minElevM}
-                        onChange={(e) => setMinElevM(Number(e.target.value) || -5000)}
+                        value={minElevText}
+                        onChange={(e) => setMinElevText(e.target.value)}
                         className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
                       />
                     </div>
@@ -476,40 +499,22 @@ export function NewWorldModal({
                       </label>
                       <input
                         type="number"
-                        value={maxElevM}
-                        onChange={(e) => setMaxElevM(Number(e.target.value) || 6000)}
+                        value={maxElevText}
+                        onChange={(e) => setMaxElevText(e.target.value)}
                         className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
                       />
                     </div>
                   </div>
 
-                  <div>
-                    <div className="mb-1 flex items-center justify-between text-[11px]">
-                      <span className="text-slate-400">Sea-Level Calibration Threshold</span>
-                      <span className="font-mono text-sky-300">
-                        {Math.round(seaLevelNorm * 100)}% gray
-                      </span>
-                    </div>
-                    <Slider.Root
-                      className="relative flex h-4 w-full touch-none items-center select-none"
-                      value={[seaLevelNorm]}
-                      min={0}
-                      max={0.95}
-                      step={0.01}
-                      onValueChange={(vals) => {
-                        const next = vals[0];
-                        if (next !== undefined) setSeaLevelNorm(next);
-                      }}
-                    >
-                      <Slider.Track className="relative h-1.5 grow rounded-full bg-slate-800">
-                        <Slider.Range className="absolute h-full rounded-full bg-sky-500" />
-                      </Slider.Track>
-                      <Slider.Thumb
-                        aria-label="Sea-level threshold"
-                        className="block h-3.5 w-3.5 rounded-full border border-sky-300 bg-slate-950 shadow focus:outline-none"
-                      />
-                    </Slider.Root>
-                  </div>
+                  <StudioSlider
+                    label="Sea-Level Calibration Threshold"
+                    value={seaLevelNorm}
+                    min={0}
+                    max={0.95}
+                    step={0.01}
+                    valueText={`${Math.round(seaLevelNorm * 100)}% gray`}
+                    onChange={setSeaLevelNorm}
+                  />
 
                   <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-300">
                     <input
@@ -533,11 +538,11 @@ export function NewWorldModal({
                     </label>
                     <input
                       type="number"
-                      value={blankDepthM}
+                      value={blankDepthText}
                       max={-50}
-                      min={-8000}
+                      min={-9500}
                       step={250}
-                      onChange={(e) => setBlankDepthM(Number(e.target.value) || -2500)}
+                      onChange={(e) => setBlankDepthText(e.target.value)}
                       className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
                     />
                   </div>
@@ -700,7 +705,6 @@ export function NewWorldModal({
             </button>
           </div>
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }

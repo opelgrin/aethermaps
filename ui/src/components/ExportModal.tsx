@@ -21,6 +21,7 @@ import type {
   ViewportBookmark,
 } from "../bridge";
 import { MONTH_LABELS } from "../lib/colorscales";
+import { ModalDialog } from "./ui/ModalDialog";
 
 interface ExportModalProps {
   open: boolean;
@@ -106,6 +107,12 @@ export function ExportModal({
   const [encoding, setEncoding] = useState<BundleEncoding>("raw_binary");
   const [bundleResolution, setBundleResolution] = useState<BundleResolution>("sim_grid");
   const [asZip, setAsZip] = useState(true);
+  const handleSelectFormat = (next: ExportFormat) => {
+    setFormat(next);
+    if (isTauri) {
+      setAsZip(next !== "heightmap16_bit");
+    }
+  };
   const [includeRiversJson, setIncludeRiversJson] = useState(true);
   const [monthlyLayers, setMonthlyLayers] = useState<ExportMonthlyLayer[]>([
     "temperature",
@@ -135,6 +142,12 @@ export function ExportModal({
     format === "game_data_bundle" ||
     (format === "png_render" && (layer !== "elevation" || monthlySequence));
   const simBlocked = formatRequiresSim && !hasSimulation;
+
+  const isMultiFile =
+    format === "game_data_bundle" ||
+    format === "categorical_masks" ||
+    format === "heightmap16_bit" ||
+    (format === "png_render" && monthlySequence);
 
   const handleExport = async () => {
     setError(null);
@@ -173,15 +186,13 @@ export function ExportModal({
   };
 
   return (
-    <div
-      data-testid="export-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-xs"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      testId="export-modal"
+      ariaLabel="Creator and Game-Dev Export Pack"
+      maxWidthClass="max-w-2xl"
     >
-      <div
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-slate-900 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div>
@@ -215,7 +226,7 @@ export function ExportModal({
                   type="button"
                   data-testid={`export-format-${card.id}`}
                   disabled={disabled}
-                  onClick={() => setFormat(card.id)}
+                  onClick={() => handleSelectFormat(card.id)}
                   className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition ${
                     active
                       ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
@@ -444,19 +455,25 @@ export function ExportModal({
                   />
                   <span>Include vector rivers.json</span>
                 </label>
-                {isTauri && (
-                  <label className="flex cursor-pointer items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={asZip}
-                      onChange={(e) => setAsZip(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-sky-500"
-                    />
-                    <span>Package as single .zip archive (unchecked = output folder)</span>
-                  </label>
-                )}
               </div>
             </div>
+          )}
+
+          {isTauri && isMultiFile && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                data-testid="export-as-zip-checkbox"
+                checked={asZip}
+                onChange={(e) => setAsZip(e.target.checked)}
+                className="h-3.5 w-3.5 accent-sky-500"
+              />
+              <span>
+                {format === "heightmap16_bit"
+                  ? "Package as single .zip archive (unchecked = direct 16-bit PNG + JSON sidecar)"
+                  : "Package as single .zip archive (unchecked = output folder)"}
+              </span>
+            </label>
           )}
 
           {error && (
@@ -499,7 +516,6 @@ export function ExportModal({
             <span>{busy ? "Exporting..." : isTauri ? "Export…" : "Export & Download"}</span>
           </button>
         </div>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }
