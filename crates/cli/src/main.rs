@@ -28,7 +28,7 @@ use crate::report::{
     DiffReport, ImageDiffReport, KoppenAgreementReport, LandmarkClimateReport, MonsoonCheckReport,
     OceanSstContrastReport, ValidationReport, WorldDiff, WorldReport,
 };
-use crate::serve_dev::{DEFAULT_DEV_PORT, DevWorldPreset, ServeDevConfig, run_serve_dev};
+use crate::serve_dev::{DevWorldPreset, ServeDevConfig, run_serve_dev};
 
 #[derive(Debug, Default, Clone, Copy)]
 #[expect(
@@ -393,16 +393,13 @@ fn run_cli_export(args: &CliExportArgs) -> Result<()> {
             .with_context(|| format!("failed to load project `{}`", proj_path.display()))?;
         ws
     } else {
-        serve_dev::build_initial_world(&ServeDevConfig {
-            host: "127.0.0.1".to_string(),
-            port: DEFAULT_DEV_PORT,
-            world: args.world,
-            fixtures_dir: PathBuf::from("fixtures"),
-            edit_width: args.edit_width,
-            edit_height: args.edit_height,
-            seed: None,
-            pre_simulate: false,
-        })?
+        serve_dev::build_initial_world(
+            args.world,
+            args.edit_width,
+            args.edit_height,
+            None,
+            Path::new("fixtures"),
+        )?
     };
 
     let parsed_layer = match &args.layer {
@@ -420,11 +417,8 @@ fn run_cli_export(args: &CliExportArgs) -> Result<()> {
     };
 
     let meta = state.meta();
-    let sim_cfg = match (args.sim_width, args.sim_height) {
-        (Some(w), Some(h)) => Some(SimConfig::new(w, h)),
-        (None, None) => None,
-        _ => bail!("--sim-width and --sim-height must both be set or both omitted"),
-    };
+    let sim_cfg = SimConfig::from_optional(args.sim_width, args.sim_height)
+        .context("--sim-width and --sim-height must both be set (and valid) or both omitted")?;
 
     if needs_sim {
         let summary = state.run_simulation(meta.params, sim_cfg, &mut NoopObserver)?;

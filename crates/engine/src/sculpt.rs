@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32, wrap_lon_deg};
 use crate::noise::SphericalNoise;
 
 /// Earth radius in kilometers for brush radius math.
@@ -362,7 +362,7 @@ pub fn apply_brush_to_grid(
     let w = sculpted_m.width();
     let h = sculpted_m.height();
     let lat_c = stroke.lat_deg.clamp(-90.0, 90.0);
-    let lon_c = normalize_lon(stroke.lon_deg);
+    let lon_c = wrap_lon_deg(stroke.lon_deg);
     let radius_km = f64::from(stroke.radius_km);
     let ang_radius_rad = (radius_km / EARTH_RADIUS_KM).min(std::f64::consts::PI);
     let ang_radius_deg = ang_radius_rad.to_degrees();
@@ -675,11 +675,6 @@ fn apply_entry_tiles(
     }
 
     Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
-}
-
-fn normalize_lon(lon_deg: f64) -> f64 {
-    let shifted = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
-    if shifted >= 180.0 { -180.0 } else { shifted }
 }
 
 #[cfg(test)]

@@ -4,6 +4,32 @@ const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 const FOV_Y_RAD = 42 * DEG_TO_RAD;
 
+// Interactive camera limits shared by the 2D editor and 3D globe (and their bookmark round-trips).
+const ZOOM_2D_MIN = 0.85;
+const ZOOM_2D_MAX = 16;
+const DISTANCE_3D_MIN = 1.32;
+const DISTANCE_3D_MAX = 4.8;
+/** `zoom2D ≈ ZOOM_DISTANCE_K / distance3D` keeps 2D ↔ 3D framing visually consistent. */
+const ZOOM_DISTANCE_K = 2.75;
+
+export function clampZoom2D(zoom: number): number {
+  return Math.max(ZOOM_2D_MIN, Math.min(ZOOM_2D_MAX, zoom));
+}
+
+export function clampDistance3D(distance: number): number {
+  return Math.max(DISTANCE_3D_MIN, Math.min(DISTANCE_3D_MAX, distance));
+}
+
+/** Equivalent 2D zoom for a 3D globe camera distance. */
+export function zoomFromDistance3D(distance: number): number {
+  return clampZoom2D(ZOOM_DISTANCE_K / Math.max(distance, 0.5));
+}
+
+/** Equivalent 3D globe camera distance for a 2D zoom. */
+export function distanceFromZoom2D(zoom: number): number {
+  return clampDistance3D(ZOOM_DISTANCE_K / zoom);
+}
+
 export function wrapLonDeg(lonDeg: number): number {
   const shifted = ((((lonDeg + 180) % 360) + 360) % 360) - 180;
   return shifted >= 180 ? -180 : shifted;

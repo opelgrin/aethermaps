@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { createEngineBridge, DEFAULT_PLANET_PARAMS, getRuntimeMode } from "./bridge";
-import type { BrushKind, ViewportBookmark } from "./bridge";
+import { createEngineBridge, getRuntimeMode } from "./bridge";
+import type { BrushKind, LayerId, ViewportBookmark } from "./bridge";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { CellInspectorPanel } from "./components/CellInspectorPanel";
 import { ExportModal } from "./components/ExportModal";
@@ -48,7 +48,13 @@ export function App() {
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const layout = usePanelLayout();
-  const { setLeftPanelOpen, setRightPanelOpen, toggleZenMode } = layout;
+  const {
+    setLeftPanelOpen,
+    setRightPanelOpen,
+    toggleZenMode,
+    startPanelResize,
+    resetPanelWidth,
+  } = layout;
 
   // Modals, menus & tool state
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -95,6 +101,23 @@ export function App() {
     onCloseInspector: closeInspector,
     onShowToast: showToast,
   });
+  // `session` is a fresh object every render; depend on its stable callbacks/values instead so
+  // memoized panels, the timeline and the global key listeners don't churn on every App render.
+  const {
+    handleOpenProject: openProjectInSession,
+    handleSaveProject: saveProjectInSession,
+    handleSelectMonth,
+    handleInspectPoint,
+    handleSimulate,
+    handleUndo,
+    handleRedo,
+    handleSelectLayer,
+    handleRenameWorld,
+    handleDeleteBookmark,
+    setTimelinePlaying,
+  } = session;
+  const hasSimulation = Boolean(session.meta?.has_simulation);
+  const { selectedMonth, timelinePlaying } = session;
 
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);
@@ -107,15 +130,15 @@ export function App() {
 
   const handleOpenProject = useCallback(() => {
     setAppMenuOpen(false);
-    void session.handleOpenProject(() => projectFileInputRef.current?.click());
-  }, [session]);
+    void openProjectInSession(() => projectFileInputRef.current?.click());
+  }, [openProjectInSession]);
 
   const handleSaveProject = useCallback(
     (forceSaveAs = false) => {
       setAppMenuOpen(false);
-      void session.handleSaveProject(forceSaveAs);
+      void saveProjectInSession(forceSaveAs);
     },
-    [session],
+    [saveProjectInSession],
   );
 
   const selectTool = useCallback((tool: ActiveTool) => {
@@ -128,10 +151,15 @@ export function App() {
 
   const handleSelectMonthStopped = useCallback(
     (month: number | null) => {
-      session.setTimelinePlaying(false);
-      void session.handleSelectMonth(month);
+      setTimelinePlaying(false);
+      void handleSelectMonth(month);
     },
-    [session],
+    [handleSelectMonth, setTimelinePlaying],
+  );
+
+  const toggleTimelinePlaying = useCallback(
+    () => setTimelinePlaying((p) => !p),
+    [setTimelinePlaying],
   );
 
   const handleHover = useCallback((sample: HoverSample | null) => {
@@ -140,10 +168,45 @@ export function App() {
 
   const handleSelectPoint = useCallback(
     (lat: number, lon: number) => {
-      void session.handleInspectPoint(lat, lon);
+      void handleInspectPoint(lat, lon);
     },
-    [session],
+    [handleInspectPoint],
   );
+
+  // Stable handlers for memoized chrome (inline arrows would defeat their React.memo)
+  const openNewProject = useCallback(() => {
+    setNewWorldInitialTab("procedural");
+    setNewWorldOpen(true);
+  }, []);
+  const openExport = useCallback(() => setExportOpen(true), []);
+  const openWelcome = useCallback(() => setWelcomeOpen(true), []);
+  const openShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const renameWorld = useCallback(
+    (name: string) => void handleRenameWorld(name),
+    [handleRenameWorld],
+  );
+  const deleteBookmark = useCallback(
+    (id: string) => void handleDeleteBookmark(id),
+    [handleDeleteBookmark],
+  );
+  const simulate = useCallback(() => void handleSimulate(), [handleSimulate]);
+  const toggleLeftPanel = useCallback(() => setLeftPanelOpen((o) => !o), [setLeftPanelOpen]);
+  const toggleRightPanel = useCallback(() => setRightPanelOpen((o) => !o), [setRightPanelOpen]);
+  const closeLeftPanel = useCallback(() => setLeftPanelOpen(false), [setLeftPanelOpen]);
+  const selectLayer = useCallback(
+    (layer: LayerId) => void handleSelectLayer(layer),
+    [handleSelectLayer],
+  );
+  const startLeftResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => startPanelResize("left", e),
+    [startPanelResize],
+  );
+  const startRightResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => startPanelResize("right", e),
+    [startPanelResize],
+  );
+  const resetLeftWidth = useCallback(() => resetPanelWidth("left"), [resetPanelWidth]);
+  const resetRightWidth = useCallback(() => resetPanelWidth("right"), [resetPanelWidth]);
 
   const handleJumpToBookmark = useCallback((bm: ViewportBookmark) => {
     setViewMode("2d");
@@ -180,26 +243,26 @@ export function App() {
           }));
         },
         toggleZenMode,
-        toggleLeftPanel: () => setLeftPanelOpen((o) => !o),
-        toggleRightPanel: () => setRightPanelOpen((o) => !o),
+        toggleLeftPanel,
+        toggleRightPanel,
         toggleViewMode: () => setViewMode((m) => (m === "2d" ? "3d" : "2d")),
         zoomIn: () => canvasHandleRef.current?.zoomIn(),
         zoomOut: () => canvasHandleRef.current?.zoomOut(),
         resetView: () => canvasHandleRef.current?.resetCamera(),
-        simulate: isTauri ? noop : () => void session.handleSimulate(),
-        undo: isTauri ? noop : session.handleUndo,
-        redo: isTauri ? noop : session.handleRedo,
+        simulate: isTauri ? noop : simulate,
+        undo: isTauri ? noop : handleUndo,
+        redo: isTauri ? noop : handleRedo,
         togglePlayTimeline: () => {
-          if (session.meta?.has_simulation) {
-            session.setTimelinePlaying((p) => !p);
+          if (hasSimulation) {
+            toggleTimelinePlaying();
           }
         },
         stepMonth: (delta) => {
-          if (!session.meta?.has_simulation) return;
-          session.setTimelinePlaying(false);
-          const cur = session.selectedMonth ?? 0;
+          if (!hasSimulation) return;
+          setTimelinePlaying(false);
+          const cur = selectedMonth ?? 0;
           const next = (cur + delta + 12) % 12;
-          void session.handleSelectMonth(next);
+          void handleSelectMonth(next);
         },
         toggleShortcutsHelp: () => setShortcutsOpen((o) => !o),
         newProject: isTauri ? undefined : () => setNewWorldOpen(true),
@@ -252,15 +315,22 @@ export function App() {
     bookmarksMenuOpen,
     exportOpen,
     handleOpenProject,
+    handleRedo,
     handleSaveProject,
+    handleSelectMonth,
+    handleUndo,
+    hasSimulation,
     lastBrush,
     newWorldOpen,
     runtimeMode,
     selectTool,
-    session,
-    setLeftPanelOpen,
-    setRightPanelOpen,
+    selectedMonth,
+    setTimelinePlaying,
     shortcutsOpen,
+    simulate,
+    toggleLeftPanel,
+    toggleRightPanel,
+    toggleTimelinePlaying,
     toggleZenMode,
     welcomeOpen,
   ]);
@@ -287,16 +357,16 @@ export function App() {
           break;
         case "edit.undo":
           if (!forwardMenuEditToTextField("undo", document.activeElement, IS_MAC)) {
-            session.handleUndo();
+            handleUndo();
           }
           break;
         case "edit.redo":
           if (!forwardMenuEditToTextField("redo", document.activeElement, IS_MAC)) {
-            session.handleRedo();
+            handleRedo();
           }
           break;
         case "world.simulate":
-          void session.handleSimulate();
+          simulate();
           break;
         case "view.toggle_globe":
           setViewMode((m) => (m === "2d" ? "3d" : "2d"));
@@ -311,7 +381,7 @@ export function App() {
           break;
       }
     };
-  }, [handleOpenProject, handleSaveProject, session, toggleZenMode]);
+  }, [handleOpenProject, handleRedo, handleSaveProject, handleUndo, simulate, toggleZenMode]);
 
   useEffect(() => {
     if (!bridge.onNativeMenuAction) return;
@@ -341,15 +411,15 @@ export function App() {
 
   const timelineElement = useMemo(
     () =>
-      session.meta?.has_simulation ? (
+      hasSimulation ? (
         <TimelineBar
-          selectedMonth={session.selectedMonth}
-          playing={session.timelinePlaying}
+          selectedMonth={selectedMonth}
+          playing={timelinePlaying}
           onSelectMonth={handleSelectMonthStopped}
-          onTogglePlay={() => session.setTimelinePlaying((p) => !p)}
+          onTogglePlay={toggleTimelinePlaying}
         />
       ) : null,
-    [handleSelectMonthStopped, session],
+    [handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying],
   );
 
   return (
@@ -390,24 +460,21 @@ export function App() {
         bookmarksMenuOpen={bookmarksMenuOpen}
         onSetAppMenuOpen={setAppMenuOpen}
         onSetBookmarksMenuOpen={setBookmarksMenuOpen}
-        onNewProject={() => {
-          setNewWorldInitialTab("procedural");
-          setNewWorldOpen(true);
-        }}
+        onNewProject={openNewProject}
         onOpenProject={handleOpenProject}
         onSaveProject={handleSaveProject}
-        onOpenExport={() => setExportOpen(true)}
-        onOpenWelcome={() => setWelcomeOpen(true)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onRenameWorld={(name) => void session.handleRenameWorld(name)}
-        onUndo={session.handleUndo}
-        onRedo={session.handleRedo}
+        onOpenExport={openExport}
+        onOpenWelcome={openWelcome}
+        onOpenShortcuts={openShortcuts}
+        onRenameWorld={renameWorld}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onSetViewMode={setViewMode}
         onSaveBookmark={session.handleSaveCurrentBookmark}
         onJumpToBookmark={handleJumpToBookmark}
-        onDeleteBookmark={(id) => void session.handleDeleteBookmark(id)}
+        onDeleteBookmark={deleteBookmark}
         onChangeSimGrid={session.updateSimGrid}
-        onSimulate={() => void session.handleSimulate()}
+        onSimulate={simulate}
         onToggleZen={toggleZenMode}
       />
 
@@ -461,9 +528,9 @@ export function App() {
               leftPanelOpen={layout.leftPanelOpen}
               rightPanelOpen={layout.rightPanelOpen}
               onSelectTool={selectTool}
-              onToggleLeftPanel={() => setLeftPanelOpen((o) => !o)}
-              onToggleRightPanel={() => setRightPanelOpen((o) => !o)}
-              onOpenShortcuts={() => setShortcutsOpen(true)}
+              onToggleLeftPanel={toggleLeftPanel}
+              onToggleRightPanel={toggleRightPanel}
+              onOpenShortcuts={openShortcuts}
             />
           </div>
 
@@ -472,21 +539,21 @@ export function App() {
               widthPx={layout.leftPanelWidth}
               resizing={layout.resizingPanel === "left"}
               tab={layout.leftTab}
-              hasSimulation={Boolean(session.meta?.has_simulation)}
+              hasSimulation={hasSimulation}
               activeLayer={session.activeLayer}
               overlays={session.overlays}
               params={session.params}
               simSummary={session.simSummary}
               rivers={session.rivers}
               onTabChange={layout.setLeftTab}
-              onClose={() => setLeftPanelOpen(false)}
-              onSelectLayer={(layer) => void session.handleSelectLayer(layer)}
+              onClose={closeLeftPanel}
+              onSelectLayer={selectLayer}
               onToggleOverlay={session.toggleOverlay}
               onUpdateParam={session.updateParam}
-              onStartResize={(e) => layout.startPanelResize("left", e)}
+              onStartResize={startLeftResize}
               onMoveResize={layout.movePanelResize}
               onEndResize={layout.endPanelResize}
-              onResetWidth={() => layout.resetPanelWidth("left")}
+              onResetWidth={resetLeftWidth}
             />
           )}
 
@@ -511,16 +578,16 @@ export function App() {
               widthPx={layout.rightPanelWidth}
               resizing={layout.resizingPanel === "right"}
               inspection={session.inspection}
-              selectedMonth={session.selectedMonth}
+              selectedMonth={selectedMonth}
               lastSelectedMonth={session.lastSelectedMonth}
               simSummary={session.simSummary}
               rivers={session.rivers}
-              onClose={() => setRightPanelOpen(false)}
+              onClose={closeInspector}
               onSelectMonth={handleSelectMonthStopped}
-              onStartResize={(e) => layout.startPanelResize("right", e)}
+              onStartResize={startRightResize}
               onMoveResize={layout.movePanelResize}
               onEndResize={layout.endPanelResize}
-              onResetWidth={() => layout.resetPanelWidth("right")}
+              onResetWidth={resetRightWidth}
             />
           )}
         </div>
@@ -560,11 +627,7 @@ export function App() {
           onOpenProject={handleOpenProject}
           onOpenRecentPath={(entry) => void session.handleOpenRecentPath(entry)}
           onLaunchSample={async (spec) => {
-            await session.handleCreateWorld(spec, {
-              autoSimulate: true,
-              simGrid: { width: 180, height: 90 },
-              params: DEFAULT_PLANET_PARAMS,
-            });
+            await session.handleCreateWorld(spec, { autoSimulate: true });
           }}
         />
       )}
@@ -582,9 +645,9 @@ export function App() {
       {exportOpen && (
         <ExportModal
           open={exportOpen}
-          hasSimulation={Boolean(session.meta?.has_simulation)}
+          hasSimulation={hasSimulation}
           activeLayer={session.activeLayer}
-          selectedMonth={session.selectedMonth}
+          selectedMonth={selectedMonth}
           bookmarks={session.meta?.bookmarks ?? []}
           isTauri={runtimeMode === "tauri"}
           onClose={() => setExportOpen(false)}

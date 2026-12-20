@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::classification::{Biome, ClimateZone, KoppenClass};
 use crate::climate::{
     CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR, SimClimate, SimConfig,
-    SimObserver, SimProgress, SimStage,
+    SimObserver, SimProgress, SimStage, check_month,
 };
 use crate::climate_25d::simulate_climate;
 use crate::edit_products::{EditProducts, stream_edit_climate};
@@ -26,8 +26,8 @@ use crate::export::{
     ExportBytesResult, ExportReport, ExportRequest, ExportSource, export_download_to_file,
     export_to_bytes, export_to_path,
 };
-use crate::grid::Grid;
-use crate::hydrology::{HydrologyConfig, LakeKind, RiverNetwork};
+use crate::grid::{Grid, f32_to_le_bytes, wrap_lon_deg};
+use crate::hydrology::{DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, LakeKind, RiverNetwork};
 use crate::import::{HeightmapImportConfig, import_heightmap_png};
 use crate::params::PlanetParams;
 use crate::project::{
@@ -125,6 +125,26 @@ pub enum LayerId {
 }
 
 impl LayerId {
+    /// Every layer, in declaration order.
+    pub const ALL: [Self; 16] = [
+        Self::Elevation,
+        Self::Biome,
+        Self::Koppen,
+        Self::Zone,
+        Self::Temperature,
+        Self::Precipitation,
+        Self::SoilMoisture,
+        Self::Runoff,
+        Self::Discharge,
+        Self::LakeMask,
+        Self::Sst,
+        Self::OceanCurrentU,
+        Self::OceanCurrentV,
+        Self::WindU,
+        Self::WindV,
+        Self::Pressure,
+    ];
+
     /// Wire identifier string matching serde `snake_case`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -202,27 +222,12 @@ impl FromStr for LayerId {
     type Err = EngineError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "elevation" => Ok(Self::Elevation),
-            "biome" => Ok(Self::Biome),
-            "koppen" => Ok(Self::Koppen),
-            "zone" => Ok(Self::Zone),
-            "temperature" => Ok(Self::Temperature),
-            "precipitation" => Ok(Self::Precipitation),
-            "soil_moisture" => Ok(Self::SoilMoisture),
-            "runoff" => Ok(Self::Runoff),
-            "discharge" => Ok(Self::Discharge),
-            "lake_mask" => Ok(Self::LakeMask),
-            "sst" => Ok(Self::Sst),
-            "ocean_current_u" => Ok(Self::OceanCurrentU),
-            "ocean_current_v" => Ok(Self::OceanCurrentV),
-            "wind_u" => Ok(Self::WindU),
-            "wind_v" => Ok(Self::WindV),
-            "pressure" => Ok(Self::Pressure),
-            other => Err(EngineError::UnknownLayer {
-                name: other.to_string(),
-            }),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|layer| layer.as_str() == s)
+            .ok_or_else(|| EngineError::UnknownLayer {
+                name: s.to_string(),
+            })
     }
 }
 
@@ -243,6 +248,29 @@ pub struct LayerBinary {
     pub month: Option<usize>,
     /// Row-major flat little-endian bytes (`width * height * element_size`).
     pub bytes: Vec<u8>,
+}
+
+impl LayerBinary {
+    /// Size of the little-endian `[width:u32, height:u32]` header prefixed by
+    /// [`Self::to_wire_bytes`].
+    pub const WIRE_HEADER_BYTES: usize = 8;
+
+    /// Binary IPC frame `[width:u32, height:u32, raster bytes...]` so receivers never have to infer
+    /// a raster's dimensions (e.g. sim-grid layers after the sim resolution setting changed).
+    #[must_use]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_HEADER_BYTES + self.bytes.len());
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "grid dimensions fit comfortably in u32"
+        )]
+        {
+            out.extend_from_slice(&(self.width as u32).to_le_bytes());
+            out.extend_from_slice(&(self.height as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&self.bytes);
+        out
+    }
 }
 
 /// Lightweight metadata describing the active world session.
@@ -285,71 +313,58 @@ pub struct WorldMeta {
 }
 
 /// Request specification for creating a fresh world in the editor.
+///
+/// Wire shape: the [`NewWorldTerrain`] variant fields (tagged by `mode`) flattened alongside the
+/// shared grid and planet fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewWorldSpec {
+    /// Terrain source for the new world.
+    #[serde(flatten)]
+    pub terrain: NewWorldTerrain,
+    /// Edit grid width (e.g. `1024`, `2048`, `4096`).
+    pub width: usize,
+    /// Edit grid height (e.g. `512`, `1024`, `2048`).
+    pub height: usize,
+    /// Optional initial simulation grid width (must be paired with `sim_height`).
+    #[serde(default)]
+    pub sim_width: Option<usize>,
+    /// Optional initial simulation grid height (must be paired with `sim_width`).
+    #[serde(default)]
+    pub sim_height: Option<usize>,
+    /// Optional initial planetary parameters preset.
+    #[serde(default)]
+    pub params: Option<PlanetParams>,
+}
+
+/// Terrain source of a [`NewWorldSpec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
-pub enum NewWorldSpec {
+pub enum NewWorldTerrain {
     /// Uniform ocean basin ready to sculpt from scratch.
     BlankOcean {
         /// Human-readable world name.
         name: String,
-        /// Edit grid width (e.g. `1024`, `2048`, `4096`).
-        width: usize,
-        /// Edit grid height (e.g. `512`, `1024`, `2048`).
-        height: usize,
         /// Initial seabed depth (`m`, defaults to `-2500.0`).
+        #[serde(default)]
         depth_m: Option<f32>,
-        /// Optional initial simulation grid width.
-        #[serde(default)]
-        sim_width: Option<usize>,
-        /// Optional initial simulation grid height.
-        #[serde(default)]
-        sim_height: Option<usize>,
-        /// Optional initial planetary parameters preset.
-        #[serde(default)]
-        params: Option<PlanetParams>,
     },
     /// Deterministic FBM + ridged multifractal procedural planet.
     Procedural {
         /// Human-readable world name.
         name: String,
-        /// Edit grid width.
-        width: usize,
-        /// Edit grid height.
-        height: usize,
         /// Deterministic terrain seed.
         seed: u64,
-        /// Optional initial simulation grid width.
-        #[serde(default)]
-        sim_width: Option<usize>,
-        /// Optional initial simulation grid height.
-        #[serde(default)]
-        sim_height: Option<usize>,
-        /// Optional initial planetary parameters preset.
-        #[serde(default)]
-        params: Option<PlanetParams>,
     },
-    /// Named synthetic fantasy preset (`cordillera`, `supercontinent`, `archipelago`).
+    /// Named synthetic fantasy preset.
     Synthetic {
-        /// Preset archetype slug (`"cordillera"`, `"supercontinent"`, or `"archipelago"`).
-        preset: String,
+        /// Preset archetype (`"cordillera"`, `"supercontinent"`, or `"archipelago"`).
+        preset: SyntheticWorldKind,
         /// Optional custom project name (defaults to preset display name).
         #[serde(default)]
         name: Option<String>,
-        /// Edit grid width.
-        width: usize,
-        /// Edit grid height.
-        height: usize,
         /// Optional deterministic seed override.
+        #[serde(default)]
         seed: Option<u64>,
-        /// Optional initial simulation grid width.
-        #[serde(default)]
-        sim_width: Option<usize>,
-        /// Optional initial simulation grid height.
-        #[serde(default)]
-        sim_height: Option<usize>,
-        /// Optional initial planetary parameters preset.
-        #[serde(default)]
-        params: Option<PlanetParams>,
     },
 }
 
@@ -564,6 +579,8 @@ pub struct SimulationSnapshot {
     params: PlanetParams,
     sim_config: SimConfig,
     terrain_revision: u64,
+    /// The world's own params/config when the snapshot was taken, to detect edits made mid-run.
+    world_settings: (PlanetParams, SimConfig),
 }
 
 /// Completed climate + hydrology outputs produced by [`execute_simulation`] ready to commit back
@@ -574,15 +591,8 @@ pub struct SimulationOutput {
     params: PlanetParams,
     sim_config: SimConfig,
     terrain_revision: u64,
+    world_settings: (PlanetParams, SimConfig),
     cache: SimulationCache,
-}
-
-impl SimulationOutput {
-    /// Summary metrics for the completed simulation run.
-    #[must_use]
-    pub const fn summary(&self) -> &SimSummary {
-        &self.summary
-    }
 }
 
 /// Executes the full 5-stage climate, classification, and hydrology simulation on an immutable
@@ -653,6 +663,7 @@ pub fn execute_simulation(
         params: snapshot.params,
         sim_config: snapshot.sim_config,
         terrain_revision: snapshot.terrain_revision,
+        world_settings: snapshot.world_settings,
         cache: SimulationCache::new(climate, edit_products, effective_edit),
     })
 }
@@ -793,16 +804,13 @@ impl WorldState {
 
     /// Replaces the active world from a [`NewWorldSpec`], clearing simulation caches and undo history.
     pub fn create_world(&mut self, spec: &NewWorldSpec) -> Result<WorldMeta, EngineError> {
-        let (name, elevation, sim_w, sim_h, params_opt) = match spec {
-            NewWorldSpec::BlankOcean {
-                name,
-                width,
-                height,
-                depth_m,
-                sim_width,
-                sim_height,
-                params,
-            } => {
+        let next_params = spec.params.unwrap_or_default();
+        next_params.validate()?;
+        let next_sim =
+            SimConfig::from_optional(spec.sim_width, spec.sim_height)?.unwrap_or_default();
+
+        let (name, elevation) = match &spec.terrain {
+            NewWorldTerrain::BlankOcean { name, depth_m } => {
                 let depth = depth_m.unwrap_or(-2_500.0);
                 if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
                     return Err(EngineError::InvalidParameter {
@@ -812,88 +820,29 @@ impl WorldState {
                         max: -1.0,
                     });
                 }
-                let grid = Grid::new(*width, *height, depth)?;
-                (
-                    name.clone(),
-                    WorldElevation::new(grid)?,
-                    *sim_width,
-                    *sim_height,
-                    *params,
-                )
+                let grid = Grid::new(spec.width, spec.height, depth)?;
+                (name.clone(), WorldElevation::new(grid)?)
             }
-            NewWorldSpec::Procedural {
-                name,
-                width,
-                height,
-                seed,
-                sim_width,
-                sim_height,
-                params,
-            } => {
+            NewWorldTerrain::Procedural { name, seed } => {
                 let cfg = ProceduralTerrainConfig {
                     seed: *seed,
-                    width: *width,
-                    height: *height,
+                    width: spec.width,
+                    height: spec.height,
                     ..ProceduralTerrainConfig::default()
                 };
-                (
-                    name.clone(),
-                    generate_procedural_world(&cfg)?,
-                    *sim_width,
-                    *sim_height,
-                    *params,
-                )
+                (name.clone(), generate_procedural_world(&cfg)?)
             }
-            NewWorldSpec::Synthetic {
-                preset,
-                name,
-                width,
-                height,
-                seed,
-                sim_width,
-                sim_height,
-                params,
-            } => {
-                let kind = match preset.as_str() {
-                    "cordillera" => SyntheticWorldKind::Cordillera,
-                    "supercontinent" => SyntheticWorldKind::Supercontinent,
-                    "archipelago" => SyntheticWorldKind::Archipelago,
-                    _ => {
-                        return Err(EngineError::InvalidImage {
-                            detail: format!("unknown synthetic world preset `{preset}`"),
-                        });
-                    }
-                };
-                let actual_seed = seed.unwrap_or_else(|| kind.default_seed());
+            NewWorldTerrain::Synthetic { preset, name, seed } => {
+                let actual_seed = seed.unwrap_or_else(|| preset.default_seed());
                 let title = name
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map_or_else(|| kind.display_name().to_string(), str::to_string);
+                    .map_or_else(|| preset.display_name().to_string(), str::to_string);
                 (
                     title,
-                    generate_synthetic_world(kind, *width, *height, actual_seed)?,
-                    *sim_width,
-                    *sim_height,
-                    *params,
+                    generate_synthetic_world(*preset, spec.width, spec.height, actual_seed)?,
                 )
-            }
-        };
-
-        let next_params = params_opt.unwrap_or_default();
-        next_params.validate()?;
-        let next_sim = match (sim_w, sim_h) {
-            (Some(w), Some(h)) => {
-                let cfg = SimConfig::new(w, h);
-                cfg.validate()?;
-                cfg
-            }
-            (None, None) => SimConfig::default(),
-            _ => {
-                return Err(EngineError::InvalidDimensions {
-                    width: sim_w.unwrap_or(0),
-                    height: sim_h.unwrap_or(0),
-                });
             }
         };
 
@@ -1020,14 +969,23 @@ impl WorldState {
             params,
             sim_config: config,
             terrain_revision: self.terrain_revision,
+            world_settings: (self.params, self.sim_config),
         })
     }
 
     /// Commits a completed [`SimulationOutput`] into `self`, returning its [`SimSummary`].
+    ///
+    /// The run's params and sim grid become the world's settings, unless the user changed the
+    /// world's settings while it was running: those newer edits are kept and the freshly cached
+    /// result is marked stale instead of silently reverting them.
     pub fn commit_simulation(&mut self, output: SimulationOutput) -> SimSummary {
-        self.params = output.params;
-        self.sim_config = output.sim_config;
-        self.simulation_stale = self.terrain_revision != output.terrain_revision;
+        if (self.params, self.sim_config) == output.world_settings {
+            self.params = output.params;
+            self.sim_config = output.sim_config;
+        }
+        self.simulation_stale = self.terrain_revision != output.terrain_revision
+            || self.params != output.params
+            || self.sim_config != output.sim_config;
         self.cache = Some(output.cache);
         output.summary
     }
@@ -1205,13 +1163,13 @@ impl WorldState {
         })
     }
 
-    /// Extracts vector river polylines above `min_discharge_m3ps` (`m³/s`, default `600.0`).
+    /// Extracts vector river polylines above `min_discharge_m3ps` (`m³/s`, default [`DEFAULT_RIVER_MIN_DISCHARGE_M3PS`]).
     pub fn river_network(
         &self,
         min_discharge_m3ps: Option<f32>,
     ) -> Result<RiverNetwork, EngineError> {
         let cache = self.cache.as_ref().ok_or(EngineError::SimulationRequired)?;
-        let threshold = min_discharge_m3ps.unwrap_or(600.0);
+        let threshold = min_discharge_m3ps.unwrap_or(DEFAULT_RIVER_MIN_DISCHARGE_M3PS);
         if !threshold.is_finite() || threshold < 0.0 {
             return Err(EngineError::InvalidParameter {
                 name: "min_discharge_m3ps",
@@ -1239,7 +1197,7 @@ impl WorldState {
             });
         }
         let clamped_lat = lat_deg.clamp(-90.0, 90.0);
-        let wrapped_lon = normalize_lon_deg(lon_deg);
+        let wrapped_lon = wrap_lon_deg(lon_deg);
 
         let (ex, ey) = self
             .elevation
@@ -1538,42 +1496,80 @@ fn elevation_stats(sculpted: &Grid<f32>, sea_level_offset_m: f32) -> (f32, f32, 
 }
 
 fn encode_f32_grid(grid: &Grid<f32>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(grid.len() * size_of::<f32>());
-    for &v in grid.as_slice() {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
+    f32_to_le_bytes(grid.as_slice().iter().copied())
 }
 
 fn encode_effective_f32_grid(sculpted: &Grid<f32>, sea_level_offset_m: f32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(sculpted.len() * size_of::<f32>());
-    for &v in sculpted.as_slice() {
-        bytes.extend_from_slice(&(v - sea_level_offset_m).to_le_bytes());
-    }
-    bytes
-}
-
-const fn check_month(month: usize) -> Result<(), EngineError> {
-    if month < MONTHS_PER_YEAR {
-        Ok(())
-    } else {
-        Err(EngineError::InvalidParameter {
-            name: "month",
-            value: month as f32,
-            min: 0.0,
-            max: (MONTHS_PER_YEAR - 1) as f32,
-        })
-    }
-}
-
-fn normalize_lon_deg(lon_deg: f64) -> f64 {
-    let shifted = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
-    if shifted >= 180.0 { -180.0 } else { shifted }
+    f32_to_le_bytes(sculpted.as_slice().iter().map(|&v| v - sea_level_offset_m))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_wire_frame_reports_cached_grid_not_configured_sim_grid() {
+        let mut state = WorldState::new_procedural("Wire", 32, 16, 3).expect("world");
+        state
+            .run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                &mut NoopObserver,
+            )
+            .expect("simulation");
+        // Change the sim resolution setting without re-simulating.
+        let meta = state
+            .set_planet_params(PlanetParams::default(), Some(SimConfig::new(72, 36)))
+            .expect("params");
+        assert_eq!((meta.sim_width, meta.sim_height), (72, 36));
+
+        let wire = state
+            .layer_binary(LayerId::WindU, Some(0))
+            .expect("wind layer")
+            .to_wire_bytes();
+        let dim =
+            |at: usize| u32::from_le_bytes(wire[at..at + 4].try_into().expect("u32 header field"));
+        assert_eq!(
+            (dim(0), dim(4)),
+            (36, 18),
+            "dims must describe the cached raster"
+        );
+        assert_eq!(
+            wire.len(),
+            LayerBinary::WIRE_HEADER_BYTES + 36 * 18 * size_of::<f32>()
+        );
+    }
+
+    #[test]
+    fn new_world_spec_wire_shape_is_flat_and_mode_tagged() {
+        let spec: NewWorldSpec = serde_json::from_str(
+            r#"{"mode":"synthetic","preset":"archipelago","width":64,"height":32,"sim_width":36,"sim_height":18}"#,
+        )
+        .expect("synthetic spec");
+        assert_eq!(
+            spec.terrain,
+            NewWorldTerrain::Synthetic {
+                preset: SyntheticWorldKind::Archipelago,
+                name: None,
+                seed: None,
+            }
+        );
+        assert_eq!((spec.width, spec.sim_width), (64, Some(36)));
+
+        let blank: NewWorldSpec =
+            serde_json::from_str(r#"{"mode":"blank_ocean","name":"Sea","width":8,"height":4}"#)
+                .expect("blank spec");
+        assert!(matches!(
+            blank.terrain,
+            NewWorldTerrain::BlankOcean { depth_m: None, .. }
+        ));
+        assert!(
+            serde_json::from_str::<NewWorldSpec>(
+                r#"{"mode":"synthetic","preset":"atlantis","width":8,"height":4}"#
+            )
+            .is_err()
+        );
+    }
     use crate::climate::NoopObserver;
 
     struct RecordingObserver {
@@ -1690,26 +1686,14 @@ mod tests {
 
     #[test]
     fn layer_id_parses_all_wire_names_and_rejects_unknown() {
-        for layer in [
-            LayerId::Elevation,
-            LayerId::Biome,
-            LayerId::Koppen,
-            LayerId::Zone,
-            LayerId::Temperature,
-            LayerId::Precipitation,
-            LayerId::SoilMoisture,
-            LayerId::Runoff,
-            LayerId::Discharge,
-            LayerId::LakeMask,
-            LayerId::Sst,
-            LayerId::OceanCurrentU,
-            LayerId::OceanCurrentV,
-            LayerId::WindU,
-            LayerId::WindV,
-            LayerId::Pressure,
-        ] {
+        for layer in LayerId::ALL {
             let parsed = LayerId::from_str(layer.as_str()).expect("known layer must parse");
             assert_eq!(parsed, layer);
+            assert_eq!(
+                serde_json::to_value(layer).expect("serialize layer"),
+                serde_json::Value::String(layer.as_str().to_string()),
+                "as_str must match the serde wire name"
+            );
         }
 
         assert!(matches!(
@@ -1768,11 +1752,13 @@ mod tests {
         assert!(!redone.can_redo);
 
         let blank_meta = state
-            .create_world(&NewWorldSpec::BlankOcean {
-                name: "Blank Sea".to_string(),
+            .create_world(&NewWorldSpec {
+                terrain: NewWorldTerrain::BlankOcean {
+                    name: "Blank Sea".to_string(),
+                    depth_m: Some(-3_000.0),
+                },
                 width: 32,
                 height: 16,
-                depth_m: Some(-3_000.0),
                 sim_width: None,
                 sim_height: None,
                 params: None,

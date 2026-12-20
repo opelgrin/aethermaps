@@ -1,6 +1,8 @@
 //! Heightmap 16-bit, Categorical Masks, and Game Data Bundle writers with shared Oudin soil
 //! bucket spinup, parallel row stepping, and crop-aware river polyline export.
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -8,10 +10,10 @@ use crate::classification::{Biome, ClimateZone, KoppenClass};
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
 use crate::climate_25d::SEAWATER_FREEZING_C;
 use crate::error::EngineError;
-use crate::grid::{Grid, lat_deg_for_row, to_f32};
+use crate::grid::{Grid, f32_to_le_bytes, lat_deg_for_row, to_f32};
 use crate::hydrology::{
-    HydrologyConfig, RiverNetwork, RiverPolyline, extraterrestrial_radiation_mj_m2_day,
-    oudin_pet_month_mm, step_soil_bucket,
+    DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, RiverNetwork, RiverPolyline,
+    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
 };
 use crate::palette::{biome_color, koppen_color, zone_color};
 use crate::params::PlanetParams;
@@ -148,54 +150,53 @@ impl<'a> BundleWriter<'a> {
         }
     }
 
+    /// Writes one encoded layer file and records its manifest entry.
+    fn push_entry(
+        &mut self,
+        entry: BundleFileEntry,
+        bytes: &[u8],
+        compress: bool,
+    ) -> Result<(), EngineError> {
+        self.sink.write_entry(&entry.path, bytes, compress)?;
+        self.files.push(entry);
+        Ok(())
+    }
+
     fn write_f32(
         &mut self,
         stem: &str,
         layer: &str,
         units: &'static str,
-        dims: (usize, usize),
+        (width, height): (usize, usize),
         month: Option<usize>,
         (data, min, max): (&[f32], f32, f32),
     ) -> Result<(), EngineError> {
-        let (width, height) = dims;
-        match self.encoding {
-            BundleEncoding::RawBinary => {
-                let path = format!("{stem}.f32.bin");
-                let mut bytes = Vec::with_capacity(data.len() * 4);
-                for &v in data {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                self.sink.write_entry(&path, &bytes, false)?;
-                self.files.push(BundleFileEntry {
-                    path,
-                    layer: layer.to_string(),
-                    dtype: "f32_le",
-                    units,
-                    width,
-                    height,
-                    min,
-                    max,
-                    month,
-                });
-            }
-            BundleEncoding::Png16Bit => {
-                let path = format!("{stem}.png");
-                let png = encode_f32_as_png16(data, width, height, min, max)?;
-                self.sink.write_entry(&path, &png, true)?;
-                self.files.push(BundleFileEntry {
-                    path,
-                    layer: layer.to_string(),
-                    dtype: "u16_png_normalized",
-                    units,
-                    width,
-                    height,
-                    min,
-                    max,
-                    month,
-                });
-            }
-        }
-        Ok(())
+        let (path, dtype, bytes, compress) = match self.encoding {
+            BundleEncoding::RawBinary => (
+                format!("{stem}.f32.bin"),
+                "f32_le",
+                f32_to_le_bytes(data.iter().copied()),
+                false,
+            ),
+            BundleEncoding::Png16Bit => (
+                format!("{stem}.png"),
+                "u16_png_normalized",
+                encode_f32_as_png16(data, width, height, min, max)?,
+                true,
+            ),
+        };
+        let entry = BundleFileEntry {
+            path,
+            layer: layer.to_string(),
+            dtype,
+            units,
+            width,
+            height,
+            min,
+            max,
+            month,
+        };
+        self.push_entry(entry, &bytes, compress)
     }
 
     fn write_u8(
@@ -203,47 +204,33 @@ impl<'a> BundleWriter<'a> {
         stem: &str,
         layer: &str,
         units: &'static str,
-        dims: (usize, usize),
+        (width, height): (usize, usize),
         month: Option<usize>,
         data: &[u8],
     ) -> Result<(), EngineError> {
-        let (width, height) = dims;
-        let min = f32::from(data.iter().copied().min().unwrap_or(0));
-        let max = f32::from(data.iter().copied().max().unwrap_or(0));
-        match self.encoding {
+        let (path, dtype, bytes, compress) = match self.encoding {
             BundleEncoding::RawBinary => {
-                let path = format!("{stem}.u8.bin");
-                self.sink.write_entry(&path, data, false)?;
-                self.files.push(BundleFileEntry {
-                    path,
-                    layer: layer.to_string(),
-                    dtype: "u8",
-                    units,
-                    width,
-                    height,
-                    min,
-                    max,
-                    month,
-                });
+                (format!("{stem}.u8.bin"), "u8", Cow::Borrowed(data), false)
             }
-            BundleEncoding::Png16Bit => {
-                let path = format!("{stem}.png");
-                let png = encode_u8_as_png8(data, width, height)?;
-                self.sink.write_entry(&path, &png, true)?;
-                self.files.push(BundleFileEntry {
-                    path,
-                    layer: layer.to_string(),
-                    dtype: "u8_png_id",
-                    units,
-                    width,
-                    height,
-                    min,
-                    max,
-                    month,
-                });
-            }
-        }
-        Ok(())
+            BundleEncoding::Png16Bit => (
+                format!("{stem}.png"),
+                "u8_png_id",
+                Cow::Owned(encode_u8_as_png8(data, width, height)?),
+                true,
+            ),
+        };
+        let entry = BundleFileEntry {
+            path,
+            layer: layer.to_string(),
+            dtype,
+            units,
+            width,
+            height,
+            min: f32::from(data.iter().copied().min().unwrap_or(0)),
+            max: f32::from(data.iter().copied().max().unwrap_or(0)),
+            month,
+        };
+        self.push_entry(entry, &bytes, compress)
     }
 }
 
@@ -283,12 +270,10 @@ pub(super) fn write_heightmap_16bit(
     src: &ExportSource<'_>,
     req: &ExportRequest,
     sink: &mut OutputSink,
-    png_name: &str,
-    json_name: &str,
 ) -> Result<(), EngineError> {
     let (png, sidecar_json) = encode_heightmap_16bit_pair(src, req)?;
-    sink.write_entry(png_name, &png, true)?;
-    sink.write_entry(json_name, &sidecar_json, false)?;
+    sink.write_entry("heightmap.png", &png, true)?;
+    sink.write_entry("heightmap.json", &sidecar_json, false)?;
     Ok(())
 }
 
@@ -302,35 +287,32 @@ pub(super) fn write_categorical_masks(
     let (ew, eh) = (elev.width(), elev.height());
     let (bounds, crop) = resolve_crop(req, ew, eh)?;
 
-    {
-        let biome_raw = extract_cropped_u8(&products.classification.biome, crop);
-        sink.write_entry(
+    let masks = [
+        (
             "biome_mask.png",
-            &encode_u8_as_png8(&biome_raw, crop.width, crop.height)?,
-            true,
-        )?;
-    }
-    {
-        let koppen_raw = extract_cropped_u8(&products.classification.koppen, crop);
-        sink.write_entry(
+            extract_cropped_u8(&products.classification.biome, crop),
+        ),
+        (
             "koppen_mask.png",
-            &encode_u8_as_png8(&koppen_raw, crop.width, crop.height)?,
-            true,
-        )?;
-    }
-    {
-        let water_raw = build_water_mask_cropped(elev, &products.hydrology.lake_mask, crop);
-        sink.write_entry(
+            extract_cropped_u8(&products.classification.koppen, crop),
+        ),
+        (
             "land_sea_lake_mask.png",
-            &encode_u8_as_png8(&water_raw, crop.width, crop.height)?,
-            true,
-        )?;
-    }
-    {
-        let river_raw = build_river_mask_cropped(&products.hydrology.discharge_m3ps, crop, 600.0);
-        sink.write_entry(
+            build_water_mask_cropped(elev, &products.hydrology.lake_mask, crop),
+        ),
+        (
             "river_network_mask.png",
-            &encode_u8_as_png8(&river_raw, crop.width, crop.height)?,
+            build_river_mask_cropped(
+                &products.hydrology.discharge_m3ps,
+                crop,
+                DEFAULT_RIVER_MIN_DISCHARGE_M3PS,
+            ),
+        ),
+    ];
+    for (name, raw) in &masks {
+        sink.write_entry(
+            name,
+            &encode_u8_as_png8(raw, crop.width, crop.height)?,
             true,
         )?;
     }
@@ -343,12 +325,7 @@ pub(super) fn write_categorical_masks(
         width: crop.width,
         height: crop.height,
         crop_bounds: bounds,
-        files: vec![
-            "biome_mask.png".to_string(),
-            "koppen_mask.png".to_string(),
-            "land_sea_lake_mask.png".to_string(),
-            "river_network_mask.png".to_string(),
-        ],
+        files: masks.iter().map(|(name, _)| (*name).to_string()).collect(),
         lookup_tables: build_lookup_tables(),
     };
     let manifest_bytes =
@@ -439,7 +416,9 @@ pub(super) fn write_game_data_bundle(
     }
 
     if req.include_rivers_json {
-        let raw_network = products.hydrology.extract_river_polylines(600.0);
+        let raw_network = products
+            .hydrology
+            .extract_river_polylines(DEFAULT_RIVER_MIN_DISCHARGE_M3PS);
         let network = if req.crop.is_some() {
             clip_river_network_to_crop(&raw_network, bounds)
         } else {

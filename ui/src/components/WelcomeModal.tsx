@@ -55,8 +55,6 @@ const SAMPLE_WORLDS: readonly {
       width: 1024,
       height: 512,
       seed: 42_001,
-      sim_width: 180,
-      sim_height: 90,
     },
   },
   {
@@ -70,8 +68,6 @@ const SAMPLE_WORLDS: readonly {
       name: "Equatorial Archipelago",
       width: 1024,
       height: 512,
-      sim_width: 180,
-      sim_height: 90,
     },
   },
   {
@@ -85,11 +81,59 @@ const SAMPLE_WORLDS: readonly {
       name: "N–S Cordillera",
       width: 1024,
       height: 512,
-      sim_width: 180,
-      sim_height: 90,
     },
   },
 ];
+
+interface LauncherButtonProps {
+  icon: typeof FilePlus2;
+  iconClassName: string;
+  label: string;
+  hint: string;
+  /** Render `hint` as a keyboard shortcut (`<kbd>`) rather than a plain caption. */
+  hintIsShortcut?: boolean;
+  /** Highlighted primary call-to-action styling. */
+  primary?: boolean;
+  testId: string;
+  onSelect: () => void;
+}
+
+function LauncherButton({
+  icon: Icon,
+  iconClassName,
+  label,
+  hint,
+  hintIsShortcut = false,
+  primary = false,
+  testId,
+  onSelect,
+}: LauncherButtonProps) {
+  const HintTag = hintIsShortcut ? "kbd" : "span";
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onSelect}
+      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left transition ${
+        primary
+          ? "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+          : "border-slate-800 bg-slate-950/60 text-slate-200 hover:border-slate-700 hover:bg-slate-800/80"
+      }`}
+    >
+      <span className="flex items-center gap-2.5 font-medium">
+        <Icon className={`h-4 w-4 ${iconClassName}`} />
+        {label}
+      </span>
+      <HintTag
+        className={`text-[10px] ${hintIsShortcut ? "font-mono" : ""} ${
+          primary ? "text-sky-300/70" : "text-slate-500"
+        }`}
+      >
+        {hint}
+      </HintTag>
+    </button>
+  );
+}
 
 function formatRelativeTime(iso: string): string {
   const ms = Date.now() - Date.parse(iso);
@@ -117,6 +161,11 @@ export function WelcomeModal({
   onLaunchSample,
 }: WelcomeModalProps) {
   if (!open) return null;
+
+  const closeThen = (action: () => void) => () => {
+    onClose();
+    action();
+  };
 
   return (
     <ModalDialog
@@ -169,69 +218,41 @@ export function WelcomeModal({
                 Start Creating
               </div>
               <div className="flex flex-col gap-1.5 text-xs">
-                <button
-                  type="button"
-                  data-testid="welcome-new-project"
-                  onClick={() => {
-                    onClose();
-                    onOpenNewProject("procedural");
-                  }}
-                  className="flex items-center justify-between rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-left text-sky-200 transition hover:bg-sky-500/25"
-                >
-                  <span className="flex items-center gap-2.5 font-medium">
-                    <FilePlus2 className="h-4 w-4 text-sky-400" />
-                    New Project…
-                  </span>
-                  <kbd className="font-mono text-[10px] text-sky-300/70">⌘N</kbd>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="welcome-import-png"
-                  onClick={() => {
-                    onClose();
-                    onOpenNewProject("import");
-                  }}
-                  className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-left text-slate-200 transition hover:border-slate-700 hover:bg-slate-800/80"
-                >
-                  <span className="flex items-center gap-2.5 font-medium">
-                    <ImageUp className="h-4 w-4 text-slate-400" />
-                    Import Heightmap (PNG)
-                  </span>
-                  <span className="text-[10px] text-slate-500">8 / 16-bit</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="welcome-blank-ocean"
-                  onClick={() => {
-                    onClose();
-                    onOpenNewProject("blank");
-                  }}
-                  className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-left text-slate-200 transition hover:border-slate-700 hover:bg-slate-800/80"
-                >
-                  <span className="flex items-center gap-2.5 font-medium">
-                    <Waves className="h-4 w-4 text-slate-400" />
-                    Blank Ocean Canvas
-                  </span>
-                  <span className="text-[10px] text-slate-500">Sculpt</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="welcome-open-project"
-                  onClick={() => {
-                    onClose();
-                    onOpenProject();
-                  }}
-                  className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-left text-slate-200 transition hover:border-slate-700 hover:bg-slate-800/80"
-                >
-                  <span className="flex items-center gap-2.5 font-medium">
-                    <FolderOpen className="h-4 w-4 text-amber-400" />
-                    Open .aether Project…
-                  </span>
-                  <kbd className="font-mono text-[10px] text-slate-500">⌘O</kbd>
-                </button>
+                <LauncherButton
+                  primary
+                  testId="welcome-new-project"
+                  icon={FilePlus2}
+                  iconClassName="text-sky-400"
+                  label="New Project…"
+                  hint="⌘N"
+                  hintIsShortcut
+                  onSelect={closeThen(() => onOpenNewProject("procedural"))}
+                />
+                <LauncherButton
+                  testId="welcome-import-png"
+                  icon={ImageUp}
+                  iconClassName="text-slate-400"
+                  label="Import Heightmap (PNG)"
+                  hint="8 / 16-bit"
+                  onSelect={closeThen(() => onOpenNewProject("import"))}
+                />
+                <LauncherButton
+                  testId="welcome-blank-ocean"
+                  icon={Waves}
+                  iconClassName="text-slate-400"
+                  label="Blank Ocean Canvas"
+                  hint="Sculpt"
+                  onSelect={closeThen(() => onOpenNewProject("blank"))}
+                />
+                <LauncherButton
+                  testId="welcome-open-project"
+                  icon={FolderOpen}
+                  iconClassName="text-amber-400"
+                  label="Open .aether Project…"
+                  hint="⌘O"
+                  hintIsShortcut
+                  onSelect={closeThen(onOpenProject)}
+                />
               </div>
             </div>
 

@@ -9,21 +9,33 @@ import { StudioSlider } from "./ui/StudioSlider";
 
 export interface NewProjectOptions {
   autoSimulate: boolean;
+}
+
+/** Heightmap import also carries the climate preset & sim grid (not part of the import config). */
+export interface ImportProjectOptions extends NewProjectOptions {
   simGrid: { width: number; height: number };
   params: PlanetParams;
+}
+
+type NewWorldTab = "procedural" | "import" | "blank";
+
+function defaultProjectName(tab: NewWorldTab, pngFilename: string | null = null): string {
+  if (tab === "blank") return "Blank Ocean";
+  if (tab === "import") return pngFilename ? pngFilename.replace(/\.png$/i, "") : "Imported World";
+  return "New Aether World";
 }
 
 interface NewWorldModalProps {
   open: boolean;
   busy: boolean;
-  initialTab?: "procedural" | "import" | "blank";
+  initialTab?: NewWorldTab;
   onClose: () => void;
   onOpenProject: () => void;
   onCreateWorld: (spec: NewWorldSpec, options: NewProjectOptions) => Promise<void>;
   onImportHeightmap: (
     pngBytes: ArrayBuffer,
     cfg: HeightmapImportConfig,
-    options: NewProjectOptions,
+    options: ImportProjectOptions,
   ) => Promise<void>;
 }
 
@@ -100,20 +112,14 @@ export function NewWorldModal({
   onCreateWorld,
   onImportHeightmap,
 }: NewWorldModalProps) {
-  const [tab, setTab] = useState<"procedural" | "import" | "blank">(initialTab);
+  const [tab, setTab] = useState<NewWorldTab>(initialTab);
   const [resIdx, setResIdx] = useState(0);
   const [simIdx, setSimIdx] = useState(0);
   const [climatePresetId, setClimatePresetId] = useState<string>("earth");
   const [autoSimulate, setAutoSimulate] = useState(false);
 
   // Project naming + Procedural state
-  const [projectName, setProjectName] = useState(
-    initialTab === "blank"
-      ? "Blank Ocean"
-      : initialTab === "import"
-        ? "Imported World"
-        : "New Aether World",
-  );
+  const [projectName, setProjectName] = useState(() => defaultProjectName(initialTab));
   const [nameTouched, setNameTouched] = useState(false);
   const [archetype, setArchetype] = useState<ProceduralArchetype>("procedural");
   const [seedText, setSeedText] = useState("42001");
@@ -181,16 +187,10 @@ export function NewWorldModal({
     CLIMATE_PRESETS.find((p) => p.id === climatePresetId) ?? CLIMATE_PRESETS[0];
   const initialParams = selectedClimate?.params ?? DEFAULT_PLANET_PARAMS;
 
-  const handleTabChange = (next: "procedural" | "import" | "blank") => {
+  const handleTabChange = (next: NewWorldTab) => {
     setTab(next);
     if (!nameTouched) {
-      if (next === "blank") {
-        setProjectName("Blank Ocean");
-      } else if (next === "import") {
-        setProjectName(pngFilename ? pngFilename.replace(/\.png$/i, "") : "Imported World");
-      } else {
-        setProjectName("New Aether World");
-      }
+      setProjectName(defaultProjectName(next, pngFilename));
     }
   };
 
@@ -235,12 +235,17 @@ export function NewWorldModal({
 
   const handleSubmit = async () => {
     setLocalError(null);
-    const options: NewProjectOptions = {
-      autoSimulate: tab !== "blank" && autoSimulate,
-      simGrid,
+    const options: NewProjectOptions = { autoSimulate: tab !== "blank" && autoSimulate };
+    const resolvedName = projectName.trim() || (tab === "blank" ? "Blank Ocean" : "Aether World");
+    // Fields shared by every NewWorldSpec variant; the engine applies params & sim grid.
+    const common = {
+      name: resolvedName,
+      width,
+      height,
+      sim_width: simGrid.width,
+      sim_height: simGrid.height,
       params: initialParams,
     };
-    const resolvedName = projectName.trim() || (tab === "blank" ? "Blank Ocean" : "Aether World");
 
     try {
       if (tab === "blank") {
@@ -249,55 +254,19 @@ export function NewWorldModal({
           setLocalError("Initial seabed depth must be between -9500 m and -1 m.");
           return;
         }
-        await onCreateWorld(
-          {
-            mode: "blank_ocean",
-            name: resolvedName,
-            width,
-            height,
-            depth_m: blankDepthM,
-            sim_width: simGrid.width,
-            sim_height: simGrid.height,
-            params: initialParams,
-          },
-          options,
-        );
+        await onCreateWorld({ ...common, mode: "blank_ocean", depth_m: blankDepthM }, options);
       } else if (tab === "procedural") {
         const parsedSeed = Number.parseInt(seedText, 10);
         if (!Number.isFinite(parsedSeed) || parsedSeed < 0) {
           setLocalError("Seed must be a non-negative integer.");
           return;
         }
-        if (archetype === "procedural") {
-          await onCreateWorld(
-            {
-              mode: "procedural",
-              name: resolvedName,
-              width,
-              height,
-              seed: parsedSeed,
-              sim_width: simGrid.width,
-              sim_height: simGrid.height,
-              params: initialParams,
-            },
-            options,
-          );
-        } else {
-          await onCreateWorld(
-            {
-              mode: "synthetic",
-              preset: archetype,
-              name: resolvedName,
-              width,
-              height,
-              seed: parsedSeed,
-              sim_width: simGrid.width,
-              sim_height: simGrid.height,
-              params: initialParams,
-            },
-            options,
-          );
-        }
+        await onCreateWorld(
+          archetype === "procedural"
+            ? { ...common, mode: "procedural", seed: parsedSeed }
+            : { ...common, mode: "synthetic", preset: archetype, seed: parsedSeed },
+          options,
+        );
       } else {
         if (!pngBytes) {
           setLocalError("Choose an 8-bit or 16-bit PNG heightmap file first.");
@@ -328,7 +297,7 @@ export function NewWorldModal({
             sea_level_norm: seaLevelNorm,
             auto_bathymetry: autoBathymetry,
           },
-          options,
+          { ...options, simGrid, params: initialParams },
         );
       }
       onClose();

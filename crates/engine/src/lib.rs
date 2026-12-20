@@ -17,6 +17,7 @@ pub mod palette;
 pub mod params;
 pub mod project;
 pub mod sculpt;
+pub mod session;
 mod solar;
 pub mod spherical_pde;
 pub mod terrain;
@@ -47,10 +48,13 @@ pub use export::{
     ExportOverlayConfig, ExportReport, ExportRequest, ExportSource, export_download_to_file,
     export_to_bytes, export_to_path, sanitize_filename,
 };
-pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
+pub use grid::{
+    EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,
+};
 pub use hydrology::{
-    D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
-    RiverNetwork, RiverPolyline, compute_hydrology, compute_hydrology_with_config,
+    D8_OFFSETS, DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
+    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, compute_hydrology,
+    compute_hydrology_with_config,
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use noise::SphericalNoise;
@@ -63,6 +67,7 @@ pub use sculpt::{
     BrushFalloff, BrushKind, BrushLock, BrushStroke, DirtyPatch, DirtyRect, MAX_UNDO_STEPS,
     TileUndoStack, apply_brush_to_grid, encode_effective_rect_f32,
 };
+pub use session::WorldSession;
 pub use spherical_pde::{
     AdvectionForm, CellKind, PdeSolution, PdeSolveStats, PdeSolverConfig, SphericalGeometry,
     SphericalPdeSpec, solve_spherical_pde,
@@ -73,8 +78,8 @@ pub use terrain::{
 };
 pub use world_state::{
     CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
-    SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, WorldMeta, WorldState,
-    execute_simulation,
+    NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, WorldMeta,
+    WorldState, execute_simulation,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

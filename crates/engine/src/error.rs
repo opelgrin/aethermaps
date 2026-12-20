@@ -50,6 +50,10 @@ pub enum EngineError {
     #[error("simulation cancelled")]
     Cancelled,
 
+    /// A thread panicked while holding the shared [`crate::WorldSession`] lock.
+    #[error("world state lock poisoned")]
+    SessionPoisoned,
+
     /// Requested climate or hydrology output before running a simulation.
     #[error("climate simulation has not been run yet")]
     SimulationRequired,

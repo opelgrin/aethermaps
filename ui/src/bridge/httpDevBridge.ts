@@ -1,14 +1,14 @@
-import { decodeDirtyPatchWire } from "./types";
+import { decodeDirtyPatchWire, decodeLayerWire } from "./types";
 import type {
   BrushStroke,
   CellClimateReport,
   DirtyPatch,
   EngineBridge,
   ExportOutcome,
-  ExportReport,
   ExportRequest,
   HeightmapImportConfig,
   LayerId,
+  LayerRaster,
   NewWorldSpec,
   PlanetParams,
   ProgressCb,
@@ -41,13 +41,19 @@ export class HttpDevBridge implements EngineBridge {
     this.fetchImpl = fetchImpl;
   }
 
-  private async postJson<T>(path: string, payload: unknown): Promise<T> {
+  /** POSTs `payload` as JSON and returns the (status-checked) raw response. */
+  private async postJsonRaw(path: string, payload: unknown): Promise<Response> {
     const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     await assertOk(resp);
+    return resp;
+  }
+
+  private async postJson<T>(path: string, payload: unknown): Promise<T> {
+    const resp = await this.postJsonRaw(path, payload);
     return (await resp.json()) as T;
   }
 
@@ -65,11 +71,11 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as WorldMeta;
   }
 
-  async fetchLayerBinary(layer: LayerId, month?: number): Promise<ArrayBuffer> {
+  async fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster> {
     const query = month !== undefined ? `?month=${encodeURIComponent(String(month))}` : "";
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/layer/${layer}${query}`);
     await assertOk(resp);
-    return resp.arrayBuffer();
+    return decodeLayerWire(await resp.arrayBuffer());
   }
 
   async fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork> {
@@ -83,12 +89,7 @@ export class HttpDevBridge implements EngineBridge {
   }
 
   async applyBrush(stroke: BrushStroke): Promise<DirtyPatch> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/brush`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(stroke),
-    });
-    await assertOk(resp);
+    const resp = await this.postJsonRaw("/api/world/brush", stroke);
     return decodeDirtyPatchWire(await resp.arrayBuffer());
   }
 
@@ -108,26 +109,14 @@ export class HttpDevBridge implements EngineBridge {
     pngBytes: ArrayBuffer,
     cfg: HeightmapImportConfig,
   ): Promise<WorldMeta> {
-    const params = new URLSearchParams({
-      name: cfg.name,
-      width: String(cfg.target_width),
-      height: String(cfg.target_height),
-      min_elevation_m: String(cfg.min_elevation_m),
-      max_elevation_m: String(cfg.max_elevation_m),
-      sea_level_norm: String(cfg.sea_level_norm),
-      auto_bathymetry: String(cfg.auto_bathymetry),
+    // Same JSON config Tauri sends in its `x-aether-config` header; a query parameter keeps
+    // non-ASCII world names intact (fetch headers must be ByteStrings).
+    const query = `?config=${encodeURIComponent(JSON.stringify(cfg))}`;
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/import-heightmap${query}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: pngBytes,
     });
-    if (cfg.seed !== undefined) {
-      params.set("seed", String(cfg.seed));
-    }
-    const resp = await this.fetchImpl(
-      `${this.baseUrl}/api/world/import-heightmap?${params.toString()}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "image/png" },
-        body: pngBytes,
-      },
-    );
     await assertOk(resp);
     return (await resp.json()) as WorldMeta;
   }
@@ -180,16 +169,11 @@ export class HttpDevBridge implements EngineBridge {
     onProgress: ProgressCb,
     simGrid?: { width: number; height: number },
   ): Promise<SimSummary> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/simulate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        params,
-        sim_width: simGrid?.width ?? null,
-        sim_height: simGrid?.height ?? null,
-      }),
+    const resp = await this.postJsonRaw("/api/world/simulate", {
+      params,
+      sim_width: simGrid?.width ?? null,
+      sim_height: simGrid?.height ?? null,
     });
-    await assertOk(resp);
 
     if (!resp.body) {
       const text = await resp.text();
@@ -231,17 +215,8 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as CellClimateReport;
   }
 
-  exportFile(req: ExportRequest): Promise<ExportReport> {
-    return this.postJson<ExportReport>("/api/world/export", req);
-  }
-
   async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/export-download`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(req),
-    });
-    await assertOk(resp);
+    const resp = await this.postJsonRaw("/api/world/export-download", req);
     const buf = await resp.arrayBuffer();
     const filename = resp.headers.get("X-Aether-Filename") ?? "aethermaps_export.zip";
     const contentType = resp.headers.get("Content-Type") ?? "application/octet-stream";

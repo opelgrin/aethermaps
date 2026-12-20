@@ -56,6 +56,44 @@ interface TopBarProps {
   onToggleZen: () => void;
 }
 
+interface MenuItemProps {
+  icon: typeof Globe2;
+  iconClassName: string;
+  label: string;
+  shortcut?: string;
+  testId?: string;
+  /** Secondary items use a dimmer label color. */
+  muted?: boolean;
+  onSelect: () => void;
+}
+
+function MenuItem({
+  icon: Icon,
+  iconClassName,
+  label,
+  shortcut,
+  testId,
+  muted = false,
+  onSelect,
+}: MenuItemProps) {
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      onClick={onSelect}
+      className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left hover:bg-slate-800 ${
+        muted ? "text-slate-300" : "text-slate-200"
+      }`}
+    >
+      <span className="flex items-center gap-2">
+        <Icon className={`h-3.5 w-3.5 ${iconClassName}`} />
+        {label}
+      </span>
+      {shortcut && <kbd className="font-mono text-[10px] text-slate-500">{shortcut}</kbd>}
+    </button>
+  );
+}
+
 export const TopBar = memo(function TopBar({
   meta,
   runtimeMode,
@@ -89,6 +127,10 @@ export const TopBar = memo(function TopBar({
   onSimulate,
   onToggleZen,
 }: TopBarProps) {
+  const closeMenuThen = (action: () => void) => () => {
+    onSetAppMenuOpen(false);
+    action();
+  };
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [bookmarkDraftName, setBookmarkDraftName] = useState("");
@@ -135,113 +177,66 @@ export const TopBar = memo(function TopBar({
                 data-testid="app-menu-dropdown"
                 className="absolute top-full left-0 z-40 mt-1.5 w-56 rounded-xl border border-slate-700/80 bg-slate-900/98 p-1.5 text-xs shadow-2xl backdrop-blur-md"
               >
-                <button
-                  type="button"
-                  data-testid="menu-new-project"
-                  onClick={() => {
-                    onSetAppMenuOpen(false);
-                    onNewProject();
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <FilePlus2 className="h-3.5 w-3.5 text-sky-400" />
-                    New Project…
-                  </span>
-                  <kbd className="font-mono text-[10px] text-slate-500">⌘N</kbd>
-                </button>
-                <button
-                  type="button"
-                  data-testid="menu-open-project"
-                  onClick={() => {
-                    onSetAppMenuOpen(false);
-                    onOpenProject();
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
-                    Open .aether…
-                  </span>
-                  <kbd className="font-mono text-[10px] text-slate-500">⌘O</kbd>
-                </button>
+                <MenuItem
+                  testId="menu-new-project"
+                  icon={FilePlus2}
+                  iconClassName="text-sky-400"
+                  label="New Project…"
+                  shortcut="⌘N"
+                  onSelect={closeMenuThen(onNewProject)}
+                />
+                <MenuItem
+                  testId="menu-open-project"
+                  icon={FolderOpen}
+                  iconClassName="text-sky-400"
+                  label="Open .aether…"
+                  shortcut="⌘O"
+                  onSelect={closeMenuThen(onOpenProject)}
+                />
                 <div className="my-1 h-px bg-slate-800" />
-                <button
-                  type="button"
-                  data-testid="menu-save-project"
-                  onClick={() => {
-                    onSetAppMenuOpen(false);
-                    onSaveProject(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <Save className="h-3.5 w-3.5 text-emerald-400" />
-                    Save Project
-                  </span>
-                  <kbd className="font-mono text-[10px] text-slate-500">⌘S</kbd>
-                </button>
+                <MenuItem
+                  testId="menu-save-project"
+                  icon={Save}
+                  iconClassName="text-emerald-400"
+                  label="Save Project"
+                  shortcut="⌘S"
+                  onSelect={closeMenuThen(() => onSaveProject(false))}
+                />
                 {runtimeMode === "tauri" && (
-                  <button
-                    type="button"
-                    data-testid="menu-save-as-project"
-                    onClick={() => {
-                      onSetAppMenuOpen(false);
-                      onSaveProject(true);
-                    }}
-                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Save className="h-3.5 w-3.5 text-slate-400" />
-                      Save As…
-                    </span>
-                    <kbd className="font-mono text-[10px] text-slate-500">⇧⌘S</kbd>
-                  </button>
+                  <MenuItem
+                    testId="menu-save-as-project"
+                    icon={Save}
+                    iconClassName="text-slate-400"
+                    label="Save As…"
+                    shortcut="⇧⌘S"
+                    onSelect={closeMenuThen(() => onSaveProject(true))}
+                  />
                 )}
                 <div className="my-1 h-px bg-slate-800" />
-                <button
-                  type="button"
-                  data-testid="menu-export-pack"
-                  onClick={() => {
-                    onSetAppMenuOpen(false);
-                    onOpenExport();
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <Download className="h-3.5 w-3.5 text-sky-400" />
-                    Export Pack…
-                  </span>
-                  <kbd className="font-mono text-[10px] text-slate-500">⇧⌘E</kbd>
-                </button>
+                <MenuItem
+                  testId="menu-export-pack"
+                  icon={Download}
+                  iconClassName="text-sky-400"
+                  label="Export Pack…"
+                  shortcut="⇧⌘E"
+                  onSelect={closeMenuThen(onOpenExport)}
+                />
                 <div className="my-1 h-px bg-slate-800" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetAppMenuOpen(false);
-                    onOpenWelcome();
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-300 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <Globe2 className="h-3.5 w-3.5 text-slate-400" />
-                    Welcome Screen
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetAppMenuOpen(false);
-                    onOpenShortcuts();
-                  }}
-                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-300 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <Keyboard className="h-3.5 w-3.5 text-slate-400" />
-                    Keyboard Shortcuts
-                  </span>
-                  <kbd className="font-mono text-[10px] text-slate-500">?</kbd>
-                </button>
+                <MenuItem
+                  muted
+                  icon={Globe2}
+                  iconClassName="text-slate-400"
+                  label="Welcome Screen"
+                  onSelect={closeMenuThen(onOpenWelcome)}
+                />
+                <MenuItem
+                  muted
+                  icon={Keyboard}
+                  iconClassName="text-slate-400"
+                  label="Keyboard Shortcuts"
+                  shortcut="?"
+                  onSelect={closeMenuThen(onOpenShortcuts)}
+                />
               </div>
             </>
           )}

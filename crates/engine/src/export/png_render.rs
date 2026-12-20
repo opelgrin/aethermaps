@@ -4,9 +4,10 @@
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 
-use crate::climate::MONTHS_PER_YEAR;
+use crate::climate::check_month;
 use crate::error::EngineError;
 use crate::grid::Grid;
+use crate::hydrology::DEFAULT_RIVER_MIN_DISCHARGE_M3PS;
 use crate::palette::{
     biome_color, blend_rgb, discharge_color, elevation_color, koppen_color, ocean_tint,
     precip_annual_color, precip_monthly_color, runoff_color, scale_rgb, soil_moisture_color,
@@ -38,15 +39,8 @@ pub(super) fn render_single_png(
     req: &ExportRequest,
     month: Option<usize>,
 ) -> Result<Vec<u8>, EngineError> {
-    if let Some(m) = month
-        && m >= MONTHS_PER_YEAR
-    {
-        return Err(EngineError::InvalidParameter {
-            name: "month",
-            value: m as f32,
-            min: 0.0,
-            max: 11.0,
-        });
+    if let Some(m) = month {
+        check_month(m)?;
     }
 
     let layer = resolve_render_layer(src, req);
@@ -117,7 +111,7 @@ pub(super) fn render_single_png(
     let max_discharge = products
         .map_or(1.0_f32, |p| p.hydrology.stats.max_discharge_m3ps)
         .max(1.0);
-    let min_q_ln = 600.0_f32.ln();
+    let min_q_ln = DEFAULT_RIVER_MIN_DISCHARGE_M3PS.ln();
     let q_ln_span = (max_discharge.ln() - min_q_ln + 1e-4).max(1e-4);
     let overlays = req.overlays;
 
@@ -236,7 +230,7 @@ pub(super) fn render_single_png(
                     && let Some(p) = products
                 {
                     let q = *p.hydrology.discharge_m3ps.get(x, y);
-                    if q >= 600.0 {
+                    if q >= DEFAULT_RIVER_MIN_DISCHARGE_M3PS {
                         let frac = ((q.ln() - min_q_ln) / q_ln_span).clamp(0.25, 1.0);
                         rgb = blend_rgb(rgb, [56, 189, 248], 0.45 + 0.5 * frac);
                     }

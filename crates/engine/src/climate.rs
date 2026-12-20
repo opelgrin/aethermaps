@@ -36,7 +36,7 @@ pub(crate) fn into_monthly<T>(months: Vec<T>) -> Result<[T; MONTHS_PER_YEAR], En
 }
 
 /// Validates a calendar month index (`0..12`).
-const fn check_month(month: usize) -> Result<(), EngineError> {
+pub(crate) const fn check_month(month: usize) -> Result<(), EngineError> {
     if month < MONTHS_PER_YEAR {
         Ok(())
     } else {
@@ -99,6 +99,26 @@ impl SimConfig {
         Self {
             sim_width,
             sim_height,
+        }
+    }
+
+    /// Builds an optional, validated config from wire/CLI `(sim_width, sim_height)` pairs that
+    /// must be supplied together: both → `Some`, neither → `None` (keep the current config).
+    pub fn from_optional(
+        sim_width: Option<usize>,
+        sim_height: Option<usize>,
+    ) -> Result<Option<Self>, EngineError> {
+        match (sim_width, sim_height) {
+            (Some(w), Some(h)) => {
+                let cfg = Self::new(w, h);
+                cfg.validate()?;
+                Ok(Some(cfg))
+            }
+            (None, None) => Ok(None),
+            (w, h) => Err(EngineError::InvalidDimensions {
+                width: w.unwrap_or(0),
+                height: h.unwrap_or(0),
+            }),
         }
     }
 

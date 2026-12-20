@@ -42,7 +42,7 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
   test("exercises File menu, New Project dialog, sculpting, sim-res, bookmarks, .aether round-trip, and Game Data Bundle export", async ({
     page,
   }) => {
-    await page.goto("/");
+    await page.goto("/?glReadback=1");
 
     const canvas = page.getByTestId("map-webgl-canvas");
     await expect(canvas).toBeVisible();

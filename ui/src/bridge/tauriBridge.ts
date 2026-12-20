@@ -2,8 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
-import { decodeDirtyPatchWire, slugifyFilename } from "./types";
+import { decodeDirtyPatchWire, decodeLayerWire, slugifyFilename } from "./types";
 import type {
+  LayerRaster,
   BrushStroke,
   CellClimateReport,
   DirtyPatch,
@@ -35,12 +36,12 @@ export class TauriBridge implements EngineBridge {
     return invoke<WorldMeta>("get_world_meta");
   }
 
-  async fetchLayerBinary(layer: LayerId, month?: number): Promise<ArrayBuffer> {
+  async fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster> {
     const result = await invoke<BinaryIpcResult>("fetch_layer_binary", {
       layer,
       month: month ?? null,
     });
-    return toArrayBuffer(result);
+    return decodeLayerWire(toArrayBuffer(result));
   }
 
   fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork> {
@@ -160,7 +161,7 @@ export class TauriBridge implements EngineBridge {
     return invoke<CellClimateReport>("inspect_point", { lat, lon });
   }
 
-  exportFile(req: ExportRequest): Promise<ExportReport> {
+  private exportFile(req: ExportRequest): Promise<ExportReport> {
     return invoke<ExportReport>("export_file", { req });
   }
 

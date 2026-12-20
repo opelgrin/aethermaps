@@ -499,6 +499,25 @@ impl Grid<f32> {
     }
 }
 
+/// Wraps a longitude into `[-180, 180)` degrees.
+#[inline]
+#[must_use]
+pub fn wrap_lon_deg(lon_deg: f64) -> f64 {
+    let shifted = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
+    if shifted >= 180.0 { -180.0 } else { shifted }
+}
+
+/// Encodes `values` as contiguous little-endian `f32` bytes (the binary IPC / bundle raster
+/// format).
+#[must_use]
+pub fn f32_to_le_bytes(values: impl ExactSizeIterator<Item = f32>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * size_of::<f32>());
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
 /// Cell-center latitude in degrees for row `y` in a grid of `height` rows.
 #[inline]
 #[must_use]

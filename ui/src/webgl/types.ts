@@ -18,6 +18,14 @@ export interface Camera3D {
   distance: number;
 }
 
+/** Sim-grid `u`/`v` vector components (`f32` LE) rendered as streamlines. */
+export interface VectorFieldData {
+  u: ArrayBuffer;
+  v: ArrayBuffer;
+  width: number;
+  height: number;
+}
+
 export interface OverlayOptions {
   hillshade: boolean;
   coastlines: boolean;

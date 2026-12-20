@@ -16,6 +16,7 @@ import type {
   ExportFormat,
   ExportMonthlyLayer,
   ExportOutcome,
+  ExportOverlayConfig,
   ExportRequest,
   LayerId,
   ViewportBookmark,
@@ -71,6 +72,14 @@ const FORMAT_CARDS: readonly {
   },
 ];
 
+const OVERLAY_TOGGLES: readonly { key: keyof ExportOverlayConfig; label: string }[] = [
+  { key: "hillshade", label: "Hillshade" },
+  { key: "coastlines", label: "Coastlines" },
+  { key: "lakes", label: "Lakes" },
+  { key: "rivers", label: "Rivers" },
+  { key: "include_legend", label: "Legend Strip" },
+];
+
 const MONTHLY_LAYER_OPTIONS: readonly { id: ExportMonthlyLayer; label: string; unit: string }[] = [
   { id: "temperature", label: "Temperature", unit: "°C" },
   { id: "precipitation", label: "Precipitation", unit: "mm/mo" },
@@ -97,11 +106,13 @@ export function ExportModal({
   const [format, setFormat] = useState<ExportFormat>("png_render");
   const [layer, setLayer] = useState<LayerId>(activeLayer);
   const [monthlySequence, setMonthlySequence] = useState(false);
-  const [hillshade, setHillshade] = useState(true);
-  const [coastlines, setCoastlines] = useState(true);
-  const [lakes, setLakes] = useState(true);
-  const [rivers, setRivers] = useState(true);
-  const [includeLegend, setIncludeLegend] = useState(true);
+  const [overlays, setOverlays] = useState<ExportOverlayConfig>({
+    hillshade: true,
+    coastlines: true,
+    lakes: true,
+    rivers: true,
+    include_legend: true,
+  });
 
   const [bookmarkCropId, setBookmarkCropId] = useState<string>("__full__");
   const [encoding, setEncoding] = useState<BundleEncoding>("raw_binary");
@@ -138,8 +149,7 @@ export function ExportModal({
   };
 
   const formatRequiresSim =
-    format === "categorical_masks" ||
-    format === "game_data_bundle" ||
+    FORMAT_CARDS.some((card) => card.id === format && card.requiresSim) ||
     (format === "png_render" && (layer !== "elevation" || monthlySequence));
   const simBlocked = formatRequiresSim && !hasSimulation;
 
@@ -160,13 +170,7 @@ export function ExportModal({
         layer,
         month: monthlySequence ? null : selectedMonth,
         include_monthly_sequence: format === "png_render" && monthlySequence,
-        overlays: {
-          hillshade,
-          coastlines,
-          lakes,
-          rivers,
-          include_legend: includeLegend,
-        },
+        overlays,
         crop: selectedCrop,
         bundle_encoding: encoding,
         bundle_resolution: bundleResolution,
@@ -309,18 +313,14 @@ export function ExportModal({
               </div>
 
               <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
-                {[
-                  { label: "Hillshade", checked: hillshade, set: setHillshade },
-                  { label: "Coastlines", checked: coastlines, set: setCoastlines },
-                  { label: "Lakes", checked: lakes, set: setLakes },
-                  { label: "Rivers", checked: rivers, set: setRivers },
-                  { label: "Legend Strip", checked: includeLegend, set: setIncludeLegend },
-                ].map((opt) => (
-                  <label key={opt.label} className="flex cursor-pointer items-center gap-1.5">
+                {OVERLAY_TOGGLES.map((opt) => (
+                  <label key={opt.key} className="flex cursor-pointer items-center gap-1.5">
                     <input
                       type="checkbox"
-                      checked={opt.checked}
-                      onChange={(e) => opt.set(e.target.checked)}
+                      checked={overlays[opt.key]}
+                      onChange={(e) =>
+                        setOverlays((prev) => ({ ...prev, [opt.key]: e.target.checked }))
+                      }
                       className="h-3.5 w-3.5 accent-sky-500"
                     />
                     <span>{opt.label}</span>

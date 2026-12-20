@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_PLANET_PARAMS, decodeDirtyPatchWire, HttpDevBridge } from "./index";
+import { DEFAULT_PLANET_PARAMS, decodeDirtyPatchWire, decodeLayerWire, HttpDevBridge } from "./index";
 import type { SimProgress, SimSummary, WorldMeta } from "./types";
 
 describe("HttpDevBridge", () => {
@@ -35,7 +35,13 @@ describe("HttpDevBridge", () => {
         });
       }
       if (url.endsWith("/api/world/layer/elevation")) {
-        return new Response(rawElev.buffer, {
+        // `[width:u32, height:u32]` header + raster, as emitted by `LayerBinary::to_wire_bytes`.
+        const frame = new Uint8Array(8 + rawElev.byteLength);
+        const header = new DataView(frame.buffer);
+        header.setUint32(0, 4, true);
+        header.setUint32(4, 2, true);
+        frame.set(new Uint8Array(rawElev.buffer), 8);
+        return new Response(frame.buffer, {
           status: 200,
           headers: { "Content-Type": "application/octet-stream" },
         });
@@ -48,9 +54,9 @@ describe("HttpDevBridge", () => {
     expect(meta.edit_width).toBe(4);
     expect(meta.name).toBe("Cordillera");
 
-    const buf = await bridge.fetchLayerBinary("elevation");
-    const decoded = new Float32Array(buf);
-    expect(Array.from(decoded)).toEqual(Array.from(rawElev));
+    const raster = await bridge.fetchLayerBinary("elevation");
+    expect([raster.width, raster.height]).toEqual([4, 2]);
+    expect(Array.from(new Float32Array(raster.buffer))).toEqual(Array.from(rawElev));
   });
 
   it("streams NDJSON simulation progress events and resolves SimSummary", async () => {
@@ -107,6 +113,15 @@ describe("HttpDevBridge", () => {
     expect(seen[1]?.fraction).toBe(1.0);
     expect(result.elapsed_ms).toBe(142.5);
     expect(result.koppen_class_count).toBe(25);
+  });
+
+  it("rejects layer frames whose header does not match the payload", () => {
+    const frame = new ArrayBuffer(8 + 12);
+    const header = new DataView(frame);
+    header.setUint32(0, 4, true);
+    header.setUint32(4, 2, true);
+    expect(() => decodeLayerWire(frame)).toThrow("Layer byte length mismatch");
+    expect(() => decodeLayerWire(new ArrayBuffer(4))).toThrow("too small");
   });
 
   it("propagates structured backend errors", async () => {

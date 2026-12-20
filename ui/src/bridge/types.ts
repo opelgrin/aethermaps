@@ -480,7 +480,7 @@ export interface RiverNetwork {
 
 export interface EngineBridge {
   getWorldMeta(): Promise<WorldMeta>;
-  fetchLayerBinary(layer: LayerId, month?: number): Promise<ArrayBuffer>;
+  fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster>;
   fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork>;
   applyBrush(stroke: BrushStroke): Promise<DirtyPatch>;
   undoTerrain(): Promise<DirtyPatch | null>;
@@ -503,12 +503,41 @@ export interface EngineBridge {
     simGrid?: { width: number; height: number },
   ): Promise<WorldMeta>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
-  exportFile(req: ExportRequest): Promise<ExportReport>;
   exportInteractive(req: ExportRequest): Promise<ExportOutcome | null>;
   onNativeMenuAction?(cb: (actionId: string) => void): Promise<() => void>;
 }
 
 const DIRTY_PATCH_HEADER_BYTES = 28;
+const LAYER_WIRE_HEADER_BYTES = 8;
+
+/** A raster layer with the exact dimensions the engine encoded it at. */
+export interface LayerRaster {
+  buffer: ArrayBuffer;
+  width: number;
+  height: number;
+}
+
+/**
+ * Decodes the `[width:u32, height:u32, raster bytes...]` frame emitted by Rust
+ * `LayerBinary::to_wire_bytes()`. Dimensions always describe the payload itself, never the
+ * (possibly since-changed) configured grid.
+ */
+export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
+  if (frame.byteLength < LAYER_WIRE_HEADER_BYTES) {
+    throw new Error(`Layer binary payload too small (${frame.byteLength} bytes)`);
+  }
+  const view = new DataView(frame);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  const payloadBytes = frame.byteLength - LAYER_WIRE_HEADER_BYTES;
+  const cells = width * height;
+  if (payloadBytes !== cells && payloadBytes !== cells * 4) {
+    throw new Error(
+      `Layer byte length mismatch: ${payloadBytes} bytes for a ${width}×${height} raster`,
+    );
+  }
+  return { buffer: frame.slice(LAYER_WIRE_HEADER_BYTES), width, height };
+}
 
 /**
  * Decodes the 28-byte little-endian binary header + zero-copy `Float32Array` elevation patch

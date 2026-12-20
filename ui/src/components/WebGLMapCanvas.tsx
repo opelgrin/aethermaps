@@ -10,18 +10,28 @@ import type {
 import { LAYER_SPECS } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
 import {
+  clampDistance3D,
   clampLatDeg,
+  clampZoom2D,
+  distanceFromZoom2D,
   latLonToScreen2D,
   latLonToScreen3D,
   screenToLatLon2D,
   screenToLatLon3D,
   worldHalfSpan2D,
   wrapLonDeg,
+  zoomFromDistance3D,
 } from "../webgl/camera";
 import { buildLayerLut } from "../webgl/luts";
 import { MapRenderer } from "../webgl/MapRenderer";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
-import type { Camera2D, Camera3D, OverlayOptions, ViewMode } from "../webgl/types";
+import type {
+  Camera2D,
+  Camera3D,
+  OverlayOptions,
+  VectorFieldData,
+  ViewMode,
+} from "../webgl/types";
 import { MapHudOverlay } from "./MapHudOverlay";
 
 export interface HoverSample {
@@ -52,13 +62,6 @@ export interface WebGLMapCanvasHandle {
   applyElevationPatch: (patch: DirtyPatch) => void;
   captureCameraSnapshot: () => ViewportCameraSnapshot;
   jumpToBookmark: (bm: ViewportBookmark) => void;
-}
-
-interface VectorFieldData {
-  u: ArrayBuffer;
-  v: ArrayBuffer;
-  width: number;
-  height: number;
 }
 
 interface WebGLMapCanvasProps {
@@ -192,12 +195,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       if (viewMode === "2d") {
         setCam2d((prev) => ({
           ...prev,
-          zoom: Math.max(0.85, Math.min(16, prev.zoom * multiplier)),
+          zoom: clampZoom2D(prev.zoom * multiplier),
         }));
       } else {
         setCam3d((prev) => ({
           ...prev,
-          distance: Math.max(1.32, Math.min(4.8, prev.distance / multiplier)),
+          distance: clampDistance3D(prev.distance / multiplier),
         }));
       }
     },
@@ -274,7 +277,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       viewMode === "3d" ? wrapLonDeg(cam3d.yaw * RAD_TO_DEG) : cam2d.centerLon;
     const zoom =
       viewMode === "3d"
-        ? Math.max(0.85, Math.min(16, 2.75 / Math.max(cam3d.distance, 0.5)))
+        ? zoomFromDistance3D(cam3d.distance)
         : cam2d.zoom;
 
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, zoom);
@@ -312,12 +315,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const jumpToBookmark = useCallback((bm: ViewportBookmark) => {
     const centerLat = clampLatDeg(bm.center_lat_deg, 85);
     const centerLon = wrapLonDeg(bm.center_lon_deg);
-    const zoom = Math.max(0.85, Math.min(16, bm.zoom));
+    const zoom = clampZoom2D(bm.zoom);
     setCam2d({ centerLat, centerLon, zoom });
     setCam3d({
       yaw: centerLon * DEG_TO_RAD,
       pitch: Math.max(-1.45, Math.min(1.45, centerLat * DEG_TO_RAD)),
-      distance: Math.max(1.32, Math.min(4.8, 2.75 / zoom)),
+      distance: distanceFromZoom2D(zoom),
     });
   }, []);
 
@@ -349,7 +352,9 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     const initRenderer = () => {
       try {
         rendererRef.current?.dispose();
-        const renderer = new MapRenderer(canvas);
+        // `?glReadback=1` keeps the drawing buffer readable for Playwright pixel assertions.
+        const preserveDrawingBuffer = new URLSearchParams(window.location.search).has("glReadback");
+        const renderer = new MapRenderer(canvas, { preserveDrawingBuffer });
         rendererRef.current = renderer;
         setGlError(null);
         setContextVersion((v) => v + 1);
@@ -445,7 +450,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         const aspect = rect.width / rect.height;
 
         setCam2d((prev) => {
-          const nextZoom = Math.max(0.85, Math.min(16, prev.zoom * factor));
+          const nextZoom = clampZoom2D(prev.zoom * factor);
           const before = screenToLatLon2D(nx, ny, aspect, prev);
           const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, nextZoom);
           const ndcX = nx * 2 - 1;
@@ -459,7 +464,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       } else {
         setCam3d((prev) => ({
           ...prev,
-          distance: Math.max(1.32, Math.min(4.8, prev.distance / factor)),
+          distance: clampDistance3D(prev.distance / factor),
         }));
       }
     };
@@ -479,8 +484,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer || !dataBuffer || dataWidth <= 0 || dataHeight <= 0) return;
-    renderer.setDataLayer(layer, dataBuffer, dataWidth, dataHeight, month !== null, lutPreview);
-  }, [layer, dataBuffer, dataWidth, dataHeight, month, lutPreview, contextVersion]);
+    renderer.setDataLayer(dataBuffer, dataWidth, dataHeight, lutPreview);
+  }, [dataBuffer, dataWidth, dataHeight, lutPreview, contextVersion]);
 
   // Sync lake mask texture to GPU
   useEffect(() => {

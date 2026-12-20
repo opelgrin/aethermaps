@@ -1,16 +1,14 @@
-//! Thin Tauri v2 desktop shell owning the authoritative [`WorldState`], binary IPC responses,
-//! and lock-free background simulation worker.
+//! Thin Tauri v2 desktop shell exposing the engine's [`WorldSession`] over binary IPC with a
+//! lock-free background simulation worker.
 
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use aether_engine::{
     BrushStroke, CellClimateReport, EngineError, ExportReport, ExportRequest,
     HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams, RiverNetwork, SimConfig,
-    SimObserver, SimProgress, SimProgressEvent, SimSummary, ViewportBookmark, WorldMeta,
-    WorldState, execute_simulation,
+    SimSummary, ViewportBookmark, WorldMeta, WorldSession, WorldState,
 };
 #[cfg(not(target_os = "macos"))]
 use tauri::Manager;
@@ -20,106 +18,60 @@ use tauri::menu::AboutMetadata;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State};
 
-/// Event name emitted to the frontend with [`SimProgressEvent`] payloads.
+/// Event name emitted to the frontend with [`aether_engine::SimProgressEvent`] payloads.
 pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
 /// Event name emitted to the frontend when a native OS menu bar item is triggered.
 pub const MENU_ACTION_EVENT: &str = "menu-action";
 /// Header carrying JSON-encoded [`HeightmapImportConfig`] alongside raw PNG bytes.
 const IMPORT_CONFIG_HEADER: &str = "x-aether-config";
 
-/// Authoritative application state managed by Tauri.
-#[derive(Debug)]
-pub struct AppState {
-    world: Mutex<WorldState>,
-    sim_generation: AtomicU64,
-}
+type SessionState<'a> = State<'a, Arc<WorldSession>>;
 
-impl AppState {
-    /// Creates a new desktop session initialized with the default demo world.
-    pub fn new_default() -> Result<Self, String> {
-        let world = WorldState::new_default_demo().map_err(|err| err.to_string())?;
-        Ok(Self {
-            world: Mutex::new(world),
-            sim_generation: AtomicU64::new(0),
-        })
-    }
-
-    fn bump_sim_generation(&self) -> u64 {
-        self.sim_generation.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    fn with_world<T>(
-        &self,
-        f: impl FnOnce(&mut WorldState) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut guard = self
-            .world
-            .lock()
-            .map_err(|_| "world state lock poisoned".to_string())?;
-        f(&mut guard)
-    }
-}
-
-async fn run_world_task<T, F>(state: &State<'_, Arc<AppState>>, f: F) -> Result<T, String>
+/// Runs blocking engine work for one IPC command on the blocking thread pool.
+async fn run_session_task<T, F>(state: &SessionState<'_>, f: F) -> Result<T, String>
 where
     T: Send + 'static,
-    F: FnOnce(&Arc<AppState>) -> Result<T, String> + Send + 'static,
+    F: FnOnce(&WorldSession) -> Result<T, EngineError> + Send + 'static,
 {
     let shared = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || f(&shared))
+    tauri::async_runtime::spawn_blocking(move || f(&shared).map_err(|err| err.to_string()))
         .await
         .map_err(|err| format!("worker task failed: {err}"))?
 }
 
-fn parse_optional_sim_config(
-    sim_width: Option<usize>,
-    sim_height: Option<usize>,
-) -> Result<Option<SimConfig>, String> {
-    match (sim_width, sim_height) {
-        (Some(w), Some(h)) => Ok(Some(SimConfig::new(w, h))),
-        (None, None) => Ok(None),
-        _ => Err("sim_width and sim_height must both be provided or both omitted".to_string()),
-    }
+/// Read-or-metadata command that leaves any in-flight simulation running.
+async fn world_cmd<T, F>(state: &SessionState<'_>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
+{
+    run_session_task(state, move |session| session.with_world(f)).await
 }
 
-struct TauriProgressObserver<'a> {
-    app: &'a AppHandle,
-    generation: &'a AtomicU64,
-    my_gen: u64,
-}
-
-impl SimObserver for TauriProgressObserver<'_> {
-    fn on_progress(&mut self, progress: SimProgress) {
-        if !self.is_cancelled() {
-            let _ = self
-                .app
-                .emit(SIM_PROGRESS_EVENT, SimProgressEvent::from(progress));
-        }
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.generation.load(Ordering::Acquire) != self.my_gen
-    }
+/// Terrain-replacing command that cancels any in-flight simulation first.
+async fn terrain_cmd<T, F>(state: &SessionState<'_>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
+{
+    run_session_task(state, move |session| session.mutate_terrain(f)).await
 }
 
 #[tauri::command]
-async fn get_world_meta(state: State<'_, Arc<AppState>>) -> Result<WorldMeta, String> {
-    run_world_task(&state, |shared| shared.with_world(|w| Ok(w.meta()))).await
+async fn get_world_meta(state: SessionState<'_>) -> Result<WorldMeta, String> {
+    world_cmd(&state, |w| Ok(w.meta())).await
 }
 
 #[tauri::command]
 async fn fetch_layer_binary(
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     layer: String,
     month: Option<usize>,
 ) -> Result<Response, String> {
     let layer_id = LayerId::from_str(&layer).map_err(|err| err.to_string())?;
-    let bytes = run_world_task(&state, move |shared| {
-        shared.with_world(|w| {
-            w.layer_binary(layer_id, month)
-                .map(|bin| bin.bytes)
-                .map_err(|err| err.to_string())
-        })
+    let bytes = world_cmd(&state, move |w| {
+        w.layer_binary(layer_id, month)
+            .map(|bin| bin.to_wire_bytes())
     })
     .await?;
     Ok(Response::new(bytes))
@@ -128,38 +80,15 @@ async fn fetch_layer_binary(
 #[tauri::command]
 async fn run_simulation(
     app: AppHandle,
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     params: PlanetParams,
     sim_width: Option<usize>,
     sim_height: Option<usize>,
 ) -> Result<SimSummary, String> {
-    let sim_config = parse_optional_sim_config(sim_width, sim_height)?;
-    let my_gen = state.bump_sim_generation();
-
-    run_world_task(&state, move |shared| {
-        if shared.sim_generation.load(Ordering::Acquire) != my_gen {
-            return Err(EngineError::Cancelled.to_string());
-        }
-
-        // Snapshot immutable terrain/config under a short lock so compute runs lock-free.
-        let snapshot = shared.with_world(|w| {
-            w.prepare_simulation(params, sim_config)
-                .map_err(|err| err.to_string())
-        })?;
-
-        let mut observer = TauriProgressObserver {
-            app: &app,
-            generation: &shared.sim_generation,
-            my_gen,
-        };
-        let output = execute_simulation(&snapshot, &mut observer).map_err(|err| err.to_string())?;
-
-        // Commit only if no newer simulation or terrain mutation superseded this generation.
-        shared.with_world(|w| {
-            if shared.sim_generation.load(Ordering::Acquire) != my_gen {
-                return Err(EngineError::Cancelled.to_string());
-            }
-            Ok(w.commit_simulation(output))
+    let sim_config = SimConfig::from_optional(sim_width, sim_height).map_err(|e| e.to_string())?;
+    run_session_task(&state, move |session| {
+        session.run_simulation(params, sim_config, |event| {
+            let _ = app.emit(SIM_PROGRESS_EVENT, event);
         })
     })
     .await
@@ -167,107 +96,72 @@ async fn run_simulation(
 
 #[tauri::command]
 async fn set_planet_params(
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     params: PlanetParams,
     sim_width: Option<usize>,
     sim_height: Option<usize>,
 ) -> Result<WorldMeta, String> {
-    let sim_config = parse_optional_sim_config(sim_width, sim_height)?;
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| {
-            w.set_planet_params(params, sim_config)
-                .map_err(|err| err.to_string())
-        })
-    })
-    .await
+    let sim_config = SimConfig::from_optional(sim_width, sim_height).map_err(|e| e.to_string())?;
+    world_cmd(&state, move |w| w.set_planet_params(params, sim_config)).await
 }
 
 #[tauri::command]
 async fn fetch_river_network(
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     min_discharge_m3ps: Option<f32>,
 ) -> Result<RiverNetwork, String> {
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| {
-            w.river_network(min_discharge_m3ps)
-                .map_err(|err| err.to_string())
-        })
-    })
-    .await
+    world_cmd(&state, move |w| w.river_network(min_discharge_m3ps)).await
 }
 
 #[tauri::command]
 async fn inspect_point(
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     lat: f64,
     lon: f64,
 ) -> Result<CellClimateReport, String> {
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| w.inspect_point(lat, lon).map_err(|err| err.to_string()))
-    })
-    .await
+    world_cmd(&state, move |w| w.inspect_point(lat, lon)).await
 }
 
 #[tauri::command]
-async fn apply_brush(
-    state: State<'_, Arc<AppState>>,
-    stroke: BrushStroke,
-) -> Result<Response, String> {
-    let bytes = run_world_task(&state, move |shared| {
-        shared.bump_sim_generation();
-        shared.with_world(|w| {
-            w.apply_brush_patch(stroke)
-                .map(|patch| patch.to_wire_bytes())
-                .map_err(|err| err.to_string())
-        })
+async fn apply_brush(state: SessionState<'_>, stroke: BrushStroke) -> Result<Response, String> {
+    let bytes = terrain_cmd(&state, move |w| {
+        w.apply_brush_patch(stroke)
+            .map(|patch| patch.to_wire_bytes())
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+/// Shared Undo/Redo handler: returns the dirty patch bytes, or an empty body if nothing changed.
+async fn undo_redo(state: SessionState<'_>, redo: bool) -> Result<Response, String> {
+    let bytes = terrain_cmd(&state, move |w| {
+        let patch = if redo { w.redo_patch() } else { w.undo_patch() };
+        Ok(patch.map_or_else(Vec::new, |patch| patch.to_wire_bytes()))
     })
     .await?;
     Ok(Response::new(bytes))
 }
 
 #[tauri::command]
-async fn undo_terrain(state: State<'_, Arc<AppState>>) -> Result<Response, String> {
-    let bytes = run_world_task(&state, |shared| {
-        shared.bump_sim_generation();
-        shared.with_world(|w| {
-            Ok(w.undo_patch()
-                .map_or_else(Vec::new, |patch| patch.to_wire_bytes()))
-        })
-    })
-    .await?;
-    Ok(Response::new(bytes))
+async fn undo_terrain(state: SessionState<'_>) -> Result<Response, String> {
+    undo_redo(state, false).await
 }
 
 #[tauri::command]
-async fn redo_terrain(state: State<'_, Arc<AppState>>) -> Result<Response, String> {
-    let bytes = run_world_task(&state, |shared| {
-        shared.bump_sim_generation();
-        shared.with_world(|w| {
-            Ok(w.redo_patch()
-                .map_or_else(Vec::new, |patch| patch.to_wire_bytes()))
-        })
-    })
-    .await?;
-    Ok(Response::new(bytes))
+async fn redo_terrain(state: SessionState<'_>) -> Result<Response, String> {
+    undo_redo(state, true).await
 }
 
 #[tauri::command]
-async fn create_world(
-    state: State<'_, Arc<AppState>>,
-    spec: NewWorldSpec,
-) -> Result<WorldMeta, String> {
-    run_world_task(&state, move |shared| {
-        shared.bump_sim_generation();
-        shared.with_world(|w| w.create_world(&spec).map_err(|err| err.to_string()))
-    })
-    .await
+async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> Result<WorldMeta, String> {
+    terrain_cmd(&state, move |w| w.create_world(&spec)).await
 }
 
 /// Imports an 8-bit or 16-bit PNG heightmap sent as raw binary IPC bytes (`InvokeBody::Raw`)
 /// with JSON [`HeightmapImportConfig`] passed in the `x-aether-config` request header.
 #[tauri::command]
 async fn import_heightmap(
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     request: Request<'_>,
 ) -> Result<WorldMeta, String> {
     let raw_cfg = request
@@ -286,70 +180,35 @@ async fn import_heightmap(
         }
     };
 
-    run_world_task(&state, move |shared| {
-        shared.bump_sim_generation();
-        shared.with_world(|w| {
-            w.import_heightmap(&png_bytes, &cfg)
-                .map_err(|err| err.to_string())
-        })
-    })
-    .await
+    terrain_cmd(&state, move |w| w.import_heightmap(&png_bytes, &cfg)).await
 }
 
 #[tauri::command]
-async fn rename_world(state: State<'_, Arc<AppState>>, name: String) -> Result<WorldMeta, String> {
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| Ok(w.rename_world(name)))
-    })
-    .await
+async fn rename_world(state: SessionState<'_>, name: String) -> Result<WorldMeta, String> {
+    world_cmd(&state, move |w| Ok(w.rename_world(name))).await
 }
 
 #[tauri::command]
 async fn set_bookmarks(
-    state: State<'_, Arc<AppState>>,
+    state: SessionState<'_>,
     bookmarks: Vec<ViewportBookmark>,
 ) -> Result<WorldMeta, String> {
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| w.set_bookmarks(bookmarks).map_err(|err| err.to_string()))
-    })
-    .await
+    world_cmd(&state, move |w| w.set_bookmarks(bookmarks)).await
 }
 
 #[tauri::command]
-async fn save_project_path(state: State<'_, Arc<AppState>>, path: String) -> Result<usize, String> {
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| {
-            w.save_project_path(&PathBuf::from(&path))
-                .map_err(|err| err.to_string())
-        })
-    })
-    .await
+async fn save_project_path(state: SessionState<'_>, path: String) -> Result<usize, String> {
+    world_cmd(&state, move |w| w.save_project_path(&PathBuf::from(&path))).await
 }
 
 #[tauri::command]
-async fn load_project_path(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<WorldMeta, String> {
-    run_world_task(&state, move |shared| {
-        shared.bump_sim_generation();
-        shared.with_world(|w| {
-            w.load_project_path(&PathBuf::from(&path))
-                .map_err(|err| err.to_string())
-        })
-    })
-    .await
+async fn load_project_path(state: SessionState<'_>, path: String) -> Result<WorldMeta, String> {
+    terrain_cmd(&state, move |w| w.load_project_path(&PathBuf::from(&path))).await
 }
 
 #[tauri::command]
-async fn export_file(
-    state: State<'_, Arc<AppState>>,
-    req: ExportRequest,
-) -> Result<ExportReport, String> {
-    run_world_task(&state, move |shared| {
-        shared.with_world(|w| w.export_file(&req).map_err(|err| err.to_string()))
-    })
-    .await
+async fn export_file(state: SessionState<'_>, req: ExportRequest) -> Result<ExportReport, String> {
+    world_cmd(&state, move |w| w.export_file(&req)).await
 }
 
 /// Menu id for the Windows/Linux "Exit"/"Quit" item (handled natively, never sent to the UI).
@@ -512,8 +371,8 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 
 /// Boots the Tauri v2 desktop application.
 pub fn run() {
-    let app_state =
-        Arc::new(AppState::new_default().expect("default demo world should initialize"));
+    let world = WorldState::new_default_demo().expect("default demo world should initialize");
+    let app_state = Arc::new(WorldSession::new(world));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

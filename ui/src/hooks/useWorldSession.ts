@@ -9,6 +9,7 @@ import type {
   ExportRequest,
   HeightmapImportConfig,
   LayerId,
+  LayerRaster,
   NewWorldSpec,
   PlanetParams,
   RiverNetwork,
@@ -18,29 +19,19 @@ import type {
   ViewportBookmark,
   WorldMeta,
 } from "../bridge";
-import type { NewProjectOptions } from "../components/NewWorldModal";
+import type { ImportProjectOptions, NewProjectOptions } from "../components/NewWorldModal";
 import type { BrushStampEvent, WebGLMapCanvasHandle } from "../components/WebGLMapCanvas";
 import type { RecentProjectEntry } from "../components/WelcomeModal";
 import type { ActiveTool, BrushSettings } from "../lib/hotkeys";
 import { DEFAULT_OVERLAY_OPTIONS } from "../webgl/types";
-import type { OverlayOptions } from "../webgl/types";
+import type { OverlayOptions, VectorFieldData } from "../webgl/types";
 
-export interface RasterBufferState {
-  buffer: ArrayBuffer;
-  width: number;
-  height: number;
-}
+/** Raster bytes bundled with the exact dimensions the engine encoded (from the wire header). */
+export type RasterBufferState = LayerRaster;
 
 export interface LoadedLayerState extends RasterBufferState {
   layer: LayerId;
   month: number | null;
-}
-
-export interface VectorFieldState {
-  u: ArrayBuffer;
-  v: ArrayBuffer;
-  width: number;
-  height: number;
 }
 
 export interface SimulateOverrides {
@@ -88,10 +79,16 @@ function writeRecentProjects(entries: readonly RecentProjectEntry[]): void {
   }
 }
 
-function isCancelledError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg.toLowerCase().includes("simulation cancelled");
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
+
+function isCancelledError(err: unknown): boolean {
+  return errorText(err).toLowerCase().includes("simulation cancelled");
+}
+
+/** Default river-network extraction threshold (mirrors engine `DEFAULT_RIVER_MIN_DISCHARGE_M3PS`). */
+const DEFAULT_RIVER_MIN_DISCHARGE_M3PS = 600;
 
 interface UseWorldSessionArgs {
   bridge: EngineBridge;
@@ -142,8 +139,8 @@ export function useWorldSession({
   const [loadedRaster, setLoadedRaster] = useState<LoadedLayerState | null>(null);
   const [lakeMask, setLakeMask] = useState<RasterBufferState | null>(null);
   const [rivers, setRivers] = useState<RiverNetwork | null>(null);
-  const [windField, setWindField] = useState<VectorFieldState | null>(null);
-  const [oceanCurrentField, setOceanCurrentField] = useState<VectorFieldState | null>(null);
+  const [windField, setWindField] = useState<VectorFieldData | null>(null);
+  const [oceanCurrentField, setOceanCurrentField] = useState<VectorFieldData | null>(null);
 
   const [simRunning, setSimRunning] = useState(false);
   const [simProgress, setSimProgress] = useState<SimProgress | null>(null);
@@ -160,7 +157,8 @@ export function useWorldSession({
   const simRunningRef = useRef(false);
   const brushQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingBrushRef = useRef<{ session: number; stroke: BrushStroke } | null>(null);
-  const windLoadedMonthRef = useRef<number | null>(null);
+  // Month whose wind field was last requested (set before awaiting, so concurrent callers dedupe)
+  const windRequestedMonthRef = useRef<number | null>(null);
   const oceanLoadedSessionRef = useRef<number>(-1);
 
   const metaRef = useRef(meta);
@@ -188,6 +186,29 @@ export function useWorldSession({
   } | null>(null);
   const paramsSyncTimerRef = useRef<number | null>(null);
 
+  const reportError = useCallback((err: unknown) => setErrorMessage(errorText(err)), []);
+
+  /** Applies authoritative engine metadata (excluding params, which may hold unsynced edits). */
+  const applyMeta = useCallback((worldMeta: WorldMeta) => {
+    setMeta(worldMeta);
+    setSimGrid({ width: worldMeta.sim_width, height: worldMeta.sim_height });
+    setCanUndo(worldMeta.undo_depth > 0);
+    setCanRedo(worldMeta.redo_depth > 0);
+  }, []);
+
+  /** Refetches effective elevation (e.g. after a sea-level change) for the current world session. */
+  const reloadElevation = useCallback(
+    async (session: number, showAsLayer: boolean) => {
+      const elevState = await bridge.fetchLayerBinary("elevation");
+      if (session !== worldSessionRef.current) return;
+      setElevation(elevState);
+      if (showAsLayer) {
+        setLoadedRaster({ layer: "elevation", month: null, ...elevState });
+      }
+    },
+    [bridge],
+  );
+
   const recordRecentProject = useCallback((entry: Omit<RecentProjectEntry, "updatedAt">) => {
     const nextEntry: RecentProjectEntry = {
       ...entry,
@@ -212,72 +233,75 @@ export function useWorldSession({
       const reqId = ++layerReqIdRef.current;
       const session = worldSessionRef.current;
 
-      const buf = await bridge.fetchLayerBinary(layer, effectiveMonth ?? undefined);
+      const raster = await bridge.fetchLayerBinary(layer, effectiveMonth ?? undefined);
       if (reqId !== layerReqIdRef.current || session !== worldSessionRef.current) {
         return;
       }
 
-      const width = spec.grid === "sim" ? worldMeta.sim_width : worldMeta.edit_width;
-      const height = spec.grid === "sim" ? worldMeta.sim_height : worldMeta.edit_height;
-      setLoadedRaster({ layer, month: effectiveMonth, buffer: buf, width, height });
+      setLoadedRaster({ layer, month: effectiveMonth, ...raster });
       if (layer === "elevation") {
-        setElevation({ buffer: buf, width, height });
+        setElevation(raster);
       }
+    },
+    [bridge],
+  );
+
+  const fetchVectorField = useCallback(
+    async (u: LayerId, v: LayerId, month?: number): Promise<VectorFieldData> => {
+      const [ur, vr] = await Promise.all([
+        bridge.fetchLayerBinary(u, month),
+        bridge.fetchLayerBinary(v, month),
+      ]);
+      return { u: ur.buffer, v: vr.buffer, width: ur.width, height: ur.height };
     },
     [bridge],
   );
 
   const fetchWindField = useCallback(
-    async (worldMeta: WorldMeta, month: number, session: number) => {
-      const [wu, wv] = await Promise.all([
-        bridge.fetchLayerBinary("wind_u", month),
-        bridge.fetchLayerBinary("wind_v", month),
-      ]);
-      if (session !== worldSessionRef.current) return;
-      windLoadedMonthRef.current = month;
-      setWindField({
-        u: wu,
-        v: wv,
-        width: worldMeta.sim_width,
-        height: worldMeta.sim_height,
-      });
+    async (month: number, session: number) => {
+      windRequestedMonthRef.current = month;
+      try {
+        const field = await fetchVectorField("wind_u", "wind_v", month);
+        if (session === worldSessionRef.current && windRequestedMonthRef.current === month) {
+          setWindField(field);
+        }
+      } catch (err) {
+        if (windRequestedMonthRef.current === month) {
+          windRequestedMonthRef.current = null;
+        }
+        throw err;
+      }
     },
-    [bridge],
+    [fetchVectorField],
   );
 
   const fetchOceanField = useCallback(
-    async (worldMeta: WorldMeta, session: number) => {
-      const [ou, ov] = await Promise.all([
-        bridge.fetchLayerBinary("ocean_current_u"),
-        bridge.fetchLayerBinary("ocean_current_v"),
-      ]);
-      if (session !== worldSessionRef.current) return;
+    async (session: number) => {
       oceanLoadedSessionRef.current = session;
-      setOceanCurrentField({
-        u: ou,
-        v: ov,
-        width: worldMeta.sim_width,
-        height: worldMeta.sim_height,
-      });
+      try {
+        const field = await fetchVectorField("ocean_current_u", "ocean_current_v");
+        if (session === worldSessionRef.current) {
+          setOceanCurrentField(field);
+        }
+      } catch (err) {
+        oceanLoadedSessionRef.current = -1;
+        throw err;
+      }
     },
-    [bridge],
+    [fetchVectorField],
   );
 
   const loadSimOverlays = useCallback(
-    async (worldMeta: WorldMeta, month: number | null) => {
+    async (month: number | null) => {
       const session = worldSessionRef.current;
       const windMonth = month ?? 0;
       const tasks: Promise<void>[] = [
-        bridge.fetchLayerBinary("lake_mask").then((lakeBuf) => {
+        bridge.fetchLayerBinary("lake_mask").then((lakeRaster) => {
           if (session === worldSessionRef.current) {
-            setLakeMask({
-              buffer: lakeBuf,
-              width: worldMeta.edit_width,
-              height: worldMeta.edit_height,
-            });
+            setLakeMask(lakeRaster);
           }
         }),
-        bridge.fetchRiverNetwork(600).then((riverNet) => {
+        bridge.fetchRiverNetwork(DEFAULT_RIVER_MIN_DISCHARGE_M3PS).then((riverNet) => {
           if (session === worldSessionRef.current) {
             setRivers(riverNet);
           }
@@ -285,15 +309,15 @@ export function useWorldSession({
       ];
 
       // Lazy-load heavy vector streamline fields only when their overlay toggle is enabled
-      windLoadedMonthRef.current = null;
+      windRequestedMonthRef.current = null;
       oceanLoadedSessionRef.current = -1;
       if (overlaysRef.current.winds) {
-        tasks.push(fetchWindField(worldMeta, windMonth, session));
+        tasks.push(fetchWindField(windMonth, session));
       } else {
         setWindField(null);
       }
       if (overlaysRef.current.oceanCurrents) {
-        tasks.push(fetchOceanField(worldMeta, session));
+        tasks.push(fetchOceanField(session));
       } else {
         setOceanCurrentField(null);
       }
@@ -305,22 +329,25 @@ export function useWorldSession({
 
   // Lazy-fetch wind / ocean streamline fields on demand when user toggles those overlays ON
   useEffect(() => {
-    const worldMeta = meta;
-    if (!worldMeta?.has_simulation) return;
+    if (!meta?.has_simulation) return;
     const session = worldSessionRef.current;
     const windMonth = selectedMonth ?? 0;
 
-    if (overlays.winds && windLoadedMonthRef.current !== windMonth) {
-      void fetchWindField(worldMeta, windMonth, session).catch((err) => {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
-      });
+    if (overlays.winds && windRequestedMonthRef.current !== windMonth) {
+      void fetchWindField(windMonth, session).catch(reportError);
     }
     if (overlays.oceanCurrents && oceanLoadedSessionRef.current !== session) {
-      void fetchOceanField(worldMeta, session).catch((err) => {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
-      });
+      void fetchOceanField(session).catch(reportError);
     }
-  }, [fetchOceanField, fetchWindField, meta, overlays.oceanCurrents, overlays.winds, selectedMonth]);
+  }, [
+    fetchOceanField,
+    fetchWindField,
+    meta,
+    overlays.oceanCurrents,
+    overlays.winds,
+    reportError,
+    selectedMonth,
+  ]);
 
   // Flush any debounced planetary parameter or sim-grid edits to authoritative Rust WorldState
   const flushPendingParams = useCallback(async () => {
@@ -338,19 +365,9 @@ export function useWorldSession({
     setMeta(updatedMeta);
 
     if (pending.seaChanged) {
-      const elevBuf = await bridge.fetchLayerBinary("elevation");
-      if (session !== worldSessionRef.current) return;
-      const nextElev = {
-        buffer: elevBuf,
-        width: updatedMeta.edit_width,
-        height: updatedMeta.edit_height,
-      };
-      setElevation(nextElev);
-      if (activeLayerRef.current === "elevation") {
-        setLoadedRaster({ layer: "elevation", month: null, ...nextElev });
-      }
+      await reloadElevation(session, activeLayerRef.current === "elevation");
     }
-  }, [bridge]);
+  }, [bridge, reloadElevation]);
 
   const scheduleParamsSync = useCallback(
     (nextParams: PlanetParams, nextGrid: { width: number; height: number }, seaChanged: boolean) => {
@@ -365,12 +382,10 @@ export function useWorldSession({
       }
       paramsSyncTimerRef.current = window.setTimeout(() => {
         paramsSyncTimerRef.current = null;
-        void flushPendingParams().catch((err) => {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
-        });
+        void flushPendingParams().catch(reportError);
       }, 250);
     },
-    [flushPendingParams],
+    [flushPendingParams, reportError],
   );
 
   // Clean up any pending param sync timer on unmount
@@ -382,37 +397,29 @@ export function useWorldSession({
     };
   }, []);
 
-  // Bootstrap initial world on mount
+  // Bootstrap initial world on mount (metadata and elevation fetched in parallel)
   useEffect(() => {
     let cancelled = false;
     async function bootstrap() {
       try {
         setErrorMessage(null);
-        const worldMeta = await bridge.getWorldMeta();
+        const [worldMeta, elevState] = await Promise.all([
+          bridge.getWorldMeta(),
+          bridge.fetchLayerBinary("elevation"),
+        ]);
         if (cancelled) return;
-        const session = ++worldSessionRef.current;
-        setMeta(worldMeta);
+        ++worldSessionRef.current;
+        applyMeta(worldMeta);
         setParams(worldMeta.params);
-        setSimGrid({ width: worldMeta.sim_width, height: worldMeta.sim_height });
-        setCanUndo(worldMeta.undo_depth > 0);
-        setCanRedo(worldMeta.redo_depth > 0);
-
-        const elevBuf = await bridge.fetchLayerBinary("elevation");
-        if (cancelled || session !== worldSessionRef.current) return;
-        const elevState = {
-          buffer: elevBuf,
-          width: worldMeta.edit_width,
-          height: worldMeta.edit_height,
-        };
         setElevation(elevState);
         setLoadedRaster({ layer: "elevation", month: null, ...elevState });
 
         if (worldMeta.has_simulation) {
-          await loadSimOverlays(worldMeta, null);
+          await loadSimOverlays(null);
         }
       } catch (err) {
         if (!cancelled) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          reportError(err);
         }
       }
     }
@@ -420,7 +427,7 @@ export function useWorldSession({
     return () => {
       cancelled = true;
     };
-  }, [bridge, loadSimOverlays]);
+  }, [applyMeta, bridge, loadSimOverlays, reportError]);
 
   const handleSelectLayer = useCallback(
     async (layer: LayerId) => {
@@ -435,10 +442,10 @@ export function useWorldSession({
         setErrorMessage(null);
         await loadLayer(layer, monthForLayer, worldMeta ?? undefined);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [loadLayer],
+    [loadLayer, reportError],
   );
 
   const handleSelectMonth = useCallback(
@@ -461,21 +468,16 @@ export function useWorldSession({
           tasks.push(loadLayer(layer, month, worldMeta));
         }
         if (overlaysRef.current.winds) {
-          const windMonth = month ?? 0;
-          tasks.push(
-            fetchWindField(worldMeta, windMonth, session).then(() => {
-              if (reqId !== monthReqIdRef.current) return;
-            }),
-          );
+          tasks.push(fetchWindField(month ?? 0, session));
         }
         await Promise.all(tasks);
       } catch (err) {
         if (reqId === monthReqIdRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          reportError(err);
         }
       }
     },
-    [fetchWindField, loadLayer],
+    [fetchWindField, loadLayer, reportError],
   );
 
   // Recursive setTimeout seasonal playback — waits for previous month fetch to complete
@@ -544,46 +546,38 @@ export function useWorldSession({
 
         const updatedMeta = await bridge.getWorldMeta();
         if (session !== worldSessionRef.current) return;
-        setMeta(updatedMeta);
-        setSimGrid({ width: updatedMeta.sim_width, height: updatedMeta.sim_height });
-        setCanUndo(updatedMeta.undo_depth > 0);
-        setCanRedo(updatedMeta.redo_depth > 0);
-
-        const elevBuf = await bridge.fetchLayerBinary("elevation");
-        if (session !== worldSessionRef.current) return;
-        setElevation({
-          buffer: elevBuf,
-          width: updatedMeta.edit_width,
-          height: updatedMeta.edit_height,
-        });
+        applyMeta(updatedMeta);
+        // No elevation refetch: simulation never edits terrain, and sea-level changes were already
+        // flushed (and the elevation raster reloaded) by flushPendingParams before the run.
 
         const nextLayer: LayerId = targetLayer === "elevation" ? "biome" : targetLayer;
         setActiveLayer(nextLayer);
+        const inspectPinned = async () => {
+          if (!targetPin) return;
+          const updatedInspect = await bridge.inspectPoint(targetPin.lat, targetPin.lon);
+          if (session === worldSessionRef.current) {
+            setInspection(updatedInspect);
+          }
+        };
         await Promise.all([
           loadLayer(
             nextLayer,
             LAYER_SPECS[nextLayer].supportsMonth ? targetMonth : null,
             updatedMeta,
           ),
-          loadSimOverlays(updatedMeta, targetMonth),
+          loadSimOverlays(targetMonth),
+          inspectPinned(),
         ]);
-
-        if (targetPin && session === worldSessionRef.current) {
-          const updatedInspect = await bridge.inspectPoint(targetPin.lat, targetPin.lon);
-          if (session === worldSessionRef.current) {
-            setInspection(updatedInspect);
-          }
-        }
       } catch (err) {
         if (!isCancelledError(err) && session === worldSessionRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          reportError(err);
         }
       } finally {
         simRunningRef.current = false;
         setSimRunning(false);
       }
     },
-    [bridge, flushPendingParams, loadLayer, loadSimOverlays],
+    [applyMeta, bridge, flushPendingParams, loadLayer, loadSimOverlays, reportError],
   );
 
   const handleInspectPoint = useCallback(
@@ -600,11 +594,11 @@ export function useWorldSession({
         }
       } catch (err) {
         if (reqId === inspectReqIdRef.current && session === worldSessionRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
+          reportError(err);
         }
       }
     },
-    [bridge, onOpenInspector],
+    [bridge, onOpenInspector, reportError],
   );
 
   const applyPatchResult = useCallback(
@@ -656,11 +650,9 @@ export function useWorldSession({
             }
           }
         })
-        .catch((err) => {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
-        });
+        .catch(reportError);
     },
-    [activeTool, applyPatchResult, bridge, brushSettings],
+    [activeTool, applyPatchResult, bridge, brushSettings, reportError],
   );
 
   const enqueueHistoryOp = useCallback(
@@ -679,11 +671,9 @@ export function useWorldSession({
             setCanRedo(false);
           }
         })
-        .catch((err) => {
-          setErrorMessage(err instanceof Error ? err.message : String(err));
-        });
+        .catch(reportError);
     },
-    [applyPatchResult, bridge],
+    [applyPatchResult, bridge, reportError],
   );
 
   const handleUndo = useCallback(() => enqueueHistoryOp("undo"), [enqueueHistoryOp]);
@@ -698,17 +688,14 @@ export function useWorldSession({
         window.clearTimeout(paramsSyncTimerRef.current);
         paramsSyncTimerRef.current = null;
       }
-      windLoadedMonthRef.current = null;
+      windRequestedMonthRef.current = null;
       oceanLoadedSessionRef.current = -1;
 
-      setMeta(newMeta);
+      applyMeta(newMeta);
       setParams(newMeta.params);
-      setSimGrid({ width: newMeta.sim_width, height: newMeta.sim_height });
       setParamsDirty(false);
       setTerrainDirty(false);
       setProjectDirty(false);
-      setCanUndo(newMeta.undo_depth > 0);
-      setCanRedo(newMeta.redo_depth > 0);
       setActiveLayer("elevation");
       setSelectedMonth(null);
       setTimelinePlaying(false);
@@ -721,74 +708,59 @@ export function useWorldSession({
       setInspection(null);
       onCloseInspector();
 
-      const elevBuf = await bridge.fetchLayerBinary("elevation");
-      if (session !== worldSessionRef.current) return;
-      const elevState = {
-        buffer: elevBuf,
-        width: newMeta.edit_width,
-        height: newMeta.edit_height,
-      };
-      setElevation(elevState);
-      setLoadedRaster({ layer: "elevation", month: null, ...elevState });
-      canvasHandleRef.current?.resetCamera();
+      await reloadElevation(session, true);
+      if (session === worldSessionRef.current) {
+        canvasHandleRef.current?.resetCamera();
+      }
     },
-    [bridge, canvasHandleRef, onCloseInspector],
+    [applyMeta, canvasHandleRef, onCloseInspector, reloadElevation],
+  );
+
+  /** Shared create/import flow: replace the world, reset the session, optionally auto-simulate. */
+  const replaceWorld = useCallback(
+    async (create: () => Promise<WorldMeta>, verb: string, autoSimulate: boolean) => {
+      setCreatingWorld(true);
+      try {
+        setErrorMessage(null);
+        const newMeta = await create();
+        setProjectPath(null);
+        await resetWorldSession(newMeta);
+        onShowToast(`${verb} ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
+        if (autoSimulate) {
+          void handleSimulate({
+            params: newMeta.params,
+            simGrid: { width: newMeta.sim_width, height: newMeta.sim_height },
+            freshMeta: newMeta,
+            activeLayer: "elevation",
+            selectedMonth: null,
+            pinnedPoint: null,
+          });
+        }
+      } finally {
+        setCreatingWorld(false);
+      }
+    },
+    [handleSimulate, onShowToast, resetWorldSession],
   );
 
   const handleCreateWorld = useCallback(
-    async (spec: NewWorldSpec, options: NewProjectOptions) => {
-      setCreatingWorld(true);
-      try {
-        setErrorMessage(null);
-        const newMeta = await bridge.createWorld(spec);
-        setProjectPath(null);
-        await resetWorldSession(newMeta);
-        setSimGrid(options.simGrid);
-        setParams(options.params);
-        onShowToast(`Created ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
-        if (options.autoSimulate) {
-          void handleSimulate({
-            params: options.params,
-            simGrid: options.simGrid,
-            freshMeta: newMeta,
-            activeLayer: "elevation",
-            selectedMonth: null,
-            pinnedPoint: null,
-          });
-        }
-      } finally {
-        setCreatingWorld(false);
-      }
-    },
-    [bridge, handleSimulate, onShowToast, resetWorldSession],
+    (spec: NewWorldSpec, options: NewProjectOptions) =>
+      replaceWorld(() => bridge.createWorld(spec), "Created", options.autoSimulate),
+    [bridge, replaceWorld],
   );
 
   const handleImportHeightmap = useCallback(
-    async (pngBytes: ArrayBuffer, cfg: HeightmapImportConfig, options: NewProjectOptions) => {
-      setCreatingWorld(true);
-      try {
-        setErrorMessage(null);
-        let newMeta = await bridge.importHeightmap(pngBytes, cfg);
-        // Sync chosen climate preset & sim grid immediately so Save persists them even without sim
-        newMeta = await bridge.setPlanetParams(options.params, options.simGrid);
-        setProjectPath(null);
-        await resetWorldSession(newMeta);
-        onShowToast(`Imported ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
-        if (options.autoSimulate) {
-          void handleSimulate({
-            params: options.params,
-            simGrid: options.simGrid,
-            freshMeta: newMeta,
-            activeLayer: "elevation",
-            selectedMonth: null,
-            pinnedPoint: null,
-          });
-        }
-      } finally {
-        setCreatingWorld(false);
-      }
-    },
-    [bridge, handleSimulate, onShowToast, resetWorldSession],
+    (pngBytes: ArrayBuffer, cfg: HeightmapImportConfig, options: ImportProjectOptions) =>
+      replaceWorld(
+        async () => {
+          await bridge.importHeightmap(pngBytes, cfg);
+          // Sync chosen climate preset & sim grid immediately so Save persists them even without sim
+          return bridge.setPlanetParams(options.params, options.simGrid);
+        },
+        "Imported",
+        options.autoSimulate,
+      ),
+    [bridge, replaceWorld],
   );
 
   const handleSaveProject = useCallback(
@@ -813,10 +785,26 @@ export function useWorldSession({
         }
         onShowToast(`Saved ${res.filename} (${(res.bytes / 1024).toFixed(0)} KB)`);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [bridge, flushPendingParams, onShowToast, projectPath, recordRecentProject],
+    [bridge, flushPendingParams, onShowToast, projectPath, recordRecentProject, reportError],
+  );
+
+  /** Shared tail of every "open project" flow once the engine has loaded the archive. */
+  const adoptLoadedProject = useCallback(
+    async (loadedMeta: WorldMeta, path: string | null) => {
+      setProjectPath(path);
+      await resetWorldSession(loadedMeta);
+      recordRecentProject({
+        name: loadedMeta.name,
+        path,
+        editWidth: loadedMeta.edit_width,
+        editHeight: loadedMeta.edit_height,
+      });
+      onShowToast(`Opened ${loadedMeta.name} (${loadedMeta.edit_width}×${loadedMeta.edit_height})`);
+    },
+    [onShowToast, recordRecentProject, resetWorldSession],
   );
 
   const handleOpenProject = useCallback(
@@ -825,24 +813,17 @@ export function useWorldSession({
         setErrorMessage(null);
         if (runtimeMode === "tauri") {
           const res = await bridge.openProjectDialog();
-          if (!res) return;
-          setProjectPath(res.path);
-          await resetWorldSession(res.meta);
-          recordRecentProject({
-            name: res.meta.name,
-            path: res.path,
-            editWidth: res.meta.edit_width,
-            editHeight: res.meta.edit_height,
-          });
-          onShowToast(`Opened ${res.meta.name} (${res.meta.edit_width}×${res.meta.edit_height})`);
+          if (res) {
+            await adoptLoadedProject(res.meta, res.path);
+          }
         } else {
           openFilePicker();
         }
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [bridge, onShowToast, recordRecentProject, resetWorldSession, runtimeMode],
+    [adoptLoadedProject, bridge, reportError, runtimeMode],
   );
 
   const handleOpenRecentPath = useCallback(
@@ -850,21 +831,12 @@ export function useWorldSession({
       if (!entry.path || !bridge.loadProjectFromPath) return;
       try {
         setErrorMessage(null);
-        const loadedMeta = await bridge.loadProjectFromPath(entry.path);
-        setProjectPath(entry.path);
-        await resetWorldSession(loadedMeta);
-        recordRecentProject({
-          name: loadedMeta.name,
-          path: entry.path,
-          editWidth: loadedMeta.edit_width,
-          editHeight: loadedMeta.edit_height,
-        });
-        onShowToast(`Opened ${loadedMeta.name} (${loadedMeta.edit_width}×${loadedMeta.edit_height})`);
+        await adoptLoadedProject(await bridge.loadProjectFromPath(entry.path), entry.path);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [bridge, onShowToast, recordRecentProject, resetWorldSession],
+    [adoptLoadedProject, bridge, reportError],
   );
 
   const handleProjectFilePicked = useCallback(
@@ -872,24 +844,15 @@ export function useWorldSession({
       if (!file) return;
       try {
         setErrorMessage(null);
-        const bytes = await file.arrayBuffer();
-        const loadedMeta = await bridge.loadProjectFromBytes(bytes);
-        setProjectPath(null);
-        await resetWorldSession(loadedMeta);
-        recordRecentProject({
-          name: loadedMeta.name,
-          path: null,
-          editWidth: loadedMeta.edit_width,
-          editHeight: loadedMeta.edit_height,
-        });
-        onShowToast(`Opened ${loadedMeta.name} (${loadedMeta.edit_width}×${loadedMeta.edit_height})`);
+        const loadedMeta = await bridge.loadProjectFromBytes(await file.arrayBuffer());
+        await adoptLoadedProject(loadedMeta, null);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       } finally {
         clearInput();
       }
     },
-    [bridge, onShowToast, recordRecentProject, resetWorldSession],
+    [adoptLoadedProject, bridge, reportError],
   );
 
   const handleRenameWorld = useCallback(
@@ -899,10 +862,10 @@ export function useWorldSession({
         setMeta(updated);
         setProjectDirty(true);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [bridge],
+    [bridge, reportError],
   );
 
   const handleSaveCurrentBookmark = useCallback(
@@ -926,10 +889,10 @@ export function useWorldSession({
         setProjectDirty(true);
         onShowToast(`Saved bookmark "${label}"`);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [bridge, canvasHandleRef, onShowToast],
+    [bridge, canvasHandleRef, onShowToast, reportError],
   );
 
   const handleDeleteBookmark = useCallback(
@@ -942,10 +905,10 @@ export function useWorldSession({
         setMeta(updated);
         setProjectDirty(true);
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        reportError(err);
       }
     },
-    [bridge],
+    [bridge, reportError],
   );
 
   const handleRunExport = useCallback(

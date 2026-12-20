@@ -26,6 +26,9 @@ const SOLAR_CONST_MJ_M2_MIN: f64 = 0.0820;
 /// Latent heat × water density `λ ρ_w` (`MJ / (m² · mm)`).
 const LATENT_HEAT_MJ_M2_MM: f64 = 2.45;
 
+/// Default minimum river discharge (`m³/s`) for extracted river networks, masks, and renders.
+pub const DEFAULT_RIVER_MIN_DISCHARGE_M3PS: f32 = 600.0;
+
 /// Sentinel value in `flow_dir` marking an ocean cell or a terminal endorheic lake sink.
 pub const FLOW_DIR_SINK: u8 = 255;
 
@@ -226,22 +229,11 @@ impl HydrologyMaps {
         let is_river = |idx: usize| q_s[idx] >= threshold && lake_s[idx] == 0 && dir_s[idx] < 8;
 
         let downstream_of = |idx: usize| -> Option<usize> {
-            let dir = dir_s[idx];
-            if dir >= 8 {
+            let dir = usize::from(dir_s[idx]);
+            if dir >= D8_OFFSETS.len() {
                 return None;
             }
-            let (dx, dy) = D8_OFFSETS[usize::from(dir)];
-            let x = idx % w;
-            let y = idx / w;
-            #[expect(clippy::cast_possible_wrap, reason = "grid coordinates fit in isize")]
-            let (ix, iy) = (x as isize, y as isize);
-            let ny = iy + dy;
-            if ny < 0 || ny >= h.cast_signed() {
-                return None;
-            }
-            let nx = self.discharge_m3ps.wrap_x(ix + dx);
-            #[expect(clippy::cast_sign_loss, reason = "ny verified in 0..h")]
-            Some((ny as usize) * w + nx)
+            d8_neighbor(idx % w, idx / w, dir, w, h).map(|(nx, ny)| ny * w + nx)
         };
 
         // Track the dominant (highest-discharge) upstream river cell entering each river cell

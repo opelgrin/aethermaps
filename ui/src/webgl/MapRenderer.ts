@@ -1,4 +1,4 @@
-import type { LayerId, RiverNetwork } from "../bridge";
+import type { RiverNetwork } from "../bridge";
 import { buildViewProjMatrix3D, cameraPosition3D, worldHalfSpan2D } from "./camera";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
@@ -25,51 +25,53 @@ interface OverlayBuffer {
   vertexCount: number;
 }
 
-interface SharedSurfaceUniforms {
-  u_elevTex: WebGLUniformLocation | null;
-  u_elevSize: WebGLUniformLocation | null;
-  u_dataFloatTex: WebGLUniformLocation | null;
-  u_dataUintTex: WebGLUniformLocation | null;
-  u_dataSize: WebGLUniformLocation | null;
-  u_lakeTex: WebGLUniformLocation | null;
-  u_hasLakes: WebGLUniformLocation | null;
-  u_lutTex: WebGLUniformLocation | null;
-  u_layerMode: WebGLUniformLocation | null;
-  u_minVal: WebGLUniformLocation | null;
-  u_maxVal: WebGLUniformLocation | null;
-  u_logScale: WebGLUniformLocation | null;
-  u_maskOcean: WebGLUniformLocation | null;
-  u_maskLand: WebGLUniformLocation | null;
-  u_seaIceHighlight: WebGLUniformLocation | null;
-  u_showHillshade: WebGLUniformLocation | null;
-  u_showCoastlines: WebGLUniformLocation | null;
-  u_showIsolines: WebGLUniformLocation | null;
-  u_showLakes: WebGLUniformLocation | null;
-  u_showGraticule: WebGLUniformLocation | null;
-  u_floatLinear: WebGLUniformLocation | null;
-}
+const SHARED_SURFACE_UNIFORMS = [
+  "u_elevTex",
+  "u_elevSize",
+  "u_dataFloatTex",
+  "u_dataUintTex",
+  "u_dataSize",
+  "u_lakeTex",
+  "u_hasLakes",
+  "u_lutTex",
+  "u_layerMode",
+  "u_minVal",
+  "u_maxVal",
+  "u_logScale",
+  "u_maskOcean",
+  "u_maskLand",
+  "u_seaIceHighlight",
+  "u_showHillshade",
+  "u_showCoastlines",
+  "u_showIsolines",
+  "u_showLakes",
+  "u_showGraticule",
+  "u_floatLinear",
+] as const;
+const SURFACE_2D_UNIFORMS = [...SHARED_SURFACE_UNIFORMS, "u_centerDeg", "u_halfSpanDeg"] as const;
+const GLOBE_3D_UNIFORMS = [...SHARED_SURFACE_UNIFORMS, "u_viewProj", "u_cameraPos"] as const;
+const OVERLAY_2D_UNIFORMS = ["u_centerDeg", "u_halfSpanDeg", "u_lonShift", "u_widthScale"] as const;
+const OVERLAY_3D_UNIFORMS = ["u_viewProj", "u_radius", "u_widthScale"] as const;
 
-interface Surface2DUniforms extends SharedSurfaceUniforms {
-  u_centerDeg: WebGLUniformLocation | null;
-  u_halfSpanDeg: WebGLUniformLocation | null;
-}
+type UniformLocations<Names extends readonly string[]> = Record<
+  Names[number],
+  WebGLUniformLocation | null
+>;
+type SharedSurfaceUniforms = UniformLocations<typeof SHARED_SURFACE_UNIFORMS>;
+type Surface2DUniforms = UniformLocations<typeof SURFACE_2D_UNIFORMS>;
+type Globe3DUniforms = UniformLocations<typeof GLOBE_3D_UNIFORMS>;
+type Overlay2DUniforms = UniformLocations<typeof OVERLAY_2D_UNIFORMS>;
+type Overlay3DUniforms = UniformLocations<typeof OVERLAY_3D_UNIFORMS>;
 
-interface Globe3DUniforms extends SharedSurfaceUniforms {
-  u_viewProj: WebGLUniformLocation | null;
-  u_cameraPos: WebGLUniformLocation | null;
-}
-
-interface Overlay2DUniforms {
-  u_centerDeg: WebGLUniformLocation | null;
-  u_halfSpanDeg: WebGLUniformLocation | null;
-  u_lonShift: WebGLUniformLocation | null;
-  u_widthScale: WebGLUniformLocation | null;
-}
-
-interface Overlay3DUniforms {
-  u_viewProj: WebGLUniformLocation | null;
-  u_radius: WebGLUniformLocation | null;
-  u_widthScale: WebGLUniformLocation | null;
+/** Looks up every uniform in `names` once at construction (cached for the program's lifetime). */
+function resolveUniforms<const Names extends readonly string[]>(
+  gl: WebGL2RenderingContext,
+  prog: WebGLProgram,
+  names: Names,
+): UniformLocations<Names> {
+  return Object.fromEntries(
+    names.map((name) => [name, gl.getUniformLocation(prog, name)]),
+  ) as UniformLocations<Names>;
 }
 
 /**
@@ -117,11 +119,15 @@ export class MapRenderer {
   private hasLakes = false;
   private layerParams: LayerShaderParams;
 
-  constructor(canvas: HTMLCanvasElement) {
+  /**
+   * @param preserveDrawingBuffer Keep the back buffer after compositing so `readPixels` works
+   *   outside the render task. Costs a copy every frame, so it is only enabled for pixel tests.
+   */
+  constructor(canvas: HTMLCanvasElement, { preserveDrawingBuffer = false } = {}) {
     const gl = canvas.getContext("webgl2", {
       antialias: true,
       alpha: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer,
     });
     if (!gl) {
       throw new Error("WebGL2 context is not available in this browser");
@@ -134,27 +140,10 @@ export class MapRenderer {
     this.overlay2DProg = compileProgram(gl, OVERLAY_2D_VERT, OVERLAY_FRAG);
     this.overlay3DProg = compileProgram(gl, OVERLAY_3D_VERT, OVERLAY_FRAG);
 
-    this.surface2DLocs = {
-      ...resolveSharedSurfaceUniforms(gl, this.surface2DProg),
-      u_centerDeg: gl.getUniformLocation(this.surface2DProg, "u_centerDeg"),
-      u_halfSpanDeg: gl.getUniformLocation(this.surface2DProg, "u_halfSpanDeg"),
-    };
-    this.globe3DLocs = {
-      ...resolveSharedSurfaceUniforms(gl, this.globe3DProg),
-      u_viewProj: gl.getUniformLocation(this.globe3DProg, "u_viewProj"),
-      u_cameraPos: gl.getUniformLocation(this.globe3DProg, "u_cameraPos"),
-    };
-    this.overlay2DLocs = {
-      u_centerDeg: gl.getUniformLocation(this.overlay2DProg, "u_centerDeg"),
-      u_halfSpanDeg: gl.getUniformLocation(this.overlay2DProg, "u_halfSpanDeg"),
-      u_lonShift: gl.getUniformLocation(this.overlay2DProg, "u_lonShift"),
-      u_widthScale: gl.getUniformLocation(this.overlay2DProg, "u_widthScale"),
-    };
-    this.overlay3DLocs = {
-      u_viewProj: gl.getUniformLocation(this.overlay3DProg, "u_viewProj"),
-      u_radius: gl.getUniformLocation(this.overlay3DProg, "u_radius"),
-      u_widthScale: gl.getUniformLocation(this.overlay3DProg, "u_widthScale"),
-    };
+    this.surface2DLocs = resolveUniforms(gl, this.surface2DProg, SURFACE_2D_UNIFORMS);
+    this.globe3DLocs = resolveUniforms(gl, this.globe3DProg, GLOBE_3D_UNIFORMS);
+    this.overlay2DLocs = resolveUniforms(gl, this.overlay2DProg, OVERLAY_2D_UNIFORMS);
+    this.overlay3DLocs = resolveUniforms(gl, this.overlay3DProg, OVERLAY_3D_UNIFORMS);
 
     // Full-screen quad for 2D equirectangular view
     const quadVao = gl.createVertexArray();
@@ -255,14 +244,11 @@ export class MapRenderer {
   }
 
   setDataLayer(
-    layer: LayerId,
     buffer: ArrayBuffer,
     width: number,
     height: number,
-    isMonthly: boolean,
-    precomputedParams?: LayerShaderParams,
-  ): LayerShaderParams {
-    const params = precomputedParams ?? buildLayerLut(layer, isMonthly);
+    params: LayerShaderParams,
+  ): void {
     this.layerParams = params;
     this.uploadLut(params);
 
@@ -273,12 +259,12 @@ export class MapRenderer {
         this.setElevation(buffer, width, height);
       }
       this.dataSize = [this.elevSize[0], this.elevSize[1]];
-      return params;
+      return;
     }
 
     if (params.mode === 2) {
       if (width <= 0 || height <= 0 || buffer.byteLength !== width * height) {
-        return params;
+        return;
       }
       const reuse = this.dataUintAlloc[0] === width && this.dataUintAlloc[1] === height;
       uploadR8UI(this.gl, this.dataUintTex, new Uint8Array(buffer), width, height, reuse);
@@ -286,14 +272,13 @@ export class MapRenderer {
       this.dataSize = [width, height];
     } else {
       if (width <= 0 || height <= 0 || buffer.byteLength !== width * height * 4) {
-        return params;
+        return;
       }
       const reuse = this.dataFloatAlloc[0] === width && this.dataFloatAlloc[1] === height;
       uploadR32F(this.gl, this.dataFloatTex, new Float32Array(buffer), width, height, reuse);
       this.dataFloatAlloc = [width, height];
       this.dataSize = [width, height];
     }
-    return params;
   }
 
   setLakeMask(buffer: ArrayBuffer | null, width: number, height: number): void {
@@ -571,35 +556,6 @@ export class MapRenderer {
       params.lutRgba,
     );
   }
-}
-
-function resolveSharedSurfaceUniforms(
-  gl: WebGL2RenderingContext,
-  prog: WebGLProgram,
-): SharedSurfaceUniforms {
-  return {
-    u_elevTex: gl.getUniformLocation(prog, "u_elevTex"),
-    u_elevSize: gl.getUniformLocation(prog, "u_elevSize"),
-    u_dataFloatTex: gl.getUniformLocation(prog, "u_dataFloatTex"),
-    u_dataUintTex: gl.getUniformLocation(prog, "u_dataUintTex"),
-    u_dataSize: gl.getUniformLocation(prog, "u_dataSize"),
-    u_lakeTex: gl.getUniformLocation(prog, "u_lakeTex"),
-    u_hasLakes: gl.getUniformLocation(prog, "u_hasLakes"),
-    u_lutTex: gl.getUniformLocation(prog, "u_lutTex"),
-    u_layerMode: gl.getUniformLocation(prog, "u_layerMode"),
-    u_minVal: gl.getUniformLocation(prog, "u_minVal"),
-    u_maxVal: gl.getUniformLocation(prog, "u_maxVal"),
-    u_logScale: gl.getUniformLocation(prog, "u_logScale"),
-    u_maskOcean: gl.getUniformLocation(prog, "u_maskOcean"),
-    u_maskLand: gl.getUniformLocation(prog, "u_maskLand"),
-    u_seaIceHighlight: gl.getUniformLocation(prog, "u_seaIceHighlight"),
-    u_showHillshade: gl.getUniformLocation(prog, "u_showHillshade"),
-    u_showCoastlines: gl.getUniformLocation(prog, "u_showCoastlines"),
-    u_showIsolines: gl.getUniformLocation(prog, "u_showIsolines"),
-    u_showLakes: gl.getUniformLocation(prog, "u_showLakes"),
-    u_showGraticule: gl.getUniformLocation(prog, "u_showGraticule"),
-    u_floatLinear: gl.getUniformLocation(prog, "u_floatLinear"),
-  };
 }
 
 function compileProgram(
