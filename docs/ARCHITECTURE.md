@@ -38,7 +38,7 @@ aethermaps-next/
 │   └── TESTING.md             # Testing philosophy & verification tiers
 ├── crates/
 │   ├── engine/                # Pure Rust: terrain, 2.5D climate, hydrology, biomes, project I/O
-│   └── cli/                   # Headless agent/dev CLI: run, validate, diff, PNG atlases, dev server
+│   └── cli/                   # Headless agent/dev CLI: run, validate, diff, export, PNG atlases, dev server
 ├── src-tauri/                 # Thin Tauri shell: owns WorldState, binary IPC, worker threads
 ├── ui/                        # Vite + React + TypeScript + WebGL2 canvas + Playwright visual tests
 └── fixtures/                  # Compact (<200 KB) Earth elevation, Köppen/zone refs, and landmarks
@@ -212,10 +212,10 @@ export interface EngineBridge {
 - **6 Core Brushes:** `Raise`, `Lower`, `Set Altitude`, `Flatten / Plateau`, `Smooth`, `Mountain Ridge` (directional/ridged noise stamp). Configurable radius, falloff curve, strength, and optional land-only/ocean-only lock. Snapshot/tile-based Undo/Redo stack (≥ 50 steps).
 - **Inspection UI:** Map-first layout (collapsible left tool/param sidebar, collapsible right inspector/legend, bottom 12-month timeline scrubber). Hover readout (`lat, lon, altitude, active layer value`); click-pin opens an **annual climograph** (Walter-Lieth temperature curve + monthly precip bars + Köppen/Biome badge + elevation/river readout).
 - **Project File (`.aether`):** Zip archive containing `manifest.json` (schema version, `engine_id`/`engine_version`, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).
-- **Exports (Creator & Game-Dev Pack):**
-  - High-res PNG map renders (full globe or saved regional crop, with active overlays + optional legend).
-  - 16-bit grayscale PNG heightmap (with sidecar `heightmap.json` documenting min/max meters).
-  - Categorical PNG masks (Biome, Köppen-Geiger, Land/Sea, River network).
+- **Exports (Creator & Game-Dev Pack):** Implemented in `crates/engine` so both the UI export modal and headless `aether-cli export` share one pipeline (supporting full globe or saved regional crops):
+  - **Visual PNG renders:** High-res map renders with active overlays + optional legend, plus optional 12-month PNG sequences for seasonal layers.
+  - **Heightmap & categorical masks:** 16-bit grayscale PNG heightmap (with sidecar `heightmap.json` documenting min/max meters) and categorical PNG masks (Biome, Köppen-Geiger, Land/Sea/Lake, River network).
+  - **Game Data Bundle (static + 12-month):** Self-describing folder or `.zip` with `manifest.json` (dimensions, lat/lon bounds, coordinate convention, `engine_id`/`engine_version`, `PlanetParams`, per-layer `dtype`/`units`/`min`/`max`, and categorical ID tables), static edit-grid rasters (elevation, land/ocean/lake mask, biome, Köppen, simplified zone, river discharge, D8 flow direction, optional river polylines JSON), and user-selectable **monthly (`01`–`12`) layers** (temperature, precipitation, soil moisture, runoff, winds `(u, v)`, SST / sea-ice, ocean currents `(u_o, v_o)`). Streamed month-by-month to disk to bound RAM at high resolutions, with selectable raw row-major `f32`/`u8` binaries or normalized 16-bit PNGs and selectable edit-grid or sim-grid resolution.
 
 ---
 

@@ -117,7 +117,10 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - 4 bounded planetary sliders (Temp Offset, Axial Tilt, Sea Level, Moisture Factor).
 - Hover status bar (`lat, lon, elevation, active value`) + click-to-pin **annual climograph** (temperature line + precip bars + Köppen/Biome badge + elevation/river discharge).
 - Viewport bookmarks (save/jump to regional crops).
-- **Project Save/Load (`.aether`)** (recording `engine_id` / `engine_version` in `manifest.json`) + **Creator & Game-Dev Export Pack** (high-res PNG full or cropped with overlays, 16-bit PNG heightmap + sidecar JSON, Biome/Köppen/River mask PNGs).
+- **Project Save/Load (`.aether`)** (recording `engine_id` / `engine_version` in `manifest.json`) + **Creator & Game-Dev Export Pack** (shared in `crates/engine` between the UI export modal and a headless `aether-cli export` subcommand, supporting full globe or saved regional crops):
+  - **Visual renders:** High-res PNG map renders with active overlays + optional legend, plus optional 12-month PNG sequence for seasonal variables.
+  - **Quick masks & heightmap:** 16-bit grayscale PNG heightmap + sidecar JSON, and categorical PNG masks (Biome, Köppen-Geiger, Land/Sea/Lake, River network).
+  - **Game Data Bundle (static + monthly):** Self-describing directory or `.zip` with `manifest.json` (grid dimensions, lat/lon bounds, coordinate convention, `engine_id`/`engine_version`, `PlanetParams`, per-layer `dtype`/`units`/`min`/`max`, and Biome/Köppen/Zone/Water ID lookup tables), static edit-grid layers (elevation, land/ocean/lake mask, biome, Köppen, simplified zone, river discharge, D8 flow direction, optional river polylines JSON), and user-selectable **12-month (`01`–`12`) layers** (temperature, precipitation, soil moisture, runoff, winds `(u, v)`, SST / sea-ice mask, ocean currents `(u_o, v_o)`) streamed month-by-month to disk in raw row-major `f32`/`u8` binaries or normalized 16-bit PNGs at selectable edit-grid or sim-grid resolution.
 
 ---
 
@@ -139,6 +142,7 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
 - **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), seasonal snowpack, and meltwater-driven spring flood pulses in hydrology.
 - **GPU Compute (`wgpu`) Live Mode:** Accelerate the 2.5D PDEs and edit-grid downscaling on GPU for near-instant (`<300 ms`) live climate previews while sculpting or real-time `360×180` simulation grids.
 - **Regional Zoom-In Maps (Multi-Scale Worldbuilding):** Select a kingdom-sized crop on the globe and generate a high-resolution local map (`~100 m – 1 km/pixel`) inheriting boundary winds, climate, and incoming river discharge from the global simulation.
+- **Game Engine & GIS Export Presets:** Building on the Phase 2.4 engine-agnostic Game Data Bundle, add turnkey 3D terrain presets (tiled heightmaps, channel-packed biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**) plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
 
 ### Mid-Term Horizon (Expanded Genesis, Exotic Physics & Artistic Control)
 - **Terrain Genesis & Geology:**
@@ -156,6 +160,5 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
   - *Weather Hazards & Suitability Maps:* Tropical cyclone genesis/track corridors (from SST, Coriolis, and trade winds), agricultural suitability, floodplains, and wildfire-prone belts.
   - *Lightweight Lore & Annotation Layer:* Pins, region/river labels, borders, and travel-time calculators (foot, horse, sail) driven by elevation, biomes, and winds.
 - **Creator, RPG & Game-Dev Ecosystem:**
-  - *Game Engine & GIS Export Presets:* Tiled heightmaps, biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**, plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
   - *Shareable Interactive Web Atlas:* Export a self-contained static HTML/WebGL globe + climograph viewer for players and readers.
   - *CLI World Explorer (`aether-cli explore`):* Batch procedural seed sweeps with physical filters (e.g., land fraction, inland seas, monsoon strength) to audition worlds before sculpting.
