@@ -7,49 +7,69 @@ const SCREENSHOT_DIR = path.resolve(
   "../../../target/agent-reports/ui-visual",
 );
 
-test.describe("Phase 2.1 Editor Shell + Binary IPC", () => {
+async function countCanvasNonBgPixels(canvas: ReturnType<import("@playwright/test").Page["getByTestId"]>): Promise<number> {
+  return canvas.evaluate((el: HTMLCanvasElement) => {
+    const gl = el.getContext("webgl2");
+    if (!gl || el.width === 0 || el.height === 0) return 0;
+    const w = el.width;
+    const h = el.height;
+    const buf = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    let count = 0;
+    // Sample every 4th pixel for speed; count pixels brighter than dark backdrop
+    for (let i = 0; i < buf.length; i += 16) {
+      const r = buf[i] ?? 0;
+      const g = buf[i + 1] ?? 0;
+      const b = buf[i + 2] ?? 0;
+      if (r > 18 || g > 24 || b > 34) {
+        count++;
+      }
+    }
+    return count;
+  });
+}
+
+test.describe("Phase 2.2 WebGL2 2D Seamless-Wrap + 3D Globe", () => {
   test.beforeAll(() => {
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
   });
 
-  test("renders live elevation, runs real climate simulation, switches layers, and inspects cells", async ({
+  test("renders 2D hillshaded elevation + isolines, simulated biomes + rivers + lakes + streamlines + pan wrap, and 3D globe", async ({
     page,
   }) => {
     await page.goto("/");
 
-    // Wait for initial world metadata and binary elevation canvas to load
     await expect(page.getByTestId("runtime-badge")).toHaveText("HTTP Dev Bridge");
     await expect(page.getByTestId("world-meta-badge")).toContainText("1024×512 edit");
-    const canvas = page.getByTestId("map-preview-canvas");
+
+    const canvas = page.getByTestId("map-webgl-canvas");
     await expect(canvas).toBeVisible();
+    await expect(canvas).toHaveAttribute("data-view-mode", "2d");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
 
-    // Verify canvas actually received non-blank pixels from Rust binary IPC
-    const nonZeroPixels = await canvas.evaluate((el: HTMLCanvasElement) => {
-      const ctx = el.getContext("2d");
-      if (!ctx || el.width === 0 || el.height === 0) return 0;
-      const data = ctx.getImageData(0, 0, el.width, el.height).data;
-      let count = 0;
-      for (let i = 0; i < data.length; i += 4) {
-        if ((data[i] ?? 0) > 0 || (data[i + 1] ?? 0) > 0 || (data[i + 2] ?? 0) > 0) {
-          count++;
-        }
-      }
-      return count;
-    });
-    expect(nonZeroPixels).toBeGreaterThan(100_000);
+    // Verify real WebGL2 frame rendered non-blank pixels
+    const initialLit = await countCanvasNonBgPixels(canvas);
+    expect(initialLit).toBeGreaterThan(5_000);
 
+    // Enable elevation isolines on 2D hillshaded elevation
+    await page.getByTestId("overlay-btn-isolines").click();
+    await expect(page.getByTestId("overlay-btn-isolines")).toHaveClass(/text-emerald-300/);
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "01_initial_elevation.png"),
+      path: path.join(SCREENSHOT_DIR, "01_webgl2_2d_elevation_isolines.png"),
       animations: "disabled",
-      fullPage: false,
     });
 
-    // Trigger real climate + hydrology simulation through the HTTP Dev Bridge
+    // Run full 5-stage climate + hydrology simulation over HTTP dev bridge
     await page.getByTestId("simulate-button").click();
     await expect(page.getByTestId("sim-summary")).toBeVisible({ timeout: 30_000 });
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
 
-    // Click near the center of the canvas to inspect a cell
+    // Turn off isolines, turn on ocean gyres alongside lakes & rivers
+    await page.getByTestId("overlay-btn-isolines").click();
+    await page.getByTestId("overlay-btn-oceanCurrents").click();
+    await expect(page.getByTestId("overlay-btn-oceanCurrents")).toHaveClass(/text-emerald-300/);
+
+    // Click near center to pin and inspect a cell
     const box = await canvas.boundingBox();
     expect(box).not.toBeNull();
     if (box) {
@@ -58,20 +78,50 @@ test.describe("Phase 2.1 Editor Shell + Binary IPC", () => {
     await expect(page.getByTestId("cell-inspector")).toContainText("Köppen:");
 
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "02_simulated_biomes.png"),
+      path: path.join(SCREENSHOT_DIR, "02_webgl2_2d_biomes_rivers_gyres.png"),
       animations: "disabled",
-      fullPage: false,
     });
 
-    // Switch to Temperature layer (downscaled monthly/annual f32 binary)
+    // Zoom in and pan horizontally to verify seamless wrap-around
+    await page.getByTestId("zoom-in-btn").click();
+    if (box) {
+      await page.mouse.move(box.x + box.width * 0.65, box.y + box.height * 0.5);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.5, { steps: 8 });
+      await page.mouse.up();
+    }
+    const pannedLon = Number(await canvas.getAttribute("data-camera-lon"));
+    expect(Math.abs(pannedLon)).toBeGreaterThan(20);
+
+    // Switch to Temperature + Wind Streamlines (July)
+    await page.getByTestId("reset-view-btn").click();
+    await page.getByTestId("overlay-btn-oceanCurrents").click();
+    await page.getByTestId("overlay-btn-winds").click();
     await page.getByTestId("layer-btn-temperature").click();
-    await expect(page.getByTestId("layer-btn-temperature")).toHaveClass(/text-sky-300/);
     await expect(canvas).toHaveAttribute("data-rendered-layer", "temperature");
+    await page.getByTestId("month-btn-6").click();
+    await expect(page.getByTestId("month-btn-6")).toHaveClass(/text-sky-300/);
 
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "03_temperature_layer.png"),
+      path: path.join(SCREENSHOT_DIR, "03_webgl2_2d_temp_winds_jul.png"),
       animations: "disabled",
-      fullPage: false,
+    });
+
+    // Toggle to 3D Globe sharing the exact same GPU textures (Biomes + Lakes + Rivers + Gyres)
+    await page.getByTestId("overlay-btn-winds").click();
+    await page.getByTestId("overlay-btn-oceanCurrents").click();
+    await page.getByTestId("layer-btn-biome").click();
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
+
+    await page.getByTestId("view-mode-3d").click();
+    await expect(canvas).toHaveAttribute("data-view-mode", "3d");
+
+    const globeLit = await countCanvasNonBgPixels(canvas);
+    expect(globeLit).toBeGreaterThan(3_000);
+
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "04_webgl2_3d_globe_biomes_rivers.png"),
+      animations: "disabled",
     });
   });
 });

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aether_engine::{
-    BrushStroke, CellClimateReport, DirtyRect, ExportRequest, LayerId, PlanetParams, SimConfig,
-    SimObserver, SimProgress, SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    BrushStroke, CellClimateReport, DirtyRect, ExportRequest, LayerId, PlanetParams, RiverNetwork,
+    SimConfig, SimObserver, SimProgress, SimProgressEvent, SimSummary, WorldMeta, WorldState,
 };
 use tauri::{AppHandle, Emitter, State, ipc::Response};
 
@@ -129,6 +129,24 @@ async fn run_simulation(
     clippy::needless_pass_by_value,
     reason = "tauri::command macro extracts State by value"
 )]
+fn fetch_river_network(
+    state: State<'_, Arc<AppState>>,
+    min_discharge_m3ps: Option<f32>,
+) -> Result<RiverNetwork, String> {
+    let world = state
+        .world
+        .lock()
+        .map_err(|_| "world state lock poisoned".to_string())?;
+    world
+        .river_network(min_discharge_m3ps)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro extracts State by value"
+)]
 fn inspect_point(
     state: State<'_, Arc<AppState>>,
     lat: f64,
@@ -178,6 +196,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_world_meta,
             fetch_layer_binary,
+            fetch_river_network,
             run_simulation,
             inspect_point,
             apply_brush,

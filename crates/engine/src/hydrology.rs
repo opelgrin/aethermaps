@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::f64::consts::PI;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::climate::{DAYS_PER_MONTH, DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate};
 use crate::error::EngineError;
@@ -122,6 +123,24 @@ pub struct HydrologyStats {
     pub lake_evap_m3ps: f64,
 }
 
+/// A single contiguous river polyline split cleanly at the `±180°` antimeridian.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiverPolyline {
+    /// Ordered vertices `[lon_deg, lat_deg, discharge_m3ps]` from upstream to downstream.
+    pub vertices: Vec<[f32; 3]>,
+}
+
+/// Extracted vector river network ready for 2D/3D GPU ribbon rendering and JSON export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiverNetwork {
+    /// Minimum discharge threshold (`m³/s`) used to filter river cells.
+    pub min_discharge_m3ps: f32,
+    /// Peak discharge (`m³/s`) across the full hydrology grid (for width normalization).
+    pub max_discharge_m3ps: f32,
+    /// Contiguous mainstem and tributary polylines.
+    pub polylines: Vec<RiverPolyline>,
+}
+
 /// Complete edit-grid hydrology, lake, and river network outputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HydrologyMaps {
@@ -190,6 +209,152 @@ impl HydrologyMaps {
             && lake_ok
             && balance_ok
     }
+
+    /// Extracts contiguous river mainstem & tributary polylines above `min_discharge_m3ps` (`m³/s`),
+    /// cleanly split at the `±180°` antimeridian with light interior smoothing so D8 rivers render
+    /// smoothly on both 2D equirectangular and 3D spherical globe canvases.
+    #[must_use]
+    pub fn extract_river_polylines(&self, min_discharge_m3ps: f32) -> RiverNetwork {
+        let threshold = min_discharge_m3ps.max(1.0);
+        let w = self.discharge_m3ps.width();
+        let h = self.discharge_m3ps.height();
+        let total = w * h;
+        let q_s = self.discharge_m3ps.as_slice();
+        let dir_s = self.flow_dir.as_slice();
+        let lake_s = self.lake_mask.as_slice();
+
+        let is_river = |idx: usize| q_s[idx] >= threshold && lake_s[idx] == 0 && dir_s[idx] < 8;
+
+        let downstream_of = |idx: usize| -> Option<usize> {
+            let dir = dir_s[idx];
+            if dir >= 8 {
+                return None;
+            }
+            let (dx, dy) = D8_OFFSETS[usize::from(dir)];
+            let x = idx % w;
+            let y = idx / w;
+            #[expect(clippy::cast_possible_wrap, reason = "grid coordinates fit in isize")]
+            let (ix, iy) = (x as isize, y as isize);
+            let ny = iy + dy;
+            if ny < 0 || ny >= h.cast_signed() {
+                return None;
+            }
+            let nx = self.discharge_m3ps.wrap_x(ix + dx);
+            #[expect(clippy::cast_sign_loss, reason = "ny verified in 0..h")]
+            Some((ny as usize) * w + nx)
+        };
+
+        // Track the dominant (highest-discharge) upstream river cell entering each river cell
+        // so mainstems form single continuous polylines while tributaries terminate cleanly on
+        // the confluence vertex.
+        let mut primary_upstream: Vec<Option<usize>> = vec![None; total];
+        for idx in 0..total {
+            if !is_river(idx) {
+                continue;
+            }
+            let Some(next) = downstream_of(idx) else {
+                continue;
+            };
+            if !is_river(next) {
+                continue;
+            }
+            let replace = match primary_upstream[next] {
+                None => true,
+                Some(prev) => q_s[idx] > q_s[prev],
+            };
+            if replace {
+                primary_upstream[next] = Some(idx);
+            }
+        }
+
+        let cell_vertex = |idx: usize, q_override: Option<f32>| -> [f32; 3] {
+            let x = idx % w;
+            let y = idx / w;
+            let lon = to_f32(self.discharge_m3ps.lon_deg(x));
+            let lat = to_f32(self.discharge_m3ps.lat_deg(y));
+            [lon, lat, q_override.unwrap_or(q_s[idx])]
+        };
+
+        let mut polylines = Vec::new();
+        for start in 0..total {
+            if !is_river(start) || primary_upstream[start].is_some() {
+                continue;
+            }
+
+            let mut current_seg: Vec<[f32; 3]> = Vec::new();
+            let mut cur = start;
+            let mut steps = 0_usize;
+            current_seg.push(cell_vertex(cur, None));
+
+            while let Some(next) = downstream_of(cur) {
+                steps += 1;
+                if steps > total {
+                    break;
+                }
+                let next_is_river = is_river(next);
+                let v_prev = *current_seg.last().unwrap_or(&cell_vertex(cur, None));
+                // Keep discharge continuous at the mouth cell (ocean/lake cell has q=0).
+                let v_next = cell_vertex(next, (!next_is_river).then_some(q_s[cur]));
+
+                let dlon = v_next[0] - v_prev[0];
+                if dlon.abs() > 180.0 {
+                    // Split cleanly across ±180° antimeridian.
+                    let edge_lon = if dlon > 180.0 { -180.0_f32 } else { 180.0_f32 };
+                    let wrapped_next_lon = if dlon > 180.0 {
+                        v_next[0] - 360.0
+                    } else {
+                        v_next[0] + 360.0
+                    };
+                    let denom = wrapped_next_lon - v_prev[0];
+                    let t = if denom.abs() > 1e-6 {
+                        ((edge_lon - v_prev[0]) / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let cross_lat = v_prev[1] + (v_next[1] - v_prev[1]) * t;
+                    let cross_q = v_prev[2] + (v_next[2] - v_prev[2]) * t;
+
+                    current_seg.push([edge_lon, cross_lat, cross_q]);
+                    push_smoothed_polyline(&mut polylines, current_seg);
+                    current_seg = vec![[-edge_lon, cross_lat, cross_q], v_next];
+                } else {
+                    current_seg.push(v_next);
+                }
+
+                if !next_is_river || primary_upstream[next] != Some(cur) {
+                    break;
+                }
+                cur = next;
+            }
+
+            push_smoothed_polyline(&mut polylines, current_seg);
+        }
+
+        RiverNetwork {
+            min_discharge_m3ps: threshold,
+            max_discharge_m3ps: self.stats.max_discharge_m3ps,
+            polylines,
+        }
+    }
+}
+
+/// Applies one light 3-point smoothing pass to interior vertices (anchoring endpoints) to reduce
+/// D8 grid stair-stepping before pushing a valid polyline.
+fn push_smoothed_polyline(out: &mut Vec<RiverPolyline>, mut vertices: Vec<[f32; 3]>) {
+    if vertices.len() < 2 {
+        return;
+    }
+    if vertices.len() >= 3 {
+        let mut smoothed = vertices.clone();
+        for i in 1..vertices.len() - 1 {
+            smoothed[i][0] =
+                0.25 * vertices[i - 1][0] + 0.5 * vertices[i][0] + 0.25 * vertices[i + 1][0];
+            smoothed[i][1] =
+                0.25 * vertices[i - 1][1] + 0.5 * vertices[i][1] + 0.25 * vertices[i + 1][1];
+        }
+        vertices = smoothed;
+    }
+    out.push(RiverPolyline { vertices });
 }
 
 /// Computes full edit-grid hydrology (soil moisture bucket, Priority-Flood depression filling,
@@ -1821,5 +1986,22 @@ mod tests {
             wet_h.stats.total_runoff_m3ps
         );
         assert!(wet_h.stats.max_discharge_m3ps > dry_h.stats.max_discharge_m3ps * 2.0);
+
+        let rivers = wet_h.extract_river_polylines(500.0);
+        assert!(
+            !rivers.polylines.is_empty(),
+            "expected extracted river polylines on wet cordillera"
+        );
+        for poly in &rivers.polylines {
+            assert!(poly.vertices.len() >= 2);
+            for pair in poly.vertices.windows(2) {
+                assert!(
+                    (pair[1][0] - pair[0][0]).abs() <= 180.0,
+                    "antimeridian jump must be split: {:?} -> {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
     }
 }

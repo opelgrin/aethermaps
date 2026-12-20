@@ -40,7 +40,7 @@ pub use error::EngineError;
 pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
 pub use hydrology::{
     D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
-    compute_hydrology, compute_hydrology_with_config,
+    RiverNetwork, RiverPolyline, compute_hydrology, compute_hydrology_with_config,
 };
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;

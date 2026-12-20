@@ -21,7 +21,7 @@ use crate::edit_products::{EditProducts, stream_edit_climate};
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::Grid;
-use crate::hydrology::{HydrologyConfig, LakeKind};
+use crate::hydrology::{HydrologyConfig, LakeKind, RiverNetwork};
 use crate::params::PlanetParams;
 use crate::terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
@@ -848,6 +848,27 @@ impl WorldState {
             month: resolved_month,
             bytes,
         })
+    }
+
+    /// Extracts vector river polylines above `min_discharge_m3ps` (`m³/s`, default `600.0`).
+    pub fn river_network(
+        &self,
+        min_discharge_m3ps: Option<f32>,
+    ) -> Result<RiverNetwork, EngineError> {
+        let cache = self.cache.as_ref().ok_or(EngineError::SimulationRequired)?;
+        let threshold = min_discharge_m3ps.unwrap_or(600.0);
+        if !threshold.is_finite() || threshold < 0.0 {
+            return Err(EngineError::InvalidParameter {
+                name: "min_discharge_m3ps",
+                value: threshold,
+                min: 0.0,
+                max: f32::MAX,
+            });
+        }
+        Ok(cache
+            .edit_products
+            .hydrology
+            .extract_river_polylines(threshold))
     }
 
     /// Queries elevation, biome, Köppen class, hydrology, and 12-month climograph data at

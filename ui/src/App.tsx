@@ -3,8 +3,10 @@ import * as Slider from "@radix-ui/react-slider";
 import {
   Activity,
   Compass,
+  Eye,
   Globe2,
   Layers,
+  Map as MapIcon,
   MapPin,
   Play,
   SlidersHorizontal,
@@ -21,13 +23,38 @@ import type {
   CellClimateReport,
   LayerId,
   PlanetParams,
+  RiverNetwork,
   SimProgress,
   SimSummary,
   WorldMeta,
 } from "./bridge";
-import { MapPreviewCanvas } from "./components/MapPreviewCanvas";
-import type { HoverSample } from "./components/MapPreviewCanvas";
+import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
+import type { HoverSample } from "./components/WebGLMapCanvas";
 import { MONTH_LABELS } from "./lib/colorscales";
+import { DEFAULT_OVERLAY_OPTIONS } from "./webgl/types";
+import type { OverlayOptions, ViewMode } from "./webgl/types";
+
+interface VectorFieldState {
+  u: ArrayBuffer;
+  v: ArrayBuffer;
+  width: number;
+  height: number;
+}
+
+const OVERLAY_TOGGLES: readonly {
+  key: keyof OverlayOptions;
+  label: string;
+  requiresSimulation: boolean;
+}[] = [
+  { key: "hillshade", label: "Hillshade", requiresSimulation: false },
+  { key: "coastlines", label: "Coastlines", requiresSimulation: false },
+  { key: "isolines", label: "Isolines", requiresSimulation: false },
+  { key: "graticule", label: "Graticule", requiresSimulation: false },
+  { key: "lakes", label: "Lakes", requiresSimulation: true },
+  { key: "rivers", label: "Rivers", requiresSimulation: true },
+  { key: "winds", label: "Wind Flow", requiresSimulation: true },
+  { key: "oceanCurrents", label: "Ocean Gyres", requiresSimulation: true },
+];
 
 export function App() {
   const bridge = useMemo(() => createEngineBridge(), []);
@@ -35,14 +62,22 @@ export function App() {
 
   const [meta, setMeta] = useState<WorldMeta | null>(null);
   const [params, setParams] = useState<PlanetParams>(DEFAULT_PLANET_PARAMS);
+  const [viewMode, setViewMode] = useState<ViewMode>("2d");
   const [activeLayer, setActiveLayer] = useState<LayerId>("elevation");
   const [selectedMonth, setSelectedMonth] = useState<number | null>(null);
+  const [overlays, setOverlays] = useState<OverlayOptions>(DEFAULT_OVERLAY_OPTIONS);
+
   const [elevationBuffer, setElevationBuffer] = useState<ArrayBuffer | null>(null);
   const [loadedRaster, setLoadedRaster] = useState<{
     layer: LayerId;
     month: number | null;
     buffer: ArrayBuffer;
   } | null>(null);
+  const [lakeMaskBuffer, setLakeMaskBuffer] = useState<ArrayBuffer | null>(null);
+  const [rivers, setRivers] = useState<RiverNetwork | null>(null);
+  const [windField, setWindField] = useState<VectorFieldState | null>(null);
+  const [oceanCurrentField, setOceanCurrentField] = useState<VectorFieldState | null>(null);
+
   const [simRunning, setSimRunning] = useState(false);
   const [simProgress, setSimProgress] = useState<SimProgress | null>(null);
   const [simSummary, setSimSummary] = useState<SimSummary | null>(null);
@@ -66,6 +101,35 @@ export function App() {
     [bridge],
   );
 
+  const loadSimOverlays = useCallback(
+    async (worldMeta: WorldMeta, month: number | null) => {
+      const windMonth = month ?? 0;
+      const [lakeBuf, riverNet, wu, wv, ou, ov] = await Promise.all([
+        bridge.fetchLayerBinary("lake_mask"),
+        bridge.fetchRiverNetwork(600),
+        bridge.fetchLayerBinary("wind_u", windMonth),
+        bridge.fetchLayerBinary("wind_v", windMonth),
+        bridge.fetchLayerBinary("ocean_current_u"),
+        bridge.fetchLayerBinary("ocean_current_v"),
+      ]);
+      setLakeMaskBuffer(lakeBuf);
+      setRivers(riverNet);
+      setWindField({
+        u: wu,
+        v: wv,
+        width: worldMeta.sim_width,
+        height: worldMeta.sim_height,
+      });
+      setOceanCurrentField({
+        u: ou,
+        v: ov,
+        width: worldMeta.sim_width,
+        height: worldMeta.sim_height,
+      });
+    },
+    [bridge],
+  );
+
   useEffect(() => {
     let cancelled = false;
     async function bootstrap() {
@@ -80,6 +144,10 @@ export function App() {
         if (cancelled) return;
         setElevationBuffer(elevBuf);
         setLoadedRaster({ layer: "elevation", month: null, buffer: elevBuf });
+
+        if (worldMeta.has_simulation) {
+          await loadSimOverlays(worldMeta, null);
+        }
       } catch (err) {
         if (!cancelled) {
           setErrorMessage(err instanceof Error ? err.message : String(err));
@@ -90,7 +158,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [bridge]);
+  }, [bridge, loadSimOverlays]);
 
   const handleSelectLayer = async (layer: LayerId) => {
     const spec = LAYER_SPECS[layer];
@@ -109,12 +177,30 @@ export function App() {
 
   const handleSelectMonth = async (month: number | null) => {
     setSelectedMonth(month);
-    if (!activeSpec.supportsMonth || !meta?.has_simulation) {
+    if (!meta?.has_simulation) {
       return;
     }
     try {
       setErrorMessage(null);
-      await loadLayer(activeLayer, month);
+      const tasks: Promise<void>[] = [];
+      if (activeSpec.supportsMonth) {
+        tasks.push(loadLayer(activeLayer, month));
+      }
+      const windMonth = month ?? 0;
+      tasks.push(
+        Promise.all([
+          bridge.fetchLayerBinary("wind_u", windMonth),
+          bridge.fetchLayerBinary("wind_v", windMonth),
+        ]).then(([wu, wv]) => {
+          setWindField({
+            u: wu,
+            v: wv,
+            width: meta.sim_width,
+            height: meta.sim_height,
+          });
+        }),
+      );
+      await Promise.all(tasks);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     }
@@ -136,7 +222,10 @@ export function App() {
 
       const nextLayer: LayerId = activeLayer === "elevation" ? "biome" : activeLayer;
       setActiveLayer(nextLayer);
-      await loadLayer(nextLayer, LAYER_SPECS[nextLayer].supportsMonth ? selectedMonth : null);
+      await Promise.all([
+        loadLayer(nextLayer, LAYER_SPECS[nextLayer].supportsMonth ? selectedMonth : null),
+        loadSimOverlays(updatedMeta, selectedMonth),
+      ]);
 
       if (pinnedPoint) {
         const updatedInspect = await bridge.inspectPoint(pinnedPoint.lat, pinnedPoint.lon);
@@ -160,11 +249,15 @@ export function App() {
     }
   };
 
+  const toggleOverlay = (key: keyof OverlayOptions) => {
+    setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const renderedLayer = loadedRaster?.layer ?? activeLayer;
   const renderedSpec = LAYER_SPECS[renderedLayer];
-  const rasterWidth =
+  const dataWidth =
     renderedSpec.grid === "sim" ? (meta?.sim_width ?? 0) : (meta?.edit_width ?? 0);
-  const rasterHeight =
+  const dataHeight =
     renderedSpec.grid === "sim" ? (meta?.sim_height ?? 0) : (meta?.edit_height ?? 0);
 
   return (
@@ -185,12 +278,42 @@ export function App() {
           {meta && (
             <span
               data-testid="world-meta-badge"
-              className="hidden text-xs text-slate-400 md:inline"
+              className="hidden text-xs text-slate-400 lg:inline"
             >
               {meta.name} · {meta.edit_width}×{meta.edit_height} edit · {meta.sim_width}×
               {meta.sim_height} sim
             </span>
           )}
+        </div>
+
+        {/* Center 2D / 3D Globe Toggle */}
+        <div className="flex items-center rounded-md border border-slate-700/80 bg-slate-950 p-0.5 text-xs">
+          <button
+            type="button"
+            data-testid="view-mode-2d"
+            onClick={() => setViewMode("2d")}
+            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
+              viewMode === "2d"
+                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <MapIcon className="h-3.5 w-3.5" />
+            <span>2D Map</span>
+          </button>
+          <button
+            type="button"
+            data-testid="view-mode-3d"
+            onClick={() => setViewMode("3d")}
+            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition ${
+              viewMode === "3d"
+                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Globe2 className="h-3.5 w-3.5" />
+            <span>3D Globe</span>
+          </button>
         </div>
 
         <div className="flex items-center gap-3">
@@ -230,7 +353,7 @@ export function App() {
 
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left Sidebar: Layers & Planet Params */}
+        {/* Left Sidebar: Layers, Overlays & Planet Params */}
         <aside className="flex w-64 shrink-0 flex-col gap-5 overflow-y-auto border-r border-slate-800 bg-slate-900/60 p-3.5">
           <section>
             <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -262,7 +385,37 @@ export function App() {
             </div>
           </section>
 
-          {activeSpec.supportsMonth && meta?.has_simulation && (
+          {/* GPU / Vector Overlay Toggles */}
+          <section>
+            <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              <Eye className="h-3.5 w-3.5" />
+              <span>Overlays</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {OVERLAY_TOGGLES.map((item) => {
+                const disabled = item.requiresSimulation && !meta?.has_simulation;
+                const enabled = overlays[item.key] && !disabled;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    data-testid={`overlay-btn-${item.key}`}
+                    disabled={disabled}
+                    onClick={() => toggleOverlay(item.key)}
+                    className={`rounded-md px-2 py-1 text-left text-[11px] font-medium transition ${
+                      enabled
+                        ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
+                        : "bg-slate-800/60 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                    } disabled:cursor-not-allowed disabled:opacity-40`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {(activeSpec.supportsMonth || overlays.winds) && meta?.has_simulation && (
             <section>
               <div className="mb-2 flex items-center justify-between text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
                 <span>Season</span>
@@ -286,6 +439,7 @@ export function App() {
                   <button
                     key={label}
                     type="button"
+                    data-testid={`month-btn-${idx}`}
                     onClick={() => void handleSelectMonth(idx)}
                     className={`rounded px-1.5 py-1 text-[11px] font-medium ${
                       selectedMonth === idx
@@ -345,15 +499,23 @@ export function App() {
           </section>
         </aside>
 
-        {/* Center Viewport */}
+        {/* Center WebGL2 Viewport */}
         <main className="min-w-0 flex-1">
-          <MapPreviewCanvas
+          <WebGLMapCanvas
+            viewMode={viewMode}
             layer={renderedLayer}
             month={loadedRaster?.month ?? null}
-            width={rasterWidth}
-            height={rasterHeight}
-            buffer={loadedRaster?.buffer ?? null}
+            editWidth={meta?.edit_width ?? 0}
+            editHeight={meta?.edit_height ?? 0}
+            dataWidth={dataWidth}
+            dataHeight={dataHeight}
             elevationBuffer={elevationBuffer}
+            dataBuffer={loadedRaster?.buffer ?? null}
+            lakeMaskBuffer={lakeMaskBuffer}
+            rivers={rivers}
+            windField={windField}
+            oceanCurrentField={oceanCurrentField}
+            overlays={overlays}
             pinnedPoint={pinnedPoint}
             onHover={setHoverSample}
             onSelectPoint={(lat, lon) => void handleInspectPoint(lat, lon)}
@@ -429,14 +591,14 @@ export function App() {
               ) : (
                 <p className="text-slate-400">
                   Run <span className="text-slate-200">Simulate Climate</span> to populate biomes,
-                  Köppen classes, rivers, and monthly climograph data.
+                  Köppen classes, rivers, lakes, winds, and ocean currents.
                 </p>
               )}
             </div>
           ) : (
             <p className="text-xs text-slate-400">
-              Click anywhere on the map to pin coordinates and inspect elevation, biome, Köppen
-              class, and hydrology.
+              Drag to pan (2D) or orbit (3D), scroll to zoom, and click anywhere to inspect cell
+              climate and hydrology.
             </p>
           )}
 
@@ -461,6 +623,10 @@ export function App() {
                 <span className="text-right font-mono">
                   {simSummary.freshwater_lake_count} / {simSummary.endorheic_lake_count}
                 </span>
+                <span className="text-slate-400">Rivers</span>
+                <span className="text-right font-mono">
+                  {rivers ? `${rivers.polylines.length} segs` : "—"}
+                </span>
               </div>
             </div>
           )}
@@ -475,10 +641,10 @@ export function App() {
             <span>
               {hoverSample.lat.toFixed(1)}°, {hoverSample.lon.toFixed(1)}°
               {hoverSample.elevationM !== null && ` · elev ${Math.round(hoverSample.elevationM)} m`}
-              {` · ${activeSpec.label.toLowerCase()} ${formatSampleValue(activeLayer, hoverSample.value)}`}
+              {` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value)}`}
             </span>
           ) : (
-            <span>Hover map to inspect coordinates</span>
+            <span>Hover map to inspect coordinates · Drag to pan/orbit · Scroll to zoom</span>
           )}
         </div>
         <div className="font-mono text-slate-500">

@@ -10,6 +10,7 @@ import type {
   LayerId,
   PlanetParams,
   ProgressCb,
+  RiverNetwork,
   SimProgress,
   SimSummary,
   WorldMeta,
@@ -36,6 +37,12 @@ export class TauriBridge implements EngineBridge {
       return copy.buffer;
     }
     return new Uint8Array(result).buffer;
+  }
+
+  fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork> {
+    return invoke<RiverNetwork>("fetch_river_network", {
+      minDischargeM3ps: minDischargeM3ps ?? null,
+    });
   }
 
   applyBrush(stroke: BrushStroke): Promise<DirtyRect> {

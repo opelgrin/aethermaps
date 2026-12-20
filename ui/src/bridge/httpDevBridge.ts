@@ -7,6 +7,7 @@ import type {
   LayerId,
   PlanetParams,
   ProgressCb,
+  RiverNetwork,
   SimProgress,
   SimSummary,
   WorldMeta,
@@ -44,6 +45,16 @@ export class HttpDevBridge implements EngineBridge {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/layer/${layer}${query}`);
     await assertOk(resp);
     return resp.arrayBuffer();
+  }
+
+  async fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork> {
+    const query =
+      minDischargeM3ps !== undefined
+        ? `?min_discharge_m3ps=${encodeURIComponent(String(minDischargeM3ps))}`
+        : "";
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/rivers${query}`);
+    await assertOk(resp);
+    return (await resp.json()) as RiverNetwork;
   }
 
   async applyBrush(stroke: BrushStroke): Promise<DirtyRect> {

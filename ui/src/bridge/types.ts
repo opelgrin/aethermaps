@@ -306,9 +306,21 @@ export interface ExportRequest {
   month?: number;
 }
 
+export interface RiverPolyline {
+  /** Ordered vertices `[lon_deg, lat_deg, discharge_m3ps]` from upstream to downstream. */
+  vertices: [number, number, number][];
+}
+
+export interface RiverNetwork {
+  min_discharge_m3ps: number;
+  max_discharge_m3ps: number;
+  polylines: RiverPolyline[];
+}
+
 export interface EngineBridge {
   getWorldMeta(): Promise<WorldMeta>;
   fetchLayerBinary(layer: LayerId, month?: number): Promise<ArrayBuffer>;
+  fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork>;
   applyBrush(stroke: BrushStroke): Promise<DirtyRect>;
   runSimulation(params: PlanetParams, onProgress: ProgressCb): Promise<SimSummary>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;

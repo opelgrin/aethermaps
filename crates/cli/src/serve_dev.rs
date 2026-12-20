@@ -193,6 +193,9 @@ fn handle_request(request: Request, state: &Arc<ServerState>) {
         (Method::Get, "/api/world/inspect") => {
             handle_inspect(request, query, state);
         }
+        (Method::Get, "/api/world/rivers") => {
+            handle_rivers(request, query, state);
+        }
         (Method::Get, p) if p.starts_with("/api/world/layer/") => {
             let layer_name = &p["/api/world/layer/".len()..];
             handle_layer(request, layer_name, query, state);
@@ -251,6 +254,36 @@ fn handle_layer(request: Request, layer_name: &str, query: Option<&str>, state: 
             }
             let _ = request.respond(resp);
         }
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn handle_rivers(request: Request, query: Option<&str>, state: &Arc<ServerState>) {
+    let min_q = match query_param(query, "min_discharge_m3ps") {
+        None | Some("") => None,
+        Some(raw) => {
+            if let Ok(v) = raw.parse::<f32>() {
+                Some(v)
+            } else {
+                respond_error(
+                    request,
+                    400,
+                    &format!("invalid float query parameter `min_discharge_m3ps`: `{raw}`"),
+                );
+                return;
+            }
+        }
+    };
+
+    let Ok(world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let result = world.river_network(min_q);
+    drop(world);
+
+    match result {
+        Ok(network) => respond_json(request, 200, &network),
         Err(err) => respond_engine_error(request, &err),
     }
 }
