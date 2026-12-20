@@ -22,6 +22,28 @@ test:
 # Run the full static and test verification gate (fmt-check + lint + test)
 check: fmt-check lint test
 
+# Serve the real Rust WorldState over localhost binary HTTP for browser dev & Playwright
+serve-dev world="cordillera" port="41731":
+    cargo run --release -p aether-cli -- serve-dev --world {{world}} --port {{port}}
+
+# Start the Vite frontend dev server (expects `just serve-dev` for live Rust data)
+ui-dev:
+    pnpm --dir ui dev
+
+# Run frontend typecheck, lint, unit tests, and production build
+ui-check:
+    pnpm --dir ui typecheck
+    pnpm --dir ui lint
+    pnpm --dir ui test
+    pnpm --dir ui build
+
+# Run headless Playwright visual verification against `aether-cli serve-dev`
+ui-visual:
+    pnpm --dir ui test:visual
+
+# Run both Rust and UI static/test verification gates
+check-all: check ui-check
+
 # Run release validation on Earth + 3 synthetic worlds (writes report.json + PNG atlases)
 validate out="target/agent-reports/current":
     cargo run --release -p aether-cli -- validate --out {{out}}

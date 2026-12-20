@@ -17,11 +17,21 @@ env:
 
 jobs:
   rust:
-    name: Format, Clippy, Tests & Validate
+    name: Rust Format, Clippy, Tests & Validate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,6 +40,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Ensure frontendDist directory exists for Tauri context macro
+        run: mkdir -p ui/dist
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -50,3 +63,37 @@ jobs:
           path: target/agent-reports/ci
           retention-days: 7
           if-no-files-found: error
+
+  ui:
+    name: UI Typecheck, Lint, Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install UI dependencies
+        run: pnpm --dir ui install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --dir ui typecheck
+
+      - name: Lint
+        run: pnpm --dir ui lint
+
+      - name: Run unit tests
+        run: pnpm --dir ui test
+
+      - name: Build production bundle
+        run: pnpm --dir ui build

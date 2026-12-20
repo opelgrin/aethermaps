@@ -4,6 +4,7 @@
 
 # Node / Vite / UI
 node_modules/
+.pnpm-store/
 ui/dist/
 ui/dist-ssr/
 ui/.vite/

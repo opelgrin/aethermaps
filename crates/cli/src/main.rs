@@ -3,6 +3,7 @@ mod fixtures;
 mod font;
 mod palette;
 mod report;
+mod serve_dev;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,6 +26,7 @@ use crate::report::{
     DiffReport, ImageDiffReport, KoppenAgreementReport, LandmarkClimateReport, MonsoonCheckReport,
     OceanSstContrastReport, ValidationReport, WorldDiff, WorldReport,
 };
+use crate::serve_dev::{DEFAULT_DEV_PORT, DevWorldPreset, ServeDevConfig, run_serve_dev};
 
 #[derive(Debug, Default, Clone, Copy)]
 #[expect(
@@ -183,6 +185,33 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Serve the real Rust `WorldState` over localhost binary HTTP endpoints for UI dev & Playwright.
+    ServeDev {
+        /// Bind host address.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind TCP port.
+        #[arg(long, default_value_t = DEFAULT_DEV_PORT)]
+        port: u16,
+        /// Initial world preset to load.
+        #[arg(long, value_enum, default_value_t = DevWorldPreset::Cordillera)]
+        world: DevWorldPreset,
+        /// Directory containing Earth reference fixtures (used when `--world earth`).
+        #[arg(long, default_value = "fixtures")]
+        fixtures: PathBuf,
+        /// Edit grid width for procedural/synthetic startup worlds.
+        #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
+        edit_width: usize,
+        /// Edit grid height for procedural/synthetic startup worlds.
+        #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
+        edit_height: usize,
+        /// Optional deterministic seed override for startup terrain generation.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Run climate & hydrology simulation once before accepting requests.
+        #[arg(long, default_value_t = false)]
+        pre_simulate: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -213,6 +242,25 @@ fn main() -> Result<()> {
             let out_dir = out.unwrap_or_else(|| dir_b.join("diff"));
             run_diff(&dir_a, &dir_b, &out_dir)
         }
+        Command::ServeDev {
+            host,
+            port,
+            world,
+            fixtures,
+            edit_width,
+            edit_height,
+            seed,
+            pre_simulate,
+        } => run_serve_dev(&ServeDevConfig {
+            host,
+            port,
+            world,
+            fixtures_dir: fixtures,
+            edit_width,
+            edit_height,
+            seed,
+            pre_simulate,
+        }),
     }
 }
 

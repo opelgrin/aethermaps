@@ -49,4 +49,16 @@ pub enum EngineError {
     /// Simulation was cancelled by the caller's observer.
     #[error("simulation cancelled")]
     Cancelled,
+
+    /// Requested climate or hydrology output before running a simulation.
+    #[error("climate simulation has not been run yet")]
+    SimulationRequired,
+
+    /// Requested an unknown raster layer identifier.
+    #[error("unknown layer identifier: `{name}`")]
+    UnknownLayer { name: String },
+
+    /// Requested an editor operation scheduled for a later milestone.
+    #[error("{feature} is not yet implemented")]
+    NotImplemented { feature: &'static str },
 }

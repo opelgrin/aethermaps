@@ -1,0 +1,1241 @@
+//! Authoritative, transport-agnostic editor session state (`WorldState`) and binary raster
+//! serialization shared by `src-tauri` and `aether-cli serve-dev`.
+//!
+//! Keeps `crates/engine` pure and deterministic (zero Tauri, HTTP, or UI dependencies) while
+//! guaranteeing identical state management, binary layouts, and point queries across desktop and
+//! browser/Playwright dev modes.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::classification::{Biome, ClimateZone, KoppenClass};
+use crate::climate::{
+    CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR, SimClimate, SimConfig,
+    SimObserver, SimProgress, SimStage,
+};
+use crate::climate_25d::simulate_climate;
+use crate::edit_products::{EditProducts, stream_edit_climate};
+use crate::elevation::WorldElevation;
+use crate::error::EngineError;
+use crate::grid::Grid;
+use crate::hydrology::{HydrologyConfig, LakeKind};
+use crate::params::PlanetParams;
+use crate::terrain::{
+    ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
+    generate_synthetic_world,
+};
+use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
+
+/// Raster data type for binary IPC transfer (`Float32Array` or `Uint8Array`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerDtype {
+    /// 32-bit IEEE 754 little-endian floats (`4` bytes per cell).
+    F32,
+    /// Unsigned 8-bit categorical codes (`1` byte per cell).
+    U8,
+}
+
+impl LayerDtype {
+    /// Wire header string (`"f32"` or `"u8"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::U8 => "u8",
+        }
+    }
+}
+
+/// Which grid resolution a transferred raster lives on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerGridKind {
+    /// High-resolution edit/render grid (e.g. `1024×512`).
+    Edit,
+    /// Climate simulation grid (e.g. `180×90`).
+    Sim,
+}
+
+impl LayerGridKind {
+    /// Wire header string (`"edit"` or `"sim"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Sim => "sim",
+        }
+    }
+}
+
+/// Identifiers for all raster layers exposed over binary IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerId {
+    /// Effective elevation in meters (`sculpted - sea_level_offset_m`, edit grid, `f32`).
+    Elevation,
+    /// 14-class ecological biome ID (`0..=14`, edit grid, `u8`).
+    Biome,
+    /// 30-class Köppen-Geiger climate ID (`0..=30`, edit grid, `u8`).
+    Koppen,
+    /// 14-class simplified climate zone ID (`0..=14`, edit grid, `u8`).
+    Zone,
+    /// Downscaled surface temperature (`°C`, edit grid, `f32`; monthly or annual mean).
+    Temperature,
+    /// Downscaled precipitation (`mm/month` for monthly or `mm/yr` for annual, edit grid, `f32`).
+    Precipitation,
+    /// Annual mean normalized soil moisture (`0..=1`, edit grid, `f32`).
+    SoilMoisture,
+    /// Annual local runoff (`mm/yr`, edit grid, `f32`).
+    Runoff,
+    /// Volumetric river discharge (`m³/s`, edit grid, `f32`).
+    Discharge,
+    /// Lake classification mask (`0 = None, 1 = Freshwater, 2 = Endorheic`, edit grid, `u8`).
+    LakeMask,
+    /// Sea surface temperature (`°C`, sim grid, `f32`; monthly or annual mean).
+    Sst,
+    /// Eastward ocean surface current (`m/s`, sim grid, `f32`).
+    OceanCurrentU,
+    /// Northward ocean surface current (`m/s`, sim grid, `f32`).
+    OceanCurrentV,
+    /// Eastward near-surface wind (`m/s`, sim grid, `f32`; monthly).
+    WindU,
+    /// Northward near-surface wind (`m/s`, sim grid, `f32`; monthly).
+    WindV,
+    /// Sea-level-equivalent surface pressure (`Pa`, sim grid, `f32`; monthly).
+    Pressure,
+}
+
+impl LayerId {
+    /// Wire identifier string matching serde `snake_case`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Elevation => "elevation",
+            Self::Biome => "biome",
+            Self::Koppen => "koppen",
+            Self::Zone => "zone",
+            Self::Temperature => "temperature",
+            Self::Precipitation => "precipitation",
+            Self::SoilMoisture => "soil_moisture",
+            Self::Runoff => "runoff",
+            Self::Discharge => "discharge",
+            Self::LakeMask => "lake_mask",
+            Self::Sst => "sst",
+            Self::OceanCurrentU => "ocean_current_u",
+            Self::OceanCurrentV => "ocean_current_v",
+            Self::WindU => "wind_u",
+            Self::WindV => "wind_v",
+            Self::Pressure => "pressure",
+        }
+    }
+
+    /// Data type of this raster layer.
+    #[must_use]
+    pub const fn dtype(self) -> LayerDtype {
+        match self {
+            Self::Biome | Self::Koppen | Self::Zone | Self::LakeMask => LayerDtype::U8,
+            Self::Elevation
+            | Self::Temperature
+            | Self::Precipitation
+            | Self::SoilMoisture
+            | Self::Runoff
+            | Self::Discharge
+            | Self::Sst
+            | Self::OceanCurrentU
+            | Self::OceanCurrentV
+            | Self::WindU
+            | Self::WindV
+            | Self::Pressure => LayerDtype::F32,
+        }
+    }
+
+    /// Whether this raster lives on the edit grid or the sim grid.
+    #[must_use]
+    pub const fn grid_kind(self) -> LayerGridKind {
+        match self {
+            Self::Sst
+            | Self::OceanCurrentU
+            | Self::OceanCurrentV
+            | Self::WindU
+            | Self::WindV
+            | Self::Pressure => LayerGridKind::Sim,
+            Self::Elevation
+            | Self::Biome
+            | Self::Koppen
+            | Self::Zone
+            | Self::Temperature
+            | Self::Precipitation
+            | Self::SoilMoisture
+            | Self::Runoff
+            | Self::Discharge
+            | Self::LakeMask => LayerGridKind::Edit,
+        }
+    }
+}
+
+impl fmt::Display for LayerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LayerId {
+    type Err = EngineError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "elevation" => Ok(Self::Elevation),
+            "biome" => Ok(Self::Biome),
+            "koppen" => Ok(Self::Koppen),
+            "zone" => Ok(Self::Zone),
+            "temperature" => Ok(Self::Temperature),
+            "precipitation" => Ok(Self::Precipitation),
+            "soil_moisture" => Ok(Self::SoilMoisture),
+            "runoff" => Ok(Self::Runoff),
+            "discharge" => Ok(Self::Discharge),
+            "lake_mask" => Ok(Self::LakeMask),
+            "sst" => Ok(Self::Sst),
+            "ocean_current_u" => Ok(Self::OceanCurrentU),
+            "ocean_current_v" => Ok(Self::OceanCurrentV),
+            "wind_u" => Ok(Self::WindU),
+            "wind_v" => Ok(Self::WindV),
+            "pressure" => Ok(Self::Pressure),
+            other => Err(EngineError::UnknownLayer {
+                name: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Raw binary raster payload returned by [`WorldState::layer_binary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerBinary {
+    /// Requested layer identifier.
+    pub layer: LayerId,
+    /// Raster width in cells.
+    pub width: usize,
+    /// Raster height in cells.
+    pub height: usize,
+    /// Element storage format (`f32` little-endian or `u8`).
+    pub dtype: LayerDtype,
+    /// Resolution domain (`edit` or `sim`).
+    pub grid: LayerGridKind,
+    /// Optional month index (`0..12`) for seasonal layers.
+    pub month: Option<usize>,
+    /// Row-major flat little-endian bytes (`width * height * element_size`).
+    pub bytes: Vec<u8>,
+}
+
+/// Lightweight metadata describing the active world session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldMeta {
+    /// Human-readable world name.
+    pub name: String,
+    /// Active climate solver identifier (e.g. `"aether-2.5d"`).
+    pub engine_id: String,
+    /// Active climate solver semantic version.
+    pub engine_version: String,
+    /// Edit/render grid width in cells.
+    pub edit_width: usize,
+    /// Edit/render grid height in cells.
+    pub edit_height: usize,
+    /// Climate simulation grid width in cells.
+    pub sim_width: usize,
+    /// Climate simulation grid height in cells.
+    pub sim_height: usize,
+    /// Current planetary parameters.
+    pub params: PlanetParams,
+    /// Whether a completed simulation result is currently cached.
+    pub has_simulation: bool,
+    /// Whether terrain or parameters changed since the last completed simulation.
+    pub simulation_stale: bool,
+    /// Monotonically increasing revision bumped on every terrain edit or world replacement.
+    pub terrain_revision: u64,
+    /// Minimum effective elevation (`m`).
+    pub min_elevation_m: f32,
+    /// Maximum effective elevation (`m`).
+    pub max_elevation_m: f32,
+    /// Area-weighted land fraction (`0.0..=1.0`).
+    pub land_fraction: f64,
+}
+
+/// Serializable progress event emitted during [`WorldState::run_simulation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimProgressEvent {
+    /// Currently executing physical stage.
+    pub stage: SimStage,
+    /// Human-readable stage label.
+    pub stage_label: String,
+    /// Overall progress fraction in `[0.0, 1.0]`.
+    pub fraction: f32,
+    /// Concise sub-step status text.
+    pub message: String,
+}
+
+impl From<SimProgress> for SimProgressEvent {
+    fn from(value: SimProgress) -> Self {
+        Self {
+            stage: value.stage,
+            stage_label: value.stage.label().to_string(),
+            fraction: value.fraction,
+            message: value.message.to_string(),
+        }
+    }
+}
+
+/// Summary metrics returned after a full climate + hydrology simulation completes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimSummary {
+    /// Simulation grid width used for the run.
+    pub sim_width: usize,
+    /// Simulation grid height used for the run.
+    pub sim_height: usize,
+    /// Edit grid width used for classification & hydrology.
+    pub edit_width: usize,
+    /// Edit grid height used for classification & hydrology.
+    pub edit_height: usize,
+    /// Total wall-clock elapsed time (`ms`).
+    pub elapsed_ms: f64,
+    /// Global area-weighted annual mean surface temperature (`°C`).
+    pub temp_mean_c: f64,
+    /// Global area-weighted annual mean synoptic precipitation (`mm/yr`).
+    pub global_mean_precip_mm_yr: f64,
+    /// Count of exorheic freshwater lakes.
+    pub freshwater_lake_count: usize,
+    /// Count of closed-basin endorheic lakes.
+    pub endorheic_lake_count: usize,
+    /// Peak volumetric river discharge (`m³/s`).
+    pub max_discharge_m3ps: f32,
+    /// Distinct non-ocean Köppen-Geiger classes present on the edit grid.
+    pub koppen_class_count: usize,
+    /// Distinct non-ocean ecological biomes present on the edit grid.
+    pub biome_class_count: usize,
+}
+
+/// Terrain sculpting brush modes (wired end-to-end; sculpting algorithms land in Milestone 2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushKind {
+    /// Raise elevation smoothly inside the brush radius.
+    Raise,
+    /// Lower elevation smoothly inside the brush radius.
+    Lower,
+    /// Blend elevation toward an explicit target altitude.
+    SetAltitude,
+    /// Flatten/plateau terrain toward the brush center elevation.
+    Flatten,
+    /// Smooth local terrain relief.
+    Smooth,
+    /// Stamp directional ridged mountains.
+    MountainRidge,
+}
+
+/// Optional coastline lock for sculpting brushes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushLock {
+    /// Edit both land and ocean freely.
+    #[default]
+    None,
+    /// Only modify land cells (`effective_elevation_m >= 0`).
+    LandOnly,
+    /// Only modify ocean cells (`effective_elevation_m < 0`).
+    OceanOnly,
+}
+
+/// Single terrain sculpting brush stroke submitted from the UI canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BrushStroke {
+    /// Sculpting brush operation.
+    pub kind: BrushKind,
+    /// Brush center latitude (`deg`, `[-90, 90]`).
+    pub lat_deg: f64,
+    /// Brush center longitude (`deg`, `[-180, 180]`).
+    pub lon_deg: f64,
+    /// Brush radius on the planetary surface (`km`).
+    pub radius_km: f32,
+    /// Normalized brush strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Optional target altitude (`m`) for [`BrushKind::SetAltitude`].
+    pub target_elevation_m: Option<f32>,
+    /// Optional land/ocean lock.
+    #[serde(default)]
+    pub lock: BrushLock,
+}
+
+/// Rectangular edit-grid region modified by a brush stroke for incremental GPU texture uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyRect {
+    /// Left column index (`0..edit_width`).
+    pub x: usize,
+    /// Top row index (`0..edit_height`).
+    pub y: usize,
+    /// Width of the dirty region in cells.
+    pub width: usize,
+    /// Height of the dirty region in cells.
+    pub height: usize,
+    /// Updated terrain revision counter.
+    pub terrain_revision: u64,
+}
+
+/// Point climate & terrain inspection payload returned for hover/click climograph panels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellClimateReport {
+    /// Queried latitude (`deg`, clamped to `[-90, 90]`).
+    pub lat_deg: f64,
+    /// Queried longitude (`deg`, normalized to `[-180, 180)`).
+    pub lon_deg: f64,
+    /// Effective elevation at the queried location (`m`).
+    pub elevation_m: f32,
+    /// Whether the queried cell is land (`effective_elevation_m >= 0.0`).
+    pub is_land: bool,
+    /// Whether a simulation result is currently available.
+    pub has_simulation: bool,
+    /// Modeled Köppen-Geiger code (e.g. `"CFB"`, `"BWH"`, `"OCEAN"`).
+    pub koppen_code: Option<String>,
+    /// Modeled simplified climate zone code.
+    pub zone_code: Option<String>,
+    /// Modeled ecological biome code.
+    pub biome_code: Option<String>,
+    /// Lake classification (`"none"`, `"freshwater"`, `"endorheic"`).
+    pub lake_kind: Option<String>,
+    /// River volumetric discharge (`m³/s`).
+    pub discharge_m3ps: Option<f32>,
+    /// Annual downscaled precipitation (`mm/yr`).
+    pub annual_precip_mm: Option<f32>,
+    /// Annual local runoff (`mm/yr`).
+    pub annual_runoff_mm: Option<f32>,
+    /// Mean annual normalized soil moisture (`0..=1`).
+    pub mean_soil_moisture: Option<f32>,
+    /// Annual mean downscaled surface temperature (`°C`).
+    pub mean_temp_c: Option<f32>,
+    /// 12-month downscaled surface temperatures (`°C`, `Jan..Dec`).
+    pub monthly_temp_c: Option<[f32; MONTHS_PER_YEAR]>,
+    /// 12-month downscaled precipitation (`mm/month`, `Jan..Dec`).
+    pub monthly_precip_mm: Option<[f32; MONTHS_PER_YEAR]>,
+}
+
+/// Export format selection (contract wired now; export pipeline lands in Milestone 2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    /// Rendered PNG map image.
+    PngRender,
+    /// 16-bit grayscale heightmap PNG + sidecar JSON.
+    Heightmap16Bit,
+    /// Self-describing multi-layer game data bundle.
+    GameDataBundle,
+}
+
+/// Export request submitted from the UI export modal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRequest {
+    /// Target export format.
+    pub format: ExportFormat,
+    /// Destination file or directory path.
+    pub destination_path: String,
+    /// Optional layer identifier for single-layer renders/masks.
+    pub layer: Option<LayerId>,
+    /// Optional month (`0..12`) for monthly renders.
+    pub month: Option<usize>,
+}
+
+/// Cached climate, classification, and hydrology outputs for the active world.
+#[derive(Debug)]
+struct SimulationCache {
+    climate: SimClimate,
+    edit_products: EditProducts,
+    effective_edit: Grid<f32>,
+    /// On-demand cached monthly downscaled edit-grid temperature rasters (`°C`).
+    downscaled_temp_monthly_c: [Option<Grid<f32>>; MONTHS_PER_YEAR],
+    /// On-demand cached monthly downscaled edit-grid precipitation rasters (`mm/month`).
+    downscaled_precip_monthly_mm: [Option<Grid<f32>>; MONTHS_PER_YEAR],
+    /// On-demand cached annual mean edit-grid temperature raster (`°C`).
+    annual_temp_edit_c: Option<Grid<f32>>,
+}
+
+impl SimulationCache {
+    fn new(climate: SimClimate, edit_products: EditProducts, effective_edit: Grid<f32>) -> Self {
+        Self {
+            climate,
+            edit_products,
+            effective_edit,
+            downscaled_temp_monthly_c: std::array::from_fn(|_| None),
+            downscaled_precip_monthly_mm: std::array::from_fn(|_| None),
+            annual_temp_edit_c: None,
+        }
+    }
+
+    fn temp_month_c(&mut self, month: usize) -> Result<&Grid<f32>, EngineError> {
+        check_month(month)?;
+        if self.downscaled_temp_monthly_c[month].is_none() {
+            let grid = self
+                .climate
+                .temperature
+                .downscale_month_c(month, &self.effective_edit)?;
+            self.downscaled_temp_monthly_c[month] = Some(grid);
+        }
+        self.downscaled_temp_monthly_c[month]
+            .as_ref()
+            .ok_or(EngineError::SimulationRequired)
+    }
+
+    fn precip_month_mm(&mut self, month: usize) -> Result<&Grid<f32>, EngineError> {
+        check_month(month)?;
+        if self.downscaled_precip_monthly_mm[month].is_none() {
+            let grid = self
+                .climate
+                .moisture
+                .downscale_precip_month_mm(month, &self.effective_edit)?;
+            self.downscaled_precip_monthly_mm[month] = Some(grid);
+        }
+        self.downscaled_precip_monthly_mm[month]
+            .as_ref()
+            .ok_or(EngineError::SimulationRequired)
+    }
+
+    fn annual_temp_c(&mut self) -> Result<&Grid<f32>, EngineError> {
+        if self.annual_temp_edit_c.is_none() {
+            let w = self.effective_edit.width();
+            let h = self.effective_edit.height();
+            let mut sum = vec![0.0_f64; w * h];
+            for m in 0..MONTHS_PER_YEAR {
+                let month_grid = self.temp_month_c(m)?;
+                for (acc, &val) in sum.iter_mut().zip(month_grid.as_slice()) {
+                    *acc += f64::from(val);
+                }
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "annual mean temperature stored in f32 raster"
+            )]
+            let mean: Vec<f32> = sum
+                .into_iter()
+                .map(|s| (s / MONTHS_PER_YEAR as f64) as f32)
+                .collect();
+            self.annual_temp_edit_c = Some(Grid::from_vec(w, h, mean)?);
+        }
+        self.annual_temp_edit_c
+            .as_ref()
+            .ok_or(EngineError::SimulationRequired)
+    }
+}
+
+/// Authoritative in-memory world session state owned by `src-tauri` or `aether-cli serve-dev`.
+#[derive(Debug)]
+pub struct WorldState {
+    name: String,
+    elevation: WorldElevation,
+    params: PlanetParams,
+    sim_config: SimConfig,
+    terrain_revision: u64,
+    simulation_stale: bool,
+    cache: Option<SimulationCache>,
+}
+
+impl WorldState {
+    /// Creates a new [`WorldState`] from an explicit [`WorldElevation`].
+    #[must_use]
+    pub fn from_elevation(name: impl Into<String>, elevation: WorldElevation) -> Self {
+        Self {
+            name: name.into(),
+            elevation,
+            params: PlanetParams::default(),
+            sim_config: SimConfig::default(),
+            terrain_revision: 1,
+            simulation_stale: true,
+            cache: None,
+        }
+    }
+
+    /// Creates a new default procedural world at `1024×512` (or custom dimensions).
+    pub fn new_procedural(
+        name: impl Into<String>,
+        width: usize,
+        height: usize,
+        seed: u64,
+    ) -> Result<Self, EngineError> {
+        let cfg = ProceduralTerrainConfig {
+            seed,
+            width,
+            height,
+            ..ProceduralTerrainConfig::default()
+        };
+        let elevation = generate_procedural_world(&cfg)?;
+        Ok(Self::from_elevation(name, elevation))
+    }
+
+    /// Creates a new synthetic fantasy test world (`supercontinent`, `archipelago`, or `cordillera`).
+    pub fn new_synthetic(
+        kind: SyntheticWorldKind,
+        width: usize,
+        height: usize,
+        seed: Option<u64>,
+    ) -> Result<Self, EngineError> {
+        let actual_seed = seed.unwrap_or_else(|| kind.default_seed());
+        let elevation = generate_synthetic_world(kind, width, height, actual_seed)?;
+        Ok(Self::from_elevation(kind.display_name(), elevation))
+    }
+
+    /// Creates a default interactive startup world (`cordillera` at `1024×512`).
+    pub fn new_default_demo() -> Result<Self, EngineError> {
+        Self::new_synthetic(
+            SyntheticWorldKind::Cordillera,
+            DEFAULT_EDIT_WIDTH,
+            DEFAULT_EDIT_HEIGHT,
+            None,
+        )
+    }
+
+    /// Returns lightweight metadata for the current world.
+    #[must_use]
+    pub fn meta(&self) -> WorldMeta {
+        let effective = self
+            .elevation
+            .effective_grid(self.params.sea_level_offset_m);
+        let (min_elevation_m, max_elevation_m) = effective.min_max();
+        let land_fraction = effective.area_weighted_fraction(|v| v >= 0.0);
+
+        WorldMeta {
+            name: self.name.clone(),
+            engine_id: CLIMATE_ENGINE_25D_ID.to_string(),
+            engine_version: CLIMATE_ENGINE_25D_VERSION.to_string(),
+            edit_width: self.elevation.width(),
+            edit_height: self.elevation.height(),
+            sim_width: self.sim_config.sim_width,
+            sim_height: self.sim_config.sim_height,
+            params: self.params,
+            has_simulation: self.cache.is_some(),
+            simulation_stale: self.simulation_stale,
+            terrain_revision: self.terrain_revision,
+            min_elevation_m,
+            max_elevation_m,
+            land_fraction,
+        }
+    }
+
+    /// Runs the full 5-stage climate, classification, and hydrology simulation, caching the
+    /// results inside `self`.
+    pub fn run_simulation(
+        &mut self,
+        params: PlanetParams,
+        sim_config: Option<SimConfig>,
+        observer: &mut dyn SimObserver,
+    ) -> Result<SimSummary, EngineError> {
+        params.validate()?;
+        let config = sim_config.unwrap_or(self.sim_config);
+        config.validate()?;
+
+        let start = Instant::now();
+
+        let mut scaled_observer = ScaledClimateObserver { inner: observer };
+        let climate = simulate_climate(&self.elevation, &params, &config, &mut scaled_observer)?;
+        if observer.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
+        observer.on_progress(SimProgress {
+            stage: SimStage::HydrologyAndBiomes,
+            fraction: 0.78,
+            message: "Downscaling monthly climate for biomes & runoff",
+        });
+
+        let effective_edit = self.elevation.effective_grid(params.sea_level_offset_m);
+        let edit_pass = stream_edit_climate(
+            &climate,
+            &effective_edit,
+            &params,
+            &HydrologyConfig::default(),
+        )?;
+        if observer.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
+        observer.on_progress(SimProgress {
+            stage: SimStage::HydrologyAndBiomes,
+            fraction: 0.90,
+            message: "Routing lakes & rivers (Priority-Flood D8)",
+        });
+
+        let edit_products = edit_pass.route_hydrology(&effective_edit)?;
+        if observer.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
+        let summary = build_sim_summary(
+            &climate,
+            &edit_products,
+            effective_edit.width(),
+            effective_edit.height(),
+            start.elapsed().as_secs_f64() * 1_000.0,
+        );
+
+        self.params = params;
+        self.sim_config = config;
+        self.simulation_stale = false;
+        self.cache = Some(SimulationCache::new(climate, edit_products, effective_edit));
+
+        observer.on_progress(SimProgress {
+            stage: SimStage::HydrologyAndBiomes,
+            fraction: 1.0,
+            message: "Simulation complete",
+        });
+
+        Ok(summary)
+    }
+
+    /// Extracts a raster layer encoded as raw little-endian bytes (`f32` or `u8`) for binary IPC.
+    ///
+    /// Lazily computes and caches edit-grid monthly temperature/precipitation downscales on first
+    /// access.
+    pub fn layer_binary(
+        &mut self,
+        layer: LayerId,
+        month: Option<usize>,
+    ) -> Result<LayerBinary, EngineError> {
+        if let Some(m) = month {
+            check_month(m)?;
+        }
+
+        if layer == LayerId::Elevation {
+            let effective = self
+                .elevation
+                .effective_grid(self.params.sea_level_offset_m);
+            return Ok(LayerBinary {
+                layer,
+                width: effective.width(),
+                height: effective.height(),
+                dtype: LayerDtype::F32,
+                grid: LayerGridKind::Edit,
+                month: None,
+                bytes: encode_f32_grid(&effective),
+            });
+        }
+
+        let cache = self.cache.as_mut().ok_or(EngineError::SimulationRequired)?;
+        let edit_w = cache.effective_edit.width();
+        let edit_h = cache.effective_edit.height();
+        let sim_w = cache.climate.sim_elevation_m.width();
+        let sim_h = cache.climate.sim_elevation_m.height();
+
+        let (width, height, resolved_month, bytes) = match layer {
+            LayerId::Elevation => unreachable!(),
+            LayerId::Biome => (
+                edit_w,
+                edit_h,
+                None,
+                cache.edit_products.classification.biome.as_slice().to_vec(),
+            ),
+            LayerId::Koppen => (
+                edit_w,
+                edit_h,
+                None,
+                cache
+                    .edit_products
+                    .classification
+                    .koppen
+                    .as_slice()
+                    .to_vec(),
+            ),
+            LayerId::Zone => (
+                edit_w,
+                edit_h,
+                None,
+                cache.edit_products.classification.zone.as_slice().to_vec(),
+            ),
+            LayerId::LakeMask => (
+                edit_w,
+                edit_h,
+                None,
+                cache.edit_products.hydrology.lake_mask.as_slice().to_vec(),
+            ),
+            LayerId::Temperature => {
+                let grid = match month {
+                    Some(m) => cache.temp_month_c(m)?,
+                    None => cache.annual_temp_c()?,
+                };
+                (edit_w, edit_h, month, encode_f32_grid(grid))
+            }
+            LayerId::Precipitation => {
+                let grid = match month {
+                    Some(m) => cache.precip_month_mm(m)?,
+                    None => &cache.edit_products.hydrology.annual_precip_mm,
+                };
+                (edit_w, edit_h, month, encode_f32_grid(grid))
+            }
+            LayerId::SoilMoisture => (
+                edit_w,
+                edit_h,
+                None,
+                encode_f32_grid(&cache.edit_products.hydrology.mean_soil_moisture),
+            ),
+            LayerId::Runoff => (
+                edit_w,
+                edit_h,
+                None,
+                encode_f32_grid(&cache.edit_products.hydrology.annual_runoff_mm),
+            ),
+            LayerId::Discharge => (
+                edit_w,
+                edit_h,
+                None,
+                encode_f32_grid(&cache.edit_products.hydrology.discharge_m3ps),
+            ),
+            LayerId::Sst => {
+                if let Some(m) = month {
+                    (
+                        sim_w,
+                        sim_h,
+                        Some(m),
+                        encode_f32_grid(&cache.climate.ocean.sst_monthly_c[m]),
+                    )
+                } else {
+                    let mean = cache.climate.ocean.annual_mean_sst_c();
+                    (sim_w, sim_h, None, encode_f32_grid(&mean))
+                }
+            }
+            LayerId::OceanCurrentU => (
+                sim_w,
+                sim_h,
+                None,
+                encode_f32_grid(&cache.climate.ocean.current_u_mps),
+            ),
+            LayerId::OceanCurrentV => (
+                sim_w,
+                sim_h,
+                None,
+                encode_f32_grid(&cache.climate.ocean.current_v_mps),
+            ),
+            LayerId::WindU => {
+                let m = month.unwrap_or(0);
+                (
+                    sim_w,
+                    sim_h,
+                    Some(m),
+                    encode_f32_grid(&cache.climate.atmosphere.wind_u_monthly_mps[m]),
+                )
+            }
+            LayerId::WindV => {
+                let m = month.unwrap_or(0);
+                (
+                    sim_w,
+                    sim_h,
+                    Some(m),
+                    encode_f32_grid(&cache.climate.atmosphere.wind_v_monthly_mps[m]),
+                )
+            }
+            LayerId::Pressure => {
+                let m = month.unwrap_or(0);
+                (
+                    sim_w,
+                    sim_h,
+                    Some(m),
+                    encode_f32_grid(&cache.climate.atmosphere.pressure_monthly_pa[m]),
+                )
+            }
+        };
+
+        Ok(LayerBinary {
+            layer,
+            width,
+            height,
+            dtype: layer.dtype(),
+            grid: layer.grid_kind(),
+            month: resolved_month,
+            bytes,
+        })
+    }
+
+    /// Queries elevation, biome, Köppen class, hydrology, and 12-month climograph data at
+    /// `(lat_deg, lon_deg)`.
+    pub fn inspect_point(
+        &mut self,
+        lat_deg: f64,
+        lon_deg: f64,
+    ) -> Result<CellClimateReport, EngineError> {
+        if !lat_deg.is_finite() || !lon_deg.is_finite() {
+            return Err(EngineError::NonFiniteValue {
+                context: "WorldState::inspect_point",
+            });
+        }
+        let clamped_lat = lat_deg.clamp(-90.0, 90.0);
+        let wrapped_lon = normalize_lon_deg(lon_deg);
+
+        let effective = self
+            .elevation
+            .effective_grid(self.params.sea_level_offset_m);
+        let (ex, ey) = effective.nearest_cell(clamped_lat, wrapped_lon);
+        let elevation_m = *effective.get(ex, ey);
+        let is_land = elevation_m >= 0.0;
+
+        let Some(cache) = self.cache.as_mut() else {
+            return Ok(CellClimateReport {
+                lat_deg: clamped_lat,
+                lon_deg: wrapped_lon,
+                elevation_m,
+                is_land,
+                has_simulation: false,
+                koppen_code: None,
+                zone_code: None,
+                biome_code: None,
+                lake_kind: None,
+                discharge_m3ps: None,
+                annual_precip_mm: None,
+                annual_runoff_mm: None,
+                mean_soil_moisture: None,
+                mean_temp_c: None,
+                monthly_temp_c: None,
+                monthly_precip_mm: None,
+            });
+        };
+
+        let koppen = KoppenClass::from_id(*cache.edit_products.classification.koppen.get(ex, ey))
+            .unwrap_or(KoppenClass::Ocean);
+        let zone = ClimateZone::from_id(*cache.edit_products.classification.zone.get(ex, ey))
+            .unwrap_or(ClimateZone::Ocean);
+        let biome = Biome::from_id(*cache.edit_products.classification.biome.get(ex, ey))
+            .unwrap_or(Biome::Ocean);
+        let lake = LakeKind::from_id(*cache.edit_products.hydrology.lake_mask.get(ex, ey))
+            .unwrap_or(LakeKind::None);
+        let lake_label = match lake {
+            LakeKind::None => "none",
+            LakeKind::Freshwater => "freshwater",
+            LakeKind::Endorheic => "endorheic",
+        };
+
+        let discharge_m3ps = *cache.edit_products.hydrology.discharge_m3ps.get(ex, ey);
+        let annual_precip_mm = *cache.edit_products.hydrology.annual_precip_mm.get(ex, ey);
+        let annual_runoff_mm = *cache.edit_products.hydrology.annual_runoff_mm.get(ex, ey);
+        let mean_soil_moisture = *cache.edit_products.hydrology.mean_soil_moisture.get(ex, ey);
+
+        let mut monthly_temp_c = [0.0_f32; MONTHS_PER_YEAR];
+        let mut monthly_precip_mm = [0.0_f32; MONTHS_PER_YEAR];
+        let mut temp_sum = 0.0_f64;
+
+        for m in 0..MONTHS_PER_YEAR {
+            let t =
+                cache
+                    .climate
+                    .temperature
+                    .sample_point_c(m, clamped_lat, wrapped_lon, elevation_m);
+            monthly_temp_c[m] = t;
+            temp_sum += f64::from(t);
+
+            let p_grid = cache.precip_month_mm(m)?;
+            monthly_precip_mm[m] = *p_grid.get(ex, ey);
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "annual mean temperature reported as f32"
+        )]
+        let mean_temp_c = (temp_sum / MONTHS_PER_YEAR as f64) as f32;
+
+        Ok(CellClimateReport {
+            lat_deg: clamped_lat,
+            lon_deg: wrapped_lon,
+            elevation_m,
+            is_land,
+            has_simulation: true,
+            koppen_code: Some(koppen.code().to_string()),
+            zone_code: Some(zone.code().to_string()),
+            biome_code: Some(biome.code().to_string()),
+            lake_kind: Some(lake_label.to_string()),
+            discharge_m3ps: Some(discharge_m3ps),
+            annual_precip_mm: Some(annual_precip_mm),
+            annual_runoff_mm: Some(annual_runoff_mm),
+            mean_soil_moisture: Some(mean_soil_moisture),
+            mean_temp_c: Some(mean_temp_c),
+            monthly_temp_c: Some(monthly_temp_c),
+            monthly_precip_mm: Some(monthly_precip_mm),
+        })
+    }
+
+    /// Applies a terrain sculpting brush stroke (implemented in Milestone 2.3).
+    pub const fn apply_brush(&mut self, _stroke: BrushStroke) -> Result<DirtyRect, EngineError> {
+        Err(EngineError::NotImplemented {
+            feature: "terrain sculpting brushes (Milestone 2.3)",
+        })
+    }
+
+    /// Exports map renders or data bundles (implemented in Milestone 2.4).
+    pub const fn export_file(&self, _req: &ExportRequest) -> Result<(), EngineError> {
+        Err(EngineError::NotImplemented {
+            feature: "map and game-data export (Milestone 2.4)",
+        })
+    }
+}
+
+/// Scales Stage 1–4 progress (`0.0..=1.0`) into `[0.0, 0.75]` so Stage 5 occupies `[0.75, 1.0]`.
+struct ScaledClimateObserver<'a> {
+    inner: &'a mut dyn SimObserver,
+}
+
+impl SimObserver for ScaledClimateObserver<'_> {
+    fn on_progress(&mut self, progress: SimProgress) {
+        self.inner.on_progress(SimProgress {
+            stage: progress.stage,
+            fraction: (progress.fraction.clamp(0.0, 1.0)) * 0.75,
+            message: progress.message,
+        });
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+fn build_sim_summary(
+    climate: &SimClimate,
+    edit_products: &EditProducts,
+    edit_width: usize,
+    edit_height: usize,
+    elapsed_ms: f64,
+) -> SimSummary {
+    let temp_mean_c = climate
+        .temperature
+        .annual_mean_surface_temp_c()
+        .area_weighted_mean();
+    let global_mean_precip_mm_yr = climate
+        .moisture
+        .annual_precip_synoptic_mm()
+        .area_weighted_mean();
+    let stats = edit_products.hydrology.stats;
+
+    SimSummary {
+        sim_width: climate.sim_elevation_m.width(),
+        sim_height: climate.sim_elevation_m.height(),
+        edit_width,
+        edit_height,
+        elapsed_ms,
+        temp_mean_c,
+        global_mean_precip_mm_yr,
+        freshwater_lake_count: stats.freshwater_lake_count,
+        endorheic_lake_count: stats.endorheic_lake_count,
+        max_discharge_m3ps: stats.max_discharge_m3ps,
+        koppen_class_count: count_distinct_land_ids(&edit_products.classification.koppen),
+        biome_class_count: count_distinct_land_ids(&edit_products.classification.biome),
+    }
+}
+
+fn count_distinct_land_ids(grid: &Grid<u8>) -> usize {
+    let mut seen = [false; 256];
+    for &id in grid.as_slice() {
+        if id != 0 {
+            seen[usize::from(id)] = true;
+        }
+    }
+    seen.into_iter().filter(|&v| v).count()
+}
+
+fn encode_f32_grid(grid: &Grid<f32>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(grid.len() * size_of::<f32>());
+    for &v in grid.as_slice() {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+const fn check_month(month: usize) -> Result<(), EngineError> {
+    if month < MONTHS_PER_YEAR {
+        Ok(())
+    } else {
+        Err(EngineError::InvalidParameter {
+            name: "month",
+            value: month as f32,
+            min: 0.0,
+            max: (MONTHS_PER_YEAR - 1) as f32,
+        })
+    }
+}
+
+fn normalize_lon_deg(lon_deg: f64) -> f64 {
+    let shifted = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
+    if shifted >= 180.0 { -180.0 } else { shifted }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::climate::NoopObserver;
+
+    struct RecordingObserver {
+        events: Vec<SimProgressEvent>,
+    }
+
+    impl SimObserver for RecordingObserver {
+        fn on_progress(&mut self, progress: SimProgress) {
+            self.events.push(SimProgressEvent::from(progress));
+        }
+    }
+
+    #[test]
+    fn world_state_elevation_binary_round_trips_and_requires_sim_for_climate() {
+        let mut state = WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 64, 32, Some(7))
+            .expect("synthetic world should construct");
+
+        let meta = state.meta();
+        assert_eq!(meta.edit_width, 64);
+        assert_eq!(meta.edit_height, 32);
+        assert!(!meta.has_simulation);
+        assert!(meta.simulation_stale);
+
+        let elev_bin = state
+            .layer_binary(LayerId::Elevation, None)
+            .expect("elevation binary should be available before simulation");
+        assert_eq!(elev_bin.width, 64);
+        assert_eq!(elev_bin.height, 32);
+        assert_eq!(elev_bin.dtype, LayerDtype::F32);
+        assert_eq!(elev_bin.bytes.len(), 64 * 32 * 4);
+
+        let first_val = f32::from_le_bytes(
+            elev_bin.bytes[0..4]
+                .try_into()
+                .expect("4 bytes per f32 cell"),
+        );
+        assert!(first_val.is_finite());
+
+        assert!(matches!(
+            state.layer_binary(LayerId::Biome, None),
+            Err(EngineError::SimulationRequired)
+        ));
+
+        let pre_inspect = state
+            .inspect_point(0.0, 0.0)
+            .expect("point inspection works before simulation");
+        assert!(!pre_inspect.has_simulation);
+        assert!(pre_inspect.koppen_code.is_none());
+    }
+
+    #[test]
+    fn world_state_simulation_populates_binary_layers_and_point_inspection() {
+        let mut state = WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 64, 32, Some(99))
+            .expect("synthetic world should construct");
+        let mut observer = RecordingObserver { events: Vec::new() };
+
+        let summary = state
+            .run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                &mut observer,
+            )
+            .expect("simulation should succeed");
+
+        assert_eq!(summary.sim_width, 36);
+        assert_eq!(summary.sim_height, 18);
+        assert_eq!(summary.edit_width, 64);
+        assert_eq!(summary.edit_height, 32);
+        assert!(observer.events.len() >= 2);
+        assert!(
+            observer
+                .events
+                .last()
+                .is_some_and(|e| (e.fraction - 1.0).abs() < 1e-6)
+        );
+
+        let meta = state.meta();
+        assert!(meta.has_simulation);
+        assert!(!meta.simulation_stale);
+
+        let biome = state
+            .layer_binary(LayerId::Biome, None)
+            .expect("biome layer should be available");
+        assert_eq!(biome.dtype, LayerDtype::U8);
+        assert_eq!(biome.bytes.len(), 64 * 32);
+
+        let temp_jul = state
+            .layer_binary(LayerId::Temperature, Some(6))
+            .expect("monthly temperature should downscale cleanly");
+        assert_eq!(temp_jul.dtype, LayerDtype::F32);
+        assert_eq!(temp_jul.bytes.len(), 64 * 32 * 4);
+
+        let sst = state
+            .layer_binary(LayerId::Sst, Some(0))
+            .expect("sim-grid SST should serialize cleanly");
+        assert_eq!(sst.grid, LayerGridKind::Sim);
+        assert_eq!(sst.width, 36);
+        assert_eq!(sst.height, 18);
+        assert_eq!(sst.bytes.len(), 36 * 18 * 4);
+
+        let report = state
+            .inspect_point(10.0, 0.0)
+            .expect("point inspection should succeed after simulation");
+        assert!(report.has_simulation);
+        assert!(report.koppen_code.is_some());
+        assert!(report.monthly_temp_c.is_some());
+        assert!(report.monthly_precip_mm.is_some());
+
+        assert!(matches!(
+            state.layer_binary(LayerId::Temperature, Some(12)),
+            Err(EngineError::InvalidParameter { name: "month", .. })
+        ));
+    }
+
+    #[test]
+    fn layer_id_parses_all_wire_names_and_rejects_unknown() {
+        for layer in [
+            LayerId::Elevation,
+            LayerId::Biome,
+            LayerId::Koppen,
+            LayerId::Zone,
+            LayerId::Temperature,
+            LayerId::Precipitation,
+            LayerId::SoilMoisture,
+            LayerId::Runoff,
+            LayerId::Discharge,
+            LayerId::LakeMask,
+            LayerId::Sst,
+            LayerId::OceanCurrentU,
+            LayerId::OceanCurrentV,
+            LayerId::WindU,
+            LayerId::WindV,
+            LayerId::Pressure,
+        ] {
+            let parsed = LayerId::from_str(layer.as_str()).expect("known layer must parse");
+            assert_eq!(parsed, layer);
+        }
+
+        assert!(matches!(
+            LayerId::from_str("not_a_layer"),
+            Err(EngineError::UnknownLayer { .. })
+        ));
+    }
+
+    #[test]
+    fn brush_and_export_return_typed_not_implemented_and_invalid_sim_fails() {
+        let mut state = WorldState::new_procedural("test", 32, 16, 1).expect("world builds");
+        assert!(matches!(
+            state.run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(2, 1)),
+                &mut NoopObserver
+            ),
+            Err(EngineError::InvalidDimensions { .. })
+        ));
+        assert!(matches!(
+            state.apply_brush(BrushStroke {
+                kind: BrushKind::Raise,
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                radius_km: 100.0,
+                strength: 0.5,
+                target_elevation_m: None,
+                lock: BrushLock::None,
+            }),
+            Err(EngineError::NotImplemented { .. })
+        ));
+        assert!(matches!(
+            state.export_file(&ExportRequest {
+                format: ExportFormat::PngRender,
+                destination_path: "/tmp/out.png".to_string(),
+                layer: Some(LayerId::Biome),
+                month: None,
+            }),
+            Err(EngineError::NotImplemented { .. })
+        ));
+    }
+}

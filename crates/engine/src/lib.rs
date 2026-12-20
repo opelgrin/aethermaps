@@ -15,6 +15,7 @@ pub mod params;
 mod solar;
 pub mod spherical_pde;
 pub mod terrain;
+pub mod world_state;
 
 pub use classification::{
     Biome, ClassificationMaps, ClimateZone, KoppenAgreement, KoppenClass, classify_biome,
@@ -50,6 +51,11 @@ pub use spherical_pde::{
 pub use terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
     generate_synthetic_world,
+};
+pub use world_state::{
+    BrushKind, BrushLock, BrushStroke, CellClimateReport, DirtyRect, ExportFormat, ExportRequest,
+    LayerBinary, LayerDtype, LayerGridKind, LayerId, SimProgressEvent, SimSummary, WorldMeta,
+    WorldState,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).
