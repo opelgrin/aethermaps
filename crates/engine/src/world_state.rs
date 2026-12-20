@@ -6,6 +6,7 @@
 //! browser/Playwright dev modes.
 
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -20,10 +21,17 @@ use crate::climate_25d::simulate_climate;
 use crate::edit_products::{EditProducts, stream_edit_climate};
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
+use crate::export::{
+    ExportBytesResult, ExportReport, ExportRequest, ExportSource, export_to_bytes, export_to_path,
+};
 use crate::grid::Grid;
 use crate::hydrology::{HydrologyConfig, LakeKind, RiverNetwork};
 use crate::import::{HeightmapImportConfig, import_heightmap_png};
 use crate::params::PlanetParams;
+use crate::project::{
+    AETHER_PROJECT_SCHEMA_VERSION, ProjectManifest, ViewportBookmark, decode_project_archive,
+    encode_project_archive, load_project_file, save_project_file,
+};
 use crate::sculpt::{
     BrushStroke, DirtyPatch, DirtyRect, TileUndoStack, apply_brush_to_grid,
     encode_effective_rect_f32,
@@ -270,6 +278,8 @@ pub struct WorldMeta {
     pub undo_depth: usize,
     /// Number of recorded Redo steps (`> 0` means redo is available).
     pub redo_depth: usize,
+    /// Saved camera bookmarks and regional export crops.
+    pub bookmarks: Vec<ViewportBookmark>,
 }
 
 /// Request specification for creating a fresh world in the editor.
@@ -286,6 +296,15 @@ pub enum NewWorldSpec {
         height: usize,
         /// Initial seabed depth (`m`, defaults to `-2500.0`).
         depth_m: Option<f32>,
+        /// Optional initial simulation grid width.
+        #[serde(default)]
+        sim_width: Option<usize>,
+        /// Optional initial simulation grid height.
+        #[serde(default)]
+        sim_height: Option<usize>,
+        /// Optional initial planetary parameters preset.
+        #[serde(default)]
+        params: Option<PlanetParams>,
     },
     /// Deterministic FBM + ridged multifractal procedural planet.
     Procedural {
@@ -297,17 +316,38 @@ pub enum NewWorldSpec {
         height: usize,
         /// Deterministic terrain seed.
         seed: u64,
+        /// Optional initial simulation grid width.
+        #[serde(default)]
+        sim_width: Option<usize>,
+        /// Optional initial simulation grid height.
+        #[serde(default)]
+        sim_height: Option<usize>,
+        /// Optional initial planetary parameters preset.
+        #[serde(default)]
+        params: Option<PlanetParams>,
     },
     /// Named synthetic fantasy preset (`cordillera`, `supercontinent`, `archipelago`).
     Synthetic {
         /// Preset archetype slug (`"cordillera"`, `"supercontinent"`, or `"archipelago"`).
         preset: String,
+        /// Optional custom project name (defaults to preset display name).
+        #[serde(default)]
+        name: Option<String>,
         /// Edit grid width.
         width: usize,
         /// Edit grid height.
         height: usize,
         /// Optional deterministic seed override.
         seed: Option<u64>,
+        /// Optional initial simulation grid width.
+        #[serde(default)]
+        sim_width: Option<usize>,
+        /// Optional initial simulation grid height.
+        #[serde(default)]
+        sim_height: Option<usize>,
+        /// Optional initial planetary parameters preset.
+        #[serde(default)]
+        params: Option<PlanetParams>,
     },
 }
 
@@ -399,31 +439,6 @@ pub struct CellClimateReport {
     pub monthly_temp_c: Option<[f32; MONTHS_PER_YEAR]>,
     /// 12-month downscaled precipitation (`mm/month`, `Jan..Dec`).
     pub monthly_precip_mm: Option<[f32; MONTHS_PER_YEAR]>,
-}
-
-/// Export format selection (contract wired now; export pipeline lands in Milestone 2.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExportFormat {
-    /// Rendered PNG map image.
-    PngRender,
-    /// 16-bit grayscale heightmap PNG + sidecar JSON.
-    Heightmap16Bit,
-    /// Self-describing multi-layer game data bundle.
-    GameDataBundle,
-}
-
-/// Export request submitted from the UI export modal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportRequest {
-    /// Target export format.
-    pub format: ExportFormat,
-    /// Destination file or directory path.
-    pub destination_path: String,
-    /// Optional layer identifier for single-layer renders/masks.
-    pub layer: Option<LayerId>,
-    /// Optional month (`0..12`) for monthly renders.
-    pub month: Option<usize>,
 }
 
 /// Cached climate, classification, and hydrology outputs for the active world.
@@ -518,6 +533,7 @@ pub struct WorldState {
     simulation_stale: bool,
     cache: Option<SimulationCache>,
     history: TileUndoStack,
+    bookmarks: Vec<ViewportBookmark>,
 }
 
 impl WorldState {
@@ -533,6 +549,7 @@ impl WorldState {
             simulation_stale: true,
             cache: None,
             history: TileUndoStack::default(),
+            bookmarks: Vec::new(),
         }
     }
 
@@ -601,17 +618,21 @@ impl WorldState {
             land_fraction,
             undo_depth: self.history.undo_depth(),
             redo_depth: self.history.redo_depth(),
+            bookmarks: self.bookmarks.clone(),
         }
     }
 
     /// Replaces the active world from a [`NewWorldSpec`], clearing simulation caches and undo history.
     pub fn create_world(&mut self, spec: &NewWorldSpec) -> Result<WorldMeta, EngineError> {
-        let (name, elevation) = match spec {
+        let (name, elevation, sim_w, sim_h, params_opt) = match spec {
             NewWorldSpec::BlankOcean {
                 name,
                 width,
                 height,
                 depth_m,
+                sim_width,
+                sim_height,
+                params,
             } => {
                 let depth = depth_m.unwrap_or(-2_500.0);
                 if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
@@ -623,13 +644,22 @@ impl WorldState {
                     });
                 }
                 let grid = Grid::new(*width, *height, depth)?;
-                (name.clone(), WorldElevation::new(grid)?)
+                (
+                    name.clone(),
+                    WorldElevation::new(grid)?,
+                    *sim_width,
+                    *sim_height,
+                    *params,
+                )
             }
             NewWorldSpec::Procedural {
                 name,
                 width,
                 height,
                 seed,
+                sim_width,
+                sim_height,
+                params,
             } => {
                 let cfg = ProceduralTerrainConfig {
                     seed: *seed,
@@ -637,13 +667,23 @@ impl WorldState {
                     height: *height,
                     ..ProceduralTerrainConfig::default()
                 };
-                (name.clone(), generate_procedural_world(&cfg)?)
+                (
+                    name.clone(),
+                    generate_procedural_world(&cfg)?,
+                    *sim_width,
+                    *sim_height,
+                    *params,
+                )
             }
             NewWorldSpec::Synthetic {
                 preset,
+                name,
                 width,
                 height,
                 seed,
+                sim_width,
+                sim_height,
+                params,
             } => {
                 let kind = match preset.as_str() {
                     "cordillera" => SyntheticWorldKind::Cordillera,
@@ -656,14 +696,41 @@ impl WorldState {
                     }
                 };
                 let actual_seed = seed.unwrap_or_else(|| kind.default_seed());
+                let title = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| kind.display_name().to_string(), str::to_string);
                 (
-                    kind.display_name().to_string(),
+                    title,
                     generate_synthetic_world(kind, *width, *height, actual_seed)?,
+                    *sim_width,
+                    *sim_height,
+                    *params,
                 )
             }
         };
 
+        let next_params = params_opt.unwrap_or_default();
+        next_params.validate()?;
+        let next_sim = match (sim_w, sim_h) {
+            (Some(w), Some(h)) => {
+                let cfg = SimConfig::new(w, h);
+                cfg.validate()?;
+                cfg
+            }
+            (None, None) => SimConfig::default(),
+            _ => {
+                return Err(EngineError::InvalidDimensions {
+                    width: sim_w.unwrap_or(0),
+                    height: sim_h.unwrap_or(0),
+                });
+            }
+        };
+
         self.replace_elevation(name, elevation);
+        self.params = next_params;
+        self.sim_config = next_sim;
         Ok(self.meta())
     }
 
@@ -684,6 +751,80 @@ impl WorldState {
         Ok(self.meta())
     }
 
+    /// Updates the human-readable project name.
+    pub fn rename_world(&mut self, name: impl Into<String>) -> WorldMeta {
+        let trimmed = name.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.name = trimmed;
+        }
+        self.meta()
+    }
+
+    /// Replaces the saved viewport bookmarks / regional crops for this project.
+    pub fn set_bookmarks(
+        &mut self,
+        bookmarks: Vec<ViewportBookmark>,
+    ) -> Result<WorldMeta, EngineError> {
+        for bm in &bookmarks {
+            bm.validate()?;
+        }
+        self.bookmarks = bookmarks;
+        Ok(self.meta())
+    }
+
+    /// Builds the serializable [`ProjectManifest`] for the current world state.
+    #[must_use]
+    pub fn project_manifest(&self) -> ProjectManifest {
+        ProjectManifest {
+            schema_version: AETHER_PROJECT_SCHEMA_VERSION,
+            name: self.name.clone(),
+            engine_id: CLIMATE_ENGINE_25D_ID.to_string(),
+            engine_version: CLIMATE_ENGINE_25D_VERSION.to_string(),
+            edit_width: self.elevation.width(),
+            edit_height: self.elevation.height(),
+            sim_width: self.sim_config.sim_width,
+            sim_height: self.sim_config.sim_height,
+            params: self.params,
+            bookmarks: self.bookmarks.clone(),
+        }
+    }
+
+    /// Encodes the current world into `.aether` archive bytes.
+    pub fn save_project_bytes(&self) -> Result<Vec<u8>, EngineError> {
+        encode_project_archive(&self.project_manifest(), &self.elevation)
+    }
+
+    /// Saves the current world to a `.aether` file on disk, returning the archive size in bytes.
+    pub fn save_project_path(&self, path: &Path) -> Result<usize, EngineError> {
+        save_project_file(path, &self.project_manifest(), &self.elevation)
+    }
+
+    /// Loads a `.aether` archive from memory bytes, replacing the active world session.
+    pub fn load_project_bytes(&mut self, bytes: &[u8]) -> Result<WorldMeta, EngineError> {
+        let (manifest, elevation) = decode_project_archive(bytes)?;
+        self.apply_loaded_project(manifest, elevation);
+        Ok(self.meta())
+    }
+
+    /// Loads a `.aether` archive from disk, replacing the active world session.
+    pub fn load_project_path(&mut self, path: &Path) -> Result<WorldMeta, EngineError> {
+        let (manifest, elevation) = load_project_file(path)?;
+        self.apply_loaded_project(manifest, elevation);
+        Ok(self.meta())
+    }
+
+    fn apply_loaded_project(&mut self, manifest: ProjectManifest, elevation: WorldElevation) {
+        self.name = manifest.name;
+        self.elevation = elevation;
+        self.params = manifest.params;
+        self.sim_config = SimConfig::new(manifest.sim_width, manifest.sim_height);
+        self.bookmarks = manifest.bookmarks;
+        self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.simulation_stale = true;
+        self.cache = None;
+        self.history.clear();
+    }
+
     fn replace_elevation(&mut self, name: String, elevation: WorldElevation) {
         self.name = name;
         self.elevation = elevation;
@@ -692,6 +833,7 @@ impl WorldState {
         self.simulation_stale = true;
         self.cache = None;
         self.history.clear();
+        self.bookmarks.clear();
     }
 
     /// Runs the full 5-stage climate, classification, and hydrology simulation, caching the
@@ -1137,11 +1279,39 @@ impl WorldState {
         })
     }
 
-    /// Exports map renders or data bundles (implemented in Milestone 2.4).
-    pub const fn export_file(&self, _req: &ExportRequest) -> Result<(), EngineError> {
-        Err(EngineError::NotImplemented {
-            feature: "map and game-data export (Milestone 2.4)",
-        })
+    /// Exports map renders, 16-bit heightmaps, categorical masks, or a Game Data Bundle to disk.
+    pub fn export_file(&self, req: &ExportRequest) -> Result<ExportReport, EngineError> {
+        let effective = self
+            .elevation
+            .effective_grid(self.params.sea_level_offset_m);
+        let src = ExportSource {
+            name: &self.name,
+            engine_id: CLIMATE_ENGINE_25D_ID,
+            engine_version: CLIMATE_ENGINE_25D_VERSION,
+            params: self.params,
+            effective_edit: &effective,
+            climate: self.cache.as_ref().map(|c| &c.climate),
+            edit_products: self.cache.as_ref().map(|c| &c.edit_products),
+        };
+        export_to_path(&src, req)
+    }
+
+    /// Exports map renders, heightmaps, masks, or a Game Data Bundle into memory bytes for
+    /// browser download.
+    pub fn export_to_bytes(&self, req: &ExportRequest) -> Result<ExportBytesResult, EngineError> {
+        let effective = self
+            .elevation
+            .effective_grid(self.params.sea_level_offset_m);
+        let src = ExportSource {
+            name: &self.name,
+            engine_id: CLIMATE_ENGINE_25D_ID,
+            engine_version: CLIMATE_ENGINE_25D_VERSION,
+            params: self.params,
+            effective_edit: &effective,
+            climate: self.cache.as_ref().map(|c| &c.climate),
+            edit_products: self.cache.as_ref().map(|c| &c.edit_products),
+        };
+        export_to_bytes(&src, req)
     }
 }
 
@@ -1435,20 +1605,40 @@ mod tests {
                 width: 32,
                 height: 16,
                 depth_m: Some(-3_000.0),
+                sim_width: None,
+                sim_height: None,
+                params: None,
             })
             .expect("blank ocean builds");
         assert_eq!(blank_meta.edit_width, 32);
         assert_eq!(blank_meta.undo_depth, 0);
         assert!(blank_meta.land_fraction < 1e-6);
 
+        // Save/load .aether project archive round-trip
+        let archive_bytes = state.save_project_bytes().expect("save .aether");
+        let loaded_meta = state
+            .load_project_bytes(&archive_bytes)
+            .expect("load .aether");
+        assert_eq!(loaded_meta.name, "Blank Sea");
+        assert_eq!(loaded_meta.edit_width, 32);
+
+        // Exporting Biome PNG before simulation requires running climate first.
         assert!(matches!(
-            state.export_file(&ExportRequest {
-                format: ExportFormat::PngRender,
-                destination_path: "/tmp/out.png".to_string(),
+            state.export_to_bytes(&ExportRequest {
+                format: crate::export::ExportFormat::PngRender,
+                destination_path: String::new(),
                 layer: Some(LayerId::Biome),
                 month: None,
+                include_monthly_sequence: false,
+                overlays: crate::export::ExportOverlayConfig::default(),
+                crop: None,
+                bundle_encoding: crate::export::BundleEncoding::RawBinary,
+                bundle_resolution: crate::export::BundleResolution::EditGrid,
+                as_zip: false,
+                include_rivers_json: true,
+                monthly_layers: Vec::new(),
             }),
-            Err(EngineError::NotImplemented { .. })
+            Err(EngineError::SimulationRequired)
         ));
     }
 }

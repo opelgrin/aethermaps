@@ -62,6 +62,14 @@ pub enum EngineError {
     #[error("invalid heightmap image: {detail}")]
     InvalidImage { detail: String },
 
+    /// Malformed, corrupt, or unsupported `.aether` project archive.
+    #[error("invalid project archive: {detail}")]
+    InvalidProject { detail: String },
+
+    /// Export operation failed (invalid option, crop bounds, or I/O error).
+    #[error("export failed: {detail}")]
+    ExportFailed { detail: String },
+
     /// Requested an editor operation scheduled for a later milestone.
     #[error("{feature} is not yet implemented")]
     NotImplemented { feature: &'static str },

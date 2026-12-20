@@ -22,6 +22,7 @@ describe("HttpDevBridge", () => {
       land_fraction: 0.28,
       undo_depth: 0,
       redo_depth: 0,
+      bookmarks: [],
     };
 
     const rawElev = new Float32Array([-1200, -50, 250, 3100, -500, 0, 120, 900]);

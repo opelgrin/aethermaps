@@ -4,6 +4,8 @@ import type {
   CellClimateReport,
   DirtyPatch,
   EngineBridge,
+  ExportOutcome,
+  ExportReport,
   ExportRequest,
   HeightmapImportConfig,
   LayerId,
@@ -11,8 +13,10 @@ import type {
   PlanetParams,
   ProgressCb,
   RiverNetwork,
+  SaveProjectOutcome,
   SimProgress,
   SimSummary,
+  ViewportBookmark,
   WorldMeta,
 } from "./types";
 
@@ -125,11 +129,63 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as WorldMeta;
   }
 
-  async runSimulation(params: PlanetParams, onProgress: ProgressCb): Promise<SimSummary> {
+  async renameWorld(name: string): Promise<WorldMeta> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/rename`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    await assertOk(resp);
+    return (await resp.json()) as WorldMeta;
+  }
+
+  async setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/bookmarks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bookmarks }),
+    });
+    await assertOk(resp);
+    return (await resp.json()) as WorldMeta;
+  }
+
+  async saveProject(): Promise<SaveProjectOutcome | null> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/project/save`);
+    await assertOk(resp);
+    const buf = await resp.arrayBuffer();
+    const filename = resp.headers.get("X-Aether-Filename") ?? "world.aether";
+    triggerBrowserDownload(buf, filename, "application/octet-stream");
+    return { path: null, filename, bytes: buf.byteLength };
+  }
+
+  openProjectDialog(): Promise<{ meta: WorldMeta; path: string | null } | null> {
+    // Browser mode uses the hidden <input type="file" accept=".aether"> element.
+    return Promise.resolve(null);
+  }
+
+  async loadProjectFromBytes(bytes: ArrayBuffer): Promise<WorldMeta> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/project/load`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: bytes,
+    });
+    await assertOk(resp);
+    return (await resp.json()) as WorldMeta;
+  }
+
+  async runSimulation(
+    params: PlanetParams,
+    onProgress: ProgressCb,
+    simGrid?: { width: number; height: number },
+  ): Promise<SimSummary> {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/simulate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ params }),
+      body: JSON.stringify({
+        params,
+        sim_width: simGrid?.width ?? null,
+        sim_height: simGrid?.height ?? null,
+      }),
     });
     await assertOk(resp);
 
@@ -173,14 +229,45 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as CellClimateReport;
   }
 
-  async exportFile(req: ExportRequest): Promise<void> {
+  async exportFile(req: ExportRequest): Promise<ExportReport> {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/export`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
     });
     await assertOk(resp);
+    return (await resp.json()) as ExportReport;
   }
+
+  async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/export-download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    await assertOk(resp);
+    const buf = await resp.arrayBuffer();
+    const filename = resp.headers.get("X-Aether-Filename") ?? "aethermaps_export.zip";
+    const contentType = resp.headers.get("Content-Type") ?? "application/octet-stream";
+    triggerBrowserDownload(buf, filename, contentType);
+    return { label: filename, fileCount: 1, bytes: buf.byteLength };
+  }
+}
+
+function triggerBrowserDownload(bytes: ArrayBuffer, filename: string, contentType: string): void {
+  if (typeof document === "undefined" || typeof URL === "undefined") {
+    return;
+  }
+  const blob = new Blob([bytes], { type: contentType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function consumeStreamLines(

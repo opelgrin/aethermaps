@@ -38,6 +38,8 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "+ / - / 0", label: "Zoom in, zoom out, reset camera", category: "Navigation & Panels" },
   { keys: "⌘↵ / Ctrl+↵", label: "Simulate climate & hydrology", category: "Simulation & Timeline" },
   { keys: "⌘Z / ⇧⌘Z", label: "Undo / Redo terrain edit", category: "Simulation & Timeline" },
+  { keys: "⌘N / ⌘O / ⌘S", label: "New, Open, or Save .aether project", category: "Simulation & Timeline" },
+  { keys: "⇧⌘E", label: "Open Creator & Game-Dev Export Pack", category: "Simulation & Timeline" },
   { keys: "P / , / .", label: "Play-pause / step 12-month timeline", category: "Simulation & Timeline" },
   { keys: "?", label: "Show keyboard shortcuts", category: "Navigation & Panels" },
 ];
@@ -111,6 +113,11 @@ export interface HotkeyHandlers {
   stepMonth: (delta: -1 | 1) => void;
   toggleShortcutsHelp: () => void;
   closeModals: () => void;
+  newProject?: () => void;
+  openProject?: () => void;
+  saveProject?: () => void;
+  saveProjectAs?: () => void;
+  exportPack?: () => void;
 }
 
 export function isEditableEventTarget(target: EventTarget | null): boolean {
@@ -155,6 +162,30 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     } else {
       handlers.undo();
     }
+    return true;
+  }
+
+  if (mod && lower === "n" && handlers.newProject) {
+    handlers.newProject();
+    return true;
+  }
+
+  if (mod && lower === "o" && handlers.openProject) {
+    handlers.openProject();
+    return true;
+  }
+
+  if (mod && lower === "s" && handlers.saveProject) {
+    if (event.shiftKey && handlers.saveProjectAs) {
+      handlers.saveProjectAs();
+    } else {
+      handlers.saveProject();
+    }
+    return true;
+  }
+
+  if (mod && event.shiftKey && lower === "e" && handlers.exportPack) {
+    handlers.exportPack();
     return true;
   }
 

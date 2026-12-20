@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Maximize2, Minus, Plus } from "lucide-react";
 
-import type { DirtyPatch, LayerId, RiverNetwork } from "../bridge";
+import type {
+  DirtyPatch,
+  GeoCropBounds,
+  LayerId,
+  RiverNetwork,
+  ViewportBookmark,
+} from "../bridge";
 import { LAYER_SPECS } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
 import {
@@ -32,11 +38,20 @@ export interface BrushStampEvent {
   flattenAnchorM: number | null;
 }
 
+export interface ViewportCameraSnapshot {
+  centerLatDeg: number;
+  centerLonDeg: number;
+  zoom: number;
+  cropBounds: GeoCropBounds;
+}
+
 export interface WebGLMapCanvasHandle {
   zoomIn: () => void;
   zoomOut: () => void;
   resetCamera: () => void;
   applyElevationPatch: (patch: DirtyPatch) => void;
+  captureCameraSnapshot: () => ViewportCameraSnapshot;
+  jumpToBookmark: (bm: ViewportBookmark) => void;
 }
 
 interface VectorFieldData {
@@ -206,6 +221,38 @@ export function WebGLMapCanvas({
     ],
   );
 
+  const captureCameraSnapshot = useCallback((): ViewportCameraSnapshot => {
+    const aspect = viewport.height > 0 ? viewport.width / viewport.height : 2.0;
+    const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam2d.zoom);
+    const latMin = Math.max(-90, cam2d.centerLat - halfLatDeg);
+    const latMax = Math.min(90, cam2d.centerLat + halfLatDeg);
+    let lonMin = -180;
+    let lonMax = 180;
+    if (halfLonDeg < 179.5) {
+      lonMin = wrapLonDeg(cam2d.centerLon - halfLonDeg);
+      lonMax = wrapLonDeg(cam2d.centerLon + halfLonDeg);
+    }
+    return {
+      centerLatDeg: cam2d.centerLat,
+      centerLonDeg: cam2d.centerLon,
+      zoom: cam2d.zoom,
+      cropBounds: {
+        lat_min_deg: Number(latMin.toFixed(2)),
+        lat_max_deg: Number(latMax.toFixed(2)),
+        lon_min_deg: Number(lonMin.toFixed(2)),
+        lon_max_deg: Number(lonMax.toFixed(2)),
+      },
+    };
+  }, [cam2d.centerLat, cam2d.centerLon, cam2d.zoom, viewport.height, viewport.width]);
+
+  const jumpToBookmark = useCallback((bm: ViewportBookmark) => {
+    setCam2d({
+      centerLat: clampLatDeg(bm.center_lat_deg, 85),
+      centerLon: wrapLonDeg(bm.center_lon_deg),
+      zoom: Math.max(0.85, Math.min(16, bm.zoom)),
+    });
+  }, []);
+
   useImperativeHandle(
     ref,
     () => ({
@@ -213,8 +260,10 @@ export function WebGLMapCanvas({
       zoomOut: () => zoomStep(1 / 1.45),
       resetCamera,
       applyElevationPatch,
+      captureCameraSnapshot,
+      jumpToBookmark,
     }),
-    [applyElevationPatch, resetCamera, zoomStep],
+    [applyElevationPatch, captureCameraSnapshot, jumpToBookmark, resetCamera, zoomStep],
   );
 
   useEffect(() => {

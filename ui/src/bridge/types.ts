@@ -202,6 +202,37 @@ export const DEFAULT_PLANET_PARAMS: PlanetParams = {
   moisture_factor: 1.0,
 };
 
+export interface GeoCropBounds {
+  lat_min_deg: number;
+  lat_max_deg: number;
+  lon_min_deg: number;
+  lon_max_deg: number;
+}
+
+export interface ViewportBookmark {
+  id: string;
+  name: string;
+  center_lat_deg: number;
+  center_lon_deg: number;
+  zoom: number;
+  crop_bounds: GeoCropBounds | null;
+}
+
+export interface SimGridPreset {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  hint: string;
+}
+
+export const SIM_GRID_PRESETS: readonly SimGridPreset[] = [
+  { id: "fast", label: "Fast (180×90)", width: 180, height: 90, hint: "~0.2 s · Interactive" },
+  { id: "detailed", label: "Detailed (360×180)", width: 360, height: 180, hint: "~1.2 s · Sharp" },
+  { id: "ultra", label: "Ultra (540×270)", width: 540, height: 270, hint: "~3.5 s · High-Res" },
+  { id: "extreme", label: "Extreme (720×360)", width: 720, height: 360, hint: "~8 s · Reference" },
+];
+
 export interface WorldMeta {
   name: string;
   engine_id: string;
@@ -219,6 +250,7 @@ export interface WorldMeta {
   land_fraction: number;
   undo_depth: number;
   redo_depth: number;
+  bookmarks: ViewportBookmark[];
 }
 
 export type SimStage =
@@ -300,6 +332,9 @@ export type NewWorldSpec =
       width: number;
       height: number;
       depth_m?: number;
+      sim_width?: number;
+      sim_height?: number;
+      params?: PlanetParams;
     }
   | {
       mode: "procedural";
@@ -307,13 +342,20 @@ export type NewWorldSpec =
       width: number;
       height: number;
       seed: number;
+      sim_width?: number;
+      sim_height?: number;
+      params?: PlanetParams;
     }
   | {
       mode: "synthetic";
       preset: "cordillera" | "supercontinent" | "archipelago";
+      name?: string;
       width: number;
       height: number;
       seed?: number;
+      sim_width?: number;
+      sim_height?: number;
+      params?: PlanetParams;
     };
 
 export interface HeightmapImportConfig {
@@ -346,13 +388,67 @@ export interface CellClimateReport {
   monthly_precip_mm: number[] | null;
 }
 
-export type ExportFormat = "png_render" | "heightmap16_bit" | "game_data_bundle";
+export type ExportFormat =
+  | "png_render"
+  | "heightmap16_bit"
+  | "categorical_masks"
+  | "game_data_bundle";
+
+export type BundleEncoding = "raw_binary" | "png16_bit";
+export type BundleResolution = "edit_grid" | "sim_grid";
+
+export type ExportMonthlyLayer =
+  | "temperature"
+  | "precipitation"
+  | "soil_moisture"
+  | "runoff"
+  | "wind_u"
+  | "wind_v"
+  | "sst"
+  | "sea_ice_mask"
+  | "ocean_current_u"
+  | "ocean_current_v";
+
+export interface ExportOverlayConfig {
+  hillshade: boolean;
+  coastlines: boolean;
+  lakes: boolean;
+  rivers: boolean;
+  include_legend: boolean;
+}
 
 export interface ExportRequest {
   format: ExportFormat;
   destination_path: string;
   layer?: LayerId;
-  month?: number;
+  month?: number | null;
+  include_monthly_sequence?: boolean;
+  overlays?: ExportOverlayConfig;
+  crop?: GeoCropBounds | null;
+  bundle_encoding?: BundleEncoding;
+  bundle_resolution?: BundleResolution;
+  as_zip?: boolean;
+  include_rivers_json?: boolean;
+  monthly_layers?: ExportMonthlyLayer[];
+}
+
+export interface ExportReport {
+  format: ExportFormat;
+  output_path: string;
+  files_written: string[];
+  total_bytes: number;
+}
+
+export interface ExportOutcome {
+  label: string;
+  fileCount: number;
+  bytes: number;
+}
+
+export interface SaveProjectOutcome {
+  path: string | null;
+  filename: string;
+  bytes: number;
 }
 
 export interface RiverPolyline {
@@ -375,9 +471,20 @@ export interface EngineBridge {
   redoTerrain(): Promise<DirtyPatch | null>;
   createWorld(spec: NewWorldSpec): Promise<WorldMeta>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
-  runSimulation(params: PlanetParams, onProgress: ProgressCb): Promise<SimSummary>;
+  renameWorld(name: string): Promise<WorldMeta>;
+  setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta>;
+  saveProject(existingPath?: string | null): Promise<SaveProjectOutcome | null>;
+  openProjectDialog(): Promise<{ meta: WorldMeta; path: string | null } | null>;
+  loadProjectFromBytes(bytes: ArrayBuffer): Promise<WorldMeta>;
+  runSimulation(
+    params: PlanetParams,
+    onProgress: ProgressCb,
+    simGrid?: { width: number; height: number },
+  ): Promise<SimSummary>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
-  exportFile(req: ExportRequest): Promise<void>;
+  exportFile(req: ExportRequest): Promise<ExportReport>;
+  exportInteractive(req: ExportRequest): Promise<ExportOutcome | null>;
+  onNativeMenuAction?(cb: (actionId: string) => void): Promise<() => void>;
 }
 
 const DIRTY_PATCH_HEADER_BYTES = 28;

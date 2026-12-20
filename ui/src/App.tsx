@@ -3,20 +3,28 @@ import * as Slider from "@radix-ui/react-slider";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   Activity,
+  Bookmark,
   Calendar,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Compass,
+  Download,
   Eye,
   FilePlus2,
+  FolderOpen,
   Globe2,
+  Keyboard,
   Layers,
   Map as MapIcon,
   MapPin,
   Maximize2,
   Play,
+  Plus,
   Redo2,
+  Save,
   SlidersHorizontal,
+  Trash2,
   Undo2,
   X,
 } from "lucide-react";
@@ -27,11 +35,13 @@ import {
   DISPLAY_LAYERS,
   getRuntimeMode,
   LAYER_SPECS,
+  SIM_GRID_PRESETS,
 } from "./bridge";
 import type {
   BrushKind,
   CellClimateReport,
   DirtyPatch,
+  ExportRequest,
   HeightmapImportConfig,
   LayerId,
   NewWorldSpec,
@@ -39,11 +49,14 @@ import type {
   RiverNetwork,
   SimProgress,
   SimSummary,
+  ViewportBookmark,
   WorldMeta,
 } from "./bridge";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { Climograph } from "./components/Climograph";
+import { ExportModal } from "./components/ExportModal";
 import { NewWorldModal } from "./components/NewWorldModal";
+import type { NewProjectOptions } from "./components/NewWorldModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TimelineBar } from "./components/TimelineBar";
 import { ToolRail } from "./components/ToolRail";
@@ -154,8 +167,21 @@ export function App() {
   const [leftTab, setLeftTab] = useState<"layers" | "planet">("layers");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newWorldOpen, setNewWorldOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [appMenuOpen, setAppMenuOpen] = useState(false);
+  const [bookmarksMenuOpen, setBookmarksMenuOpen] = useState(false);
+  const [bookmarkDraftName, setBookmarkDraftName] = useState("");
+  const [projectPath, setProjectPath] = useState<string | null>(null);
+  const [projectDirty, setProjectDirty] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [simGrid, setSimGrid] = useState<{ width: number; height: number }>({
+    width: 180,
+    height: 90,
+  });
   const [creatingWorld, setCreatingWorld] = useState(false);
   const savedPanelsRef = useRef<{ left: boolean; right: boolean }>({ left: true, right: false });
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tool, brush & undo/redo state
   const [viewMode, setViewMode] = useState<ViewMode>("2d");
@@ -259,6 +285,7 @@ export function App() {
         if (cancelled) return;
         setMeta(worldMeta);
         setParams(worldMeta.params);
+        setSimGrid({ width: worldMeta.sim_width, height: worldMeta.sim_height });
         setCanUndo(worldMeta.undo_depth > 0);
         setCanRedo(worldMeta.redo_depth > 0);
 
@@ -349,52 +376,66 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [handleSelectMonth, meta?.has_simulation, selectedMonth, timelinePlaying]);
 
-  const handleSimulate = useCallback(async () => {
-    if (simRunning || !meta) return;
-    setSimRunning(true);
-    setErrorMessage(null);
-    try {
-      const summary = await bridge.runSimulation(params, (progress) => {
-        setSimProgress(progress);
-      });
-      setSimSummary(summary);
-      setParamsDirty(false);
-      setTerrainDirty(false);
-      const updatedMeta = await bridge.getWorldMeta();
-      setMeta(updatedMeta);
-      setCanUndo(updatedMeta.undo_depth > 0);
-      setCanRedo(updatedMeta.redo_depth > 0);
+  const handleSimulate = useCallback(
+    async (
+      overrideParams?: PlanetParams,
+      overrideSimGrid?: { width: number; height: number },
+    ) => {
+      if (simRunning || !meta) return;
+      const runParams = overrideParams ?? params;
+      const runGrid = overrideSimGrid ?? simGrid;
+      setSimRunning(true);
+      setErrorMessage(null);
+      try {
+        const summary = await bridge.runSimulation(
+          runParams,
+          (progress) => {
+            setSimProgress(progress);
+          },
+          runGrid,
+        );
+        setSimSummary(summary);
+        setParamsDirty(false);
+        setTerrainDirty(false);
+        const updatedMeta = await bridge.getWorldMeta();
+        setMeta(updatedMeta);
+        setSimGrid({ width: updatedMeta.sim_width, height: updatedMeta.sim_height });
+        setCanUndo(updatedMeta.undo_depth > 0);
+        setCanRedo(updatedMeta.redo_depth > 0);
 
-      const elevBuf = await bridge.fetchLayerBinary("elevation");
-      setElevationBuffer(elevBuf);
+        const elevBuf = await bridge.fetchLayerBinary("elevation");
+        setElevationBuffer(elevBuf);
 
-      const nextLayer: LayerId = activeLayer === "elevation" ? "biome" : activeLayer;
-      setActiveLayer(nextLayer);
-      await Promise.all([
-        loadLayer(nextLayer, LAYER_SPECS[nextLayer].supportsMonth ? selectedMonth : null),
-        loadSimOverlays(updatedMeta, selectedMonth),
-      ]);
+        const nextLayer: LayerId = activeLayer === "elevation" ? "biome" : activeLayer;
+        setActiveLayer(nextLayer);
+        await Promise.all([
+          loadLayer(nextLayer, LAYER_SPECS[nextLayer].supportsMonth ? selectedMonth : null),
+          loadSimOverlays(updatedMeta, selectedMonth),
+        ]);
 
-      if (pinnedPoint) {
-        const updatedInspect = await bridge.inspectPoint(pinnedPoint.lat, pinnedPoint.lon);
-        setInspection(updatedInspect);
+        if (pinnedPoint) {
+          const updatedInspect = await bridge.inspectPoint(pinnedPoint.lat, pinnedPoint.lon);
+          setInspection(updatedInspect);
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSimRunning(false);
       }
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSimRunning(false);
-    }
-  }, [
-    activeLayer,
-    bridge,
-    loadLayer,
-    loadSimOverlays,
-    meta,
-    params,
-    pinnedPoint,
-    selectedMonth,
-    simRunning,
-  ]);
+    },
+    [
+      activeLayer,
+      bridge,
+      loadLayer,
+      loadSimOverlays,
+      meta,
+      params,
+      pinnedPoint,
+      selectedMonth,
+      simGrid,
+      simRunning,
+    ],
+  );
 
   const handleInspectPoint = useCallback(
     async (lat: number, lon: number) => {
@@ -416,6 +457,7 @@ export function App() {
     setCanUndo(patch.canUndo);
     setCanRedo(patch.canRedo);
     setTerrainDirty(true);
+    setProjectDirty(true);
   }, []);
 
   const handleBrushStamp = useCallback(
@@ -482,8 +524,10 @@ export function App() {
     async (newMeta: WorldMeta) => {
       setMeta(newMeta);
       setParams(newMeta.params);
+      setSimGrid({ width: newMeta.sim_width, height: newMeta.sim_height });
       setParamsDirty(false);
       setTerrainDirty(false);
+      setProjectDirty(false);
       setCanUndo(newMeta.undo_depth > 0);
       setCanRedo(newMeta.redo_depth > 0);
       setActiveLayer("elevation");
@@ -506,33 +550,167 @@ export function App() {
   );
 
   const handleCreateWorld = useCallback(
-    async (spec: NewWorldSpec) => {
+    async (spec: NewWorldSpec, options: NewProjectOptions) => {
       setCreatingWorld(true);
       try {
         setErrorMessage(null);
         const newMeta = await bridge.createWorld(spec);
+        setProjectPath(null);
         await resetWorldSession(newMeta);
+        setSimGrid(options.simGrid);
+        setParams(options.params);
         showToast(`Created ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
+        if (options.autoSimulate) {
+          void handleSimulate(options.params, options.simGrid);
+        }
       } finally {
         setCreatingWorld(false);
+      }
+    },
+    [bridge, handleSimulate, resetWorldSession, showToast],
+  );
+
+  const handleImportHeightmap = useCallback(
+    async (pngBytes: ArrayBuffer, cfg: HeightmapImportConfig, options: NewProjectOptions) => {
+      setCreatingWorld(true);
+      try {
+        setErrorMessage(null);
+        const newMeta = await bridge.importHeightmap(pngBytes, cfg);
+        setProjectPath(null);
+        await resetWorldSession(newMeta);
+        setSimGrid(options.simGrid);
+        setParams(options.params);
+        showToast(`Imported ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
+        if (options.autoSimulate) {
+          void handleSimulate(options.params, options.simGrid);
+        }
+      } finally {
+        setCreatingWorld(false);
+      }
+    },
+    [bridge, handleSimulate, resetWorldSession, showToast],
+  );
+
+  const handleSaveProject = useCallback(
+    async (forceSaveAs = false) => {
+      setAppMenuOpen(false);
+      try {
+        setErrorMessage(null);
+        const res = await bridge.saveProject(forceSaveAs ? null : projectPath);
+        if (!res) return;
+        if (res.path) {
+          setProjectPath(res.path);
+        }
+        setProjectDirty(false);
+        showToast(`Saved ${res.filename} (${(res.bytes / 1024).toFixed(0)} KB)`);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [bridge, projectPath, showToast],
+  );
+
+  const handleOpenProject = useCallback(async () => {
+    setAppMenuOpen(false);
+    try {
+      setErrorMessage(null);
+      if (runtimeMode === "tauri") {
+        const res = await bridge.openProjectDialog();
+        if (!res) return;
+        setProjectPath(res.path);
+        await resetWorldSession(res.meta);
+        showToast(`Opened ${res.meta.name} (${res.meta.edit_width}×${res.meta.edit_height})`);
+      } else {
+        projectFileInputRef.current?.click();
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }, [bridge, resetWorldSession, runtimeMode, showToast]);
+
+  const handleProjectFilePicked = useCallback(
+    async (file: File | undefined) => {
+      if (!file) return;
+      try {
+        setErrorMessage(null);
+        const bytes = await file.arrayBuffer();
+        const loadedMeta = await bridge.loadProjectFromBytes(bytes);
+        setProjectPath(null);
+        await resetWorldSession(loadedMeta);
+        showToast(`Opened ${loadedMeta.name} (${loadedMeta.edit_width}×${loadedMeta.edit_height})`);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (projectFileInputRef.current) {
+          projectFileInputRef.current.value = "";
+        }
       }
     },
     [bridge, resetWorldSession, showToast],
   );
 
-  const handleImportHeightmap = useCallback(
-    async (pngBytes: ArrayBuffer, cfg: HeightmapImportConfig) => {
-      setCreatingWorld(true);
+  const handleCommitTitle = useCallback(async () => {
+    setEditingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (!trimmed || !meta || trimmed === meta.name) return;
+    try {
+      const updated = await bridge.renameWorld(trimmed);
+      setMeta(updated);
+      setProjectDirty(true);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }, [bridge, meta, titleDraft]);
+
+  const handleSaveCurrentBookmark = useCallback(async () => {
+    if (!meta) return;
+    const snap = canvasHandleRef.current?.captureCameraSnapshot();
+    if (!snap) return;
+    const label =
+      bookmarkDraftName.trim() || `Region ${(meta.bookmarks?.length ?? 0) + 1}`;
+    const nextBm: ViewportBookmark = {
+      id: `bm-${Date.now()}`,
+      name: label,
+      center_lat_deg: snap.centerLatDeg,
+      center_lon_deg: snap.centerLonDeg,
+      zoom: snap.zoom,
+      crop_bounds: snap.cropBounds,
+    };
+    try {
+      const updated = await bridge.setBookmarks([...(meta.bookmarks ?? []), nextBm]);
+      setMeta(updated);
+      setBookmarkDraftName("");
+      setProjectDirty(true);
+      showToast(`Saved bookmark "${label}"`);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }, [bookmarkDraftName, bridge, meta, showToast]);
+
+  const handleDeleteBookmark = useCallback(
+    async (id: string) => {
+      if (!meta) return;
       try {
-        setErrorMessage(null);
-        const newMeta = await bridge.importHeightmap(pngBytes, cfg);
-        await resetWorldSession(newMeta);
-        showToast(`Imported ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
-      } finally {
-        setCreatingWorld(false);
+        const next = (meta.bookmarks ?? []).filter((b) => b.id !== id);
+        const updated = await bridge.setBookmarks(next);
+        setMeta(updated);
+        setProjectDirty(true);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
       }
     },
-    [bridge, resetWorldSession, showToast],
+    [bridge, meta],
+  );
+
+  const handleRunExport = useCallback(
+    async (req: ExportRequest) => {
+      const outcome = await bridge.exportInteractive(req);
+      if (outcome) {
+        showToast(`Exported ${outcome.label} (${(outcome.bytes / 1024).toFixed(1)} KB)`);
+      }
+      return outcome;
+    },
+    [bridge, showToast],
   );
 
   const selectTool = useCallback((tool: ActiveTool) => {
@@ -604,11 +782,22 @@ export function App() {
           void handleSelectMonth(next);
         },
         toggleShortcutsHelp: () => setShortcutsOpen((o) => !o),
+        newProject: () => setNewWorldOpen(true),
+        openProject: () => void handleOpenProject(),
+        saveProject: () => void handleSaveProject(false),
+        saveProjectAs: () => void handleSaveProject(true),
+        exportPack: () => setExportOpen(true),
         closeModals: () => {
-          if (newWorldOpen) {
+          if (exportOpen) {
+            setExportOpen(false);
+          } else if (newWorldOpen) {
             setNewWorldOpen(false);
           } else if (shortcutsOpen) {
             setShortcutsOpen(false);
+          } else if (appMenuOpen) {
+            setAppMenuOpen(false);
+          } else if (bookmarksMenuOpen) {
+            setBookmarksMenuOpen(false);
           } else if (activeTool !== "inspect") {
             setActiveTool("inspect");
           }
@@ -638,7 +827,12 @@ export function App() {
     };
   }, [
     activeTool,
+    appMenuOpen,
+    bookmarksMenuOpen,
+    exportOpen,
+    handleOpenProject,
     handleRedo,
+    handleSaveProject,
     handleSelectMonth,
     handleSimulate,
     handleUndo,
@@ -651,6 +845,69 @@ export function App() {
     toggleZenMode,
   ]);
 
+  // Listen to native macOS/Windows/Linux OS menu bar events when running in Tauri desktop
+  useEffect(() => {
+    if (!bridge.onNativeMenuAction) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void bridge
+      .onNativeMenuAction((actionId) => {
+        if (!active) return;
+        switch (actionId) {
+          case "file.new":
+            setNewWorldOpen(true);
+            break;
+          case "file.open":
+            void handleOpenProject();
+            break;
+          case "file.save":
+            void handleSaveProject(false);
+            break;
+          case "file.save_as":
+            void handleSaveProject(true);
+            break;
+          case "file.export":
+            setExportOpen(true);
+            break;
+          case "edit.undo":
+            void handleUndo();
+            break;
+          case "edit.redo":
+            void handleRedo();
+            break;
+          case "world.simulate":
+            void handleSimulate();
+            break;
+          case "view.toggle_globe":
+            setViewMode((m) => (m === "2d" ? "3d" : "2d"));
+            break;
+          case "view.toggle_zen":
+            toggleZenMode();
+            break;
+          case "help.shortcuts":
+            setShortcutsOpen(true);
+            break;
+          default:
+            break;
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [
+    bridge,
+    handleOpenProject,
+    handleRedo,
+    handleSaveProject,
+    handleSimulate,
+    handleUndo,
+    toggleZenMode,
+  ]);
+
   const toggleOverlay = (key: keyof OverlayOptions) => {
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -658,6 +915,7 @@ export function App() {
   const updateParam = <K extends keyof PlanetParams>(key: K, value: PlanetParams[K]) => {
     setParams((prev) => ({ ...prev, [key]: value }));
     setParamsDirty(true);
+    setProjectDirty(true);
   };
 
   const renderedLayer = loadedRaster?.layer ?? activeLayer;
@@ -791,39 +1049,184 @@ export function App() {
   ) : null;
 
   return (
-    <div data-testid="app-shell" className="flex h-full w-full flex-col bg-slate-950 text-slate-100">
+    <div
+      data-testid="app-shell"
+      data-runtime={runtimeMode}
+      className="flex h-full w-full flex-col bg-slate-950 text-slate-100"
+    >
+      {/* Hidden file input for opening .aether archives in browser / Playwright dev mode */}
+      <input
+        ref={projectFileInputRef}
+        type="file"
+        accept=".aether"
+        data-testid="project-file-input"
+        onChange={(e) => void handleProjectFilePicked(e.target.files?.[0])}
+        className="sr-only"
+      />
+
       {/* Slim Studio Top Bar */}
-      <header className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/95 px-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex items-center gap-1.5 font-semibold tracking-tight text-slate-100">
-            <Globe2 className="h-4 w-4 text-sky-400" />
-            <span className="text-sm">AetherMaps</span>
-          </div>
-          <span
-            data-testid="runtime-badge"
-            className="hidden rounded-full border border-slate-700/80 bg-slate-800/80 px-2 py-0.5 text-[10px] font-medium text-slate-300 xl:inline"
-          >
-            {runtimeMode === "tauri" ? "Tauri Desktop" : "HTTP Dev Bridge"}
-          </span>
-          {meta && (
-            <span
-              data-testid="world-meta-badge"
-              className="hidden text-xs text-slate-400 lg:inline"
-            >
-              {meta.name} · {meta.edit_width}×{meta.edit_height} edit
-            </span>
-          )}
-          <div className="ml-1 flex items-center gap-1 border-l border-slate-800 pl-2">
+      <header className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/95 px-3">
+        {/* Left: Figma-style App/File Menu + Project Title + Undo/Redo */}
+        <div className="flex items-center gap-2">
+          <div className="relative">
             <button
               type="button"
-              data-testid="new-world-btn"
-              title="Create new world or import PNG heightmap"
-              onClick={() => setNewWorldOpen(true)}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-0.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
+              data-testid="app-menu-btn"
+              title="Project & File Menu"
+              onClick={() => {
+                setAppMenuOpen((o) => !o);
+                setBookmarksMenuOpen(false);
+              }}
+              className={`flex items-center gap-1.5 rounded-md px-2 py-1 font-semibold tracking-tight transition ${
+                appMenuOpen
+                  ? "bg-slate-800 text-white"
+                  : "text-slate-100 hover:bg-slate-800/80"
+              }`}
             >
-              <FilePlus2 className="h-3 w-3 text-sky-400" />
-              <span>New</span>
+              <Globe2 className="h-4 w-4 text-sky-400" />
+              <span className="text-sm">AetherMaps</span>
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
             </button>
+
+            {appMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setAppMenuOpen(false)}
+                />
+                <div
+                  data-testid="app-menu-dropdown"
+                  className="absolute top-full left-0 z-40 mt-1.5 w-56 rounded-xl border border-slate-700/80 bg-slate-900/98 p-1.5 text-xs shadow-2xl backdrop-blur-md"
+                >
+                  <button
+                    type="button"
+                    data-testid="menu-new-project"
+                    onClick={() => {
+                      setAppMenuOpen(false);
+                      setNewWorldOpen(true);
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FilePlus2 className="h-3.5 w-3.5 text-sky-400" />
+                      New Project…
+                    </span>
+                    <kbd className="font-mono text-[10px] text-slate-500">⌘N</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="menu-open-project"
+                    onClick={() => void handleOpenProject()}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                      Open .aether…
+                    </span>
+                    <kbd className="font-mono text-[10px] text-slate-500">⌘O</kbd>
+                  </button>
+                  <div className="my-1 h-px bg-slate-800" />
+                  <button
+                    type="button"
+                    data-testid="menu-save-project"
+                    onClick={() => void handleSaveProject(false)}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Save className="h-3.5 w-3.5 text-emerald-400" />
+                      Save Project
+                    </span>
+                    <kbd className="font-mono text-[10px] text-slate-500">⌘S</kbd>
+                  </button>
+                  {runtimeMode === "tauri" && (
+                    <button
+                      type="button"
+                      data-testid="menu-save-as-project"
+                      onClick={() => void handleSaveProject(true)}
+                      className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Save className="h-3.5 w-3.5 text-slate-400" />
+                        Save As…
+                      </span>
+                      <kbd className="font-mono text-[10px] text-slate-500">⇧⌘S</kbd>
+                    </button>
+                  )}
+                  <div className="my-1 h-px bg-slate-800" />
+                  <button
+                    type="button"
+                    data-testid="menu-export-pack"
+                    onClick={() => {
+                      setAppMenuOpen(false);
+                      setExportOpen(true);
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Download className="h-3.5 w-3.5 text-sky-400" />
+                      Export Pack…
+                    </span>
+                    <kbd className="font-mono text-[10px] text-slate-500">⇧⌘E</kbd>
+                  </button>
+                  <div className="my-1 h-px bg-slate-800" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppMenuOpen(false);
+                      setShortcutsOpen(true);
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-300 hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Keyboard className="h-3.5 w-3.5 text-slate-400" />
+                      Keyboard Shortcuts
+                    </span>
+                    <kbd className="font-mono text-[10px] text-slate-500">?</kbd>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {meta && (
+            <div className="hidden items-center gap-1.5 border-l border-slate-800 pl-2 lg:flex">
+              {editingTitle ? (
+                <input
+                  type="text"
+                  autoFocus
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => void handleCommitTitle()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleCommitTitle();
+                    if (e.key === "Escape") setEditingTitle(false);
+                  }}
+                  className="w-36 rounded border border-sky-500/60 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+                />
+              ) : (
+                <button
+                  type="button"
+                  data-testid="world-meta-badge"
+                  title="Click to rename project"
+                  onClick={() => {
+                    setTitleDraft(meta.name);
+                    setEditingTitle(true);
+                  }}
+                  className="flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs text-slate-300 hover:bg-slate-800/80 hover:text-white"
+                >
+                  <span className="max-w-44 truncate font-medium">{meta.name}</span>
+                  {projectDirty && (
+                    <span title="Unsaved changes" className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  )}
+                  <span className="font-mono text-[10px] text-slate-500">
+                    {meta.edit_width}×{meta.edit_height}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center gap-0.5 border-l border-slate-800 pl-2">
             <button
               type="button"
               data-testid="undo-btn"
@@ -847,39 +1250,148 @@ export function App() {
           </div>
         </div>
 
-        {/* Center 2D / 3D Globe Toggle */}
-        <div className="flex items-center rounded-md border border-slate-700/80 bg-slate-950 p-0.5 text-xs">
-          <button
-            type="button"
-            data-testid="view-mode-2d"
-            title="2D Equirectangular Map (G)"
-            onClick={() => setViewMode("2d")}
-            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-medium transition ${
-              viewMode === "2d"
-                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <MapIcon className="h-3.5 w-3.5" />
-            <span>2D Map</span>
-          </button>
-          <button
-            type="button"
-            data-testid="view-mode-3d"
-            title="3D Globe Preview (G)"
-            onClick={() => setViewMode("3d")}
-            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-medium transition ${
-              viewMode === "3d"
-                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-                : "text-slate-400 hover:text-slate-200"
-            }`}
-          >
-            <Globe2 className="h-3.5 w-3.5" />
-            <span>3D Globe</span>
-          </button>
+        {/* Center: 2D / 3D Globe Toggle + Viewport Bookmarks Popover */}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center rounded-md border border-slate-700/80 bg-slate-950 p-0.5 text-xs">
+            <button
+              type="button"
+              data-testid="view-mode-2d"
+              title="2D Equirectangular Map (G)"
+              onClick={() => setViewMode("2d")}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-medium transition ${
+                viewMode === "2d"
+                  ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <MapIcon className="h-3.5 w-3.5" />
+              <span>2D Map</span>
+            </button>
+            <button
+              type="button"
+              data-testid="view-mode-3d"
+              title="3D Globe Preview (G)"
+              onClick={() => setViewMode("3d")}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-medium transition ${
+                viewMode === "3d"
+                  ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Globe2 className="h-3.5 w-3.5" />
+              <span>3D Globe</span>
+            </button>
+          </div>
+
+          {/* Viewport Bookmarks Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="bookmarks-menu-btn"
+              title="Viewport Bookmarks & Regional Crops"
+              onClick={() => {
+                setBookmarksMenuOpen((o) => !o);
+                setAppMenuOpen(false);
+              }}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition ${
+                bookmarksMenuOpen
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                  : "border-slate-700/80 bg-slate-800/70 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              <Bookmark className="h-3 w-3 text-amber-400" />
+              <span className="hidden sm:inline">Bookmarks</span>
+              {(meta?.bookmarks?.length ?? 0) > 0 && (
+                <span className="rounded bg-slate-900 px-1 font-mono text-[10px] text-sky-300">
+                  {meta?.bookmarks.length}
+                </span>
+              )}
+            </button>
+
+            {bookmarksMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setBookmarksMenuOpen(false)}
+                />
+                <div
+                  data-testid="bookmarks-popover"
+                  className="absolute top-full left-1/2 z-40 mt-1.5 w-68 -translate-x-1/2 rounded-xl border border-slate-700/80 bg-slate-900/98 p-2.5 text-xs shadow-2xl backdrop-blur-md"
+                >
+                  <div className="mb-2 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Viewport Bookmarks & Regional Crops
+                  </div>
+                  <div className="mb-2 flex gap-1.5">
+                    <input
+                      type="text"
+                      data-testid="bookmark-name-input"
+                      placeholder="Save current view as…"
+                      value={bookmarkDraftName}
+                      onChange={(e) => setBookmarkDraftName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleSaveCurrentBookmark();
+                      }}
+                      className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="bookmark-save-btn"
+                      onClick={() => void handleSaveCurrentBookmark()}
+                      className="inline-flex items-center gap-1 rounded-md bg-sky-500 px-2 py-1 font-semibold text-slate-950 hover:bg-sky-400"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Save
+                    </button>
+                  </div>
+
+                  {(meta?.bookmarks?.length ?? 0) === 0 ? (
+                    <p className="py-2 text-center text-[11px] text-slate-500">
+                      Zoom to any region and save a bookmark to jump back or export regional crops.
+                    </p>
+                  ) : (
+                    <div className="flex max-h-48 flex-col gap-1 overflow-y-auto">
+                      {meta?.bookmarks.map((bm) => (
+                        <div
+                          key={bm.id}
+                          data-testid={`bookmark-item-${bm.name}`}
+                          className="flex items-center justify-between gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1.5"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setViewMode("2d");
+                              canvasHandleRef.current?.jumpToBookmark(bm);
+                              setBookmarksMenuOpen(false);
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate font-medium text-slate-200 hover:text-sky-300">
+                              {bm.name}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500">
+                              {bm.center_lat_deg.toFixed(0)}°, {bm.center_lon_deg.toFixed(0)}° ·{" "}
+                              {bm.zoom.toFixed(1)}×
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete bookmark"
+                            onClick={() => void handleDeleteBookmark(bm.id)}
+                            className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
-        {/* Right Actions: Zen Focus + Simulate */}
+        {/* Right Actions: Export + Split Sim-Res / Simulate + Zen */}
         <div className="flex items-center gap-2">
           {simRunning && simProgress && (
             <div
@@ -887,11 +1399,66 @@ export function App() {
               className="flex items-center gap-1.5 text-xs text-sky-300"
             >
               <Activity className="h-3.5 w-3.5 animate-pulse" />
-              <span className="hidden md:inline">
+              <span className="hidden xl:inline">
                 {simProgress.stage_label} ({Math.round(simProgress.fraction * 100)}%)
               </span>
             </div>
           )}
+
+          <button
+            type="button"
+            data-testid="export-btn"
+            title="Creator & Game-Dev Export Pack (⇧⌘E)"
+            onClick={() => setExportOpen(true)}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
+          >
+            <Download className="h-3 w-3 text-sky-400" />
+            <span className="hidden sm:inline">Export</span>
+          </button>
+
+          {/* Split Simulation Resolution Selector + Simulate Button */}
+          <div className="flex items-center overflow-hidden rounded-md border border-sky-500/50 bg-slate-950 shadow-xs">
+            <select
+              aria-label="Simulation grid resolution"
+              data-testid="sim-res-select"
+              disabled={simRunning}
+              value={`${simGrid.width}x${simGrid.height}`}
+              onChange={(e) => {
+                const [wRaw, hRaw] = e.target.value.split("x");
+                const w = Number(wRaw);
+                const h = Number(hRaw);
+                if (w > 0 && h > 0) {
+                  setSimGrid({ width: w, height: h });
+                  setParamsDirty(true);
+                }
+              }}
+              className="h-6.5 border-r border-slate-800 bg-slate-900 px-1.5 font-mono text-[10px] text-slate-300 focus:outline-none disabled:opacity-50"
+            >
+              {SIM_GRID_PRESETS.map((preset) => (
+                <option key={preset.id} value={`${preset.width}x${preset.height}`}>
+                  {preset.width}×{preset.height}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              data-testid="simulate-button"
+              title="Run climate & hydrology simulation (⌘↵)"
+              disabled={simRunning || !meta}
+              onClick={() => void handleSimulate()}
+              className="relative inline-flex h-6.5 items-center gap-1.5 bg-sky-500 px-2.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {simStale && (
+                <span
+                  title="Parameters or terrain changed since last simulation"
+                  className="h-2 w-2 rounded-full bg-amber-950 ring-2 ring-amber-300"
+                />
+              )}
+              <Play className="h-3 w-3 fill-current" />
+              <span>{simRunning ? "Simulating..." : "Simulate"}</span>
+            </button>
+          </div>
+
           <button
             type="button"
             data-testid="zen-mode-btn"
@@ -904,24 +1471,7 @@ export function App() {
             }`}
           >
             <Maximize2 className="h-3 w-3" />
-            <span className="hidden sm:inline">{isZen ? "Panels" : "Zen"}</span>
-          </button>
-          <button
-            type="button"
-            data-testid="simulate-button"
-            title="Run climate & hydrology simulation (⌘↵)"
-            disabled={simRunning || !meta}
-            onClick={() => void handleSimulate()}
-            className="relative inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 shadow-xs transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {simStale && (
-              <span
-                title="Parameters or terrain changed since last simulation"
-                className="h-2 w-2 rounded-full bg-amber-950 ring-2 ring-amber-300"
-              />
-            )}
-            <Play className="h-3 w-3 fill-current" />
-            <span>{simRunning ? "Simulating..." : "Simulate"}</span>
+            <span className="hidden md:inline">{isZen ? "Panels" : "Zen"}</span>
           </button>
         </div>
       </header>
@@ -1543,9 +2093,9 @@ export function App() {
         </div>
       </div>
 
-      {/* Subtle Toast Banner */}
+      {/* Subtle Toast Banner (positioned cleanly above bottom TimelineBar HUD) */}
       {toastMessage && (
-        <div className="pointer-events-none fixed bottom-10 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900/95 px-3 py-1.5 text-xs text-slate-200 shadow-xl backdrop-blur-md">
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900/95 px-3 py-1.5 text-xs text-slate-200 shadow-xl backdrop-blur-md">
           {toastMessage}
         </div>
       )}
@@ -1573,19 +2123,35 @@ export function App() {
           {meta && (
             <span className="border-l border-slate-800 pl-3 font-mono">
               {meta.engine_id} v{meta.engine_version}
+              {runtimeMode === "http-dev" ? " · dev" : ""}
             </span>
           )}
         </div>
       </footer>
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      <NewWorldModal
-        open={newWorldOpen}
-        busy={creatingWorld}
-        onClose={() => setNewWorldOpen(false)}
-        onCreateWorld={handleCreateWorld}
-        onImportHeightmap={handleImportHeightmap}
-      />
+      {newWorldOpen && (
+        <NewWorldModal
+          open={newWorldOpen}
+          busy={creatingWorld}
+          onClose={() => setNewWorldOpen(false)}
+          onOpenProject={() => void handleOpenProject()}
+          onCreateWorld={handleCreateWorld}
+          onImportHeightmap={handleImportHeightmap}
+        />
+      )}
+      {exportOpen && (
+        <ExportModal
+          open={exportOpen}
+          hasSimulation={Boolean(meta?.has_simulation)}
+          activeLayer={activeLayer}
+          selectedMonth={selectedMonth}
+          bookmarks={meta?.bookmarks ?? []}
+          isTauri={runtimeMode === "tauri"}
+          onClose={() => setExportOpen(false)}
+          onRunExport={handleRunExport}
+        />
+      )}
     </div>
   );
 }

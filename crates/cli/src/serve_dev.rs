@@ -12,7 +12,7 @@ use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, DirtyPatch, EngineError,
     ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
     SimConfig, SimObserver, SimProgress, SimProgressEvent, SimSummary, SyntheticWorldKind,
-    WorldState,
+    ViewportBookmark, WorldState,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
@@ -69,6 +69,16 @@ struct SimulateRequest {
     params: PlanetParams,
     sim_width: Option<usize>,
     sim_height: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameWorldRequest {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetBookmarksRequest {
+    bookmarks: Vec<ViewportBookmark>,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,8 +229,23 @@ fn handle_request(request: Request, state: &Arc<ServerState>) {
         (Method::Post, "/api/world/import-heightmap") => {
             handle_import_heightmap(request, query, state);
         }
+        (Method::Post, "/api/world/rename") => {
+            handle_rename_world(request, state);
+        }
+        (Method::Post, "/api/world/bookmarks") => {
+            handle_set_bookmarks(request, state);
+        }
+        (Method::Get, "/api/world/project/save") => {
+            handle_save_project(request, state);
+        }
+        (Method::Post, "/api/world/project/load") => {
+            handle_load_project(request, state);
+        }
         (Method::Post, "/api/world/export") => {
             handle_export(request, state);
+        }
+        (Method::Post, "/api/world/export-download") => {
+            handle_export_download(request, state);
         }
         _ => {
             respond_error(request, 404, &format!("route not found: {path}"));
@@ -535,6 +560,87 @@ fn respond_dirty_patch(request: Request, patch: &DirtyPatch) {
     let _ = request.respond(resp);
 }
 
+fn handle_rename_world(mut request: Request, state: &Arc<ServerState>) {
+    let body: RenameWorldRequest = match read_json_body(&mut request) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let Ok(mut world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let meta = world.rename_world(body.name);
+    drop(world);
+    respond_json(request, 200, &meta);
+}
+
+fn handle_set_bookmarks(mut request: Request, state: &Arc<ServerState>) {
+    let body: SetBookmarksRequest = match read_json_body(&mut request) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let Ok(mut world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let result = world.set_bookmarks(body.bookmarks);
+    drop(world);
+    match result {
+        Ok(meta) => respond_json(request, 200, &meta),
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn handle_save_project(request: Request, state: &Arc<ServerState>) {
+    let Ok(world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let filename = format!("{}.aether", slugify_name(&world.meta().name));
+    let result = world.save_project_bytes();
+    drop(world);
+    match result {
+        Ok(bytes) => {
+            let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+            add_cors_headers(&mut resp);
+            push_header(&mut resp, "Content-Type", "application/octet-stream");
+            push_header(&mut resp, "X-Aether-Filename", &filename);
+            push_header(&mut resp, "Cache-Control", "no-store");
+            let _ = request.respond(resp);
+        }
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn handle_load_project(mut request: Request, state: &Arc<ServerState>) {
+    let mut bytes = Vec::new();
+    if let Err(err) = request.as_reader().read_to_end(&mut bytes) {
+        respond_error(
+            request,
+            400,
+            &format!("failed to read project archive: {err}"),
+        );
+        return;
+    }
+    state.cancel_sim.store(true, Ordering::SeqCst);
+    let Ok(mut world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let result = world.load_project_bytes(&bytes);
+    drop(world);
+    match result {
+        Ok(meta) => respond_json(request, 200, &meta),
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
 fn handle_export(mut request: Request, state: &Arc<ServerState>) {
     let req: ExportRequest = match read_json_body(&mut request) {
         Ok(parsed) => parsed,
@@ -552,8 +658,56 @@ fn handle_export(mut request: Request, state: &Arc<ServerState>) {
     drop(world);
 
     match result {
-        Ok(()) => respond_json(request, 200, &serde_json::json!({ "status": "ok" })),
+        Ok(report) => respond_json(request, 200, &report),
         Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn handle_export_download(mut request: Request, state: &Arc<ServerState>) {
+    let req: ExportRequest = match read_json_body(&mut request) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+
+    let Ok(world) = state.world.lock() else {
+        respond_error(request, 500, "world state lock poisoned");
+        return;
+    };
+    let result = world.export_to_bytes(&req);
+    drop(world);
+
+    match result {
+        Ok(out) => {
+            let mut resp = Response::from_data(out.bytes).with_status_code(StatusCode(200));
+            add_cors_headers(&mut resp);
+            push_header(&mut resp, "Content-Type", out.content_type);
+            push_header(&mut resp, "X-Aether-Filename", &out.filename);
+            push_header(&mut resp, "Cache-Control", "no-store");
+            let _ = request.respond(resp);
+        }
+        Err(err) => respond_engine_error(request, &err),
+    }
+}
+
+fn slugify_name(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "world".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -722,7 +876,9 @@ fn respond_engine_error(request: Request, err: &EngineError) {
         | EngineError::InvalidParameter { .. }
         | EngineError::NonFiniteValue { .. }
         | EngineError::GridDimensionMismatch { .. }
-        | EngineError::InvalidImage { .. } => 400,
+        | EngineError::InvalidImage { .. }
+        | EngineError::InvalidProject { .. }
+        | EngineError::ExportFailed { .. } => 400,
         EngineError::SolverNotConverged { .. } => 500,
     };
     respond_error(request, status, &err.to_string());
@@ -735,7 +891,7 @@ fn add_cors_headers<R: Read>(resp: &mut Response<R>) {
     push_header(
         resp,
         "Access-Control-Expose-Headers",
-        "X-Aether-Width, X-Aether-Height, X-Aether-Dtype, X-Aether-Grid, X-Aether-Month",
+        "X-Aether-Width, X-Aether-Height, X-Aether-Dtype, X-Aether-Grid, X-Aether-Month, X-Aether-Filename",
     );
 }
 

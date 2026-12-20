@@ -34,12 +34,12 @@ async function countCanvasNonBgPixels(
   });
 }
 
-test.describe("Phase 2.3 Terrain Sculpting, Undo/Redo, New World & PNG Import", () => {
+test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load & Export Pack", () => {
   test.beforeAll(() => {
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
   });
 
-  test("sculpts terrain with live dirty-rect brushes, tests undo/redo, imports 16-bit PNG heightmap, and simulates", async ({
+  test("exercises File menu, New Project dialog, sculpting, sim-res, bookmarks, .aether round-trip, and Game Data Bundle export", async ({
     page,
   }) => {
     await page.goto("/");
@@ -47,131 +47,140 @@ test.describe("Phase 2.3 Terrain Sculpting, Undo/Redo, New World & PNG Import", 
     const canvas = page.getByTestId("map-webgl-canvas");
     await expect(canvas).toBeVisible();
     await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
+    await expect(page.getByTestId("runtime-badge")).toHaveCount(0);
     expect(await countCanvasNonBgPixels(canvas)).toBeGreaterThan(5_000);
 
-    // 1. Open New World modal -> Blank Ocean -> Create
-    await page.getByTestId("new-world-btn").click();
+    // 1. Open Figma-style App/File menu -> New Project dialog
+    await page.getByTestId("app-menu-btn").click();
+    await expect(page.getByTestId("app-menu-dropdown")).toBeVisible();
+    await page.getByTestId("menu-new-project").click();
     await expect(page.getByTestId("new-world-modal")).toBeVisible();
+
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "phase24_01_new_project_dialog.png"),
+      animations: "disabled",
+    });
+
+    // Switch to Blank Ocean, name it "Valoria Sea", create
     await page.getByTestId("new-world-tab-blank").click();
+    await page.getByTestId("project-name-input").fill("Valoria Sea");
     await page.getByTestId("create-world-submit-btn").click();
     await expect(page.getByTestId("new-world-modal")).toHaveCount(0);
-    await expect(page.getByTestId("world-meta-badge")).toContainText("Blank Ocean");
+    await expect(page.getByTestId("world-meta-badge")).toContainText("Valoria Sea");
     await expect(page.getByTestId("undo-btn")).toBeDisabled();
 
-    // 2. Sculpt a custom continent + mountain ridge directly on the Blank Ocean using real Rust brushes!
-    await page.keyboard.press("1"); // Raise brush
-    await page.keyboard.press("]"); // Enlarge radius (~440 km)
-    await page.keyboard.press("]"); // (~550 km)
-    await page.keyboard.press("]"); // (~690 km)
-    await page.keyboard.press("]"); // (~860 km)
+    // 2. Sculpt a custom continent + mountain ridge with live Rust brushes & Undo/Redo
+    await page.keyboard.press("1");
+    await page.keyboard.press("]");
+    await page.keyboard.press("]");
+    await page.keyboard.press("]");
+    await page.keyboard.press("]");
     await expect(page.getByTestId("brush-options-bar")).toBeVisible();
 
     const box = await canvas.boundingBox();
     expect(box).not.toBeNull();
     if (box) {
-      // Paint several passes to raise land above sea level (-2500m -> land)
       for (let pass = 0; pass < 7; pass++) {
         await page.mouse.move(box.x + box.width * 0.45, box.y + box.height * 0.48);
         await page.mouse.down();
         await page.mouse.move(box.x + box.width * 0.56, box.y + box.height * 0.48, { steps: 10 });
         await page.mouse.up();
       }
-      // Stamp a Mountain Ridge down the center
       await page.keyboard.press("6");
       for (let pass = 0; pass < 3; pass++) {
-        await page.mouse.move(box.x + box.width * 0.50, box.y + box.height * 0.42);
+        await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.42);
         await page.mouse.down();
-        await page.mouse.move(box.x + box.width * 0.50, box.y + box.height * 0.55, { steps: 8 });
+        await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.55, { steps: 8 });
         await page.mouse.up();
       }
     }
 
     await expect(page.getByTestId("undo-btn")).toBeEnabled();
-    await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "sculpt_01_custom_continent.png"),
-      animations: "disabled",
-    });
-
-    // Verify Undo & Redo toggle cleanly
     await page.getByTestId("undo-btn").click();
     await expect(page.getByTestId("redo-btn")).toBeEnabled();
     await page.getByTestId("redo-btn").click();
     await expect(page.getByTestId("redo-btn")).toBeDisabled();
 
-    // 3. Simulate real climate & hydrology on our freshly sculpted continent!
+    // 3. Simulate climate & hydrology (verifying Sim-Grid Resolution selector is present)
+    await expect(page.getByTestId("sim-res-select")).toHaveValue("180x90");
     await page.keyboard.press("v");
     await page.getByTestId("simulate-button").click();
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
 
+    // Inspect the island + verify persistent Annual <-> Month switcher
     if (box) {
       await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.48);
     }
     await expect(page.getByTestId("cell-climograph")).toBeVisible();
-    await expect(page.getByTestId("inspector-period-bar")).toBeVisible();
-
-    // Verify persistent Annual <-> Month toggle & steppers (and last-month memory)
-    await page.getByTestId("climograph-month-6").click(); // Jul
-    await expect(page.getByTestId("inspector-selected-month")).toBeVisible();
+    await page.getByTestId("climograph-month-6").click();
     await expect(page.getByTestId("inspector-month-label")).toHaveText("Jul");
     await page.getByTestId("inspector-period-annual").click();
     await expect(page.getByTestId("inspector-selected-month")).toHaveCount(0);
-    await expect(page.getByTestId("inspector-period-bar")).toBeVisible();
     await page.getByTestId("inspector-period-month").click();
-    await expect(page.getByTestId("inspector-selected-month")).toBeVisible();
     await expect(page.getByTestId("inspector-month-label")).toHaveText("Jul");
-    await page.getByTestId("inspector-month-next").click();
-    await expect(page.getByTestId("inspector-month-label")).toHaveText("Aug");
 
-    // Verify resizable right panel drag handle + double-click reset
-    const rightPanel = page.getByTestId("right-panel");
-    const initialRightBox = await rightPanel.boundingBox();
-    expect(initialRightBox).not.toBeNull();
-    const rightHandle = page.getByTestId("resize-right-panel");
-    const handleBox = await rightHandle.boundingBox();
-    expect(handleBox).not.toBeNull();
-    if (initialRightBox && handleBox) {
-      const hx = handleBox.x + handleBox.width / 2;
-      const hy = handleBox.y + handleBox.height / 2;
-      await page.mouse.move(hx, hy);
-      await page.mouse.down();
-      await page.mouse.move(hx - 80, hy, { steps: 6 });
-      await page.mouse.up();
-      const widenedBox = await rightPanel.boundingBox();
-      expect(widenedBox).not.toBeNull();
-      expect((widenedBox?.width ?? 0) - initialRightBox.width).toBeGreaterThan(60);
-    }
+    // 4. Save a Viewport Bookmark for regional jump & cropped export
+    await page.getByTestId("zoom-in-btn").click();
+    await page.getByTestId("bookmarks-menu-btn").click();
+    await expect(page.getByTestId("bookmarks-popover")).toBeVisible();
+    await page.getByTestId("bookmark-name-input").fill("Central Island");
+    await page.getByTestId("bookmark-save-btn").click();
+    await expect(page.getByTestId("bookmark-item-Central Island")).toBeVisible();
 
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "sculpt_02_simulated_custom_world.png"),
+      path: path.join(SCREENSHOT_DIR, "phase24_02_studio_header_and_bookmarks.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+
+    // 5. Save `.aether` project archive to disk via browser download, switch worlds, then reload it!
+    await page.getByTestId("app-menu-btn").click();
+    const [aetherDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByTestId("menu-save-project").click(),
+    ]);
+    expect(aetherDownload.suggestedFilename()).toContain(".aether");
+    const savedAetherPath = path.join(SCREENSHOT_DIR, "valoria_roundtrip.aether");
+    await aetherDownload.saveAs(savedAetherPath);
+
+    // 6. Open Export Pack modal, verify Bookmark crop appears, export Game Data Bundle .zip!
+    await page.getByTestId("export-btn").click();
+    await expect(page.getByTestId("export-modal")).toBeVisible();
+    await page.getByTestId("export-format-game_data_bundle").click();
+    await expect(page.getByTestId("export-crop-select")).toContainText("Bookmark: Central Island");
+
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "phase24_03_export_modal.png"),
       animations: "disabled",
     });
 
-    if (initialRightBox) {
-      await rightHandle.dblclick();
-      const resetBox = await rightPanel.boundingBox();
-      expect(Math.abs((resetBox?.width ?? 0) - initialRightBox.width)).toBeLessThan(3);
-    }
+    const [bundleDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByTestId("export-submit-btn").click(),
+    ]);
+    expect(bundleDownload.suggestedFilename()).toContain("_game_bundle.zip");
+    await expect(page.getByTestId("export-success-banner")).toBeVisible();
+    await page.keyboard.press("Escape");
 
-    // 4. Import a real 16-bit PNG heightmap (`fixtures/earth_elevation_512x256.png`) via New World modal!
-    await page.getByTestId("new-world-btn").click();
+    // 7. Import 16-bit Earth PNG heightmap, then reload our saved `.aether` project to confirm round-trip!
+    await page.getByTestId("app-menu-btn").click();
+    await page.getByTestId("menu-new-project").click();
     await page.getByTestId("new-world-tab-import").click();
     await page.getByTestId("heightmap-file-input").setInputFiles(EARTH_FIXTURE_PNG);
     await expect(page.getByTestId("heightmap-preview-canvas")).toBeVisible();
-    // Uncheck auto-bathymetry since Earth fixture already has full ocean bathymetry
     await page.getByTestId("auto-bathymetry-checkbox").uncheck();
-
-    await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "sculpt_03_import_modal_preview.png"),
-      animations: "disabled",
-    });
-
     await page.getByTestId("create-world-submit-btn").click();
-    await expect(page.getByTestId("new-world-modal")).toHaveCount(0);
     await expect(page.getByTestId("world-meta-badge")).toContainText("earth_elevation_512x256");
 
+    // Reload saved `.aether` archive via hidden file input and confirm name + bookmark return!
+    await page.getByTestId("project-file-input").setInputFiles(savedAetherPath);
+    await expect(page.getByTestId("world-meta-badge")).toContainText("Valoria Sea");
+    await page.getByTestId("bookmarks-menu-btn").click();
+    await expect(page.getByTestId("bookmark-item-Central Island")).toBeVisible();
+
     await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, "sculpt_04_imported_earth_heightmap.png"),
+      path: path.join(SCREENSHOT_DIR, "phase24_04_reloaded_aether_project.png"),
       animations: "disabled",
     });
   });

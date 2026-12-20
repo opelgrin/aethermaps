@@ -11,14 +11,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aether_engine::{
-    Biome, ClassificationMaps, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT,
-    DEFAULT_SIM_WIDTH, EditProducts, Grid, HydrologyConfig, HydrologyMaps, KoppenClass,
-    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
-    SyntheticWorldKind, WorldElevation, classify_sim_grid, generate_synthetic_world,
-    koppen_agreement, simulate_climate, stream_edit_climate,
+    Biome, BundleEncoding, BundleResolution, ClassificationMaps, DEFAULT_EDIT_HEIGHT,
+    DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, EditProducts, ExportFormat,
+    ExportMonthlyLayer, ExportOverlayConfig, ExportRequest, GeoCropBounds, Grid, HydrologyConfig,
+    HydrologyMaps, KoppenClass, LayerId, NoopObserver, PlanetParams, SEAWATER_FREEZING_C,
+    SimClimate, SimConfig, SimObserver, SimProgress, SimStage, SyntheticWorldKind, WorldElevation,
+    WorldState, classify_sim_grid, generate_synthetic_world, koppen_agreement, simulate_climate,
+    stream_edit_climate,
 };
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
 use crate::fixtures::{EarthFixtures, OceanSstContrast};
@@ -212,6 +214,124 @@ enum Command {
         #[arg(long, default_value_t = false)]
         pre_simulate: bool,
     },
+    /// Headless Creator & Game-Dev Export Pack sharing the exact `crates/engine` pipeline as the UI.
+    Export {
+        /// Optional `.aether` project file to load (if omitted, generates `--world` preset).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Preset world to generate when `--project` is omitted.
+        #[arg(long, value_enum, default_value_t = DevWorldPreset::Cordillera)]
+        world: DevWorldPreset,
+        /// Output file or directory path (`.zip` extension automatically archives multi-file exports).
+        #[arg(long)]
+        out: PathBuf,
+        /// Export format (`png-render`, `heightmap-16bit`, `categorical-masks`, `game-data-bundle`).
+        #[arg(long, value_enum, default_value_t = CliExportFormat::GameDataBundle)]
+        format: CliExportFormat,
+        /// Display layer for `png-render` (e.g. `elevation`, `biome`, `koppen`, `temperature`, `precipitation`).
+        #[arg(long)]
+        layer: Option<String>,
+        /// Optional single month (`0..11`) for `png-render`.
+        #[arg(long)]
+        month: Option<usize>,
+        /// Emit all 12 months (`01_jan.png`..`12_dec.png`) for `png-render`.
+        #[arg(long, default_value_t = false)]
+        monthly_sequence: bool,
+        /// Disable hillshade on `png-render`.
+        #[arg(long, default_value_t = false)]
+        no_hillshade: bool,
+        /// Disable coastlines on `png-render`.
+        #[arg(long, default_value_t = false)]
+        no_coastlines: bool,
+        /// Disable lake overlay on `png-render`.
+        #[arg(long, default_value_t = false)]
+        no_lakes: bool,
+        /// Disable river overlay on `png-render`.
+        #[arg(long, default_value_t = false)]
+        no_rivers: bool,
+        /// Disable legend footer bar on `png-render`.
+        #[arg(long, default_value_t = false)]
+        no_legend: bool,
+        /// Optional saved bookmark name from `.aether` whose regional crop should be exported.
+        #[arg(long)]
+        bookmark: Option<String>,
+        /// Optional explicit regional crop `lat_min,lat_max,lon_min,lon_max` (degrees).
+        #[arg(long)]
+        crop: Option<String>,
+        /// Encoding for `game-data-bundle` (`raw-binary` or `png-16bit`).
+        #[arg(long, value_enum, default_value_t = CliBundleEncoding::RawBinary)]
+        encoding: CliBundleEncoding,
+        /// Resolution for monthly layers in `game-data-bundle` (`edit-grid` or `sim-grid`).
+        #[arg(long, value_enum, default_value_t = CliBundleResolution::EditGrid)]
+        bundle_res: CliBundleResolution,
+        /// Archive multi-file exports into a `.zip` file.
+        #[arg(long, default_value_t = false)]
+        zip: bool,
+        /// Comma-separated monthly layers for `game-data-bundle` (e.g. `temperature,precipitation,wind_u,wind_v`).
+        #[arg(long, value_delimiter = ',')]
+        monthly: Vec<String>,
+        /// Optional simulation grid width override.
+        #[arg(long)]
+        sim_width: Option<usize>,
+        /// Optional simulation grid height override.
+        #[arg(long)]
+        sim_height: Option<usize>,
+        /// Edit grid width when generating a preset world without `--project`.
+        #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
+        edit_width: usize,
+        /// Edit grid height when generating a preset world without `--project`.
+        #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
+        edit_height: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliExportFormat {
+    PngRender,
+    Heightmap16Bit,
+    CategoricalMasks,
+    GameDataBundle,
+}
+
+impl From<CliExportFormat> for ExportFormat {
+    fn from(value: CliExportFormat) -> Self {
+        match value {
+            CliExportFormat::PngRender => Self::PngRender,
+            CliExportFormat::Heightmap16Bit => Self::Heightmap16Bit,
+            CliExportFormat::CategoricalMasks => Self::CategoricalMasks,
+            CliExportFormat::GameDataBundle => Self::GameDataBundle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBundleEncoding {
+    RawBinary,
+    Png16Bit,
+}
+
+impl From<CliBundleEncoding> for BundleEncoding {
+    fn from(value: CliBundleEncoding) -> Self {
+        match value {
+            CliBundleEncoding::RawBinary => Self::RawBinary,
+            CliBundleEncoding::Png16Bit => Self::Png16Bit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBundleResolution {
+    EditGrid,
+    SimGrid,
+}
+
+impl From<CliBundleResolution> for BundleResolution {
+    fn from(value: CliBundleResolution) -> Self {
+        match value {
+            CliBundleResolution::EditGrid => Self::EditGrid,
+            CliBundleResolution::SimGrid => Self::SimGrid,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -261,7 +381,213 @@ fn main() -> Result<()> {
             seed,
             pre_simulate,
         }),
+        Command::Export {
+            project,
+            world,
+            out,
+            format,
+            layer,
+            month,
+            monthly_sequence,
+            no_hillshade,
+            no_coastlines,
+            no_lakes,
+            no_rivers,
+            no_legend,
+            bookmark,
+            crop,
+            encoding,
+            bundle_res,
+            zip,
+            monthly,
+            sim_width,
+            sim_height,
+            edit_width,
+            edit_height,
+        } => run_cli_export(&CliExportArgs {
+            project,
+            world,
+            out,
+            format: format.into(),
+            layer,
+            month,
+            monthly_sequence,
+            overlays: ExportOverlayConfig {
+                hillshade: !no_hillshade,
+                coastlines: !no_coastlines,
+                lakes: !no_lakes,
+                rivers: !no_rivers,
+                include_legend: !no_legend,
+            },
+            bookmark,
+            crop,
+            encoding: encoding.into(),
+            bundle_res: bundle_res.into(),
+            zip,
+            monthly,
+            sim_width,
+            sim_height,
+            edit_width,
+            edit_height,
+        }),
     }
+}
+
+struct CliExportArgs {
+    project: Option<PathBuf>,
+    world: DevWorldPreset,
+    out: PathBuf,
+    format: ExportFormat,
+    layer: Option<String>,
+    month: Option<usize>,
+    monthly_sequence: bool,
+    overlays: ExportOverlayConfig,
+    bookmark: Option<String>,
+    crop: Option<String>,
+    encoding: BundleEncoding,
+    bundle_res: BundleResolution,
+    zip: bool,
+    monthly: Vec<String>,
+    sim_width: Option<usize>,
+    sim_height: Option<usize>,
+    edit_width: usize,
+    edit_height: usize,
+}
+
+fn parse_crop_arg(raw: &str) -> Result<GeoCropBounds> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| {
+            format!("invalid --crop `{raw}` (expected lat_min,lat_max,lon_min,lon_max)")
+        })?;
+    if parts.len() != 4 {
+        bail!("--crop requires 4 comma-separated numbers: lat_min,lat_max,lon_min,lon_max");
+    }
+    let bounds = GeoCropBounds {
+        lat_min_deg: parts[0],
+        lat_max_deg: parts[1],
+        lon_min_deg: parts[2],
+        lon_max_deg: parts[3],
+    };
+    bounds.validate()?;
+    Ok(bounds)
+}
+
+fn parse_monthly_layer(name: &str) -> Result<ExportMonthlyLayer> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "temperature" | "temp" => Ok(ExportMonthlyLayer::Temperature),
+        "precipitation" | "precip" => Ok(ExportMonthlyLayer::Precipitation),
+        "soil_moisture" | "soil" => Ok(ExportMonthlyLayer::SoilMoisture),
+        "runoff" => Ok(ExportMonthlyLayer::Runoff),
+        "wind_u" => Ok(ExportMonthlyLayer::WindU),
+        "wind_v" => Ok(ExportMonthlyLayer::WindV),
+        "sst" => Ok(ExportMonthlyLayer::Sst),
+        "sea_ice_mask" | "sea_ice" => Ok(ExportMonthlyLayer::SeaIceMask),
+        "ocean_current_u" => Ok(ExportMonthlyLayer::OceanCurrentU),
+        "ocean_current_v" => Ok(ExportMonthlyLayer::OceanCurrentV),
+        other => bail!("unknown monthly export layer `{other}`"),
+    }
+}
+
+fn run_cli_export(args: &CliExportArgs) -> Result<()> {
+    let mut state = if let Some(proj_path) = &args.project {
+        let mut ws = WorldState::new_default_demo()?;
+        ws.load_project_path(proj_path)
+            .with_context(|| format!("failed to load project `{}`", proj_path.display()))?;
+        ws
+    } else {
+        serve_dev::build_initial_world(&ServeDevConfig {
+            host: "127.0.0.1".to_string(),
+            port: DEFAULT_DEV_PORT,
+            world: args.world,
+            fixtures_dir: PathBuf::from("fixtures"),
+            edit_width: args.edit_width,
+            edit_height: args.edit_height,
+            seed: None,
+            pre_simulate: false,
+        })?
+    };
+
+    let parsed_layer = match &args.layer {
+        Some(raw) => Some(raw.parse::<LayerId>()?),
+        None => None,
+    };
+
+    let needs_sim = match args.format {
+        ExportFormat::Heightmap16Bit => false,
+        ExportFormat::PngRender => {
+            parsed_layer != Some(LayerId::Elevation) || args.monthly_sequence
+        }
+        ExportFormat::CategoricalMasks | ExportFormat::GameDataBundle => true,
+    };
+
+    let meta = state.meta();
+    let sim_cfg = match (args.sim_width, args.sim_height) {
+        (Some(w), Some(h)) => Some(SimConfig::new(w, h)),
+        (None, None) => None,
+        _ => bail!("--sim-width and --sim-height must both be set or both omitted"),
+    };
+
+    if needs_sim {
+        let summary = state.run_simulation(meta.params, sim_cfg, &mut NoopObserver)?;
+        println!(
+            "Simulated `{}` ({}x{} edit, {}x{} sim) in {:.0} ms",
+            meta.name,
+            summary.edit_width,
+            summary.edit_height,
+            summary.sim_width,
+            summary.sim_height,
+            summary.elapsed_ms
+        );
+    }
+
+    let crop = if let Some(raw_crop) = &args.crop {
+        Some(parse_crop_arg(raw_crop)?)
+    } else if let Some(bm_name) = &args.bookmark {
+        let bm = state
+            .meta()
+            .bookmarks
+            .into_iter()
+            .find(|b| b.name.eq_ignore_ascii_case(bm_name))
+            .with_context(|| format!("bookmark `{bm_name}` not found in project"))?;
+        bm.crop_bounds
+    } else {
+        None
+    };
+
+    let monthly_layers = args
+        .monthly
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| parse_monthly_layer(s))
+        .collect::<Result<Vec<_>>>()?;
+
+    let req = ExportRequest {
+        format: args.format,
+        destination_path: args.out.display().to_string(),
+        layer: parsed_layer,
+        month: args.month,
+        include_monthly_sequence: args.monthly_sequence,
+        overlays: args.overlays,
+        crop,
+        bundle_encoding: args.encoding,
+        bundle_resolution: args.bundle_res,
+        as_zip: args.zip,
+        include_rivers_json: true,
+        monthly_layers,
+    };
+
+    let report = state.export_file(&req)?;
+    println!(
+        "Exported {:?} -> {} ({} file(s), {} bytes)",
+        report.format,
+        report.output_path,
+        report.files_written.len(),
+        report.total_bytes
+    );
+    Ok(())
 }
 
 fn run_validate(

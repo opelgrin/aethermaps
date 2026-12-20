@@ -8,11 +8,13 @@ pub mod climate_25d;
 pub mod edit_products;
 pub mod elevation;
 pub mod error;
+pub mod export;
 pub mod grid;
 pub mod hydrology;
 pub mod import;
 pub mod noise;
 pub mod params;
+pub mod project;
 pub mod sculpt;
 mod solar;
 pub mod spherical_pde;
@@ -39,6 +41,11 @@ pub use edit_products::{
 };
 pub use elevation::WorldElevation;
 pub use error::EngineError;
+pub use export::{
+    BundleEncoding, BundleResolution, ExportBytesResult, ExportFormat, ExportMonthlyLayer,
+    ExportOverlayConfig, ExportReport, ExportRequest, ExportSource, export_to_bytes,
+    export_to_path,
+};
 pub use grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col};
 pub use hydrology::{
     D8_OFFSETS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps, HydrologyStats, LakeKind,
@@ -47,6 +54,10 @@ pub use hydrology::{
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use noise::SphericalNoise;
 pub use params::PlanetParams;
+pub use project::{
+    AETHER_PROJECT_SCHEMA_VERSION, CropPixels, GeoCropBounds, ProjectManifest, ViewportBookmark,
+    decode_project_archive, encode_project_archive, load_project_file, save_project_file,
+};
 pub use sculpt::{
     BrushFalloff, BrushKind, BrushLock, BrushStroke, DirtyPatch, DirtyRect, MAX_UNDO_STEPS,
     TileUndoStack, apply_brush_to_grid, encode_effective_rect_f32,
@@ -60,8 +71,8 @@ pub use terrain::{
     generate_synthetic_world,
 };
 pub use world_state::{
-    CellClimateReport, ExportFormat, ExportRequest, LayerBinary, LayerDtype, LayerGridKind,
-    LayerId, NewWorldSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
+    SimProgressEvent, SimSummary, WorldMeta, WorldState,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).
