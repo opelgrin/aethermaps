@@ -1398,7 +1398,10 @@ export function App() {
                                   <div className="font-mono text-slate-100">
                                     {seasonalMetrics.monthTemp.toFixed(1)} °C
                                     {seasonalMetrics.monthTempDelta !== null && (
-                                      <span className="ml-1 text-[10px] text-slate-400">
+                                      <span
+                                        title={`Difference from annual mean (${(inspection.mean_temp_c ?? 0).toFixed(1)} °C)`}
+                                        className="ml-1 cursor-help text-[10px] text-slate-400 underline decoration-slate-600 decoration-dotted underline-offset-2"
+                                      >
                                         ({seasonalMetrics.monthTempDelta >= 0 ? "+" : ""}
                                         {seasonalMetrics.monthTempDelta.toFixed(1)}°)
                                       </span>
@@ -1410,7 +1413,10 @@ export function App() {
                                   <div className="font-mono text-slate-100">
                                     {Math.round(seasonalMetrics.monthPrecip)} mm
                                     {seasonalMetrics.monthPrecipSharePct !== null && (
-                                      <span className="ml-1 text-[10px] text-slate-400">
+                                      <span
+                                        title={`Share of annual precipitation (${Math.round(inspection.annual_precip_mm ?? 0)} mm/yr)`}
+                                        className="ml-1 cursor-help text-[10px] text-slate-400 underline decoration-slate-600 decoration-dotted underline-offset-2"
+                                      >
                                         ({seasonalMetrics.monthPrecipSharePct}%)
                                       </span>
                                     )}
@@ -1430,7 +1436,10 @@ export function App() {
                           </div>
                           <div>
                             <div className="text-[10px] text-slate-400">Seasonal Swing</div>
-                            <div className="font-mono text-slate-200">
+                            <div
+                              title="Warmest month minus coldest month temperature"
+                              className="cursor-help font-mono text-slate-200 underline decoration-slate-700 decoration-dotted underline-offset-2"
+                            >
                               {seasonalMetrics ? `Δ${seasonalMetrics.rangeT.toFixed(1)} °C` : "—"}
                             </div>
                           </div>
