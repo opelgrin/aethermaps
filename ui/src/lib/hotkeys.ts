@@ -133,6 +133,28 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
 }
 
 /**
+ * Routes a native-menu Undo/Redo to the focused text field instead of the terrain history.
+ *
+ * On macOS the "Undo Terrain" ⌘Z accelerator swallows the key before WKWebView can apply its
+ * own text undo, so we replay it as an editing command. Returns `true` when the focused element
+ * is editable (the caller must then skip terrain undo/redo).
+ */
+export function forwardMenuEditToTextField(
+  command: "undo" | "redo",
+  activeElement: Element | null,
+  isMac: boolean,
+): boolean {
+  if (!isEditableEventTarget(activeElement)) {
+    return false;
+  }
+  if (isMac) {
+    // Deprecated but still the only way to drive the native text-field undo stack in WebKit.
+    document.execCommand(command);
+  }
+  return true;
+}
+
+/**
  * Pure keyboard event router so every creative shortcut is deterministic and unit-testable.
  * Returns `true` when the event matched and was handled.
  */

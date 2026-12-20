@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { dispatchHotkey } from "./hotkeys";
+import { dispatchHotkey, forwardMenuEditToTextField } from "./hotkeys";
 import type { HotkeyHandlers } from "./hotkeys";
 
 function makeHandlers(): HotkeyHandlers {
@@ -73,5 +73,44 @@ describe("creative studio hotkey dispatcher", () => {
 
     expect(dispatchHotkey(ev, h)).toBe(false);
     expect(h.toggleViewMode).not.toHaveBeenCalled();
+  });
+});
+
+describe("forwardMenuEditToTextField", () => {
+  function withExecCommandSpy(run: (spy: ReturnType<typeof vi.fn>) => void): void {
+    // jsdom does not implement execCommand, so install a stub for the duration of the test.
+    const spy = vi.fn(() => true);
+    Object.defineProperty(document, "execCommand", { value: spy, configurable: true });
+    try {
+      run(spy);
+    } finally {
+      Reflect.deleteProperty(document, "execCommand");
+    }
+  }
+
+  it("leaves terrain undo to the caller when no text field is focused", () => {
+    withExecCommandSpy((spy) => {
+      const canvas = document.createElement("canvas");
+      expect(forwardMenuEditToTextField("undo", canvas, true)).toBe(false);
+      expect(forwardMenuEditToTextField("redo", null, true)).toBe(false);
+      expect(spy).not.toHaveBeenCalled();
+    });
+  });
+
+  it("replays undo/redo into a focused text field on macOS", () => {
+    withExecCommandSpy((spy) => {
+      const input = document.createElement("input");
+      expect(forwardMenuEditToTextField("undo", input, true)).toBe(true);
+      expect(forwardMenuEditToTextField("redo", input, true)).toBe(true);
+      expect(spy.mock.calls).toEqual([["undo"], ["redo"]]);
+    });
+  });
+
+  it("claims the event without replaying it on other platforms", () => {
+    withExecCommandSpy((spy) => {
+      const textarea = document.createElement("textarea");
+      expect(forwardMenuEditToTextField("undo", textarea, false)).toBe(true);
+      expect(spy).not.toHaveBeenCalled();
+    });
   });
 });

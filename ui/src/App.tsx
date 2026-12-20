@@ -21,12 +21,14 @@ import { useWorldSession } from "./hooks/useWorldSession";
 import {
   DEFAULT_BRUSH_SETTINGS,
   dispatchHotkey,
+  forwardMenuEditToTextField,
   isEditableEventTarget,
 } from "./lib/hotkeys";
 import type { ActiveTool, BrushSettings } from "./lib/hotkeys";
 import type { ViewMode } from "./webgl/types";
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
 
 function readShowWelcome(): boolean {
   try {
@@ -284,12 +286,12 @@ export function App() {
           setExportOpen(true);
           break;
         case "edit.undo":
-          if (!isEditableEventTarget(document.activeElement)) {
+          if (!forwardMenuEditToTextField("undo", document.activeElement, IS_MAC)) {
             session.handleUndo();
           }
           break;
         case "edit.redo":
-          if (!isEditableEventTarget(document.activeElement)) {
+          if (!forwardMenuEditToTextField("redo", document.activeElement, IS_MAC)) {
             session.handleRedo();
           }
           break;
