@@ -10,10 +10,10 @@ use crate::classification::{Biome, ClimateZone, KoppenClass};
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
 use crate::climate_25d::ocean::is_sea_ice;
 use crate::error::EngineError;
-use crate::grid::{Grid, f32_to_le_bytes, lat_deg_for_row, to_f32};
+use crate::grid::{BilinearStencil, BilinearX, Grid, lat_deg_for_row, to_f32};
 use crate::hydrology::{
     DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, RiverNetwork, RiverPolyline,
-    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
+    WaterBalanceSpinup, extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
 };
 use crate::palette::{biome_color, koppen_color, zone_color};
 use crate::params::PlanetParams;
@@ -23,6 +23,7 @@ use crate::solar::solar_declination_rad;
 use super::sink::{
     OutputSink, build_river_mask_cropped, build_water_mask_cropped, encode_f32_as_png16,
     encode_u8_as_png8, extract_cropped_f32, extract_cropped_u8, sample_sim_field_to_target,
+    slice_min_max_u8,
 };
 use super::{
     BundleEncoding, BundleResolution, ExportMonthlyLayer, ExportRequest, ExportSource, MONTH_NUMS,
@@ -172,16 +173,17 @@ impl<'a> BundleWriter<'a> {
         (data, min, max): (&[f32], f32, f32),
     ) -> Result<(), EngineError> {
         let (path, dtype, bytes, compress) = match self.encoding {
-            BundleEncoding::RawBinary => (
-                format!("{stem}.f32.bin"),
-                "f32_le",
-                f32_to_le_bytes(data.iter().copied()),
-                false,
-            ),
+            BundleEncoding::RawBinary => {
+                #[cfg(target_endian = "little")]
+                let raw: Cow<'_, [u8]> = Cow::Borrowed(bytemuck::cast_slice(data));
+                #[cfg(not(target_endian = "little"))]
+                let raw: Cow<'_, [u8]> = Cow::Owned(crate::grid::f32_slice_to_le_bytes(data));
+                (format!("{stem}.f32.bin"), "f32_le", raw, false)
+            }
             BundleEncoding::Png16Bit => (
                 format!("{stem}.png"),
                 "u16_png_normalized",
-                encode_f32_as_png16(data, width, height, min, max)?,
+                Cow::Owned(encode_f32_as_png16(data, width, height, min, max)?),
                 true,
             ),
         };
@@ -219,6 +221,7 @@ impl<'a> BundleWriter<'a> {
                 true,
             ),
         };
+        let (min_u8, max_u8) = slice_min_max_u8(data);
         let entry = BundleFileEntry {
             path,
             layer: layer.to_string(),
@@ -226,8 +229,8 @@ impl<'a> BundleWriter<'a> {
             units,
             width,
             height,
-            min: f32::from(data.iter().copied().min().unwrap_or(0)),
-            max: f32::from(data.iter().copied().max().unwrap_or(0)),
+            min: f32::from(min_u8),
+            max: f32::from(max_u8),
             month,
         };
         self.push_entry(entry, &bytes, compress)
@@ -287,7 +290,7 @@ pub(super) fn write_categorical_masks(
     let (ew, eh) = (elev.width(), elev.height());
     let (bounds, crop) = resolve_crop(req, ew, eh)?;
 
-    let masks = [
+    let masks: [(&str, Cow<'_, [u8]>); 4] = [
         (
             "biome_mask.png",
             extract_cropped_u8(&products.classification.biome, crop),
@@ -298,15 +301,19 @@ pub(super) fn write_categorical_masks(
         ),
         (
             "land_sea_lake_mask.png",
-            build_water_mask_cropped(elev, &products.hydrology.lake_mask, crop),
+            Cow::Owned(build_water_mask_cropped(
+                elev,
+                &products.hydrology.lake_mask,
+                crop,
+            )),
         ),
         (
             "river_network_mask.png",
-            build_river_mask_cropped(
+            Cow::Owned(build_river_mask_cropped(
                 &products.hydrology.discharge_m3ps,
                 crop,
                 DEFAULT_RIVER_MIN_DISCHARGE_M3PS,
-            ),
+            )),
         ),
     ];
     for (name, raw) in &masks {
@@ -632,17 +639,20 @@ pub(super) fn write_game_data_bundle(
                 }
                 if wants(ExportMonthlyLayer::SeaIceMask) {
                     let tw = target_grid.width();
-                    let mut ice = Vec::with_capacity(target_crop.width * target_crop.height);
-                    for dy in 0..target_crop.height {
-                        let y = target_crop.y0 + dy;
-                        let row_off = dy * target_crop.width;
-                        for dx in 0..target_crop.width {
-                            let x = (target_crop.x0 + dx) % tw;
-                            let is_ocean = *target_grid.get(x, y) < 0.0;
-                            let sst = sst_data[row_off + dx];
-                            ice.push(u8::from(is_ocean && is_sea_ice(sst)));
-                        }
-                    }
+                    let elev_slice = target_grid.as_slice();
+                    let sst_slice = sst_data.as_ref();
+                    let mut ice = vec![0_u8; target_crop.width * target_crop.height];
+                    ice.par_chunks_exact_mut(target_crop.width)
+                        .enumerate()
+                        .for_each(|(dy, dst_row)| {
+                            let elev_row = (target_crop.y0 + dy) * tw;
+                            let sst_row = dy * target_crop.width;
+                            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                                let x = (target_crop.x0 + dx) % tw;
+                                let is_ocean = elev_slice[elev_row + x] < 0.0;
+                                *dst = u8::from(is_ocean && is_sea_ice(sst_slice[sst_row + dx]));
+                            }
+                        });
                     writer.write_u8(
                         &format!("monthly/{num}/sea_ice_mask"),
                         "sea_ice_mask",
@@ -748,33 +758,56 @@ pub(super) fn clip_river_network_to_crop(
     }
 }
 
-/// Spins up root-zone soil water storage (`mm`, `f64`) for 1 full annual cycle in-place without
-/// allocating throwaway output grids.
+/// Spins up Jan-1 root-zone soil water storage (`mm`, `f64`) without allocating throwaway
+/// full-resolution monthly grids.
 ///
-/// `target_elev` is either `src.effective_edit` (edit-grid months come from
-/// [`ExportSource::edit_temp_month_c`] / [`ExportSource::edit_precip_month_mm`], so cached months
-/// are reused) or `climate.sim_elevation_m` (sim-grid months are used directly).
+/// For `BundleResolution::EditGrid`, seeds each land cell via the same sim-grid
+/// [`WaterBalanceSpinup`] used by Stage 5 hydrology (`< 1 ms` at 4K instead of a duplicate
+/// 12-month Smith–Barstad pass); for `BundleResolution::SimGrid`, runs the 1-year spinup directly
+/// on the compact simulation grid.
 fn spinup_soil_bucket(
     src: &ExportSource<'_>,
     climate: &SimClimate,
     target_elev: &Grid<f32>,
     cfg: &HydrologyConfig,
 ) -> Result<Vec<f64>, EngineError> {
-    let mut storage = vec![cfg.soil_capacity_mm * 0.5; target_elev.len()];
     let is_sim = target_elev.width() == climate.sim_elevation_m.width()
         && target_elev.height() == climate.sim_elevation_m.height();
     debug_assert!(is_sim || std::ptr::eq(target_elev, src.effective_edit));
 
+    if !is_sim {
+        let spinup = WaterBalanceSpinup::new(climate, &src.params, cfg)?;
+        let (w, h) = (target_elev.width(), target_elev.height());
+        let sim_ref = &climate.sim_elevation_m;
+        let sim_xs: Vec<BilinearX> = (0..w)
+            .map(|x| sim_ref.bilinear_x(target_elev.lon_deg(x)))
+            .collect();
+        let elev_slice = target_elev.as_slice();
+        let mut storage = vec![0.0_f64; w * h];
+        storage
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let by = sim_ref.bilinear_y(lat_deg_for_row(y, h));
+                let row_off = y * w;
+                for (x, slot) in row.iter_mut().enumerate() {
+                    if elev_slice[row_off + x] >= 0.0 {
+                        let stencil = BilinearStencil {
+                            x: sim_xs[x],
+                            y: by,
+                        };
+                        *slot = spinup.seed_land_storage_stencil(stencil);
+                    }
+                }
+            });
+        return Ok(storage);
+    }
+
+    let mut storage = vec![cfg.soil_capacity_mm * 0.5; target_elev.len()];
     for m in 0..MONTHS_PER_YEAR {
-        let (tg, pg) = if is_sim {
-            (
-                Cow::Borrowed(&climate.temperature.surface_temp_monthly_c[m]),
-                Cow::Borrowed(&climate.moisture.precip_synoptic_monthly_mm[m]),
-            )
-        } else {
-            (src.edit_temp_month_c(m)?, src.edit_precip_month_mm(m)?)
-        };
-        spinup_soil_bucket_month(&mut storage, target_elev, &tg, &pg, m, src.params, cfg);
+        let tg = &climate.temperature.surface_temp_monthly_c[m];
+        let pg = &climate.moisture.precip_synoptic_monthly_mm[m];
+        spinup_soil_bucket_month(&mut storage, target_elev, tg, pg, m, src.params, cfg);
     }
     Ok(storage)
 }

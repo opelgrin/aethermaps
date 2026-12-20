@@ -37,6 +37,7 @@ dependencies = [
 name = "aether-engine"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "image",
  "rayon",
  "serde",

@@ -7,7 +7,7 @@ import type {
   RiverNetwork,
   ViewportBookmark,
 } from "../bridge";
-import { LAYER_SPECS } from "../bridge";
+import { LAYER_SPECS, rasterAsFloat32 } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
 import {
   clampDistance3D,
@@ -23,7 +23,8 @@ import {
   zoomFromDistance3D,
 } from "../webgl/camera";
 import { buildLayerLut } from "../webgl/luts";
-import { MapRenderer } from "../webgl/MapRenderer";
+import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
+import { clampTextureDims } from "../webgl/textureScale";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
 import type {
   Camera2D,
@@ -76,9 +77,9 @@ interface WebGLMapCanvasProps {
   editHeight: number;
   dataWidth: number;
   dataHeight: number;
-  elevationBuffer: ArrayBuffer | null;
-  dataBuffer: ArrayBuffer | null;
-  lakeMaskBuffer: ArrayBuffer | null;
+  elevationBuffer: Uint8Array | null;
+  dataBuffer: Uint8Array | null;
+  lakeMaskBuffer: Uint8Array | null;
   rivers: RiverNetwork | null;
   windField: VectorFieldData | null;
   oceanCurrentField: VectorFieldData | null;
@@ -158,6 +159,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const [cam2d, setCam2d] = useState<Camera2D>(DEFAULT_CAMERA_2D);
   const [cam3d, setCam3d] = useState<Camera3D>(DEFAULT_CAMERA_3D);
   const [glError, setGlError] = useState<string | null>(null);
+  const [gpuCaps, setGpuCaps] = useState<GpuCapabilities | null>(null);
   const [contextVersion, setContextVersion] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
@@ -168,8 +170,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   // Memoize typed-array views per buffer identity (zero allocations on 120 Hz pointermove)
   const elevView = useMemo(
     () =>
-      elevationBuffer && editWidth > 0 && editHeight > 0 && elevationBuffer.byteLength === editWidth * editHeight * 4
-        ? new Float32Array(elevationBuffer)
+      elevationBuffer &&
+      editWidth > 0 &&
+      editHeight > 0 &&
+      elevationBuffer.byteLength === editWidth * editHeight * 4
+        ? rasterAsFloat32(elevationBuffer)
         : null,
     [elevationBuffer, editWidth, editHeight],
   );
@@ -177,10 +182,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const dataView = useMemo(() => {
     if (!dataBuffer || dataWidth <= 0 || dataHeight <= 0) return null;
     if (spec.dtype === "u8") {
-      return dataBuffer.byteLength === dataWidth * dataHeight ? new Uint8Array(dataBuffer) : null;
+      return dataBuffer.byteLength === dataWidth * dataHeight ? dataBuffer : null;
     }
     return dataBuffer.byteLength === dataWidth * dataHeight * 4
-      ? new Float32Array(dataBuffer)
+      ? rasterAsFloat32(dataBuffer)
       : null;
   }, [dataBuffer, dataWidth, dataHeight, spec.dtype]);
 
@@ -247,7 +252,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       }
 
       // Partial GPU texture upload via texSubImage2D + rAF-coalesced frame redraw
-      renderer.updateElevationRect(x, y, width, height, patch.elevation);
+      renderer.updateElevationRect(x, y, width, height, patch.elevation, elevView ?? undefined);
       if (patchRafRef.current === null) {
         patchRafRef.current = window.requestAnimationFrame(() => {
           patchRafRef.current = null;
@@ -356,6 +361,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         const preserveDrawingBuffer = new URLSearchParams(window.location.search).has("glReadback");
         const renderer = new MapRenderer(canvas, { preserveDrawingBuffer });
         rendererRef.current = renderer;
+        setGpuCaps(renderer.getGpuCapabilities());
         setGlError(null);
         setContextVersion((v) => v + 1);
       } catch (err) {
@@ -765,6 +771,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         ? "cursor-none"
         : "cursor-crosshair";
 
+  const gpuDisplayScale =
+    gpuCaps && editWidth > 0 && editHeight > 0
+      ? clampTextureDims(editWidth, editHeight, gpuCaps.maxTextureSize)
+      : null;
+
   return (
     <div
       ref={containerRef}
@@ -790,6 +801,18 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           onHover(null);
         }}
       />
+
+      {gpuDisplayScale?.downscaled && !glError && (
+        <div
+          role="status"
+          data-testid="gpu-downscale-notice"
+          className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-md border border-amber-500/40 bg-slate-950/85 px-2.5 py-1 text-[11px] text-amber-200 shadow-lg backdrop-blur"
+        >
+          GPU preview clamped to {gpuDisplayScale.texWidth}×{gpuDisplayScale.texHeight} (GPU
+          MAX_TEXTURE_SIZE={gpuCaps?.maxTextureSize}) — simulation & exports stay full{" "}
+          {editWidth}×{editHeight}
+        </div>
+      )}
 
       {glError && (
         <div

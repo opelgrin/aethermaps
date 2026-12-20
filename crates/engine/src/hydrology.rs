@@ -7,7 +7,7 @@
 //! even at `4096×2048`.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::f64::consts::PI;
 
 use rayon::prelude::*;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::climate::{DAYS_PER_MONTH, DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate};
 use crate::error::EngineError;
-use crate::grid::{Grid, to_f32};
+use crate::grid::{BilinearStencil, Grid, to_f32};
 use crate::params::PlanetParams;
 use crate::solar::{daily_insolation_geom, solar_declination_rad};
 
@@ -31,6 +31,22 @@ pub const DEFAULT_RIVER_MIN_DISCHARGE_M3PS: f32 = 600.0;
 
 /// Sentinel value in `flow_dir` marking an ocean cell or a terminal endorheic lake sink.
 pub const FLOW_DIR_SINK: u8 = 255;
+
+/// Sentinel value in `downstream_idx` marking an ocean cell or a terminal endorheic lake sink.
+const NO_DOWNSTREAM: u32 = u32::MAX;
+/// Temporary unvisited marker used inside `reroute_endorheic_basin_inward`.
+const BASIN_UNVISITED: u32 = u32::MAX - 1;
+
+/// Narrows a grid cell index (`usize`) to compact `u32` storage (valid up to `4.29e9` cells).
+#[inline]
+const fn cell_u32(idx: usize) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "edit grid cell indices fit in u32"
+    )]
+    let v = idx as u32;
+    v
+}
 
 /// 8-connected D8 neighbor offsets `(dx, dy)` in clockwise order starting from North.
 ///
@@ -400,10 +416,10 @@ pub fn compute_hydrology_with_config(
 /// Intermediate edit-grid annual water-balance outputs before D8 routing.
 #[derive(Debug)]
 pub(crate) struct WaterBalanceGrids {
-    annual_precip_mm: Grid<f32>,
-    annual_pet_mm: Grid<f32>,
-    annual_runoff_mm: Grid<f32>,
-    mean_soil_moisture: Grid<f32>,
+    pub(crate) annual_precip_mm: Grid<f32>,
+    pub(crate) annual_pet_mm: Grid<f32>,
+    pub(crate) annual_runoff_mm: Grid<f32>,
+    pub(crate) mean_soil_moisture: Grid<f32>,
 }
 
 /// Evaluates daily-mean extraterrestrial solar radiation `R_e` (`MJ / (m² · day)`) for
@@ -479,11 +495,28 @@ pub(crate) struct WaterBalanceAccumulator {
     cells: Vec<WaterBalanceCell>,
 }
 
+/// Land-weighted bilinear sample of sim-grid soil storage (`mm`) using a precomputed stencil.
+#[inline]
+fn land_weighted_storage_stencil(
+    storage_mm: &Grid<f32>,
+    land_weight: &Grid<f32>,
+    sim_stencil: BilinearStencil,
+    fallback_mm: f64,
+) -> f64 {
+    let land_w = f64::from(land_weight.sample_stencil(sim_stencil));
+    if land_w > 1.0e-6 {
+        f64::from(storage_mm.sample_stencil(sim_stencil)) / land_w
+    } else {
+        fallback_mm
+    }
+}
+
 /// Land-weighted bilinear sample of sim-grid soil storage (`mm`) at `(lat_deg, lon_deg)`.
 ///
 /// `storage_mm` must hold `0.0` on sim ocean cells and `land_weight` must be `1.0` on land and
 /// `0.0` on ocean, so `sample(storage) / sample(land_weight)` is the bilinear blend over land
 /// corners only. Returns `fallback_mm` when no land corner contributes.
+#[cfg(test)]
 fn land_weighted_storage_mm(
     storage_mm: &Grid<f32>,
     land_weight: &Grid<f32>,
@@ -491,12 +524,12 @@ fn land_weighted_storage_mm(
     lon_deg: f64,
     fallback_mm: f64,
 ) -> f64 {
-    let land_w = f64::from(land_weight.sample_bilinear(lat_deg, lon_deg));
-    if land_w > 1.0e-6 {
-        f64::from(storage_mm.sample_bilinear(lat_deg, lon_deg)) / land_w
-    } else {
-        fallback_mm
-    }
+    land_weighted_storage_stencil(
+        storage_mm,
+        land_weight,
+        storage_mm.bilinear_stencil(lat_deg, lon_deg),
+        fallback_mm,
+    )
 }
 
 /// Per-month constants needed to advance one row of [`WaterBalanceCell`]s.
@@ -506,12 +539,20 @@ pub(crate) struct WaterBalanceMonth {
     cfg: HydrologyConfig,
 }
 
-impl WaterBalanceAccumulator {
-    /// Runs a 2-year periodic soil-moisture spin-up on the tiny simulation grid (`< 0.3 ms`) to
-    /// obtain accurate Jan-1 initial soil storage, then seeds every edit-grid land cell from it.
+/// Compact sim-grid soil-storage spinup state (`< 0.3 ms`, `< 200 KB`) used to seed edit-grid
+/// land cells with accurate Jan-1 soil storage without allocating full-grid accumulators.
+pub(crate) struct WaterBalanceSpinup {
+    sim_init_grid: Grid<f32>,
+    sim_land_weight: Grid<f32>,
+    pub(crate) dec_by_month: [f64; MONTHS_PER_YEAR],
+    fallback_storage_mm: f64,
+    soil_capacity_mm: f64,
+}
+
+impl WaterBalanceSpinup {
+    /// Runs a 2-year periodic soil-moisture spin-up on the tiny simulation grid (`< 0.3 ms`).
     pub(crate) fn new(
         climate: &SimClimate,
-        edit_effective_elev_m: &Grid<f32>,
         params: &PlanetParams,
         cfg: &HydrologyConfig,
     ) -> Result<Self, EngineError> {
@@ -526,7 +567,6 @@ impl WaterBalanceAccumulator {
             *dec = solar_declination_rad(m, params.axial_tilt_deg, 0.0);
         }
 
-        // 1. Fast 2-year periodic spin-up on the simulation grid for exact Jan-1 initial storage.
         let mut sim_storage = vec![cfg.soil_capacity_mm * 0.5; sn];
         for _year in 0..2 {
             for (m, &dec_rad) in dec_by_month.iter().enumerate() {
@@ -558,49 +598,71 @@ impl WaterBalanceAccumulator {
         let sim_init_grid = Grid::from_vec(sw, sh, sim_storage.into_iter().map(to_f32).collect())?;
         let sim_land_weight = climate.ocean_mask.map(|&is_ocean| f32::from(is_ocean == 0));
 
-        // 2. Seed edit-grid land storage by land-weighted bilinear sampling of the spun-up sim-grid
-        //    storage: sim ocean cells hold no soil water, so they are excluded from the blend
-        //    (`Σ w·S_land / Σ w_land`) instead of dragging coastal land storage toward zero.
-        //    Edit-grid land with no sim land in its stencil (sub-grid islands) falls back to the
-        //    spin-up's half-capacity seed.
+        Ok(Self {
+            sim_init_grid,
+            sim_land_weight,
+            dec_by_month,
+            fallback_storage_mm: cfg.soil_capacity_mm * 0.5,
+            soil_capacity_mm: cfg.soil_capacity_mm,
+        })
+    }
+
+    /// Seeds one edit-grid land cell's Jan-1 soil water storage (`mm`) using a precomputed
+    /// sim-grid [`BilinearStencil`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn seed_land_storage_stencil(&self, sim_stencil: BilinearStencil) -> f64 {
+        land_weighted_storage_stencil(
+            &self.sim_init_grid,
+            &self.sim_land_weight,
+            sim_stencil,
+            self.fallback_storage_mm,
+        )
+        .clamp(0.0, self.soil_capacity_mm)
+    }
+
+    /// Seeds one edit-grid land cell's Jan-1 soil water storage (`mm`) by land-weighted bilinear
+    /// interpolation of the spun-up sim grid.
+    #[inline]
+    #[must_use]
+    pub(crate) fn seed_land_storage_mm(&self, lat_deg: f64, lon_deg: f64) -> f64 {
+        self.seed_land_storage_stencil(self.sim_init_grid.bilinear_stencil(lat_deg, lon_deg))
+    }
+}
+
+impl WaterBalanceAccumulator {
+    /// Runs a 2-year periodic soil-moisture spin-up on the tiny simulation grid (`< 0.3 ms`) to
+    /// obtain accurate Jan-1 initial soil storage, then seeds every edit-grid land cell from it.
+    pub(crate) fn new(
+        climate: &SimClimate,
+        edit_effective_elev_m: &Grid<f32>,
+        params: &PlanetParams,
+        cfg: &HydrologyConfig,
+    ) -> Result<Self, EngineError> {
+        let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
         let w = edit_effective_elev_m.width();
         let h = edit_effective_elev_m.height();
         let elev_s = edit_effective_elev_m.as_slice();
-        let sim_init_ref = &sim_init_grid;
-        let sim_land_ref = &sim_land_weight;
-        let fallback_storage_mm = cfg.soil_capacity_mm * 0.5;
-        let cells: Vec<WaterBalanceCell> = (0..h)
-            .into_par_iter()
-            .flat_map_iter(|y| {
+        let mut cells = vec![WaterBalanceCell::default(); w * h];
+        cells
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
                 let lat = edit_effective_elev_m.lat_deg(y);
-                let row_off = y * w;
-                (0..w).map(move |x| {
-                    let storage_mm = if elev_s[row_off + x] >= 0.0 {
+                let elev_row = &elev_s[y * w..(y + 1) * w];
+                for (x, (cell, &elev_m)) in row.iter_mut().zip(elev_row).enumerate() {
+                    if elev_m >= 0.0 {
                         let lon = edit_effective_elev_m.lon_deg(x);
-                        land_weighted_storage_mm(
-                            sim_init_ref,
-                            sim_land_ref,
-                            lat,
-                            lon,
-                            fallback_storage_mm,
-                        )
-                        .clamp(0.0, cfg.soil_capacity_mm)
-                    } else {
-                        0.0
-                    };
-                    WaterBalanceCell {
-                        storage_mm,
-                        ..WaterBalanceCell::default()
+                        cell.storage_mm = spinup.seed_land_storage_mm(lat, lon);
                     }
-                })
-            })
-            .collect();
+                }
+            });
 
         Ok(Self {
             width: w,
             height: h,
             cfg: *cfg,
-            dec_by_month,
+            dec_by_month: spinup.dec_by_month,
             cells,
         })
     }
@@ -697,11 +759,11 @@ impl WaterBalanceMonth {
 }
 
 /// Priority-Flood heap entry ordered by ascending filled elevation, then cell index for exact
-/// determinism across ties.
+/// determinism across ties (`8` bytes per entry for cache-friendly heaps at 4K).
 #[derive(Debug, Clone, Copy)]
 struct FloodEntry {
     elev_m: f32,
-    idx: usize,
+    idx: u32,
 }
 
 impl PartialEq for FloodEntry {
@@ -788,11 +850,21 @@ const fn d8_neighbor(x: usize, y: usize, dir: usize, w: usize, h: usize) -> Opti
     Some((nx, ny))
 }
 
+/// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `(x, y)`, in direction order.
+#[inline]
+fn d8_neighbor_indices_xy(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    (0..8).filter_map(move |dir| d8_neighbor(x, y, dir, w, h).map(|(nx, ny)| (dir, ny * w + nx)))
+}
+
 /// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `idx`, in direction order.
 #[inline]
 fn d8_neighbor_indices(idx: usize, w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
-    let (x, y) = (idx % w, idx / w);
-    (0..8).filter_map(move |dir| d8_neighbor(x, y, dir, w, h).map(|(nx, ny)| (dir, ny * w + nx)))
+    d8_neighbor_indices_xy(idx % w, idx / w, w, h)
 }
 
 /// Narrows a D8 direction index (`0..8`) to its `u8` flow-direction code.
@@ -838,8 +910,27 @@ impl<'a> RoutingGrid<'a> {
         d8_neighbor_indices(idx, self.w, self.h)
     }
 
+    fn neighbors_xy(&self, x: usize, y: usize) -> impl Iterator<Item = (usize, usize)> {
+        d8_neighbor_indices_xy(x, y, self.w, self.h)
+    }
+
     fn cell_area_km2(&self, idx: usize) -> f64 {
         self.row_area_m2[idx / self.w] * 1.0e-6
+    }
+
+    /// Volumetric open-water net evaporation (`m³/s`, may be negative) if land cell `idx` is submerged.
+    #[inline]
+    fn cell_lake_net_evap_m3ps(
+        &self,
+        idx: usize,
+        precip_s: &[f32],
+        pet_s: &[f32],
+        cfg: &HydrologyConfig,
+    ) -> f64 {
+        let mm_yr_to_m3ps = (1.0e-3 * self.row_area_m2[idx / self.w]) / SECONDS_PER_YEAR;
+        let open_evap_mm = cfg.open_water_evap_factor * f64::from(pet_s[idx]).max(0.0);
+        let net_evap_mm = open_evap_mm - f64::from(precip_s[idx]).max(0.0);
+        net_evap_mm * mm_yr_to_m3ps
     }
 }
 
@@ -847,7 +938,9 @@ impl<'a> RoutingGrid<'a> {
 ///
 /// Factored separately from [`WaterBalanceAccumulator`] so unit tests can directly verify
 /// depression equilibrium, antimeridian river wrapping, and exact water mass conservation on
-/// synthetic elevation + runoff + PET rasters. Each numbered stage is its own helper below.
+/// synthetic elevation + runoff + PET rasters. Each numbered stage is its own helper below;
+/// transient buffers are dropped as soon as their last consumer finishes to keep `4096×2048` peak
+/// RSS bounded.
 pub(crate) fn route_hydrology_from_water_balance(
     edit_effective_elev_m: &Grid<f32>,
     wb: WaterBalanceGrids,
@@ -869,29 +962,37 @@ pub(crate) fn route_hydrology_from_water_balance(
     let surface = priority_flood_fill(&grid);
     // 2. Cycle-free flat-aware D8 flow directions on the filled surface.
     let mut routing = compute_flow_directions(&grid, &surface);
-    // 3. Per-cell local runoff & open-water net lake evaporation.
-    let fluxes = local_water_fluxes(
+    // 3. Group depressions into connected basins immediately, then drop the 64 MiB filled surface
+    //    before allocating runoff/discharge buffers.
+    let mut basins = identify_depression_basins(&grid, &surface);
+    drop(surface);
+    // 4. Per-cell volumetric local runoff (`m³/s`).
+    let (local_q_m3ps, total_runoff_m3ps) =
+        compute_local_runoff_m3ps(&grid, annual_runoff_mm.as_slice());
+    // 5. Initial exorheic flow accumulation (zero lake evaporation).
+    let mut q_acc = accumulate_discharge_dag(grid.elev_s, &routing.downstream_idx, &local_q_m3ps);
+    // 6. Emergent endorheic / exorheic lake balance (drops `q_acc` and `basins` right after).
+    let lakes = resolve_depression_lakes(
         &grid,
+        cfg,
         annual_precip_mm.as_slice(),
         annual_pet_mm.as_slice(),
-        annual_runoff_mm.as_slice(),
-        cfg,
+        &local_q_m3ps,
+        &mut basins,
+        &mut routing,
+        &mut q_acc,
     );
-    // 4. Initial exorheic flow accumulation (zero lake evaporation).
-    let mut q_acc =
-        accumulate_discharge_dag(grid.elev_s, &routing.downstream_idx, &fluxes.local_q_m3ps);
-    // 5. Depression basins & their emergent endorheic / exorheic lake balance.
-    let mut basins = identify_depression_basins(&grid, &surface);
-    let lakes =
-        resolve_depression_lakes(&grid, cfg, &fluxes, &mut basins, &mut routing, &mut q_acc);
-    // 6. Final mass-conserving discharge accumulation with lake evaporation.
-    let final_q = accumulate_discharge_with_evap(
+    drop(q_acc);
+    drop(basins);
+    // 7. Final mass-conserving discharge accumulation & scalar summary (reuses `local_q_m3ps`
+    //    in-place and avoids dense `outflow`/`evaporated` buffers).
+    let discharge = accumulate_and_summarize_discharge(
         grid.elev_s,
         &routing.downstream_idx,
-        &fluxes.local_q_m3ps,
-        &lakes.lake_evap_sink_m3ps,
+        local_q_m3ps,
+        &lakes.lake_mask,
+        &lakes.freshwater_evap_sink_m3ps,
     );
-    let discharge = summarize_discharge(grid.elev_s, &routing.downstream_idx, &final_q);
 
     Ok(HydrologyMaps {
         annual_precip_mm,
@@ -908,7 +1009,7 @@ pub(crate) fn route_hydrology_from_water_balance(
             freshwater_lake_area_km2: lakes.freshwater_lake_area_km2,
             endorheic_lake_area_km2: lakes.endorheic_lake_area_km2,
             max_discharge_m3ps: discharge.max_discharge_m3ps,
-            total_runoff_m3ps: fluxes.total_runoff_m3ps,
+            total_runoff_m3ps,
             ocean_outflow_m3ps: discharge.ocean_outflow_m3ps,
             lake_evap_m3ps: discharge.lake_evap_m3ps,
         },
@@ -928,20 +1029,30 @@ struct FilledSurface {
 fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
     let elev_s = grid.elev_s;
     let n = grid.len();
+    let w = grid.w;
+    let h = grid.h;
     let mut visited = vec![false; n];
     let mut filled_m = elev_s.to_vec();
     let mut flat_step = vec![0_u32; n];
     let mut open: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
-    let mut pit_queue: VecDeque<usize> = VecDeque::new();
+    let mut pit_queue: VecDeque<u32> = VecDeque::new();
 
     let mut ocean_count = 0_usize;
-    for (idx, &e) in elev_s.iter().enumerate() {
-        if e < 0.0 {
-            visited[idx] = true;
-            ocean_count += 1;
-            // Only push coastal ocean cells (adjacent to land) to keep the min-heap compact.
-            if grid.neighbors(idx).any(|(_, nb)| elev_s[nb] >= 0.0) {
-                open.push(Reverse(FloodEntry { elev_m: e, idx }));
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let e = elev_s[idx];
+            if e < 0.0 {
+                visited[idx] = true;
+                ocean_count += 1;
+                // Only push coastal ocean cells (adjacent to land) to keep the min-heap compact.
+                if grid.neighbors_xy(x, y).any(|(_, nb)| elev_s[nb] >= 0.0) {
+                    open.push(Reverse(FloodEntry {
+                        elev_m: e,
+                        idx: cell_u32(idx),
+                    }));
+                }
             }
         }
     }
@@ -959,15 +1070,15 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
         visited[min_idx] = true;
         open.push(Reverse(FloodEntry {
             elev_m: min_e,
-            idx: min_idx,
+            idx: cell_u32(min_idx),
         }));
     }
 
     while !open.is_empty() || !pit_queue.is_empty() {
         let c_idx = if let Some(p_idx) = pit_queue.pop_front() {
-            p_idx
+            p_idx as usize
         } else if let Some(Reverse(entry)) = open.pop() {
-            entry.idx
+            entry.idx as usize
         } else {
             break;
         };
@@ -979,16 +1090,17 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
                 continue;
             }
             visited[n_idx] = true;
-            if elev_s[n_idx] <= c_fill {
+            let ne = elev_s[n_idx];
+            if ne <= c_fill {
                 filled_m[n_idx] = c_fill;
                 flat_step[n_idx] = c_step.saturating_add(1);
-                pit_queue.push_back(n_idx);
+                pit_queue.push_back(cell_u32(n_idx));
             } else {
-                filled_m[n_idx] = elev_s[n_idx];
+                filled_m[n_idx] = ne;
                 flat_step[n_idx] = 0;
                 open.push(Reverse(FloodEntry {
-                    elev_m: elev_s[n_idx],
-                    idx: n_idx,
+                    elev_m: ne,
+                    idx: cell_u32(n_idx),
                 }));
             }
         }
@@ -1000,10 +1112,10 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
     }
 }
 
-/// D8 drainage graph (`FLOW_DIR_SINK` / `usize::MAX` on ocean cells and terminal sinks).
+/// D8 drainage graph (`FLOW_DIR_SINK` / `NO_DOWNSTREAM` on ocean cells and terminal sinks).
 struct FlowRouting {
     flow_dir: Vec<u8>,
-    downstream_idx: Vec<usize>,
+    downstream_idx: Vec<u32>,
 }
 
 /// Stage 2: cycle-free, flat-aware D8 flow directions on the filled surface.
@@ -1011,7 +1123,7 @@ fn compute_flow_directions(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> F
     let n = grid.len();
     let w = grid.w;
     let mut flow_dir = vec![FLOW_DIR_SINK; n];
-    let mut downstream_idx = vec![usize::MAX; n];
+    let mut downstream_idx = vec![NO_DOWNSTREAM; n];
 
     flow_dir
         .par_chunks_mut(w)
@@ -1025,9 +1137,10 @@ fn compute_flow_directions(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> F
                 if grid.elev_s[idx] < 0.0 {
                     continue;
                 }
-                if let Some((dir, ds)) = select_downstream_neighbor(grid, surface, idx, dists) {
+                if let Some((dir, ds)) = select_downstream_neighbor(grid, surface, x, y, idx, dists)
+                {
                     dir_row[x] = dir;
-                    ds_row[x] = ds;
+                    ds_row[x] = cell_u32(ds);
                 }
             }
         });
@@ -1038,7 +1151,7 @@ fn compute_flow_directions(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> F
     }
 }
 
-/// Picks the D8 receiver `(dir, neighbor_idx)` of land cell `idx`, or `None` for a sink.
+/// Picks the D8 receiver `(dir, neighbor_idx)` of land cell `(x, y)` / `idx`, or `None` for a sink.
 ///
 /// The receiver is always strictly lower in the lexicographic key
 /// `(filled_m, flat_step, elev_m, idx)`, which keeps the drainage graph acyclic: the steepest
@@ -1047,6 +1160,8 @@ fn compute_flow_directions(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> F
 fn select_downstream_neighbor(
     grid: &RoutingGrid<'_>,
     surface: &FilledSurface,
+    x: usize,
+    y: usize,
     idx: usize,
     dists: &[f64; 8],
 ) -> Option<(u8, usize)> {
@@ -1064,7 +1179,7 @@ fn select_downstream_neighbor(
     let mut best_flat_key = (u32::MAX, f32::INFINITY, f64::INFINITY, usize::MAX);
     let mut best_flat: Option<(u8, usize)> = None;
 
-    for (dir, n_idx) in grid.neighbors(idx) {
+    for (dir, n_idx) in grid.neighbors_xy(x, y) {
         let dist_m = dists[dir];
         let f_n = filled_m[n_idx];
         match f_n.total_cmp(&f_c) {
@@ -1103,56 +1218,38 @@ fn select_downstream_neighbor(
     best_downhill.or(best_flat)
 }
 
-/// Per-cell land water sources and sinks (`m³/s`; zero on ocean cells).
-#[expect(
-    clippy::struct_field_names,
-    reason = "explicit physical unit suffix (_m3ps) per repo convention"
-)]
-struct LocalWaterFluxes {
-    /// Runoff generated locally in each land cell.
-    local_q_m3ps: Vec<f64>,
-    /// Open-water evaporation minus precipitation were the cell submerged (may be negative).
-    lake_net_evap_m3ps: Vec<f64>,
-    /// Sum of `local_q_m3ps` over all land cells.
-    total_runoff_m3ps: f64,
-}
-
-/// Stage 3: converts annual runoff, PET and precipitation (`mm/yr`) into per-cell volumetric
-/// local runoff and potential open-water net lake evaporation (`m³/s`).
-fn local_water_fluxes(
-    grid: &RoutingGrid<'_>,
-    precip_s: &[f32],
-    pet_s: &[f32],
-    runoff_s: &[f32],
-    cfg: &HydrologyConfig,
-) -> LocalWaterFluxes {
+/// Stage 4: converts annual local runoff (`mm/yr`) into per-cell volumetric runoff (`m³/s`, zero
+/// on ocean) in parallel over rows, returning `(local_q_m3ps, total_runoff_m3ps)`.
+fn compute_local_runoff_m3ps(grid: &RoutingGrid<'_>, runoff_s: &[f32]) -> (Vec<f64>, f64) {
     let n = grid.len();
+    let w = grid.w;
+    let elev_s = grid.elev_s;
     let mut local_q_m3ps = vec![0.0_f64; n];
-    let mut lake_net_evap_m3ps = vec![0.0_f64; n];
-    let mut total_runoff_m3ps = 0.0_f64;
 
-    for (y, &area_m2) in grid.row_area_m2.iter().enumerate() {
-        let mm_yr_to_m3ps = (1.0e-3 * area_m2) / SECONDS_PER_YEAR;
-        let row_off = y * grid.w;
-        for idx in row_off..row_off + grid.w {
-            if grid.elev_s[idx] < 0.0 {
-                continue;
+    // Reduce row totals deterministically in row order `0..h`.
+    let row_totals: Vec<f64> = local_q_m3ps
+        .par_chunks_exact_mut(w)
+        .zip(grid.row_area_m2.par_iter())
+        .enumerate()
+        .map(|(y, (q_row, &area_m2))| {
+            let mm_yr_to_m3ps = (1.0e-3 * area_m2) / SECONDS_PER_YEAR;
+            let row_off = y * w;
+            let elev_row = &elev_s[row_off..row_off + w];
+            let ro_row = &runoff_s[row_off..row_off + w];
+            let mut row_sum = 0.0_f64;
+            for ((dst, &e), &ro) in q_row.iter_mut().zip(elev_row).zip(ro_row) {
+                if e >= 0.0 {
+                    let q = f64::from(ro).max(0.0) * mm_yr_to_m3ps;
+                    *dst = q;
+                    row_sum += q;
+                }
             }
-            let q = f64::from(runoff_s[idx]).max(0.0) * mm_yr_to_m3ps;
-            local_q_m3ps[idx] = q;
-            total_runoff_m3ps += q;
+            row_sum
+        })
+        .collect();
 
-            let open_evap_mm = cfg.open_water_evap_factor * f64::from(pet_s[idx]).max(0.0);
-            let net_evap_mm = open_evap_mm - f64::from(precip_s[idx]).max(0.0);
-            lake_net_evap_m3ps[idx] = net_evap_mm * mm_yr_to_m3ps;
-        }
-    }
-
-    LocalWaterFluxes {
-        local_q_m3ps,
-        lake_net_evap_m3ps,
-        total_runoff_m3ps,
-    }
+    let total_runoff_m3ps: f64 = row_totals.into_iter().sum();
+    (local_q_m3ps, total_runoff_m3ps)
 }
 
 struct DepressionBasin {
@@ -1160,7 +1257,7 @@ struct DepressionBasin {
     spill_elev_m: f32,
     max_depth_m: f32,
     max_step: u32,
-    cells: Vec<usize>,
+    cells: Vec<u32>,
 }
 
 /// Every filled depression on the edit grid.
@@ -1171,7 +1268,7 @@ struct DepressionBasins {
     basins: Vec<DepressionBasin>,
 }
 
-/// Stage 5a: groups filled land cells into connected depression basins sharing one spill
+/// Stage 3: groups filled land cells into connected depression basins sharing one spill
 /// elevation, ordered upstream to downstream.
 fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -> DepressionBasins {
     let elev_s = grid.elev_s;
@@ -1182,7 +1279,7 @@ fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -
     let n = grid.len();
     let mut basin_id = vec![u32::MAX; n];
     let mut basins: Vec<DepressionBasin> = Vec::new();
-    let mut bfs: VecDeque<usize> = VecDeque::new();
+    let mut bfs: VecDeque<u32> = VecDeque::new();
 
     for i in 0..n {
         if elev_s[i] < 0.0 || basin_id[i] != u32::MAX || filled_m[i] <= elev_s[i] {
@@ -1199,9 +1296,10 @@ fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -
         let mut max_step = 0_u32;
 
         basin_id[i] = bid;
-        bfs.push_back(i);
-        while let Some(c) = bfs.pop_front() {
-            cells.push(c);
+        bfs.push_back(cell_u32(i));
+        while let Some(c_u32) = bfs.pop_front() {
+            let c = c_u32 as usize;
+            cells.push(c_u32);
             max_depth_m = max_depth_m.max(filled_m[c] - elev_s[c]);
             max_step = max_step.max(flat_step[c]);
             for (_, n_idx) in grid.neighbors(c) {
@@ -1211,7 +1309,7 @@ fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -
                     && (filled_m[n_idx] - spill_elev_m).abs() < 1.0e-4
                 {
                     basin_id[n_idx] = bid;
-                    bfs.push_back(n_idx);
+                    bfs.push_back(cell_u32(n_idx));
                 }
             }
         }
@@ -1240,9 +1338,9 @@ fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -
 struct LakeState {
     lake_mask: Vec<u8>,
     lake_depth_m: Vec<f32>,
-    /// Open-water evaporation demand (`m³/s`) applied to freshwater lake cells in the final
-    /// accumulation.
-    lake_evap_sink_m3ps: Vec<f64>,
+    /// Sparse open-water evaporation demand (`m³/s`) for freshwater lake cells (`<1%` of grid),
+    /// avoiding a 64 MiB dense `Vec<f64>` at `4096×2048`.
+    freshwater_evap_sink_m3ps: HashMap<u32, f64>,
     freshwater_lake_count: usize,
     endorheic_lake_count: usize,
     freshwater_lake_area_km2: f64,
@@ -1254,7 +1352,7 @@ impl LakeState {
         Self {
             lake_mask: vec![LakeKind::None.id(); n],
             lake_depth_m: vec![0.0_f32; n],
-            lake_evap_sink_m3ps: vec![0.0_f64; n],
+            freshwater_evap_sink_m3ps: HashMap::new(),
             freshwater_lake_count: 0,
             endorheic_lake_count: 0,
             freshwater_lake_area_km2: 0.0,
@@ -1273,12 +1371,15 @@ impl LakeState {
     ) -> f64 {
         let mut lake_evap_m3ps = 0.0_f64;
         let mut lake_area_km2 = 0.0_f64;
-        for (&c, &cell_evap) in basin.cells.iter().zip(cell_evap_m3ps) {
+        for (&c_u32, &cell_evap) in basin.cells.iter().zip(cell_evap_m3ps) {
+            let c = c_u32 as usize;
             let depth = (basin.spill_elev_m - grid.elev_s[c]).max(0.0);
             if depth > 0.0 {
                 self.lake_mask[c] = LakeKind::Freshwater.id();
                 self.lake_depth_m[c] = depth;
-                self.lake_evap_sink_m3ps[c] = cell_evap;
+                if cell_evap > 0.0 {
+                    self.freshwater_evap_sink_m3ps.insert(c_u32, cell_evap);
+                }
                 lake_evap_m3ps += cell_evap;
                 lake_area_km2 += grid.cell_area_km2(c);
             }
@@ -1301,12 +1402,15 @@ impl LakeState {
     ) {
         let elev_s = grid.elev_s;
         let lake_cells = &basin.cells[..eq_count];
-        let eq_area_km2: f64 = lake_cells.iter().map(|&c| grid.cell_area_km2(c)).sum();
+        let eq_area_km2: f64 = lake_cells
+            .iter()
+            .map(|&c| grid.cell_area_km2(c as usize))
+            .sum();
         if eq_count > 0 && eq_area_km2 >= cfg.min_lake_area_km2 {
             let water_surface_m = if eq_count < basin.cells.len() {
                 f32::midpoint(
-                    elev_s[basin.cells[eq_count - 1]],
-                    elev_s[basin.cells[eq_count]],
+                    elev_s[basin.cells[eq_count - 1] as usize],
+                    elev_s[basin.cells[eq_count] as usize],
                 )
             } else {
                 basin.spill_elev_m
@@ -1314,7 +1418,8 @@ impl LakeState {
 
             self.endorheic_lake_count += 1;
             self.endorheic_lake_area_km2 += eq_area_km2;
-            for &c in lake_cells {
+            for &c_u32 in lake_cells {
+                let c = c_u32 as usize;
                 self.lake_mask[c] = LakeKind::Endorheic.id();
                 self.lake_depth_m[c] = (water_surface_m - elev_s[c]).max(0.5);
             }
@@ -1327,27 +1432,28 @@ struct BasinBoundary {
     /// Discharge entering the basin from upstream land cells outside it (`m³/s`).
     external_inflow_m3ps: f64,
     /// Spill exits as `(downstream cell, discharge the basin cell sends through it)`.
-    exits: Vec<(usize, f64)>,
+    exits: Vec<(u32, f64)>,
 }
 
 fn basin_boundary(
     grid: &RoutingGrid<'_>,
     basin: &DepressionBasin,
     basin_id: &[u32],
-    downstream_idx: &[usize],
+    downstream_idx: &[u32],
     q_acc: &[f64],
 ) -> BasinBoundary {
     let elev_s = grid.elev_s;
     let bid = basin.id;
     let mut external_inflow_m3ps = 0.0_f64;
-    let mut exits: Vec<(usize, f64)> = Vec::new();
-    for &c in &basin.cells {
+    let mut exits: Vec<(u32, f64)> = Vec::new();
+    for &c_u32 in &basin.cells {
+        let c = c_u32 as usize;
         let ds = downstream_idx[c];
-        if ds == usize::MAX || elev_s[ds] < 0.0 || basin_id[ds] != bid {
+        if ds == NO_DOWNSTREAM || elev_s[ds as usize] < 0.0 || basin_id[ds as usize] != bid {
             exits.push((ds, q_acc[c]));
         }
         for (_, n_idx) in grid.neighbors(c) {
-            if elev_s[n_idx] >= 0.0 && basin_id[n_idx] != bid && downstream_idx[n_idx] == c {
+            if elev_s[n_idx] >= 0.0 && basin_id[n_idx] != bid && downstream_idx[n_idx] == c_u32 {
                 external_inflow_m3ps += q_acc[n_idx];
             }
         }
@@ -1382,16 +1488,22 @@ fn endorheic_equilibrium_cell_count(cell_evap_m3ps: &[f64], inflow_m3ps: f64) ->
     eq_count
 }
 
-/// Stage 5b: solves each significant depression's water balance, upstream to downstream.
+/// Stage 6: solves each significant depression's water balance, upstream to downstream.
 ///
 /// A basin whose full open-water evaporation is below its inflow becomes an exorheic freshwater
 /// lake that spills downstream minus its evaporation. Otherwise it becomes a closed endorheic
 /// basin: its spill outflow is cut off downstream and its cells are rerouted inward to its floor.
 /// `q_acc` is kept up to date so downstream basins see the reduced inflow.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "basin water-balance solver borrows explicit annual precip/PET/runoff slices"
+)]
 fn resolve_depression_lakes(
     grid: &RoutingGrid<'_>,
     cfg: &HydrologyConfig,
-    fluxes: &LocalWaterFluxes,
+    precip_s: &[f32],
+    pet_s: &[f32],
+    local_q_m3ps: &[f64],
     depressions: &mut DepressionBasins,
     routing: &mut FlowRouting,
     q_acc: &mut [f64],
@@ -1402,26 +1514,36 @@ fn resolve_depression_lakes(
 
     for basin in basins {
         // Skip tiny quantization micro-pits (keep them filled and spilling cleanly).
-        let basin_area_km2: f64 = basin.cells.iter().map(|&c| grid.cell_area_km2(c)).sum();
+        let basin_area_km2: f64 = basin
+            .cells
+            .iter()
+            .map(|&c| grid.cell_area_km2(c as usize))
+            .sum();
         if basin.max_depth_m < cfg.min_lake_depth_m || basin_area_km2 < cfg.min_lake_area_km2 {
             continue;
         }
 
         let boundary = basin_boundary(grid, basin, basin_id, &routing.downstream_idx, q_acc);
-        let internal_runoff_m3ps: f64 = basin.cells.iter().map(|&c| fluxes.local_q_m3ps[c]).sum();
+        let internal_runoff_m3ps: f64 = basin.cells.iter().map(|&c| local_q_m3ps[c as usize]).sum();
         let initial_outflow_m3ps = boundary.external_inflow_m3ps + internal_runoff_m3ps;
 
         // Sort basin cells from deepest floor upward to evaluate lake level equilibrium.
-        basin
-            .cells
-            .sort_by(|&a, &b| elev_s[a].total_cmp(&elev_s[b]).then_with(|| a.cmp(&b)));
+        basin.cells.sort_by(|&a, &b| {
+            elev_s[a as usize]
+                .total_cmp(&elev_s[b as usize])
+                .then_with(|| a.cmp(&b))
+        });
 
         // Net evaporation over a submerged cell equals open-water loss (capped >= 0 so
         // wet lakes don't synthesize extra water beyond `local_q_m3ps` already counted).
         let cell_evap_m3ps: Vec<f64> = basin
             .cells
             .iter()
-            .map(|&c| (fluxes.lake_net_evap_m3ps[c] + fluxes.local_q_m3ps[c]).max(0.0))
+            .map(|&c_u32| {
+                let c = c_u32 as usize;
+                let net_evap = grid.cell_lake_net_evap_m3ps(c, precip_s, pet_s, cfg);
+                (net_evap + local_q_m3ps[c]).max(0.0)
+            })
             .collect();
         let full_evap_m3ps = cell_evap_m3ps.iter().fold(0.0_f64, |acc, &e| acc + e);
 
@@ -1477,58 +1599,21 @@ struct DischargeSummary {
     lake_evap_m3ps: f64,
 }
 
-/// Stage 6 output: converts the final accumulation into the discharge raster and the
-/// ocean-outflow / lake-evaporation totals used for the water-balance check.
-fn summarize_discharge(
-    elev_s: &[f32],
-    downstream_idx: &[usize],
-    final_q: &FinalDischarge,
-) -> DischargeSummary {
-    let mut discharge_m3ps = vec![0.0_f32; elev_s.len()];
-    let mut max_discharge_m3ps = 0.0_f32;
-    let mut ocean_outflow_m3ps = 0.0_f64;
-    let mut lake_evap_m3ps = 0.0_f64;
-
-    for (i, &e) in elev_s.iter().enumerate() {
-        if e < 0.0 {
-            continue;
-        }
-        let q_f32 = to_f32(final_q.discharge[i].max(0.0));
-        discharge_m3ps[i] = q_f32;
-        max_discharge_m3ps = max_discharge_m3ps.max(q_f32);
-        lake_evap_m3ps += final_q.evaporated[i];
-
-        let ds = downstream_idx[i];
-        if ds == usize::MAX {
-            // Terminal endorheic sink: all remaining water reaching the sink evaporates in the basin.
-            lake_evap_m3ps += final_q.outflow[i];
-        } else if elev_s[ds] < 0.0 {
-            ocean_outflow_m3ps += final_q.outflow[i];
-        }
-    }
-
-    DischargeSummary {
-        discharge_m3ps,
-        max_discharge_m3ps,
-        ocean_outflow_m3ps,
-        lake_evap_m3ps,
-    }
-}
-
 /// Visits every land cell in upstream-to-downstream topological (Kahn) order along
 /// `downstream_idx`, calling `visit(u, ds)` with `u`'s land downstream neighbor (if any) before
 /// that neighbor itself is visited.
 fn for_each_land_cell_topological(
     elev_s: &[f32],
-    downstream_idx: &[usize],
+    downstream_idx: &[u32],
     mut visit: impl FnMut(usize, Option<usize>),
 ) {
     let n = elev_s.len();
     let land_ds = |i: usize| {
         let ds = downstream_idx[i];
-        (ds != usize::MAX && elev_s[ds] >= 0.0).then_some(ds)
+        (ds != NO_DOWNSTREAM && elev_s[ds as usize] >= 0.0).then_some(ds as usize)
     };
-    let mut in_deg = vec![0_u32; n];
+    // Every cell has at most 8 D8 upstream neighbors, so `u8` saves 24 MiB at 4K.
+    let mut in_deg = vec![0_u8; n];
     for (i, &e) in elev_s.iter().enumerate() {
         if e >= 0.0
             && let Some(ds) = land_ds(i)
@@ -1537,16 +1622,20 @@ fn for_each_land_cell_topological(
         }
     }
 
-    let mut queue: VecDeque<usize> = (0..n)
-        .filter(|&i| elev_s[i] >= 0.0 && in_deg[i] == 0)
-        .collect();
-    while let Some(u) = queue.pop_front() {
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for (i, &e) in elev_s.iter().enumerate() {
+        if e >= 0.0 && in_deg[i] == 0 {
+            queue.push_back(cell_u32(i));
+        }
+    }
+    while let Some(u_u32) = queue.pop_front() {
+        let u = u_u32 as usize;
         let ds = land_ds(u);
         visit(u, ds);
         if let Some(ds) = ds {
             in_deg[ds] -= 1;
             if in_deg[ds] == 0 {
-                queue.push_back(ds);
+                queue.push_back(cell_u32(ds));
             }
         }
     }
@@ -1555,7 +1644,7 @@ fn for_each_land_cell_topological(
 /// Topological accumulation of `local_q_m3ps` across all land cells along `downstream_idx`.
 fn accumulate_discharge_dag(
     elev_s: &[f32],
-    downstream_idx: &[usize],
+    downstream_idx: &[u32],
     local_q_m3ps: &[f64],
 ) -> Vec<f64> {
     let mut q_acc = local_q_m3ps.to_vec();
@@ -1567,41 +1656,62 @@ fn accumulate_discharge_dag(
     q_acc
 }
 
-struct FinalDischarge {
-    /// Total water arriving at / passing through cell `i` (`m³/s`, before cell lake evaporation).
-    discharge: Vec<f64>,
-    /// Water leaving cell `i` downstream (`m³/s`, after subtracting local lake evaporation).
-    outflow: Vec<f64>,
-    /// Actual water evaporated at cell `i` (`m³/s`, capped at available `discharge[i]`).
-    evaporated: Vec<f64>,
-}
-
-fn accumulate_discharge_with_evap(
+/// Stage 7: final mass-conserving topological discharge accumulation and scalar summary.
+///
+/// Reuses `discharge_buf` (initialized with `local_q_m3ps`) in-place and accumulates
+/// `ocean_outflow_m3ps` / `lake_evap_m3ps` directly without allocating dense `outflow` or
+/// `evaporated` buffers (-192 MiB at `4096×2048`).
+fn accumulate_and_summarize_discharge(
     elev_s: &[f32],
-    downstream_idx: &[usize],
-    local_q_m3ps: &[f64],
-    evap_demand_m3ps: &[f64],
-) -> FinalDischarge {
+    downstream_idx: &[u32],
+    mut discharge_buf: Vec<f64>,
+    lake_mask: &[u8],
+    freshwater_evap_sink_m3ps: &HashMap<u32, f64>,
+) -> DischargeSummary {
     let n = elev_s.len();
-    let mut discharge = local_q_m3ps.to_vec();
-    let mut outflow = vec![0.0_f64; n];
-    let mut evaporated = vec![0.0_f64; n];
+    let mut discharge_m3ps = vec![0.0_f32; n];
+    let mut max_discharge_m3ps = 0.0_f32;
+    let mut ocean_outflow_m3ps = 0.0_f64;
+    let mut lake_evap_m3ps = 0.0_f64;
+    let freshwater_id = LakeKind::Freshwater.id();
 
-    for_each_land_cell_topological(elev_s, downstream_idx, |u, ds| {
-        let avail = discharge[u].max(0.0);
-        let evap = evap_demand_m3ps[u].clamp(0.0, avail);
+    for_each_land_cell_topological(elev_s, downstream_idx, |u, land_ds| {
+        let avail = discharge_buf[u].max(0.0);
+        let q_f32 = to_f32(avail);
+        discharge_m3ps[u] = q_f32;
+        max_discharge_m3ps = max_discharge_m3ps.max(q_f32);
+
+        let evap = if lake_mask[u] == freshwater_id {
+            freshwater_evap_sink_m3ps
+                .get(&cell_u32(u))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, avail)
+        } else {
+            0.0
+        };
         let out = (avail - evap).max(0.0);
-        evaporated[u] = evap;
-        outflow[u] = out;
-        if let Some(ds) = ds {
-            discharge[ds] += out;
+        lake_evap_m3ps += evap;
+
+        if let Some(ds) = land_ds {
+            discharge_buf[ds] += out;
+        } else {
+            let raw_ds = downstream_idx[u];
+            if raw_ds == NO_DOWNSTREAM {
+                // Terminal endorheic sink: all remaining water reaching the sink evaporates.
+                lake_evap_m3ps += out;
+            } else {
+                // `land_ds` is `None` and `raw_ds != NO_DOWNSTREAM`, so `raw_ds` is an ocean cell.
+                ocean_outflow_m3ps += out;
+            }
         }
     });
 
-    FinalDischarge {
-        discharge,
-        outflow,
-        evaporated,
+    DischargeSummary {
+        discharge_m3ps,
+        max_discharge_m3ps,
+        ocean_outflow_m3ps,
+        lake_evap_m3ps,
     }
 }
 
@@ -1609,10 +1719,10 @@ fn accumulate_discharge_with_evap(
 /// (`(downstream cell, discharge through that exit)`) in proportion to each exit's discharge,
 /// and propagates each share downstream. Falls back to an even split when no exit carries flow.
 fn subtract_split_across_exits(
-    exits: &[(usize, f64)],
+    exits: &[(u32, f64)],
     total_m3ps: f64,
     elev_s: &[f32],
-    downstream_idx: &[usize],
+    downstream_idx: &[u32],
     q_acc: &mut [f64],
 ) {
     if total_m3ps <= 0.0 || exits.is_empty() {
@@ -1631,18 +1741,19 @@ fn subtract_split_across_exits(
 
 /// Propagates a discharge reduction `delta_q` downstream from `start` along the DAG.
 fn subtract_downstream_q(
-    start: usize,
+    start: u32,
     delta_q: f64,
     elev_s: &[f32],
-    downstream_idx: &[usize],
+    downstream_idx: &[u32],
     q_acc: &mut [f64],
 ) {
     let mut cur = start;
     let mut guard = 0_usize;
     let max_steps = elev_s.len();
-    while cur != usize::MAX && elev_s[cur] >= 0.0 && guard < max_steps {
-        q_acc[cur] = (q_acc[cur] - delta_q).max(0.0);
-        cur = downstream_idx[cur];
+    while cur != NO_DOWNSTREAM && elev_s[cur as usize] >= 0.0 && guard < max_steps {
+        let idx = cur as usize;
+        q_acc[idx] = (q_acc[idx] - delta_q).max(0.0);
+        cur = downstream_idx[idx];
         guard += 1;
     }
 }
@@ -1654,55 +1765,58 @@ fn subtract_downstream_q(
     reason = "in-place BFS rerouting over explicit grid slices"
 )]
 fn reroute_endorheic_basin_inward(
-    sorted_cells: &[usize],
+    sorted_cells: &[u32],
     bid: u32,
     w: usize,
     h: usize,
     elev_s: &[f32],
     basin_id: &[u32],
     flow_dir: &mut [u8],
-    downstream_idx: &mut [usize],
+    downstream_idx: &mut [u32],
 ) {
     let Some(&sink) = sorted_cells.first() else {
         return;
     };
-    for &c in sorted_cells {
+    for &c_u32 in sorted_cells {
+        let c = c_u32 as usize;
         flow_dir[c] = FLOW_DIR_SINK;
-        downstream_idx[c] = usize::MAX;
+        downstream_idx[c] = NO_DOWNSTREAM;
     }
 
     // BFS outward from the deepest sink cell inside the basin using a min-heap by elevation
     // so water routes strictly downhill toward the lake bottom with zero cycles.
     let mut heap: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
-    // Mark unvisited basin cells with a temporary sentinel in `downstream_idx` (`usize::MAX - 1`),
-    // leaving `sink` as `usize::MAX` (visited root).
-    for &c in &sorted_cells[1..] {
-        downstream_idx[c] = usize::MAX - 1;
+    // Mark unvisited basin cells with a temporary sentinel (`BASIN_UNVISITED`), leaving `sink` as
+    // `NO_DOWNSTREAM` (visited root).
+    for &c_u32 in &sorted_cells[1..] {
+        downstream_idx[c_u32 as usize] = BASIN_UNVISITED;
     }
     heap.push(Reverse(FloodEntry {
-        elev_m: elev_s[sink],
+        elev_m: elev_s[sink as usize],
         idx: sink,
     }));
 
     while let Some(Reverse(entry)) = heap.pop() {
-        let c = entry.idx;
+        let c_u32 = entry.idx;
+        let c = c_u32 as usize;
         for (dir, n_idx) in d8_neighbor_indices(c, w, h) {
-            if basin_id[n_idx] == bid && downstream_idx[n_idx] == usize::MAX - 1 {
+            if basin_id[n_idx] == bid && downstream_idx[n_idx] == BASIN_UNVISITED {
                 // Reverse direction points from neighbor `n_idx` back to `c`.
                 flow_dir[n_idx] = d8_dir_code((dir + 4) % 8);
-                downstream_idx[n_idx] = c;
+                downstream_idx[n_idx] = c_u32;
                 heap.push(Reverse(FloodEntry {
                     elev_m: elev_s[n_idx],
-                    idx: n_idx,
+                    idx: cell_u32(n_idx),
                 }));
             }
         }
     }
 
     // Clear any unreachable sentinel (cannot happen in an 8-connected component, defensive).
-    for &c in sorted_cells {
-        if downstream_idx[c] == usize::MAX - 1 {
-            downstream_idx[c] = usize::MAX;
+    for &c_u32 in sorted_cells {
+        let c = c_u32 as usize;
+        if downstream_idx[c] == BASIN_UNVISITED {
+            downstream_idx[c] = NO_DOWNSTREAM;
             flow_dir[c] = FLOW_DIR_SINK;
         }
     }
@@ -1832,7 +1946,8 @@ mod tests {
             let mut cur = start;
             for _ in 0..grid.len() {
                 let ds = routing.downstream_idx[cur];
-                assert_ne!(ds, usize::MAX, "land cell {cur} has no receiver");
+                assert_ne!(ds, NO_DOWNSTREAM, "land cell {cur} has no receiver");
+                let ds = ds as usize;
                 assert!(
                     surface.filled_m[ds] <= surface.filled_m[cur],
                     "cell {cur} routes uphill to {ds}"
@@ -1888,7 +2003,7 @@ mod tests {
     fn exit_reduction_is_split_in_proportion_to_exit_discharge() {
         // Two independent land chains `0 -> 1` and `2 -> 3`, each draining to ocean cell `4`.
         let elev_s = [10.0_f32, 5.0, 10.0, 5.0, -10.0];
-        let downstream_idx = [1, 4, 3, 4, usize::MAX];
+        let downstream_idx = [1_u32, 4, 3, 4, NO_DOWNSTREAM];
         let mut q_acc = vec![90.0, 90.0, 10.0, 10.0, 0.0];
 
         // Exits `1` and `3` carry 90 and 10 m³/s; removing 50 m³/s should take 45 and 5.

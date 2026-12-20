@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use rayon::prelude::*;
 
 use crate::error::EngineError;
-use crate::grid::{Grid, to_f32};
+use crate::grid::{BilinearStencil, Grid, to_f32};
 use crate::params::PlanetParams;
 use crate::{DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH};
 
@@ -323,16 +323,22 @@ impl TemperatureClimate {
     ) -> Result<Grid<f32>, EngineError> {
         let sl_mean = self.annual_mean_sealevel_temp_c();
         let lapse = self.lapse_rate_c_per_m;
-        Grid::from_par_fn(
-            edit_effective_elev_m.width(),
-            edit_effective_elev_m.height(),
-            |x, y| {
-                let lat = edit_effective_elev_m.lat_deg(y);
+        let w = edit_effective_elev_m.width();
+        let h = edit_effective_elev_m.height();
+        let elev_s = edit_effective_elev_m.as_slice();
+        Grid::from_par_rows(w, h, 0.0_f32, |y, row| {
+            let lat = edit_effective_elev_m.lat_deg(y);
+            let sim_y = sl_mean.bilinear_y(lat);
+            let elev_row = &elev_s[y * w..(y + 1) * w];
+            for (x, (dst, &elev_m)) in row.iter_mut().zip(elev_row).enumerate() {
                 let lon = edit_effective_elev_m.lon_deg(x);
-                let t_sl = sl_mean.sample_bilinear(lat, lon);
-                apply_lapse_rate_c(t_sl, *edit_effective_elev_m.get(x, y), lapse)
-            },
-        )
+                let t_sl = sl_mean.sample_stencil(BilinearStencil {
+                    x: sl_mean.bilinear_x(lon),
+                    y: sim_y,
+                });
+                *dst = apply_lapse_rate_c(t_sl, elev_m, lapse);
+            }
+        })
     }
 
     /// Downscales month `month` (`0..12`) on demand onto `edit_effective_elev_m` using bilinear
@@ -345,15 +351,37 @@ impl TemperatureClimate {
         check_month(month)?;
         let w = edit_effective_elev_m.width();
         let h = edit_effective_elev_m.height();
+        let elev_s = edit_effective_elev_m.as_slice();
+        let sl_grid = &self.sealevel_temp_monthly_c[month];
+        let lapse = self.lapse_rate_c_per_m;
 
-        Grid::from_par_fn(w, h, |x, y| {
-            self.sample_point_c(
-                month,
-                edit_effective_elev_m.lat_deg(y),
-                edit_effective_elev_m.lon_deg(x),
-                *edit_effective_elev_m.get(x, y),
-            )
+        Grid::from_par_rows(w, h, 0.0_f32, |y, row| {
+            let lat = edit_effective_elev_m.lat_deg(y);
+            let sim_y = sl_grid.bilinear_y(lat);
+            let elev_row = &elev_s[y * w..(y + 1) * w];
+            for (x, (dst, &elev_m)) in row.iter_mut().zip(elev_row).enumerate() {
+                let lon = edit_effective_elev_m.lon_deg(x);
+                let t_sl = sl_grid.sample_stencil(BilinearStencil {
+                    x: sl_grid.bilinear_x(lon),
+                    y: sim_y,
+                });
+                *dst = apply_lapse_rate_c(t_sl, elev_m, lapse);
+            }
         })
+    }
+
+    /// Samples downscaled surface temperature (`°C`) for `month` using a precomputed sim-grid
+    /// [`BilinearStencil`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn sample_point_stencil_c(
+        &self,
+        month: usize,
+        sim_stencil: BilinearStencil,
+        elev_m: f32,
+    ) -> f32 {
+        let t_sl = self.sealevel_temp_monthly_c[month].sample_stencil(sim_stencil);
+        apply_lapse_rate_c(t_sl, elev_m, self.lapse_rate_c_per_m)
     }
 
     /// Samples downscaled surface temperature (`°C`) for `month` at a single `(lat_deg, lon_deg)`

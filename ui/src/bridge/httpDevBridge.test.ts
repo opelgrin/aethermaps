@@ -9,6 +9,7 @@ import {
   errorText,
   hasErrorCode,
   HttpDevBridge,
+  rasterAsFloat32,
   toBridgeError,
 } from "./index";
 import type { SimProgress, SimSummary, WorldMeta } from "./types";
@@ -66,7 +67,8 @@ describe("HttpDevBridge", () => {
 
     const raster = await bridge.fetchLayerBinary("elevation");
     expect([raster.width, raster.height]).toEqual([4, 2]);
-    expect(Array.from(new Float32Array(raster.buffer))).toEqual(Array.from(rawElev));
+    expect(raster.bytes.byteOffset).toBe(8);
+    expect(Array.from(rasterAsFloat32(raster.bytes))).toEqual(Array.from(rawElev));
   });
 
   it("streams NDJSON simulation progress events and resolves SimSummary", async () => {

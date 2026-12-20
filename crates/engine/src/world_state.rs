@@ -29,7 +29,9 @@ use crate::export::{
     CachedEditClimate, ExportBytesResult, ExportReport, ExportRequest, ExportSource,
     export_download_to_file, export_to_bytes, export_to_path,
 };
-use crate::grid::{Grid, f32_to_le_bytes, wrap_lon_deg};
+use crate::grid::{
+    Grid, extend_f32_slice_le_bytes, f32_slice_to_le_bytes, f32_to_le_bytes, wrap_lon_deg,
+};
 use crate::hydrology::{DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, LakeKind, RiverNetwork};
 use crate::import::{HeightmapImportConfig, import_heightmap_png};
 use crate::params::PlanetParams;
@@ -39,7 +41,7 @@ use crate::project::{
 };
 use crate::sculpt::{
     BrushStroke, DirtyPatch, DirtyRect, TileUndoStack, apply_brush_to_grid,
-    encode_effective_rect_f32,
+    encode_dirty_patch_wire_bytes, encode_effective_rect_f32,
 };
 use crate::terrain::{
     ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
@@ -1105,6 +1107,80 @@ impl WorldState {
         Ok(self.commit_simulation(output))
     }
 
+    /// Encodes a raster layer directly into the `[width:u32, height:u32, raster bytes...]` binary
+    /// IPC frame in a single allocation (eliminating the second 33.5 MB copy at `4096×2048` that
+    /// `layer_binary(...).to_wire_bytes()` performs).
+    ///
+    /// Output bytes are guaranteed to be bit-identical to `self.layer_binary(layer, month)?.to_wire_bytes()`.
+    pub fn layer_wire_bytes(
+        &mut self,
+        layer: LayerId,
+        month: Option<usize>,
+    ) -> Result<Vec<u8>, EngineError> {
+        if let Some(m) = month {
+            check_month(m)?;
+        }
+
+        if layer == LayerId::Elevation {
+            let sculpted = self.elevation.sculpted_grid();
+            return Ok(encode_effective_f32_wire(
+                sculpted,
+                self.params.sea_level_offset_m,
+            ));
+        }
+
+        let cache = self.cache.as_mut().ok_or(EngineError::SimulationRequired)?;
+        let bytes = match layer {
+            LayerId::Elevation => unreachable!(),
+            LayerId::Biome => encode_u8_wire(&cache.edit_products.classification.biome),
+            LayerId::Koppen => encode_u8_wire(&cache.edit_products.classification.koppen),
+            LayerId::Zone => encode_u8_wire(&cache.edit_products.classification.zone),
+            LayerId::LakeMask => encode_u8_wire(&cache.edit_products.hydrology.lake_mask),
+            LayerId::Temperature => {
+                let grid = match month {
+                    Some(m) => cache.temp_month_c(m)?,
+                    None => cache.annual_temp_c()?,
+                };
+                encode_f32_wire(grid)
+            }
+            LayerId::Precipitation => {
+                let grid = match month {
+                    Some(m) => cache.precip_month_mm(m)?,
+                    None => &cache.edit_products.hydrology.annual_precip_mm,
+                };
+                encode_f32_wire(grid)
+            }
+            LayerId::SoilMoisture => {
+                encode_f32_wire(&cache.edit_products.hydrology.mean_soil_moisture)
+            }
+            LayerId::Runoff => encode_f32_wire(&cache.edit_products.hydrology.annual_runoff_mm),
+            LayerId::Discharge => encode_f32_wire(&cache.edit_products.hydrology.discharge_m3ps),
+            LayerId::Sst => {
+                if let Some(m) = month {
+                    encode_f32_wire(&cache.climate.ocean.sst_monthly_c[m])
+                } else {
+                    let mean = cache.climate.ocean.annual_mean_sst_c();
+                    encode_f32_wire(&mean)
+                }
+            }
+            LayerId::OceanCurrentU => encode_f32_wire(&cache.climate.ocean.current_u_mps),
+            LayerId::OceanCurrentV => encode_f32_wire(&cache.climate.ocean.current_v_mps),
+            LayerId::WindU => {
+                let m = month.unwrap_or(0);
+                encode_f32_wire(&cache.climate.atmosphere.wind_u_monthly_mps[m])
+            }
+            LayerId::WindV => {
+                let m = month.unwrap_or(0);
+                encode_f32_wire(&cache.climate.atmosphere.wind_v_monthly_mps[m])
+            }
+            LayerId::Pressure => {
+                let m = month.unwrap_or(0);
+                encode_f32_wire(&cache.climate.atmosphere.pressure_monthly_pa[m])
+            }
+        };
+        Ok(bytes)
+    }
+
     /// Extracts a raster layer encoded as raw little-endian bytes (`f32` or `u8`) for binary IPC.
     ///
     /// Monthly edit-grid temperature/precipitation downscales come from the simulation's cache
@@ -1422,6 +1498,55 @@ impl WorldState {
         }
     }
 
+    fn finish_terrain_wire(
+        &mut self,
+        (x, y, width, height): (usize, usize, usize, usize),
+    ) -> Vec<u8> {
+        self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.simulation_stale = true;
+        let rect = DirtyRect {
+            x,
+            y,
+            width,
+            height,
+            terrain_revision: self.terrain_revision,
+        };
+        encode_dirty_patch_wire_bytes(
+            self.elevation.sculpted_grid(),
+            self.params.sea_level_offset_m,
+            rect,
+            self.history.can_undo(),
+            self.history.can_redo(),
+        )
+    }
+
+    /// Applies a terrain sculpting brush stroke and encodes its [`DirtyPatch`] wire frame directly
+    /// in a single allocation (bit-identical to `apply_brush_patch(stroke)?.to_wire_bytes()`).
+    pub fn apply_brush_wire_bytes(&mut self, stroke: BrushStroke) -> Result<Vec<u8>, EngineError> {
+        let sea_offset = self.params.sea_level_offset_m;
+        let bounds = apply_brush_to_grid(
+            self.elevation.sculpted_grid_mut(),
+            sea_offset,
+            stroke,
+            &mut self.history,
+        )?;
+        Ok(self.finish_terrain_wire(bounds))
+    }
+
+    /// Undoes the most recent terrain sculpting stroke, returning its encoded [`DirtyPatch`] wire
+    /// frame in a single allocation if history was non-empty.
+    pub fn undo_wire_bytes(&mut self) -> Option<Vec<u8>> {
+        let bounds = self.history.undo(self.elevation.sculpted_grid_mut())?;
+        Some(self.finish_terrain_wire(bounds))
+    }
+
+    /// Reapplies the most recently undone sculpting stroke, returning its encoded [`DirtyPatch`]
+    /// wire frame in a single allocation if history was non-empty.
+    pub fn redo_wire_bytes(&mut self) -> Option<Vec<u8>> {
+        let bounds = self.history.redo(self.elevation.sculpted_grid_mut())?;
+        Some(self.finish_terrain_wire(bounds))
+    }
+
     /// Applies a terrain sculpting brush stroke, recording a tile-diff undo entry and returning
     /// the incremental [`DirtyPatch`] for direct GPU `texSubImage2D` upload.
     pub fn apply_brush_patch(&mut self, stroke: BrushStroke) -> Result<DirtyPatch, EngineError> {
@@ -1603,12 +1728,57 @@ fn elevation_stats(sculpted: &Grid<f32>, sea_level_offset_m: f32) -> (f32, f32, 
     (min_v, max_v, land_fraction)
 }
 
+fn push_layer_wire_header(out: &mut Vec<u8>, width: usize, height: usize) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "grid dimensions fit comfortably in u32"
+    )]
+    {
+        out.extend_from_slice(&(width as u32).to_le_bytes());
+        out.extend_from_slice(&(height as u32).to_le_bytes());
+    }
+}
+
+fn encode_u8_wire(grid: &Grid<u8>) -> Vec<u8> {
+    let slice = grid.as_slice();
+    let mut out = Vec::with_capacity(LayerBinary::WIRE_HEADER_BYTES + slice.len());
+    push_layer_wire_header(&mut out, grid.width(), grid.height());
+    out.extend_from_slice(slice);
+    out
+}
+
+fn encode_f32_wire(grid: &Grid<f32>) -> Vec<u8> {
+    let slice = grid.as_slice();
+    let mut out = Vec::with_capacity(LayerBinary::WIRE_HEADER_BYTES + size_of_val(slice));
+    push_layer_wire_header(&mut out, grid.width(), grid.height());
+    extend_f32_slice_le_bytes(&mut out, slice);
+    out
+}
+
+fn encode_effective_f32_wire(sculpted: &Grid<f32>, sea_level_offset_m: f32) -> Vec<u8> {
+    let slice = sculpted.as_slice();
+    let mut out = Vec::with_capacity(LayerBinary::WIRE_HEADER_BYTES + size_of_val(slice));
+    push_layer_wire_header(&mut out, sculpted.width(), sculpted.height());
+    if sea_level_offset_m == 0.0 {
+        extend_f32_slice_le_bytes(&mut out, slice);
+    } else {
+        for &v in slice {
+            out.extend_from_slice(&(v - sea_level_offset_m).to_le_bytes());
+        }
+    }
+    out
+}
+
 fn encode_f32_grid(grid: &Grid<f32>) -> Vec<u8> {
-    f32_to_le_bytes(grid.as_slice().iter().copied())
+    f32_slice_to_le_bytes(grid.as_slice())
 }
 
 fn encode_effective_f32_grid(sculpted: &Grid<f32>, sea_level_offset_m: f32) -> Vec<u8> {
-    f32_to_le_bytes(sculpted.as_slice().iter().map(|&v| v - sea_level_offset_m))
+    if sea_level_offset_m == 0.0 {
+        f32_slice_to_le_bytes(sculpted.as_slice())
+    } else {
+        f32_to_le_bytes(sculpted.as_slice().iter().map(|&v| v - sea_level_offset_m))
+    }
 }
 
 #[cfg(test)]
@@ -1645,6 +1815,41 @@ mod tests {
         assert_eq!(
             wire.len(),
             LayerBinary::WIRE_HEADER_BYTES + 36 * 18 * size_of::<f32>()
+        );
+        // Single-allocation `layer_wire_bytes` must match `layer_binary(...).to_wire_bytes()`
+        // byte-for-byte across f32, u8, sim, and sea-level-shifted elevation layers.
+        for (layer, month) in [
+            (LayerId::Elevation, None),
+            (LayerId::Biome, None),
+            (LayerId::Temperature, Some(0)),
+            (LayerId::WindU, Some(0)),
+        ] {
+            let via_binary = state
+                .layer_binary(layer, month)
+                .expect("layer_binary")
+                .to_wire_bytes();
+            let direct = state
+                .layer_wire_bytes(layer, month)
+                .expect("layer_wire_bytes");
+            assert_eq!(direct, via_binary, "wire mismatch for {layer:?}");
+        }
+        state
+            .set_planet_params(
+                PlanetParams {
+                    sea_level_offset_m: 75.0,
+                    ..PlanetParams::default()
+                },
+                None,
+            )
+            .expect("sea level shift");
+        assert_eq!(
+            state
+                .layer_wire_bytes(LayerId::Elevation, None)
+                .expect("shifted wire"),
+            state
+                .layer_binary(LayerId::Elevation, None)
+                .expect("shifted bin")
+                .to_wire_bytes()
         );
     }
 

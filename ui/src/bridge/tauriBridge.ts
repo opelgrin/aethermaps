@@ -243,6 +243,13 @@ function toArrayBuffer(result: BinaryIpcResult): ArrayBuffer {
     return result;
   }
   if (result instanceof Uint8Array) {
+    if (
+      result.byteOffset === 0 &&
+      result.byteLength === result.buffer.byteLength &&
+      result.buffer instanceof ArrayBuffer
+    ) {
+      return result.buffer;
+    }
     const copy = new Uint8Array(result.byteLength);
     copy.set(result);
     return copy.buffer;

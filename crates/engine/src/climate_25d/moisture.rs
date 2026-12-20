@@ -29,7 +29,7 @@ use crate::climate_25d::atmosphere::{
 use crate::climate_25d::ocean::is_sea_ice;
 use crate::climate_25d::zonal_ocean_mean;
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid, to_f32};
+use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
 use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
@@ -477,6 +477,138 @@ pub(crate) fn solve_moisture_stage(
     })
 }
 
+/// Precomputed constants shared across all cells of a Smith–Barstad orographic downscale pass.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrographicContext {
+    grad_dlat_deg: f64,
+    inv_span_m: f64,
+    conv_weights: [f64; 5],
+    inv_wt_sum: f64,
+    params: OrographicDownscaleParams,
+}
+
+const OROG_CONV_FRACS: [f64; 5] = [0.0, 0.25, 0.55, 0.90, 1.35];
+const OROG_SHADOW_DISTS_M: [f64; 4] = [60_000.0, 120_000.0, 190_000.0, 270_000.0];
+
+impl OrographicContext {
+    /// Precomputes resolution-independent gradient steps and upwind convolution weights once per pass.
+    #[must_use]
+    pub(crate) fn new(grad_step_m: f64, params: OrographicDownscaleParams) -> Self {
+        let conv_weights = OROG_CONV_FRACS.map(|frac| (-frac).exp());
+        let wt_sum: f64 = conv_weights.iter().sum();
+        Self {
+            grad_dlat_deg: grad_step_m * DEG_LAT_PER_M,
+            inv_span_m: 1.0 / (2.0 * grad_step_m),
+            conv_weights,
+            inv_wt_sum: 1.0 / wt_sum,
+            params,
+        }
+    }
+}
+
+/// Fast Smith–Barstad orographic precipitation evaluation (`mm/month`) for a single edit-grid
+/// cell, reusing a precomputed sim-grid [`BilinearStencil`], row latitude geometry, and
+/// [`OrographicContext`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot kernel takes hoisted row geometry and shared sim-grid stencil"
+)]
+#[inline]
+#[must_use]
+pub(crate) fn sample_orographic_precip_stencil_mm(
+    precip_synoptic_mm: &Grid<f32>,
+    wind_u_mps: &Grid<f32>,
+    wind_v_mps: &Grid<f32>,
+    edit_effective_elev_m: &Grid<f32>,
+    sim_stencil: BilinearStencil,
+    lat: f64,
+    lon: f64,
+    cos_lat: f64,
+    dlon_per_m: f64,
+    elev_m: f64,
+    ctx: &OrographicContext,
+) -> f32 {
+    let p_syn = f64::from(precip_synoptic_mm.sample_stencil(sim_stencil)).max(0.0);
+
+    // Ocean cells receive pure synoptic precipitation without terrain modulation.
+    if elev_m < 0.0 || p_syn <= 0.0 {
+        return to_f32(p_syn);
+    }
+
+    let u = f64::from(wind_u_mps.sample_stencil(sim_stencil));
+    let v = f64::from(wind_v_mps.sample_stencil(sim_stencil));
+    let speed = u.hypot(v);
+    if speed < 0.25 {
+        return to_f32(p_syn);
+    }
+
+    let inv_speed = 1.0 / speed;
+    // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
+    let upwind_dlon_per_m = -(u * inv_speed) * dlon_per_m;
+    let upwind_dlat_per_m = -(v * inv_speed) * DEG_LAT_PER_M;
+
+    // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
+    let fallout_m = (speed * ctx.params.fallout_time_s).clamp(25_000.0, 110_000.0);
+
+    // Exponentially weighted upwind convolution of `u · ∇h` (models cloud formation + fallout drift).
+    // Point 0 (`frac == 0.0`) reuses `(lat, lon, cos_lat)` directly without trig.
+    let mut w_sum = ctx.conv_weights[0]
+        * sample_orographic_vertical_vel_fast(
+            edit_effective_elev_m,
+            lat,
+            lon,
+            cos_lat,
+            u,
+            v,
+            ctx.grad_dlat_deg,
+            ctx.inv_span_m,
+        );
+    for i in 1..OROG_CONV_FRACS.len() {
+        let s_m = OROG_CONV_FRACS[i] * fallout_m;
+        let s_lat = (lat + upwind_dlat_per_m * s_m).clamp(-89.5, 89.5);
+        let s_lon = lon + upwind_dlon_per_m * s_m;
+        let s_cos = s_lat.to_radians().cos().max(0.08);
+        let w_orog = sample_orographic_vertical_vel_fast(
+            edit_effective_elev_m,
+            s_lat,
+            s_lon,
+            s_cos,
+            u,
+            v,
+            ctx.grad_dlat_deg,
+            ctx.inv_span_m,
+        );
+        w_sum += ctx.conv_weights[i] * w_orog;
+    }
+    let w_eff = w_sum * ctx.inv_wt_sum;
+
+    // Upwind ridge barrier height for rain-shadow moisture stripping (ignore gentle < 300 m plains).
+    let mut max_upwind_excess_m = 0.0_f64;
+    for &dist_m in &OROG_SHADOW_DISTS_M {
+        let s_lat = (lat + upwind_dlat_per_m * dist_m).clamp(-89.5, 89.5);
+        let s_lon = lon + upwind_dlon_per_m * dist_m;
+        let h_up = f64::from(edit_effective_elev_m.sample_bilinear(s_lat, s_lon).max(0.0));
+        max_upwind_excess_m = max_upwind_excess_m.max(h_up - elev_m);
+    }
+    let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
+
+    let lift = if w_eff > 0.0 {
+        1.0 + ctx.params.windward_boost_gain * (w_eff / ctx.params.upslope_scale_mps).tanh()
+    } else {
+        1.0
+    };
+    // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
+    let lee_excess = (-w_eff - 0.012).max(0.0);
+    let lee =
+        (-ctx.params.leeward_suppress_gain * (lee_excess / ctx.params.upslope_scale_mps)).exp();
+    let shadow = (-ctx.params.shadow_suppress_gain
+        * (barrier_excess_m / ctx.params.shadow_height_scale_m))
+        .exp();
+
+    let factor = (lift * lee * shadow).clamp(ctx.params.min_factor, ctx.params.max_factor);
+    to_f32((p_syn * factor).max(0.0))
+}
+
 /// Pointwise Smith & Barstad (2004) orographic precipitation downscaling (`mm/month`) at a single
 /// edit-grid cell `(x, y)` in `O(1)` time with zero heap allocations.
 #[expect(
@@ -494,74 +626,26 @@ pub(crate) fn sample_orographic_precip_cell_mm(
     grad_step_m: f64,
     params: &OrographicDownscaleParams,
 ) -> f32 {
-    const CONV_FRACS: [f64; 5] = [0.0, 0.25, 0.55, 0.90, 1.35];
-    const SHADOW_DISTS_M: [f64; 4] = [60_000.0, 120_000.0, 190_000.0, 270_000.0];
-
     let lat = edit_effective_elev_m.lat_deg(y);
     let lon = edit_effective_elev_m.lon_deg(x);
-    let p_syn = f64::from(precip_synoptic_mm.sample_bilinear(lat, lon)).max(0.0);
-    let elev_m = f64::from(*edit_effective_elev_m.get(x, y));
-
-    // Ocean cells receive pure synoptic precipitation without terrain modulation.
-    if elev_m < 0.0 || p_syn <= 0.0 {
-        return to_f32(p_syn);
-    }
-
-    let u = f64::from(wind_u_mps.sample_bilinear(lat, lon));
-    let v = f64::from(wind_v_mps.sample_bilinear(lat, lon));
-    let speed = u.hypot(v);
-    if speed < 0.25 {
-        return to_f32(p_syn);
-    }
-
     let cos_lat = lat.to_radians().cos().max(0.08);
     let dlon_per_m = DEG_LAT_PER_M / cos_lat;
-    // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
-    let upwind_dlon_per_m = -(u / speed) * dlon_per_m;
-    let upwind_dlat_per_m = -(v / speed) * DEG_LAT_PER_M;
-
-    // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
-    let fallout_m = (speed * params.fallout_time_s).clamp(25_000.0, 110_000.0);
-
-    // Exponentially weighted upwind convolution of `u · ∇h` (models cloud formation + fallout drift).
-    let mut w_sum = 0.0_f64;
-    let mut wt_sum = 0.0_f64;
-    for &frac in &CONV_FRACS {
-        let s_m = frac * fallout_m;
-        let s_lat = (lat + upwind_dlat_per_m * s_m).clamp(-89.5, 89.5);
-        let s_lon = lon + upwind_dlon_per_m * s_m;
-
-        let w_orog =
-            sample_orographic_vertical_vel(edit_effective_elev_m, s_lat, s_lon, u, v, grad_step_m);
-        let weight = (-frac).exp();
-        w_sum += weight * w_orog;
-        wt_sum += weight;
-    }
-    let w_eff = w_sum / wt_sum;
-
-    // Upwind ridge barrier height for rain-shadow moisture stripping (ignore gentle < 300 m plains).
-    let mut max_upwind_excess_m = 0.0_f64;
-    for &dist_m in &SHADOW_DISTS_M {
-        let s_lat = (lat + upwind_dlat_per_m * dist_m).clamp(-89.5, 89.5);
-        let s_lon = lon + upwind_dlon_per_m * dist_m;
-        let h_up = f64::from(edit_effective_elev_m.sample_bilinear(s_lat, s_lon).max(0.0));
-        max_upwind_excess_m = max_upwind_excess_m.max(h_up - elev_m);
-    }
-    let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
-
-    let lift = if w_eff > 0.0 {
-        1.0 + params.windward_boost_gain * (w_eff / params.upslope_scale_mps).tanh()
-    } else {
-        1.0
-    };
-    // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
-    let lee_excess = (-w_eff - 0.012).max(0.0);
-    let lee = (-params.leeward_suppress_gain * (lee_excess / params.upslope_scale_mps)).exp();
-    let shadow =
-        (-params.shadow_suppress_gain * (barrier_excess_m / params.shadow_height_scale_m)).exp();
-
-    let factor = (lift * lee * shadow).clamp(params.min_factor, params.max_factor);
-    to_f32((p_syn * factor).max(0.0))
+    let sim_stencil = precip_synoptic_mm.bilinear_stencil(lat, lon);
+    let elev_m = f64::from(*edit_effective_elev_m.get(x, y));
+    let ctx = OrographicContext::new(grad_step_m, *params);
+    sample_orographic_precip_stencil_mm(
+        precip_synoptic_mm,
+        wind_u_mps,
+        wind_v_mps,
+        edit_effective_elev_m,
+        sim_stencil,
+        lat,
+        lon,
+        cos_lat,
+        dlon_per_m,
+        elev_m,
+        &ctx,
+    )
 }
 
 /// Downscales one month of synoptic precipitation (`mm/month`) onto `edit_effective_elev_m`
@@ -576,23 +660,45 @@ pub(crate) fn downscale_orographic_precip_month_mm(
 ) -> Result<Grid<f32>, EngineError> {
     let w = edit_effective_elev_m.width();
     let h = edit_effective_elev_m.height();
+    let elev_s = edit_effective_elev_m.as_slice();
 
     // Physical gradient step size (`>= 25 km`) keeps slope forcing resolution-independent across
     // `512×256` .. `4096×2048` edit grids without amplifying single-pixel elevation noise.
-    let dy_m = edit_effective_elev_m.dy_m();
-    let grad_step_m = dy_m.max(25_000.0);
+    let grad_step_m = edit_effective_elev_m.dy_m().max(25_000.0);
+    let ctx = OrographicContext::new(grad_step_m, *params);
 
-    Grid::from_par_fn(w, h, |x, y| {
-        sample_orographic_precip_cell_mm(
-            precip_synoptic_mm,
-            wind_u_mps,
-            wind_v_mps,
-            edit_effective_elev_m,
-            x,
-            y,
-            grad_step_m,
-            params,
-        )
+    // Precompute horizontal sim-grid bilinear coordinates once per column (`x`) so inner loops
+    // don't repeat longitude wrapping for every row.
+    let sim_xs: Vec<_> = (0..w)
+        .map(|x| {
+            let lon = edit_effective_elev_m.lon_deg(x);
+            (lon, precip_synoptic_mm.bilinear_x(lon))
+        })
+        .collect();
+
+    Grid::from_par_rows(w, h, 0.0_f32, |y, row| {
+        let lat = edit_effective_elev_m.lat_deg(y);
+        let cos_lat = lat.to_radians().cos().max(0.08);
+        let dlon_per_m = DEG_LAT_PER_M / cos_lat;
+        let sim_y = precip_synoptic_mm.bilinear_y(lat);
+        let elev_row = &elev_s[y * w..(y + 1) * w];
+        for (x, (dst, &elev_f32)) in row.iter_mut().zip(elev_row).enumerate() {
+            let (lon, sim_x) = sim_xs[x];
+            let sim_stencil = BilinearStencil { x: sim_x, y: sim_y };
+            *dst = sample_orographic_precip_stencil_mm(
+                precip_synoptic_mm,
+                wind_u_mps,
+                wind_v_mps,
+                edit_effective_elev_m,
+                sim_stencil,
+                lat,
+                lon,
+                cos_lat,
+                dlon_per_m,
+                f64::from(elev_f32),
+                &ctx,
+            );
+        }
     })
 }
 
@@ -606,29 +712,74 @@ fn sample_land_height_diffs(
     step_m: f64,
 ) -> (f64, f64) {
     let dlat = step_m * DEG_LAT_PER_M;
-    let dlon = dlat / lat_deg.to_radians().cos().max(0.08);
-    let land = |lat: f64, lon: f64| f64::from(elev.sample_bilinear(lat, lon).max(0.0));
-
-    let h_e = land(lat_deg, lon_deg + dlon);
-    let h_w = land(lat_deg, lon_deg - dlon);
-    let h_n = land((lat_deg + dlat).min(89.5), lon_deg);
-    let h_s = land((lat_deg - dlat).max(-89.5), lon_deg);
-    (h_e - h_w, h_n - h_s)
+    let cos_lat = lat_deg.to_radians().cos().max(0.08);
+    sample_land_height_diffs_fast(elev, lat_deg, lon_deg, cos_lat, dlat)
 }
 
-/// Evaluates `u * dh/dx + v * dh/dy_north` (`m/s`) at `(lat_deg, lon_deg)` over physical distance `step_m`.
+/// Shared-axis bilinear gradient stencil: `h_e`/`h_w` share `bilinear_y(lat_deg)` and `h_n`/`h_s`
+/// share `bilinear_x(lon_deg)`, halving coordinate math across the 4-point cross stencil.
 #[inline]
-fn sample_orographic_vertical_vel(
+fn sample_land_height_diffs_fast(
     elev: &Grid<f32>,
     lat_deg: f64,
     lon_deg: f64,
+    cos_lat: f64,
+    dlat: f64,
+) -> (f64, f64) {
+    let dlon = dlat / cos_lat;
+    let y_mid = elev.bilinear_y(lat_deg);
+    let x_mid = elev.bilinear_x(lon_deg);
+
+    let h_e = f64::from(
+        elev.sample_stencil(BilinearStencil {
+            x: elev.bilinear_x(lon_deg + dlon),
+            y: y_mid,
+        })
+        .max(0.0),
+    );
+    let h_w = f64::from(
+        elev.sample_stencil(BilinearStencil {
+            x: elev.bilinear_x(lon_deg - dlon),
+            y: y_mid,
+        })
+        .max(0.0),
+    );
+    let h_n = f64::from(
+        elev.sample_stencil(BilinearStencil {
+            x: x_mid,
+            y: elev.bilinear_y((lat_deg + dlat).min(89.5)),
+        })
+        .max(0.0),
+    );
+    let h_s = f64::from(
+        elev.sample_stencil(BilinearStencil {
+            x: x_mid,
+            y: elev.bilinear_y((lat_deg - dlat).max(-89.5)),
+        })
+        .max(0.0),
+    );
+    (h_e - h_w, h_n - h_s)
+}
+
+/// Evaluates `u * dh/dx + v * dh/dy_north` (`m/s`) at `(lat_deg, lon_deg)` with precomputed
+/// `cos_lat`, `dlat`, and `inv_span = 1 / (2 * step_m)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot gradient kernel takes hoisted constants"
+)]
+#[inline]
+fn sample_orographic_vertical_vel_fast(
+    elev: &Grid<f32>,
+    lat_deg: f64,
+    lon_deg: f64,
+    cos_lat: f64,
     u_mps: f64,
     v_mps: f64,
-    step_m: f64,
+    dlat: f64,
+    inv_span: f64,
 ) -> f64 {
-    let (dh_ew, dh_ns) = sample_land_height_diffs(elev, lat_deg, lon_deg, step_m);
-    let inv_span = 1.0 / (2.0 * step_m);
-    u_mps * dh_ew * inv_span + v_mps * dh_ns * inv_span
+    let (dh_ew, dh_ns) = sample_land_height_diffs_fast(elev, lat_deg, lon_deg, cos_lat, dlat);
+    (u_mps * dh_ew + v_mps * dh_ns) * inv_span
 }
 
 /// Computes exact finite-volume spherical divergence `∇ · u` (`s⁻¹`) matching `spherical_pde.rs`.

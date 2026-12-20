@@ -11,13 +11,20 @@ import {
 } from "./camera";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
+import { MapRenderer } from "./MapRenderer";
 import { GLOBE_3D_FRAG, SURFACE_2D_FRAG } from "./shaders";
 import {
   buildRiverRibbonGeometry,
   buildStreamlineGeometry,
   OVERLAY_VERTEX_STRIDE,
 } from "./streamlines";
-import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "./types";
+import {
+  clampTextureDims,
+  downsampleFloat32Raster,
+  downsampleFloat32SubRect,
+  downsampleUint8Raster,
+} from "./textureScale";
+import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D, DEFAULT_OVERLAY_OPTIONS } from "./types";
 
 describe("WebGL2 2D/3D camera math", () => {
   it("wraps longitudes seamlessly across ±180° in 2D pan/pick", () => {
@@ -124,11 +131,215 @@ describe("WebGL2 LUTs and GPU overlay geometry", () => {
     for (const src of [SURFACE_2D_FRAG, GLOBE_3D_FRAG]) {
       expect(src).toContain(`val <= ${SEA_ICE_THRESHOLD_C}`);
       expect(src).toContain(`color = ${iceVec};`);
+      expect(src).toContain("uniform ivec2 u_lakeSize;");
       for (const [depth, rgb] of OCEAN_TINT_STOPS) {
         const vec = `vec3(${(rgb[0] / 255).toFixed(6)}, ${(rgb[1] / 255).toFixed(6)}, ${(rgb[2] / 255).toFixed(6)})`;
         expect(src).toContain(`${depth}.0`);
         expect(src).toContain(vec);
       }
     }
+  });
+});
+
+interface MockGlCalls {
+  texImages: { width: number; height: number; internalFormat: number }[];
+  texSubImages: { x: number; y: number; width: number; height: number }[];
+  texFilters: number[];
+  uniforms1i: Map<string, number>;
+}
+
+function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }): {
+  canvas: HTMLCanvasElement;
+  calls: MockGlCalls;
+} {
+  const calls: MockGlCalls = {
+    texImages: [],
+    texSubImages: [],
+    texFilters: [],
+    uniforms1i: new Map(),
+  };
+  let nextId = 1;
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    LINK_STATUS: 0x8b82,
+    COMPILE_STATUS: 0x8b81,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    FLOAT: 0x1406,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_INT: 0x1405,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    REPEAT: 0x2901,
+    CLAMP_TO_EDGE: 0x812f,
+    LINEAR: 0x2601,
+    NEAREST: 0x2600,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    R32F: 0x822e,
+    R8UI: 0x8232,
+    RED: 0x1903,
+    RED_INTEGER: 0x8d94,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE2: 0x84c2,
+    TEXTURE3: 0x84c3,
+    TEXTURE4: 0x84c4,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    DEPTH_TEST: 0x0b71,
+    CULL_FACE: 0x0b44,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    TRIANGLES: 0x0004,
+    getExtension: (name: string) =>
+      name === "OES_texture_float_linear" && opts.floatLinear ? {} : null,
+    getParameter: (pname: number) => (pname === 0x0d33 ? opts.maxTextureSize : 0),
+    createShader: () => ({ id: nextId++ }),
+    shaderSource: () => undefined,
+    compileShader: () => undefined,
+    getShaderParameter: () => true,
+    deleteShader: () => undefined,
+    createProgram: () => ({ id: nextId++ }),
+    attachShader: () => undefined,
+    linkProgram: () => undefined,
+    getProgramParameter: () => true,
+    deleteProgram: () => undefined,
+    getUniformLocation: (_prog: unknown, name: string) => ({ name }),
+    createVertexArray: () => ({ id: nextId++ }),
+    bindVertexArray: () => undefined,
+    deleteVertexArray: () => undefined,
+    createBuffer: () => ({ id: nextId++ }),
+    bindBuffer: () => undefined,
+    bufferData: () => undefined,
+    deleteBuffer: () => undefined,
+    enableVertexAttribArray: () => undefined,
+    vertexAttribPointer: () => undefined,
+    createTexture: () => ({ id: nextId++ }),
+    bindTexture: () => undefined,
+    deleteTexture: () => undefined,
+    activeTexture: () => undefined,
+    pixelStorei: () => undefined,
+    texParameteri: (_target: number, pname: number, param: number) => {
+      if (pname === 0x2801 || pname === 0x2800) {
+        calls.texFilters.push(param);
+      }
+    },
+    texImage2D: (
+      _target: number,
+      _level: number,
+      internalFormat: number,
+      width: number,
+      height: number,
+    ) => {
+      calls.texImages.push({ width, height, internalFormat });
+    },
+    texSubImage2D: (
+      _target: number,
+      _level: number,
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+    ) => {
+      calls.texSubImages.push({ x, y, width, height });
+    },
+    isContextLost: () => false,
+    viewport: () => undefined,
+    clearColor: () => undefined,
+    clear: () => undefined,
+    disable: () => undefined,
+    enable: () => undefined,
+    blendFunc: () => undefined,
+    useProgram: () => undefined,
+    uniform1i: (loc: { name: string } | null, value: number) => {
+      if (loc) calls.uniforms1i.set(loc.name, value);
+    },
+    uniform1f: () => undefined,
+    uniform2i: () => undefined,
+    uniform2f: () => undefined,
+    drawArrays: () => undefined,
+  };
+  const canvas = {
+    getContext: (type: string) => (type === "webgl2" ? gl : null),
+  } as unknown as HTMLCanvasElement;
+  return { canvas, calls };
+}
+
+describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
+  it("clamps oversized rasters and preserves categorical IDs and dirty sub-rects", () => {
+    expect(clampTextureDims(2048, 1024, 4096)).toEqual({
+      srcWidth: 2048,
+      srcHeight: 1024,
+      texWidth: 2048,
+      texHeight: 1024,
+      downscaled: false,
+    });
+    expect(clampTextureDims(4096, 2048, 2048)).toEqual({
+      srcWidth: 4096,
+      srcHeight: 2048,
+      texWidth: 2048,
+      texHeight: 1024,
+      downscaled: true,
+    });
+
+    // 4x2 float grid -> 2x1 box averages
+    const fSrc = new Float32Array([10, 20, 100, 200, 30, 40, 300, 400]);
+    const fDown = downsampleFloat32Raster(fSrc, 4, 2, 2, 1);
+    expect(Array.from(fDown)).toEqual([25, 250]);
+
+    // Dirty sub-rect matches the corresponding full-downsampled texel
+    const patched = new Float32Array(fSrc);
+    patched[0] = 50;
+    const sub = downsampleFloat32SubRect(patched, 4, 2, 2, 1, 0, 0, 2, 2);
+    expect(sub.x).toBe(0);
+    expect(sub.y).toBe(0);
+    expect(sub.width).toBe(1);
+    expect(sub.height).toBe(1);
+    expect(sub.data[0]).toBe(35);
+
+    // Categorical uint8 downsampling never invents fractional/interpolated class IDs
+    const uSrc = new Uint8Array([1, 1, 14, 14, 1, 1, 14, 14]);
+    const uDown = downsampleUint8Raster(uSrc, 4, 2, 2, 1);
+    expect(Array.from(uDown)).toEqual([1, 14]);
+  });
+
+  it("clamps oversized uploads inside MapRenderer and handles missing OES_texture_float_linear", () => {
+    const { canvas, calls } = createMockWebGL2({ maxTextureSize: 128, floatLinear: false });
+    const renderer = new MapRenderer(canvas);
+    expect(renderer.getGpuCapabilities()).toEqual({
+      maxTextureSize: 128,
+      floatLinearSupported: false,
+    });
+    // Initial R32F textures must use NEAREST when OES_texture_float_linear is absent.
+    expect(calls.texFilters.slice(0, 4)).toEqual([0x2600, 0x2600, 0x2600, 0x2600]);
+
+    // Upload a 256x128 world onto a 128-limited GPU -> clamped to 128x64.
+    const elev = new Float32Array(256 * 128).fill(500);
+    renderer.setElevation(new Uint8Array(elev.buffer), 256, 128);
+    const lastElevUpload = calls.texImages[calls.texImages.length - 1];
+    expect(lastElevUpload?.width).toBe(128);
+    expect(lastElevUpload?.height).toBe(64);
+
+    // Dirty rect update maps cleanly into the clamped 128x64 texture without exceeding bounds.
+    const patch = new Float32Array(16 * 16).fill(900);
+    renderer.updateElevationRect(10, 12, 16, 16, patch, elev);
+    const lastSub = calls.texSubImages[calls.texSubImages.length - 1];
+    expect(lastSub).toBeDefined();
+    expect((lastSub?.x ?? 0) + (lastSub?.width ?? 0)).toBeLessThanOrEqual(128);
+    expect((lastSub?.y ?? 0) + (lastSub?.height ?? 0)).toBeLessThanOrEqual(64);
+
+    // Render sets u_floatLinear = 0 for manual shader bilinear fallback.
+    renderer.render("2d", 640, 320, DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D, DEFAULT_OVERLAY_OPTIONS);
+    expect(calls.uniforms1i.get("u_floatLinear")).toBe(0);
+    renderer.dispose();
   });
 });

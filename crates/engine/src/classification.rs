@@ -554,7 +554,7 @@ impl Default for SeasonalStats {
 
 impl SeasonalStats {
     #[inline]
-    fn push_month(&mut self, temp_c: f32, precip_mm: f32, is_summer_half: bool) {
+    pub(crate) fn push_month(&mut self, temp_c: f32, precip_mm: f32, is_summer_half: bool) {
         let p = precip_mm.max(0.0);
         self.t_sum += temp_c;
         self.t_min = self.t_min.min(temp_c);
@@ -646,7 +646,7 @@ fn emit_classification_maps(
 /// Southern hemisphere (`lat_deg < 0.0`): October–March (`0..=2` and `9..=11`).
 #[inline]
 #[must_use]
-const fn is_summer_month(month: usize, lat_deg: f64) -> bool {
+pub(crate) const fn is_summer_month(month: usize, lat_deg: f64) -> bool {
     let nh_summer = month >= 3 && month <= 8;
     if lat_deg >= 0.0 {
         nh_summer
@@ -688,7 +688,7 @@ pub fn classify_biome(
     classify_biome_from_stats(koppen, &stats, elev_m)
 }
 
-fn classify_koppen_from_stats(s: &SeasonalStats) -> KoppenClass {
+pub(crate) fn classify_koppen_from_stats(s: &SeasonalStats) -> KoppenClass {
     let mat = s.mean_annual_temp_c();
     let map = s.p_total;
     let t_hot = s.t_max;
@@ -800,7 +800,11 @@ fn classify_koppen_from_stats(s: &SeasonalStats) -> KoppenClass {
     }
 }
 
-fn classify_biome_from_stats(koppen: KoppenClass, s: &SeasonalStats, elev_m: f32) -> Biome {
+pub(crate) fn classify_biome_from_stats(
+    koppen: KoppenClass,
+    s: &SeasonalStats,
+    elev_m: f32,
+) -> Biome {
     let map = s.p_total;
     let t_hot = s.t_max;
 

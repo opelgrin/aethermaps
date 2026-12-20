@@ -30,6 +30,51 @@ pub struct Grid<T> {
     data: Vec<T>,
 }
 
+/// Maps `lon_deg` into `[0, 360)` degrees without calling `rem_euclid` (`fmod`) for typical
+/// longitudes within `[-540, 540)`.
+#[inline]
+fn wrap_lon_0_360(lon_deg: f64) -> f64 {
+    let mut shifted = lon_deg + 180.0;
+    if shifted < 0.0 {
+        shifted += 360.0;
+        if shifted < 0.0 {
+            shifted = shifted.rem_euclid(360.0);
+        }
+    } else if shifted >= 360.0 {
+        shifted -= 360.0;
+        if shifted >= 360.0 {
+            shifted = shifted.rem_euclid(360.0);
+        }
+    }
+    shifted
+}
+
+/// Precomputed horizontal (`x`) bilinear interpolation coordinates for a grid of width `w`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BilinearX {
+    pub(crate) wx0: usize,
+    pub(crate) wx1: usize,
+    pub(crate) tx: f64,
+}
+
+/// Precomputed vertical (`y`) bilinear interpolation coordinates for a grid of height `h`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BilinearY {
+    pub(crate) row0: usize,
+    pub(crate) row1: usize,
+    pub(crate) ty: f64,
+}
+
+/// Precomputed 2D bilinear stencil on a grid of fixed `(width, height)`.
+///
+/// Reusing one stencil across multiple rasters on the same grid (e.g. 12 months of sim-grid
+/// temperature, synoptic precipitation, and transport winds) eliminates redundant coordinate math.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BilinearStencil {
+    pub(crate) x: BilinearX,
+    pub(crate) y: BilinearY,
+}
+
 impl<T> Grid<T> {
     /// Creates a new grid filled with `value`.
     pub fn new(width: usize, height: usize, value: T) -> Result<Self, EngineError>
@@ -79,18 +124,45 @@ impl<T> Grid<T> {
         })
     }
 
-    /// Creates a grid in parallel over rows using `rayon` (`f(x, y)` must be pure/deterministic).
+    /// Creates a grid in parallel over cells using `rayon` (`f(x, y)` must be pure/deterministic).
+    ///
+    /// Uses an exact-size [`IndexedParallelIterator`](rayon::iter::IndexedParallelIterator) so
+    /// `rayon` allocates the backing `Vec` once without intermediate per-thread chunk copies.
     pub fn from_par_fn<F>(width: usize, height: usize, f: F) -> Result<Self, EngineError>
     where
         T: Send,
         F: Fn(usize, usize) -> T + Sync,
     {
-        let _ = checked_len(width, height)?;
+        let len = checked_len(width, height)?;
         let f_ref = &f;
-        let data: Vec<T> = (0..height)
+        let data: Vec<T> = (0..len)
             .into_par_iter()
-            .flat_map_iter(|y| (0..width).map(move |x| f_ref(x, y)))
+            .map(|idx| f_ref(idx % width, idx / width))
             .collect();
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Creates a grid by preallocating once with `init` and filling each row `y` in parallel via
+    /// `fill_row(y, row_slice)` (avoids per-cell division/modulo and allows per-row hoisting).
+    pub(crate) fn from_par_rows<F>(
+        width: usize,
+        height: usize,
+        init: T,
+        fill_row: F,
+    ) -> Result<Self, EngineError>
+    where
+        T: Clone + Send,
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        let len = checked_len(width, height)?;
+        let mut data = vec![init; len];
+        data.par_chunks_exact_mut(width)
+            .enumerate()
+            .for_each(|(y, row)| fill_row(y, row));
         Ok(Self {
             width,
             height,
@@ -295,11 +367,68 @@ impl<T> Grid<T> {
     #[inline]
     #[must_use]
     pub fn lat_lon_to_frac(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
-        let wrapped_lon = (lon_deg + 180.0).rem_euclid(360.0);
+        let wrapped_lon = wrap_lon_0_360(lon_deg);
         let fx = (wrapped_lon / 360.0) * self.width as f64 - 0.5;
         let clamped_lat = lat_deg.clamp(-90.0, 90.0);
         let fy = ((90.0 - clamped_lat) / 180.0) * self.height as f64 - 0.5;
         (fx, fy.clamp(0.0, (self.height - 1) as f64))
+    }
+
+    /// Precomputes horizontal bilinear indices and fraction for `lon_deg`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bilinear_x(&self, lon_deg: f64) -> BilinearX {
+        let w = self.width;
+        let fx = (wrap_lon_0_360(lon_deg) / 360.0) * w as f64 - 0.5;
+        let x0_f = fx.floor();
+        let tx = fx - x0_f;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "fx is in [-0.5, width - 0.5]"
+        )]
+        let x0 = x0_f as isize;
+        let wx0 = if x0 < 0 {
+            w - 1
+        } else {
+            let xu = x0.cast_unsigned();
+            if xu >= w { 0 } else { xu }
+        };
+        let wx1 = if wx0 + 1 == w { 0 } else { wx0 + 1 };
+        BilinearX { wx0, wx1, tx }
+    }
+
+    /// Precomputes vertical bilinear row offsets and fraction for `lat_deg`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bilinear_y(&self, lat_deg: f64) -> BilinearY {
+        let w = self.width;
+        let h = self.height;
+        let clamped_lat = lat_deg.clamp(-90.0, 90.0);
+        let fy = (((90.0 - clamped_lat) / 180.0) * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+        let y0_f = fy.floor();
+        let ty = fy - y0_f;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "fy is clamped to [0, height - 1]"
+        )]
+        let cy0 = (y0_f as usize).min(h - 1);
+        let cy1 = (cy0 + 1).min(h - 1);
+        BilinearY {
+            row0: cy0 * w,
+            row1: cy1 * w,
+            ty,
+        }
+    }
+
+    /// Precomputes a reusable 2D bilinear stencil at `(lat_deg, lon_deg)`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bilinear_stencil(&self, lat_deg: f64, lon_deg: f64) -> BilinearStencil {
+        BilinearStencil {
+            x: self.bilinear_x(lon_deg),
+            y: self.bilinear_y(lat_deg),
+        }
     }
 
     /// Returns the nearest `(x, y)` cell center for `(lat_deg, lon_deg)`.
@@ -345,25 +474,33 @@ impl Grid<f32> {
         (x0, y0, fx - x0_f, fy - y0_f)
     }
 
-    /// Bilinear interpolation at `(lat_deg, lon_deg)` with periodic longitude wrapping
-    /// and pole clamping.
+    /// Evaluates bilinear interpolation from a precomputed [`BilinearStencil`] belonging to a grid
+    /// with identical dimensions.
+    #[inline]
     #[must_use]
-    pub fn sample_bilinear(&self, lat_deg: f64, lon_deg: f64) -> f32 {
-        let (x0, y0, tx, ty) = self.cell_and_frac(lat_deg, lon_deg);
+    pub(crate) fn sample_stencil(&self, s: BilinearStencil) -> f32 {
+        let d = self.data.as_slice();
+        let c00 = f64::from(d[s.y.row0 + s.x.wx0]);
+        let c10 = f64::from(d[s.y.row0 + s.x.wx1]);
+        let c01 = f64::from(d[s.y.row1 + s.x.wx0]);
+        let c11 = f64::from(d[s.y.row1 + s.x.wx1]);
 
-        let c00 = f64::from(*self.get_wrapped(x0, y0));
-        let c10 = f64::from(*self.get_wrapped(x0 + 1, y0));
-        let c01 = f64::from(*self.get_wrapped(x0, y0 + 1));
-        let c11 = f64::from(*self.get_wrapped(x0 + 1, y0 + 1));
-
-        let top = c00 + (c10 - c00) * tx;
-        let bottom = c01 + (c11 - c01) * tx;
+        let top = c00 + (c10 - c00) * s.x.tx;
+        let bottom = c01 + (c11 - c01) * s.x.tx;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "interpolated scalar converts back to f32 grid precision"
         )]
-        let value = (top + (bottom - top) * ty) as f32;
+        let value = (top + (bottom - top) * s.y.ty) as f32;
         value
+    }
+
+    /// Bilinear interpolation at `(lat_deg, lon_deg)` with periodic longitude wrapping
+    /// and pole clamping.
+    #[inline]
+    #[must_use]
+    pub fn sample_bilinear(&self, lat_deg: f64, lon_deg: f64) -> f32 {
+        self.sample_stencil(self.bilinear_stencil(lat_deg, lon_deg))
     }
 
     /// Catmull-Rom bicubic interpolation at `(lat_deg, lon_deg)` with periodic longitude
@@ -505,6 +642,32 @@ impl Grid<f32> {
 pub fn wrap_lon_deg(lon_deg: f64) -> f64 {
     let shifted = (lon_deg + 180.0).rem_euclid(360.0) - 180.0;
     if shifted >= 180.0 { -180.0 } else { shifted }
+}
+
+/// Appends `slice` as contiguous little-endian `f32` bytes into `out`.
+///
+/// Uses safe `bytemuck::cast_slice` on little-endian targets for a single bulk `memcpy` instead of
+/// per-element byte loops (cutting 33 MB 4K raster encoding by ~5×).
+pub fn extend_f32_slice_le_bytes(out: &mut Vec<u8>, slice: &[f32]) {
+    #[cfg(target_endian = "little")]
+    {
+        out.extend_from_slice(bytemuck::cast_slice(slice));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.reserve(size_of_val(slice));
+        for &v in slice {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Encodes a `&[f32]` slice as contiguous little-endian `f32` bytes in one bulk copy.
+#[must_use]
+pub fn f32_slice_to_le_bytes(slice: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(size_of_val(slice));
+    extend_f32_slice_le_bytes(&mut bytes, slice);
+    bytes
 }
 
 /// Encodes `values` as contiguous little-endian `f32` bytes (the binary IPC / bundle raster

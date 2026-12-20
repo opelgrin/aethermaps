@@ -249,7 +249,7 @@ export function useWorldSession({
         bridge.fetchLayerBinary(u, month),
         bridge.fetchLayerBinary(v, month),
       ]);
-      return { u: ur.buffer, v: vr.buffer, width: ur.width, height: ur.height };
+      return { u: ur.bytes, v: vr.bytes, width: ur.width, height: ur.height };
     },
     [bridge],
   );

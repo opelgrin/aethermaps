@@ -10,7 +10,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32, wrap_lon_deg};
+use crate::grid::{
+    EARTH_RADIUS_M, Grid, extend_f32_slice_le_bytes, lat_deg_for_row, lon_deg_for_col, to_f32,
+    wrap_lon_deg,
+};
 use crate::noise::SphericalNoise;
 
 /// Earth radius in kilometers for brush radius math.
@@ -546,6 +549,32 @@ pub fn apply_brush_to_grid(
     Ok(dirty_rect)
 }
 
+/// Encodes effective elevation (`sculpted - sea_level_offset_m`) inside `rect` directly into
+/// `out` as row-major little-endian `f32` bytes (fast-pathing zero sea-level offset via bulk copy).
+pub(crate) fn extend_effective_rect_f32_bytes(
+    out: &mut Vec<u8>,
+    sculpted_m: &Grid<f32>,
+    sea_level_offset_m: f32,
+    rect: DirtyRect,
+) {
+    let w = sculpted_m.width();
+    let slice = sculpted_m.as_slice();
+    out.reserve(rect.width * rect.height * size_of::<f32>());
+    if sea_level_offset_m == 0.0 {
+        for dy in 0..rect.height {
+            let row = (rect.y + dy) * w + rect.x;
+            extend_f32_slice_le_bytes(out, &slice[row..row + rect.width]);
+        }
+    } else {
+        for dy in 0..rect.height {
+            let row = (rect.y + dy) * w + rect.x;
+            for &raw in &slice[row..row + rect.width] {
+                out.extend_from_slice(&(raw - sea_level_offset_m).to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Encodes effective elevation (`sculpted - sea_level_offset_m`) inside `rect` into row-major
 /// little-endian `f32` bytes for fast incremental WebGL2 `texSubImage2D`.
 #[must_use]
@@ -555,16 +584,37 @@ pub fn encode_effective_rect_f32(
     rect: DirtyRect,
 ) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(rect.width * rect.height * size_of::<f32>());
-    let w = sculpted_m.width();
-    let slice = sculpted_m.as_slice();
-    for dy in 0..rect.height {
-        let row = (rect.y + dy) * w;
-        for dx in 0..rect.width {
-            let eff = slice[row + rect.x + dx] - sea_level_offset_m;
-            bytes.extend_from_slice(&eff.to_le_bytes());
-        }
-    }
+    extend_effective_rect_f32_bytes(&mut bytes, sculpted_m, sea_level_offset_m, rect);
     bytes
+}
+
+/// Packs a [`DirtyPatch`] header + effective elevation bytes directly into one contiguous wire
+/// frame without allocating an intermediate `elevation_bytes` buffer.
+#[must_use]
+pub(crate) fn encode_dirty_patch_wire_bytes(
+    sculpted_m: &Grid<f32>,
+    sea_level_offset_m: f32,
+    rect: DirtyRect,
+    can_undo: bool,
+    can_redo: bool,
+) -> Vec<u8> {
+    let payload_bytes = rect.width * rect.height * size_of::<f32>();
+    let mut out = Vec::with_capacity(DirtyPatch::WIRE_HEADER_BYTES + payload_bytes);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "grid dimensions fit comfortably in u32"
+    )]
+    {
+        out.extend_from_slice(&(rect.x as u32).to_le_bytes());
+        out.extend_from_slice(&(rect.y as u32).to_le_bytes());
+        out.extend_from_slice(&(rect.width as u32).to_le_bytes());
+        out.extend_from_slice(&(rect.height as u32).to_le_bytes());
+    }
+    out.extend_from_slice(&rect.terrain_revision.to_le_bytes());
+    let flags: u32 = u32::from(can_undo) | (u32::from(can_redo) << 1);
+    out.extend_from_slice(&flags.to_le_bytes());
+    extend_effective_rect_f32_bytes(&mut out, sculpted_m, sea_level_offset_m, rect);
+    out
 }
 
 fn sample_gaussian_3x3(
