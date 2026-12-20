@@ -2,6 +2,7 @@ mod atlas;
 mod fixtures;
 mod font;
 mod palette;
+mod palette_ts;
 mod report;
 mod serve_dev;
 
@@ -189,6 +190,15 @@ enum Command {
     },
     /// Serve the real Rust `WorldState` over localhost binary HTTP endpoints for UI dev & Playwright.
     ServeDev(ServeDevConfig),
+    /// Generate `ui/src/lib/palette.generated.ts` from the engine palette (`--check` verifies it).
+    PaletteTs {
+        /// Output path of the generated TypeScript module.
+        #[arg(long, default_value = palette_ts::DEFAULT_OUT)]
+        out: PathBuf,
+        /// Fail instead of writing when the file on disk is stale.
+        #[arg(long)]
+        check: bool,
+    },
     /// Headless Creator & Game-Dev Export Pack sharing the exact `crates/engine` pipeline as the UI.
     Export(CliExportArgs),
 }
@@ -345,6 +355,7 @@ fn main() -> Result<()> {
             run_diff(&dir_a, &dir_b, &out_dir)
         }
         Command::ServeDev(cfg) => run_serve_dev(&cfg),
+        Command::PaletteTs { out, check } => palette_ts::run(&out, check),
         Command::Export(args) => run_cli_export(&args),
     }
 }
