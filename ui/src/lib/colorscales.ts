@@ -10,6 +10,7 @@ import {
   PRECIP_ANNUAL_STOPS,
   PRECIP_MONTHLY_SCALE,
   RUNOFF_PRECIP_SCALE,
+  SEA_ICE_THRESHOLD_C,
   SOIL_MOISTURE_STOPS,
   SST_ICE_RGB,
   SST_STOPS,
@@ -95,8 +96,7 @@ export function colorForValue(
       return sampleRamp(DISCHARGE_STOPS, logNorm);
     }
     case "sst":
-      // The ice colour starts at the first ramp stop (-1.75 °C), matching the shader's threshold.
-      return value <= (SST_STOPS[0]?.[0] ?? -Infinity)
+      return value <= SEA_ICE_THRESHOLD_C
         ? SST_ICE_RGB
         : sampleRamp(SST_STOPS, value);
     default:

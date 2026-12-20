@@ -4,7 +4,8 @@
 //! validation atlases, and (through the generated `ui/src/lib/palette.generated.ts`) the editor's
 //! GPU lookup tables.
 
-use crate::climate_25d::SEAWATER_FREEZING_C;
+pub use crate::climate_25d::SEA_ICE_THRESHOLD_C;
+use crate::climate_25d::ocean::is_sea_ice;
 
 /// Default ocean background color (`#162234`) for categorical rasters.
 pub const OCEAN_FILL_RGB: [u8; 3] = [22, 34, 52];
@@ -155,7 +156,7 @@ pub const DISCHARGE_LOG10_MAX: f32 = 5.2;
 
 /// Sea surface temperature ramp (`°C`).
 pub const SST_STOPS: [Stop; 8] = [
-    (-1.75, [34, 44, 118]),
+    (SEA_ICE_THRESHOLD_C, [34, 44, 118]),
     (3.0, [28, 88, 168]),
     (9.0, [36, 152, 188]),
     (15.0, [74, 192, 146]),
@@ -330,10 +331,10 @@ pub fn discharge_color(q_m3ps: f32) -> [u8; 3] {
     sample_ramp(&DISCHARGE_STOPS, log_norm)
 }
 
-/// Oceanographic sea surface temperature colormap (`-2 °C .. +32 °C`, sea ice highlight `<= -1.8 °C`).
+/// Oceanographic sea surface temperature colormap (`-2 °C .. +32 °C`, sea ice highlight `<= SEA_ICE_THRESHOLD_C`).
 #[must_use]
 pub fn sst_color(temp_c: f32) -> [u8; 3] {
-    if temp_c <= SEAWATER_FREEZING_C {
+    if is_sea_ice(temp_c) {
         return SST_ICE_RGB;
     }
     sample_ramp(&SST_STOPS, temp_c)
@@ -393,6 +394,10 @@ mod tests {
         for &(x, rgb) in &SST_STOPS[1..] {
             assert_eq!(sst_color(x), rgb);
         }
-        assert_eq!(sst_color(SEAWATER_FREEZING_C), SST_ICE_RGB);
+        assert_eq!(sst_color(SEA_ICE_THRESHOLD_C), SST_ICE_RGB);
+        assert_eq!(
+            sst_color(crate::climate_25d::SEAWATER_FREEZING_C),
+            SST_ICE_RGB
+        );
     }
 }

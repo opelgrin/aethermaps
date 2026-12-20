@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::classification::{Biome, ClimateZone, KoppenClass};
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
-use crate::climate_25d::SEAWATER_FREEZING_C;
+use crate::climate_25d::ocean::is_sea_ice;
 use crate::error::EngineError;
 use crate::grid::{Grid, f32_to_le_bytes, lat_deg_for_row, to_f32};
 use crate::hydrology::{
@@ -640,7 +640,7 @@ pub(super) fn write_game_data_bundle(
                             let x = (target_crop.x0 + dx) % tw;
                             let is_ocean = *target_grid.get(x, y) < 0.0;
                             let sst = sst_data[row_off + dx];
-                            ice.push(u8::from(is_ocean && sst <= SEAWATER_FREEZING_C));
+                            ice.push(u8::from(is_ocean && is_sea_ice(sst)));
                         }
                     }
                     writer.write_u8(

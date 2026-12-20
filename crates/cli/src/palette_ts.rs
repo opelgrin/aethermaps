@@ -10,8 +10,9 @@ use std::path::Path;
 
 use aether_engine::palette::{
     CATEGORICAL_TABLES, DISCHARGE_LOG10_MAX, OCEAN_FILL_RGB, PRECIP_MONTHLY_SCALE, RAMPS,
-    RUNOFF_PRECIP_SCALE, SST_ICE_RGB, discharge_color, elevation_color, precip_annual_color,
-    precip_monthly_color, runoff_color, soil_moisture_color, sst_color, temperature_color,
+    RUNOFF_PRECIP_SCALE, SEA_ICE_THRESHOLD_C, SST_ICE_RGB, discharge_color, elevation_color,
+    precip_annual_color, precip_monthly_color, runoff_color, soil_moisture_color, sst_color,
+    temperature_color,
 };
 use anyhow::{Context, Result, bail};
 
@@ -35,8 +36,8 @@ fn linspace(start: f32, step: f32, count: u16) -> Vec<f32> {
 }
 
 fn golden_layers() -> Vec<GoldenLayer> {
-    // `sst`: the engine marks ice at `<= SEAWATER_FREEZING_C` (-1.8 °C) while the UI LUT treats the
-    // first ramp stop (-1.75 °C) as ice, so -1.75 itself is deliberately not sampled.
+    let mut sst_inputs = vec![-3.0, -2.0, SEA_ICE_THRESHOLD_C, -1.5];
+    sst_inputs.extend(linspace(-1.0, 1.0, 36));
     vec![
         GoldenLayer {
             key: "elevation",
@@ -93,7 +94,7 @@ fn golden_layers() -> Vec<GoldenLayer> {
         GoldenLayer {
             key: "sst",
             color: sst_color,
-            inputs: linspace(-3.0, 1.0, 38),
+            inputs: sst_inputs,
         },
     ]
 }
@@ -119,6 +120,10 @@ pub(crate) fn render() -> String {
         rgb(OCEAN_FILL_RGB)
     );
     let _ = writeln!(out, "export const SST_ICE_RGB: Rgb = {};", rgb(SST_ICE_RGB));
+    let _ = writeln!(
+        out,
+        "export const SEA_ICE_THRESHOLD_C = {SEA_ICE_THRESHOLD_C};"
+    );
     let _ = writeln!(
         out,
         "export const DISCHARGE_LOG10_MAX = {DISCHARGE_LOG10_MAX};"

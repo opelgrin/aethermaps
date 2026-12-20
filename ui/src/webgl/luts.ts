@@ -1,6 +1,6 @@
 import type { LayerId } from "../bridge";
 import { colorForValue } from "../lib/colorscales";
-import { DISCHARGE_LOG10_MAX } from "../lib/palette.generated";
+import { DISCHARGE_LOG10_MAX, SEA_ICE_THRESHOLD_C } from "../lib/palette.generated";
 
 export const LUT_WIDTH = 256;
 
@@ -14,7 +14,7 @@ export interface LayerShaderParams {
   maskOcean: boolean;
   /** Mask land cells with neutral landmass shading (used for Ocean SST). */
   maskLand: boolean;
-  /** Subtle sea-ice highlight below -1.75 °C (SST layer). */
+  /** Subtle sea-ice highlight at or below `SEA_ICE_THRESHOLD_C` (SST layer). */
   seaIceHighlight: boolean;
   lutRgba: Uint8Array;
   legendMinLabel: string;
@@ -126,11 +126,11 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
       legendMaxLabel = "10⁵ m³/s";
       break;
     case "sst":
-      minVal = -1.75;
+      minVal = SEA_ICE_THRESHOLD_C;
       maxVal = 32;
       maskLand = true;
       seaIceHighlight = true;
-      legendMinLabel = "-1.8 °C (Ice)";
+      legendMinLabel = `${SEA_ICE_THRESHOLD_C} °C (Ice)`;
       legendMaxLabel = "+32 °C";
       break;
     default:

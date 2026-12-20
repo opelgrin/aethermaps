@@ -34,8 +34,8 @@ pub use climate::{
     SimStage, TemperatureClimate,
 };
 pub use climate_25d::{
-    Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEAWATER_FREEZING_C,
-    Temperature25dConfig, simulate_climate, simulate_climate_with_config,
+    Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEA_ICE_THRESHOLD_C,
+    SEAWATER_FREEZING_C, Temperature25dConfig, simulate_climate, simulate_climate_with_config,
 };
 pub use edit_products::{
     DownscaledMonths, EditClimatePass, EditProducts, compute_edit_products,

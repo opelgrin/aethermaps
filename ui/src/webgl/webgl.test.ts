@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { OCEAN_TINT_STOPS, SEA_ICE_THRESHOLD_C, SST_ICE_RGB } from "../lib/palette.generated";
 import {
   globePositionFromLatLon,
   latLonToScreen2D,
@@ -10,6 +11,7 @@ import {
 } from "./camera";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
+import { GLOBE_3D_FRAG, SURFACE_2D_FRAG } from "./shaders";
 import {
   buildRiverRibbonGeometry,
   buildStreamlineGeometry,
@@ -115,5 +117,18 @@ describe("WebGL2 LUTs and GPU overlay geometry", () => {
     // Keep default camera constants sanity-checked
     expect(DEFAULT_CAMERA_2D.zoom).toBe(1);
     expect(DEFAULT_CAMERA_3D.distance).toBeGreaterThan(1.5);
+  });
+
+  it("generates GLSL surface shaders directly from palette.generated.ts constants", () => {
+    const iceVec = `vec3(${(SST_ICE_RGB[0] / 255).toFixed(6)}, ${(SST_ICE_RGB[1] / 255).toFixed(6)}, ${(SST_ICE_RGB[2] / 255).toFixed(6)})`;
+    for (const src of [SURFACE_2D_FRAG, GLOBE_3D_FRAG]) {
+      expect(src).toContain(`val <= ${SEA_ICE_THRESHOLD_C}`);
+      expect(src).toContain(`color = ${iceVec};`);
+      for (const [depth, rgb] of OCEAN_TINT_STOPS) {
+        const vec = `vec3(${(rgb[0] / 255).toFixed(6)}, ${(rgb[1] / 255).toFixed(6)}, ${(rgb[2] / 255).toFixed(6)})`;
+        expect(src).toContain(`${depth}.0`);
+        expect(src).toContain(vec);
+      }
+    }
   });
 });

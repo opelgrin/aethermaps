@@ -7,6 +7,7 @@ export type GoldenSample = readonly [number, Rgb];
 
 export const OCEAN_FILL_RGB: Rgb = [22, 34, 52];
 export const SST_ICE_RGB: Rgb = [216, 236, 250];
+export const SEA_ICE_THRESHOLD_C = -1.75;
 export const DISCHARGE_LOG10_MAX = 5.2;
 export const PRECIP_MONTHLY_SCALE = 12;
 export const RUNOFF_PRECIP_SCALE = 1.5;
@@ -325,6 +326,8 @@ export const GOLDEN_SAMPLES: Readonly<Record<string, readonly GoldenSample[]>> =
   sst: [
     [-3, [216, 236, 250]],
     [-2, [216, 236, 250]],
+    [-1.75, [216, 236, 250]],
+    [-1.5, [34, 46, 121]],
     [-1, [33, 51, 126]],
     [0, [32, 60, 136]],
     [1, [31, 69, 147]],

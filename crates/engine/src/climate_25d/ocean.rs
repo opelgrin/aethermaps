@@ -36,11 +36,14 @@ pub const SEAWATER_FREEZING_C: f32 = -1.8;
 /// SST margin (`°C`) above the freezing floor within which an ocean cell counts as sea ice.
 const SEA_ICE_MARGIN_C: f32 = 0.05;
 
+/// SST threshold (`°C`) at or below which an ocean cell counts as sea ice.
+pub const SEA_ICE_THRESHOLD_C: f32 = SEAWATER_FREEZING_C + SEA_ICE_MARGIN_C;
+
 /// Whether a (freezing-floor-clamped) Stage 1.1 SST indicates sea-ice cover.
 #[inline]
 #[must_use]
 pub(crate) fn is_sea_ice(sst_c: f32) -> bool {
-    sst_c <= SEAWATER_FREEZING_C + SEA_ICE_MARGIN_C
+    sst_c <= SEA_ICE_THRESHOLD_C
 }
 
 /// Internal physical tuning parameters for Stage 1.1 (kept separate from [`PlanetParams`]).

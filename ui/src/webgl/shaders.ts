@@ -1,5 +1,51 @@
+import {
+  OCEAN_FILL_RGB,
+  OCEAN_TINT_STOPS,
+  SEA_ICE_THRESHOLD_C,
+  SST_ICE_RGB,
+  type Rgb,
+  type Stop,
+} from "../lib/palette.generated";
+
 // Shared GLSL ES 3.00 surface compositor reused identically by the 2D equirectangular canvas
 // and the 3D WebGL globe preview, reading the exact same R32F / R8UI / LUT GPU textures.
+
+function glslFloat(n: number): string {
+  return Number.isInteger(n) ? `${n}.0` : `${n}`;
+}
+
+function glslRgb(rgb: Rgb): string {
+  return `vec3(${(rgb[0] / 255).toFixed(6)}, ${(rgb[1] / 255).toFixed(6)}, ${(rgb[2] / 255).toFixed(6)})`;
+}
+
+/** Generates a GLSL piecewise-linear ramp function matching `aether_engine::palette::sample_ramp`. */
+function buildRampGlsl(fnName: string, paramName: string, stops: readonly Stop[]): string {
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (!first || !last) {
+    return `vec3 ${fnName}(float ${paramName}) { return ${glslRgb(OCEAN_FILL_RGB)}; }`;
+  }
+  const lines = [
+    `vec3 ${fnName}(float ${paramName}) {`,
+    `  if (${paramName} <= ${glslFloat(first[0])}) return ${glslRgb(first[1])};`,
+  ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (!a || !b) continue;
+    const span = Math.max(b[0] - a[0], 1e-6);
+    const tExpr = `clamp((${paramName} - (${glslFloat(a[0])})) / ${glslFloat(span)}, 0.0, 1.0)`;
+    lines.push(
+      `  if (${paramName} <= ${glslFloat(b[0])}) return mix(${glslRgb(a[1])}, ${glslRgb(b[1])}, ${tExpr});`,
+    );
+  }
+  lines.push(`  return ${glslRgb(last[1])};`, `}`);
+  return lines.join("\n");
+}
+
+const BATHYMETRY_TINT_GLSL = buildRampGlsl("bathymetryTint", "elevM", OCEAN_TINT_STOPS);
+const SEA_ICE_THRESHOLD_GLSL = glslFloat(SEA_ICE_THRESHOLD_C);
+const SST_ICE_RGB_GLSL = glslRgb(SST_ICE_RGB);
 
 const SHARED_SURFACE_GLSL = /* glsl */ `
 precision highp float;
@@ -75,13 +121,7 @@ uint sampleR8UINearest(usampler2D tex, vec2 uv, ivec2 size) {
   return texelFetch(tex, ivec2(x, y), 0).r;
 }
 
-vec3 bathymetryTint(float elevM) {
-  float t = clamp((elevM + 6000.0) / 6000.0, 0.0, 1.0);
-  vec3 abyss = vec3(0.045, 0.095, 0.195);
-  vec3 mid = vec3(0.09, 0.21, 0.36);
-  vec3 shelf = vec3(0.20, 0.42, 0.58);
-  return t < 0.72 ? mix(abyss, mid, t / 0.72) : mix(mid, shelf, (t - 0.72) / 0.28);
-}
+${BATHYMETRY_TINT_GLSL}
 
 vec3 sampleElevationLut(float elevM) {
   if (elevM < 0.0) {
@@ -142,8 +182,8 @@ vec3 evaluateSurface(vec2 uv) {
       color = bathymetryTint(elevM);
     } else if (u_maskLand == 1 && isLand) {
       color = mix(vec3(0.14, 0.17, 0.21), vec3(0.24, 0.27, 0.31), clamp(elevM / 4500.0, 0.0, 1.0));
-    } else if (u_seaIceHighlight == 1 && val <= -1.75) {
-      color = vec3(0.84, 0.92, 0.98);
+    } else if (u_seaIceHighlight == 1 && val <= ${SEA_ICE_THRESHOLD_GLSL}) {
+      color = ${SST_ICE_RGB_GLSL};
     } else {
       float mapped = u_logScale == 1 ? log(max(val, 1.0)) / log(10.0) : val;
       float t = clamp((mapped - u_minVal) / max(u_maxVal - u_minVal, 1e-6), 0.0, 1.0);

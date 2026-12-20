@@ -19,7 +19,7 @@ use crate::spherical_pde::SphericalGeometry;
 
 pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
 pub use moisture::Moisture25dConfig;
-pub use ocean::{Ocean25dConfig, SEAWATER_FREEZING_C};
+pub use ocean::{Ocean25dConfig, SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
 
 /// Smoothly saturates a velocity vector to at most `max_speed_mps` while preserving direction
