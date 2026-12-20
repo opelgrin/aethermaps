@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to AetherMaps are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Phase 2 (interactive desktop & web editor) is merged on `main`; Phase 3 (4K profiling, design tokens & light/dark themes, hardening, and cross-platform packaging) is next.
+
+### Added
+- **Tauri v2 desktop shell (`src-tauri/`) & React/WebGL2 frontend (`ui/`):**
+  - Dual `EngineBridge` abstraction: `TauriBridge` for native desktop IPC and `HttpDevBridge` backed by `aether-cli serve-dev` for browser dev and Playwright visual tests.
+  - Platform-native menus with accelerators and text-field Undo/Redo forwarding.
+  - Welcome screen with recent projects and auto-simulated sample worlds.
+- **WebGL2 rendering pipeline:**
+  - Seamless-wrap 2D equirectangular canvas with pan/zoom, GPU hillshading, bathymetry tinting, `0 m` coastline contour, and LUT colorscale rendering.
+  - Read-only 3D globe preview toggle sharing the same GPU textures.
+  - Overlays for river polylines (log-discharge width), lakes, wind and ocean current streamlines, and elevation isolines.
+- **Terrain creation & sculpting:**
+  - New World modal (Blank Ocean, procedural FBM + ridged seed at selectable `1024×512` / `2048×1024` / `4096×2048`, and 8/16-bit PNG heightmap import with sea-level calibration).
+  - 6 sculpting brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`) with radius/strength/falloff, land/ocean lock, dirty-rect texture updates, and Undo/Redo.
+- **Simulation, inspection & layout:**
+  - Async, cancellable simulation worker with stage progress reporting and selectable sim-grid resolution.
+  - Floating studio layout with collapsible/resizable panels, Zen mode, variable switcher, 12-month timeline scrubber, 4 bounded planetary sliders, viewport bookmarks, hover telemetry, click-to-pin interactive climograph, and keyboard shortcuts (`?` guide).
+- **Persistence & exports:**
+  - `.aether` project save/load (compressed heightfield, parameters, bookmarks, engine metadata).
+  - Shared Creator & Game-Dev Export Pack in `crates/engine` (exposed via both Export modal and `aether-cli export`): visual PNG renders, 16-bit heightmaps, categorical masks, and self-describing static + 12-month Game Data Bundles.
+- **Engineering & CI infrastructure:**
+  - Single-source engine palette (`crates/engine/src/palette.rs`) generating `ui/src/lib/palette.generated.ts` via `aether-cli palette-ts`.
+  - Shared `WorldSession` across desktop and `serve-dev` shells.
+  - Typed `{ code, message }` error contract across engine, shell, and UI boundaries.
+  - Split CI jobs for engine/CLI (release tests + validation artifact upload), desktop shell, and UI.
+  - `README.md` and `CHANGELOG.md`, plus expanded Phase 3 plan in `docs/ROADMAP.md`.
+
+### Changed
+- Eliminated high-res `±26°` / `±38°` precipitation banding using smooth transitions.
+- Optimized WebGL2 rendering (uniform caching, `OES_texture_float_linear`, binary PNG IPC, zero-reflow reticle) and engine export/render parallelization.
+- Reused streamed monthly downscales for layer caches and exports while bounding monthly LRU caches above `1024×512` to avoid 2K/4K memory explosions.
+
+### Fixed
+- Race conditions across parameters, brushes, and sessions; param-clobber and layer-size bugs.
+- Text-field clipboard/undo handling on macOS desktop builds.
+- Import and project bounds validation hardening.
+- Unified sea-ice threshold and shader ocean tint generation from the engine palette.
+
+## [phase-1-climate-frozen] - 2026-12-20
+
+Milestone tag freezing the pure-Rust 2.5D climate, hydrology, and biome engine after passing the Phase 1 Macro-Plausibility Gate (PR #2).
+
+### Added
+- **Stage 1 — Ocean gyres & monthly SST:** Spherical barotropic vorticity solver, western boundary intensification, surface currents, and monthly steady-state SST advection-diffusion-restoring with sea-ice freezing floor.
+- **Stage 2 — Seasonal surface pressure & winds:** Migrating zonal pressure belts, land-sea thermal anomalies, and algebraic Coriolis + Ekman wind balance.
+- **Stage 3 — Seasonal surface temperature:** Radiative equilibrium land temperature, maritime advection-diffusion solve, and `-6.5 °C/km` lapse-rate downscaling.
+- **Stage 4 — Moisture & orographic precipitation:** Clausius-Clapeyron evaporation, baroclinic storm-track eddy diffusivity, ITCZ uplift, subtropical suppression, land recycling, coarse elevation depletion, and high-res Smith–Barstad orographic downscaling.
+- **Stage 5 — Hydrology, lakes & classification:** Monthly soil moisture bucket, Priority-Flood depression filling, spherical D8 flow routing, emergent endorheic lakes, river discharge, 30-class Köppen-Geiger, 14 simplified zones, and 14 ecological biomes.
+- **Performance & validation:** Fused streaming edit-grid pass (`edit_products.rs`), per-stage timing reporting, Earth macro-landmark & SST checks, and 3 visually validated synthetic fantasy worlds (`supercontinent`, `archipelago`, `cordillera`).
+
+## [Phase 0] - Foundation
+
+Initial workspace skeleton and agent tooling foundation (PR #1).
+
+### Added
+- Cargo workspace with `crates/engine` (`aether-engine`) and `crates/cli` (`aether-cli`).
+- Core universal row-major `Grid<T>`, `PlanetParams`, `WorldElevation`, deterministic procedural terrain generators, and 3 synthetic fantasy test worlds.
+- Earth fixture loader (`fixtures/`) and 2×3 PNG/JSON visual atlas renderer with `aether-cli validate` and `aether-cli diff`.
