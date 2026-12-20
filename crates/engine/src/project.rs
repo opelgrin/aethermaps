@@ -9,8 +9,8 @@
 //! Climate and hydrology outputs are intentionally excluded so project files stay compact
 //! (`~0.5–4 MB`) and deterministically recompute on load.
 
-use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,12 @@ pub const AETHER_PROJECT_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_ENTRY: &str = "manifest.json";
 const ELEVATION_ENTRY: &str = "elevation.f32.zst";
 const ZSTD_LEVEL: i32 = 3;
+/// Maximum allowed `manifest.json` decompressed size (`4 MiB`) to prevent ZIP bombs.
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum supported edit-grid width in `.aether` archives (`8192×4096`).
+const MAX_PROJECT_EDIT_WIDTH: usize = 8_192;
+/// Maximum supported edit-grid height in `.aether` archives.
+const MAX_PROJECT_EDIT_HEIGHT: usize = 4_096;
 
 /// Geographic bounding box (`deg`) used for regional viewport crops and exports.
 ///
@@ -107,6 +113,14 @@ impl GeoCropBounds {
                 ),
             });
         }
+        if (self.lon_max_deg - self.lon_min_deg).abs() <= 1e-6 {
+            return Err(EngineError::ExportFailed {
+                detail: format!(
+                    "degenerate crop longitude bounds [{}, {}] (min and max must differ)",
+                    self.lon_min_deg, self.lon_max_deg
+                ),
+            });
+        }
         let span = self.lon_span_deg();
         if span <= 1e-6 || span > 360.0 + 1e-6 {
             return Err(EngineError::ExportFailed {
@@ -116,11 +130,17 @@ impl GeoCropBounds {
         Ok(())
     }
 
-    /// Eastward angular span in degrees in `(0, 360]`.
+    /// Eastward angular span in degrees in `(0, 360]` (`0.0` if degenerate `min == max`).
     #[must_use]
     pub fn lon_span_deg(&self) -> f64 {
         let raw = self.lon_max_deg - self.lon_min_deg;
-        if raw > 0.0 { raw } else { raw + 360.0 }
+        if raw.abs() <= 1e-9 {
+            0.0
+        } else if raw > 0.0 {
+            raw
+        } else {
+            raw + 360.0
+        }
     }
 
     /// Maps these geographic bounds to integer pixel crop coordinates on a `(grid_w, grid_h)` grid.
@@ -249,11 +269,13 @@ pub struct ProjectManifest {
     pub bookmarks: Vec<ViewportBookmark>,
 }
 
-/// Serializes `manifest` and `elevation` into a `.aether` ZIP archive in memory.
-pub fn encode_project_archive(
+/// Streams `manifest` and `elevation` into any `Write + Seek` ZIP target without buffering
+/// duplicate full-grid copies in RAM.
+fn write_project_archive_to<W: Write + Seek>(
+    target: W,
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<W, EngineError> {
     manifest.params.validate()?;
     SimConfig::new(manifest.sim_width, manifest.sim_height).validate()?;
     for bm in &manifest.bookmarks {
@@ -276,19 +298,7 @@ pub fn encode_project_archive(
             detail: format!("failed to serialize project manifest: {err}"),
         })?;
 
-    let mut raw_f32 = Vec::with_capacity(grid.len() * 4);
-    for &v in grid.as_slice() {
-        raw_f32.extend_from_slice(&v.to_le_bytes());
-    }
-    let compressed_elev =
-        zstd::bulk::compress(&raw_f32, ZSTD_LEVEL).map_err(|err| EngineError::InvalidProject {
-            detail: format!("failed to zstd-compress elevation grid: {err}"),
-        })?;
-
-    let cursor = Cursor::new(Vec::with_capacity(
-        manifest_json.len() + compressed_elev.len() + 512,
-    ));
-    let mut writer = ZipWriter::new(cursor);
+    let mut writer = ZipWriter::new(target);
 
     let json_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     writer
@@ -302,47 +312,72 @@ pub fn encode_project_archive(
             detail: format!("zip write manifest failed: {err}"),
         })?;
 
-    // Store already zstd-compressed payload without double-deflating.
+    // Stream zstd-compressed little-endian f32 elevation chunks directly into the Stored ZIP entry.
     let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     writer
         .start_file(ELEVATION_ENTRY, bin_opts)
         .map_err(|err| EngineError::InvalidProject {
             detail: format!("zip start elevation failed: {err}"),
         })?;
-    writer
-        .write_all(&compressed_elev)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zip write elevation failed: {err}"),
+    {
+        let mut encoder = zstd::stream::Encoder::new(&mut writer, ZSTD_LEVEL).map_err(|err| {
+            EngineError::InvalidProject {
+                detail: format!("failed to initialize zstd encoder: {err}"),
+            }
         })?;
+        let mut chunk_buf = Vec::with_capacity(64 * 1024);
+        for slice in grid.as_slice().chunks(16 * 1024) {
+            chunk_buf.clear();
+            for &v in slice {
+                chunk_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            encoder
+                .write_all(&chunk_buf)
+                .map_err(|err| EngineError::InvalidProject {
+                    detail: format!("zstd write elevation failed: {err}"),
+                })?;
+        }
+        encoder
+            .finish()
+            .map_err(|err| EngineError::InvalidProject {
+                detail: format!("zstd finish elevation failed: {err}"),
+            })?;
+    }
 
-    let finished = writer.finish().map_err(|err| EngineError::InvalidProject {
+    writer.finish().map_err(|err| EngineError::InvalidProject {
         detail: format!("zip finish failed: {err}"),
-    })?;
-    Ok(finished.into_inner())
+    })
 }
 
-/// Decodes and validates a `.aether` ZIP archive into its [`ProjectManifest`] and [`WorldElevation`].
-pub fn decode_project_archive(
-    bytes: &[u8],
+/// Decodes and validates a `.aether` ZIP archive from any `Read + Seek` source with strict
+/// decompression bounds to prevent ZIP / zstd bombs.
+fn read_project_archive_from<R: Read + Seek>(
+    source: R,
 ) -> Result<(ProjectManifest, WorldElevation), EngineError> {
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(|err| EngineError::InvalidProject {
+    let mut archive = ZipArchive::new(source).map_err(|err| EngineError::InvalidProject {
         detail: format!("not a valid .aether zip archive: {err}"),
     })?;
 
     let manifest_bytes = {
-        let mut entry =
-            archive
-                .by_name(MANIFEST_ENTRY)
-                .map_err(|err| EngineError::InvalidProject {
-                    detail: format!("missing `{MANIFEST_ENTRY}` in .aether archive: {err}"),
-                })?;
+        let entry = archive
+            .by_name(MANIFEST_ENTRY)
+            .map_err(|err| EngineError::InvalidProject {
+                detail: format!("missing `{MANIFEST_ENTRY}` in .aether archive: {err}"),
+            })?;
         let mut buf = Vec::new();
         entry
+            .take(MAX_MANIFEST_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|err| EngineError::InvalidProject {
                 detail: format!("failed reading `{MANIFEST_ENTRY}`: {err}"),
             })?;
+        if buf.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(EngineError::InvalidProject {
+                detail: format!(
+                    "`{MANIFEST_ENTRY}` exceeds {MAX_MANIFEST_BYTES} byte safety limit"
+                ),
+            });
+        }
         buf
     };
 
@@ -359,7 +394,11 @@ pub fn decode_project_archive(
             ),
         });
     }
-    if manifest.edit_width == 0 || manifest.edit_height == 0 {
+    if manifest.edit_width == 0
+        || manifest.edit_height == 0
+        || manifest.edit_width > MAX_PROJECT_EDIT_WIDTH
+        || manifest.edit_height > MAX_PROJECT_EDIT_HEIGHT
+    {
         return Err(EngineError::InvalidDimensions {
             width: manifest.edit_width,
             height: manifest.edit_height,
@@ -370,22 +409,6 @@ pub fn decode_project_archive(
     for bm in &manifest.bookmarks {
         bm.validate()?;
     }
-
-    let compressed_elev = {
-        let mut entry =
-            archive
-                .by_name(ELEVATION_ENTRY)
-                .map_err(|err| EngineError::InvalidProject {
-                    detail: format!("missing `{ELEVATION_ENTRY}` in .aether archive: {err}"),
-                })?;
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|err| EngineError::InvalidProject {
-                detail: format!("failed reading `{ELEVATION_ENTRY}`: {err}"),
-            })?;
-        buf
-    };
 
     let expected_cells = manifest
         .edit_width
@@ -401,22 +424,71 @@ pub fn decode_project_archive(
             height: manifest.edit_height,
         })?;
 
-    let raw_bytes = zstd::stream::decode_all(Cursor::new(compressed_elev)).map_err(|err| {
-        EngineError::InvalidProject {
-            detail: format!("failed to decompress `{ELEVATION_ENTRY}`: {err}"),
-        }
-    })?;
-
-    if raw_bytes.len() != expected_bytes {
-        return Err(EngineError::BufferLengthMismatch {
-            expected: expected_bytes,
-            actual: raw_bytes.len(),
-        });
-    }
-
     let mut data = Vec::with_capacity(expected_cells);
-    for &chunk in raw_bytes.as_chunks::<4>().0 {
-        data.push(f32::from_le_bytes(chunk));
+    {
+        let entry =
+            archive
+                .by_name(ELEVATION_ENTRY)
+                .map_err(|err| EngineError::InvalidProject {
+                    detail: format!("missing `{ELEVATION_ENTRY}` in .aether archive: {err}"),
+                })?;
+        let decoder =
+            zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
+                detail: format!("failed to open zstd stream for `{ELEVATION_ENTRY}`: {err}"),
+            })?;
+        let mut limited = decoder.take(expected_bytes as u64 + 1);
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut leftover = [0_u8; 4];
+        let mut leftover_len = 0_usize;
+        let mut total_read = 0_usize;
+
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|err| EngineError::InvalidProject {
+                    detail: format!("failed to decompress `{ELEVATION_ENTRY}`: {err}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+            if total_read > expected_bytes {
+                return Err(EngineError::InvalidProject {
+                    detail: format!(
+                        "`{ELEVATION_ENTRY}` decompressed payload exceeds expected {expected_bytes} bytes"
+                    ),
+                });
+            }
+
+            let mut slice = &buf[..n];
+            if leftover_len > 0 {
+                let need = 4 - leftover_len;
+                if slice.len() < need {
+                    leftover[leftover_len..leftover_len + slice.len()].copy_from_slice(slice);
+                    leftover_len += slice.len();
+                    continue;
+                }
+                leftover[leftover_len..4].copy_from_slice(&slice[..need]);
+                data.push(f32::from_le_bytes(leftover));
+                leftover_len = 0;
+                slice = &slice[need..];
+            }
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for &chunk in chunks {
+                data.push(f32::from_le_bytes(chunk));
+            }
+            if !rem.is_empty() {
+                leftover[..rem.len()].copy_from_slice(rem);
+                leftover_len = rem.len();
+            }
+        }
+
+        if total_read != expected_bytes || leftover_len != 0 {
+            return Err(EngineError::BufferLengthMismatch {
+                expected: expected_bytes,
+                actual: total_read,
+            });
+        }
     }
 
     let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
@@ -424,13 +496,28 @@ pub fn decode_project_archive(
     Ok((manifest, elevation))
 }
 
-/// Writes a `.aether` archive to `path`, creating parent directories as needed.
+/// Serializes `manifest` and `elevation` into a `.aether` ZIP archive in memory.
+pub fn encode_project_archive(
+    manifest: &ProjectManifest,
+    elevation: &WorldElevation,
+) -> Result<Vec<u8>, EngineError> {
+    let cursor = write_project_archive_to(Cursor::new(Vec::new()), manifest, elevation)?;
+    Ok(cursor.into_inner())
+}
+
+/// Decodes and validates a `.aether` ZIP archive into its [`ProjectManifest`] and [`WorldElevation`].
+pub fn decode_project_archive(
+    bytes: &[u8],
+) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+    read_project_archive_from(Cursor::new(bytes))
+}
+
+/// Streams a `.aether` archive directly to `path`, creating parent directories as needed.
 pub fn save_project_file(
     path: &Path,
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
 ) -> Result<usize, EngineError> {
-    let bytes = encode_project_archive(manifest, elevation)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -438,18 +525,23 @@ pub fn save_project_file(
             detail: format!("failed to create directory `{}`: {err}", parent.display()),
         })?;
     }
-    fs::write(path, &bytes).map_err(|err| EngineError::InvalidProject {
-        detail: format!("failed to write `{}`: {err}", path.display()),
+    let file = File::create(path).map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to create `{}`: {err}", path.display()),
     })?;
-    Ok(bytes.len())
+    let mut writer = write_project_archive_to(BufWriter::new(file), manifest, elevation)?;
+    writer.flush().map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to flush `{}`: {err}", path.display()),
+    })?;
+    let len = fs::metadata(path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+    Ok(len)
 }
 
-/// Reads and decodes a `.aether` archive from `path`.
+/// Streams and decodes a `.aether` archive directly from `path`.
 pub fn load_project_file(path: &Path) -> Result<(ProjectManifest, WorldElevation), EngineError> {
-    let bytes = fs::read(path).map_err(|err| EngineError::InvalidProject {
-        detail: format!("failed to read `{}`: {err}", path.display()),
+    let file = File::open(path).map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to open `{}`: {err}", path.display()),
     })?;
-    decode_project_archive(&bytes)
+    read_project_archive_from(BufReader::new(file))
 }
 
 #[cfg(test)]
@@ -537,5 +629,16 @@ mod tests {
     fn decode_rejects_corrupt_bytes() {
         let err = decode_project_archive(b"not-a-zip").expect_err("must reject invalid zip");
         assert!(matches!(err, EngineError::InvalidProject { .. }));
+    }
+
+    #[test]
+    fn geo_crop_bounds_rejects_degenerate_equal_longitudes() {
+        let bad = GeoCropBounds {
+            lat_min_deg: 0.0,
+            lat_max_deg: 10.0,
+            lon_min_deg: 20.0,
+            lon_max_deg: 20.0,
+        };
+        assert!(bad.validate().is_err());
     }
 }

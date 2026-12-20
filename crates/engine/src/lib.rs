@@ -72,7 +72,8 @@ pub use terrain::{
 };
 pub use world_state::{
     CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
-    SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, WorldMeta, WorldState,
+    execute_simulation,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

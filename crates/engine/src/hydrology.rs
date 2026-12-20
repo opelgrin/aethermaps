@@ -247,7 +247,8 @@ impl HydrologyMaps {
         // Track the dominant (highest-discharge) upstream river cell entering each river cell
         // so mainstems form single continuous polylines while tributaries terminate cleanly on
         // the confluence vertex.
-        let mut primary_upstream: Vec<Option<usize>> = vec![None; total];
+        // Use u32 sentinel (`u32::MAX`) instead of Option<usize> (4x smaller at 4096×2048: 33 MB vs 134 MB).
+        let mut primary_upstream: Vec<u32> = vec![u32::MAX; total];
         for idx in 0..total {
             if !is_river(idx) {
                 continue;
@@ -258,12 +259,16 @@ impl HydrologyMaps {
             if !is_river(next) {
                 continue;
             }
-            let replace = match primary_upstream[next] {
-                None => true,
-                Some(prev) => q_s[idx] > q_s[prev],
-            };
+            let prev = primary_upstream[next];
+            let replace = prev == u32::MAX || q_s[idx] > q_s[prev as usize];
             if replace {
-                primary_upstream[next] = Some(idx);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "edit grid cell indices fit in u32"
+                )]
+                {
+                    primary_upstream[next] = idx as u32;
+                }
             }
         }
 
@@ -277,7 +282,7 @@ impl HydrologyMaps {
 
         let mut polylines = Vec::new();
         for start in 0..total {
-            if !is_river(start) || primary_upstream[start].is_some() {
+            if !is_river(start) || primary_upstream[start] != u32::MAX {
                 continue;
             }
 
@@ -321,7 +326,12 @@ impl HydrologyMaps {
                     current_seg.push(v_next);
                 }
 
-                if !next_is_river || primary_upstream[next] != Some(cur) {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "edit grid cell index fits in u32"
+                )]
+                let cur_u32 = cur as u32;
+                if !next_is_river || primary_upstream[next] != cur_u32 {
                     break;
                 }
                 cur = next;
@@ -407,7 +417,7 @@ pub(crate) struct WaterBalanceGrids {
 /// latitude `lat_rad` and solar declination `dec_rad` (FAO-56 / Oudin 2005).
 #[inline]
 #[must_use]
-fn extraterrestrial_radiation_mj_m2_day(lat_rad: f64, dec_rad: f64) -> f64 {
+pub(crate) fn extraterrestrial_radiation_mj_m2_day(lat_rad: f64, dec_rad: f64) -> f64 {
     let geom_term = daily_insolation_geom(lat_rad, dec_rad);
     (24.0 * 60.0 / PI) * SOLAR_CONST_MJ_M2_MIN * geom_term
 }
@@ -415,7 +425,7 @@ fn extraterrestrial_radiation_mj_m2_day(lat_rad: f64, dec_rad: f64) -> f64 {
 /// Oudin et al. (2005) monthly potential evapotranspiration (`mm/month`).
 #[inline]
 #[must_use]
-fn oudin_pet_month_mm(temp_c: f64, re_mj_m2_day: f64) -> f64 {
+pub(crate) fn oudin_pet_month_mm(temp_c: f64, re_mj_m2_day: f64) -> f64 {
     if temp_c <= -5.0 || re_mj_m2_day <= 0.0 {
         return 0.0;
     }
@@ -426,7 +436,7 @@ fn oudin_pet_month_mm(temp_c: f64, re_mj_m2_day: f64) -> f64 {
 /// Advances one month of the root-zone soil moisture bucket (`W` in `mm`), returning monthly
 /// runoff (`mm/month`).
 #[inline]
-fn step_soil_bucket(
+pub(crate) fn step_soil_bucket(
     storage_mm: &mut f64,
     precip_mm: f64,
     pet_mm: f64,

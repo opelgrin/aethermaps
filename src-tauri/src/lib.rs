@@ -157,7 +157,7 @@ fn inspect_point(
     lat: f64,
     lon: f64,
 ) -> Result<CellClimateReport, String> {
-    let mut world = state
+    let world = state
         .world
         .lock()
         .map_err(|_| "world state lock poisoned".to_string())?;

@@ -4,12 +4,13 @@
 //! true spherical great-circle distances in physical units (`km`), wrap seamlessly across the
 //! `±180°` antimeridian, and emit exact dirty-rect patches for incremental WebGL2 `texSubImage2D`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid, to_f32};
+use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
 
 /// Earth radius in kilometers for brush radius math.
@@ -18,6 +19,12 @@ const EARTH_RADIUS_KM: f64 = EARTH_RADIUS_M * 1.0e-3;
 pub const MIN_SCULPT_ELEVATION_M: f32 = -9_500.0;
 /// Maximum allowed sculpted elevation (`m`).
 pub const MAX_SCULPT_ELEVATION_M: f32 = 9_000.0;
+/// Minimum allowed effective target elevation (`m`, accommodates `sea_level_offset_m` up to `+500 m`).
+const MIN_TARGET_ELEVATION_M: f32 = MIN_SCULPT_ELEVATION_M - 500.0;
+/// Maximum allowed effective target elevation (`m`, accommodates `sea_level_offset_m` down to `-500 m`).
+const MAX_TARGET_ELEVATION_M: f32 = MAX_SCULPT_ELEVATION_M + 500.0;
+/// Cell threshold above which brush row evaluation fans out across `rayon` threads.
+const PARALLEL_BRUSH_CELL_THRESHOLD: usize = 16_384;
 /// Minimum allowed brush radius (`km`).
 pub const MIN_BRUSH_RADIUS_KM: f32 = 5.0;
 /// Maximum allowed brush radius (`km`).
@@ -150,14 +157,14 @@ impl BrushStroke {
         }
         if let Some(target) = self.target_elevation_m
             && (!target.is_finite()
-                || target < MIN_SCULPT_ELEVATION_M
-                || target > MAX_SCULPT_ELEVATION_M)
+                || target < MIN_TARGET_ELEVATION_M
+                || target > MAX_TARGET_ELEVATION_M)
         {
             return Err(EngineError::InvalidParameter {
                 name: "target_elevation_m",
                 value: target,
-                min: MIN_SCULPT_ELEVATION_M,
-                max: MAX_SCULPT_ELEVATION_M,
+                min: MIN_TARGET_ELEVATION_M,
+                max: MAX_TARGET_ELEVATION_M,
             });
         }
         Ok(())
@@ -272,11 +279,11 @@ impl TileUndoStack {
         self.redo.len()
     }
 
-    /// Records the pre-edit state of every tile overlapping `rect` before a brush mutation.
+    /// Records the pre-edit state of every tile in `tiles` before a brush mutation.
     fn capture_before(
         &mut self,
         grid: &Grid<f32>,
-        rect: (usize, usize, usize, usize),
+        tiles: &[(usize, usize)],
         stroke_id: Option<u64>,
     ) {
         let coalesce = stroke_id.is_some()
@@ -297,7 +304,7 @@ impl TileUndoStack {
         }
 
         if let Some(entry) = self.undo.back_mut() {
-            for (tx, ty) in tiles_overlapping_rect(rect) {
+            for &(tx, ty) in tiles {
                 entry.tiles.entry((tx, ty)).or_insert_with(|| {
                     let (tile_w, tile_h, data) = read_tile(grid, tx, ty);
                     TileDiff {
@@ -311,13 +318,12 @@ impl TileUndoStack {
         }
     }
 
-    /// Records the post-edit state of every tile overlapping `rect` after a brush mutation.
-    fn capture_after(&mut self, grid: &Grid<f32>, rect: (usize, usize, usize, usize)) {
+    /// Records the post-edit state of every tile in `tiles` after a brush mutation in-place.
+    fn capture_after(&mut self, grid: &Grid<f32>, tiles: &[(usize, usize)]) {
         if let Some(entry) = self.undo.back_mut() {
-            for (tx, ty) in tiles_overlapping_rect(rect) {
+            for &(tx, ty) in tiles {
                 if let Some(diff) = entry.tiles.get_mut(&(tx, ty)) {
-                    let (_, _, data) = read_tile(grid, tx, ty);
-                    diff.after = data;
+                    read_tile_into(grid, tx, ty, &mut diff.after);
                 }
             }
         }
@@ -418,7 +424,8 @@ pub fn apply_brush_to_grid(
     };
 
     let dirty_rect = (rect_x, y_min, rect_w, y_max - y_min + 1);
-    history.capture_before(sculpted_m, dirty_rect, stroke.stroke_id);
+    let touched_tiles = tiles_overlapping_band(y_min, y_max, &col_list);
+    history.capture_before(sculpted_m, &touched_tiles, stroke.stroke_id);
 
     // Reference elevation for Flatten (explicit anchor or center cell)
     let flatten_target_sculpted = if let Some(target_eff) = stroke.target_elevation_m {
@@ -450,15 +457,15 @@ pub fn apply_brush_to_grid(
     let sin_lat_c = lat_c_rad.sin();
     let cos_lat_c = lat_c_rad.cos();
 
-    for y in y_min..=y_max {
-        let lat = sculpted_m.lat_deg(y);
+    let eval_row = |y: usize, row: &mut [f32]| {
+        let lat = lat_deg_for_row(y, h);
         let lat_rad = lat.to_radians();
         let sin_lat = lat_rad.sin();
         let cos_lat = lat_rad.cos();
 
         for &x in &col_list {
-            let lon = sculpted_m.lon_deg(x);
-            let dlon_rad = (lon.to_radians()) - lon_c_rad;
+            let lon = lon_deg_for_col(x, w);
+            let dlon_rad = lon.to_radians() - lon_c_rad;
             let cos_angle =
                 (sin_lat_c * sin_lat + cos_lat_c * cos_lat * dlon_rad.cos()).clamp(-1.0, 1.0);
             let dist_km = EARTH_RADIUS_KM * cos_angle.acos();
@@ -472,7 +479,7 @@ pub fn apply_brush_to_grid(
                 continue;
             }
 
-            let current_sculpted = *sculpted_m.get(x, y);
+            let current_sculpted = row[x];
             let current_eff = current_sculpted - sea_level_offset_m;
             match stroke.lock {
                 BrushLock::LandOnly if current_eff < 0.0 => continue,
@@ -518,12 +525,24 @@ pub fn apply_brush_to_grid(
                 }
             };
 
-            *sculpted_m.get_mut(x, y) =
-                updated.clamp(MIN_SCULPT_ELEVATION_M, MAX_SCULPT_ELEVATION_M);
+            row[x] = updated.clamp(MIN_SCULPT_ELEVATION_M, MAX_SCULPT_ELEVATION_M);
+        }
+    };
+
+    let row_count = y_max - y_min + 1;
+    let band_slice = &mut sculpted_m.as_mut_slice()[y_min * w..(y_max + 1) * w];
+    if row_count.saturating_mul(col_list.len()) >= PARALLEL_BRUSH_CELL_THRESHOLD {
+        band_slice
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(dy, row)| eval_row(y_min + dy, row));
+    } else {
+        for (dy, row) in band_slice.chunks_exact_mut(w).enumerate() {
+            eval_row(y_min + dy, row);
         }
     }
 
-    history.capture_after(sculpted_m, dirty_rect);
+    history.capture_after(sculpted_m, &touched_tiles);
     Ok(dirty_rect)
 }
 
@@ -583,18 +602,16 @@ fn sample_gaussian_3x3(
     sum / w_sum
 }
 
-fn tiles_overlapping_rect(rect: (usize, usize, usize, usize)) -> Vec<(usize, usize)> {
-    let (x, y, rw, rh) = rect;
-    if rw == 0 || rh == 0 {
+fn tiles_overlapping_band(y_min: usize, y_max: usize, cols: &[usize]) -> Vec<(usize, usize)> {
+    if cols.is_empty() || y_min > y_max {
         return Vec::new();
     }
-    let tx0 = x / UNDO_TILE_SIZE;
-    let tx1 = (x + rw - 1) / UNDO_TILE_SIZE;
-    let ty0 = y / UNDO_TILE_SIZE;
-    let ty1 = (y + rh - 1) / UNDO_TILE_SIZE;
-    let mut out = Vec::with_capacity((tx1 - tx0 + 1) * (ty1 - ty0 + 1));
+    let tx_set: BTreeSet<usize> = cols.iter().map(|&x| x / UNDO_TILE_SIZE).collect();
+    let ty0 = y_min / UNDO_TILE_SIZE;
+    let ty1 = y_max / UNDO_TILE_SIZE;
+    let mut out = Vec::with_capacity(tx_set.len() * (ty1 - ty0 + 1));
     for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
+        for &tx in &tx_set {
             out.push((tx, ty));
         }
     }
@@ -607,13 +624,23 @@ fn read_tile(grid: &Grid<f32>, tx: usize, ty: usize) -> (usize, usize, Vec<f32>)
     let tile_w = UNDO_TILE_SIZE.min(grid.width().saturating_sub(x0));
     let tile_h = UNDO_TILE_SIZE.min(grid.height().saturating_sub(y0));
     let mut data = Vec::with_capacity(tile_w * tile_h);
+    read_tile_into(grid, tx, ty, &mut data);
+    (tile_w, tile_h, data)
+}
+
+fn read_tile_into(grid: &Grid<f32>, tx: usize, ty: usize, out: &mut Vec<f32>) {
+    let x0 = tx * UNDO_TILE_SIZE;
+    let y0 = ty * UNDO_TILE_SIZE;
+    let tile_w = UNDO_TILE_SIZE.min(grid.width().saturating_sub(x0));
+    let tile_h = UNDO_TILE_SIZE.min(grid.height().saturating_sub(y0));
+    out.clear();
+    out.reserve(tile_w * tile_h);
     let w = grid.width();
     let slice = grid.as_slice();
     for dy in 0..tile_h {
         let row = (y0 + dy) * w + x0;
-        data.extend_from_slice(&slice[row..row + tile_w]);
+        out.extend_from_slice(&slice[row..row + tile_w]);
     }
-    (tile_w, tile_h, data)
 }
 
 fn apply_entry_tiles(
@@ -900,5 +927,65 @@ mod tests {
             .expect("stroke succeeds");
         }
         assert!(hist.undo_depth() >= 50);
+    }
+
+    #[test]
+    fn flatten_accepts_effective_target_with_nonzero_sea_level_offset() {
+        let mut g = flat_grid(64, 32, -9_400.0);
+        let mut hist = TileUndoStack::default();
+
+        // With sea_level_offset_m = +400 m, effective elevation is -9,800 m.
+        apply_brush_to_grid(
+            &mut g,
+            400.0,
+            BrushStroke {
+                kind: BrushKind::Flatten,
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                radius_km: 600.0,
+                strength: 1.0,
+                falloff: BrushFalloff::Smooth,
+                target_elevation_m: Some(-9_800.0),
+                lock: BrushLock::None,
+                stroke_id: Some(1),
+                seed: None,
+            },
+            &mut hist,
+        )
+        .expect("effective target within sea-level offset margin should be accepted");
+        assert!(g.is_all_finite());
+    }
+
+    #[test]
+    fn antimeridian_undo_snapshots_only_edge_tiles() {
+        let mut g = flat_grid(512, 256, 0.0);
+        let mut hist = TileUndoStack::default();
+
+        apply_brush_to_grid(
+            &mut g,
+            0.0,
+            BrushStroke {
+                kind: BrushKind::Raise,
+                lat_deg: 0.0,
+                lon_deg: 180.0,
+                radius_km: 300.0,
+                strength: 1.0,
+                falloff: BrushFalloff::Smooth,
+                target_elevation_m: None,
+                lock: BrushLock::None,
+                stroke_id: Some(99),
+                seed: None,
+            },
+            &mut hist,
+        )
+        .expect("antimeridian stroke succeeds");
+
+        let entry = hist.undo.back().expect("undo entry recorded");
+        // Width 512 = 8 tiles wide; a small antimeridian stroke should only touch tiles at tx=0 and tx=7.
+        assert!(
+            entry.tiles.keys().all(|&(tx, _)| tx == 0 || tx == 7),
+            "expected only west/east edge tiles, got {:?}",
+            entry.tiles.keys().collect::<Vec<_>>()
+        );
     }
 }

@@ -342,7 +342,7 @@ fn handle_inspect(request: Request, query: Option<&str>, state: &Arc<ServerState
         }
     };
 
-    let Ok(mut world) = state.world.lock() else {
+    let Ok(world) = state.world.lock() else {
         respond_error(request, 500, "world state lock poisoned");
         return;
     };

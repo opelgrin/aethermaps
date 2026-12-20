@@ -477,6 +477,93 @@ pub(crate) fn solve_moisture_stage(
     })
 }
 
+/// Pointwise Smith & Barstad (2004) orographic precipitation downscaling (`mm/month`) at a single
+/// edit-grid cell `(x, y)` in `O(1)` time with zero heap allocations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pointwise kernel takes precomputed physical gradient step alongside immutable fields"
+)]
+#[must_use]
+pub(crate) fn sample_orographic_precip_cell_mm(
+    precip_synoptic_mm: &Grid<f32>,
+    wind_u_mps: &Grid<f32>,
+    wind_v_mps: &Grid<f32>,
+    edit_effective_elev_m: &Grid<f32>,
+    x: usize,
+    y: usize,
+    grad_step_m: f64,
+    params: &OrographicDownscaleParams,
+) -> f32 {
+    const CONV_FRACS: [f64; 5] = [0.0, 0.25, 0.55, 0.90, 1.35];
+    const SHADOW_DISTS_M: [f64; 4] = [60_000.0, 120_000.0, 190_000.0, 270_000.0];
+
+    let lat = edit_effective_elev_m.lat_deg(y);
+    let lon = edit_effective_elev_m.lon_deg(x);
+    let p_syn = f64::from(precip_synoptic_mm.sample_bilinear(lat, lon)).max(0.0);
+    let elev_m = f64::from(*edit_effective_elev_m.get(x, y));
+
+    // Ocean cells receive pure synoptic precipitation without terrain modulation.
+    if elev_m < 0.0 || p_syn <= 0.0 {
+        return to_f32(p_syn);
+    }
+
+    let u = f64::from(wind_u_mps.sample_bilinear(lat, lon));
+    let v = f64::from(wind_v_mps.sample_bilinear(lat, lon));
+    let speed = u.hypot(v);
+    if speed < 0.25 {
+        return to_f32(p_syn);
+    }
+
+    let cos_lat = lat.to_radians().cos().max(0.08);
+    let dlon_per_m = DEG_LAT_PER_M / cos_lat;
+    // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
+    let upwind_dlon_per_m = -(u / speed) * dlon_per_m;
+    let upwind_dlat_per_m = -(v / speed) * DEG_LAT_PER_M;
+
+    // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
+    let fallout_m = (speed * params.fallout_time_s).clamp(25_000.0, 110_000.0);
+
+    // Exponentially weighted upwind convolution of `u · ∇h` (models cloud formation + fallout drift).
+    let mut w_sum = 0.0_f64;
+    let mut wt_sum = 0.0_f64;
+    for &frac in &CONV_FRACS {
+        let s_m = frac * fallout_m;
+        let s_lat = (lat + upwind_dlat_per_m * s_m).clamp(-89.5, 89.5);
+        let s_lon = lon + upwind_dlon_per_m * s_m;
+
+        let w_orog =
+            sample_orographic_vertical_vel(edit_effective_elev_m, s_lat, s_lon, u, v, grad_step_m);
+        let weight = (-frac).exp();
+        w_sum += weight * w_orog;
+        wt_sum += weight;
+    }
+    let w_eff = w_sum / wt_sum;
+
+    // Upwind ridge barrier height for rain-shadow moisture stripping (ignore gentle < 300 m plains).
+    let mut max_upwind_excess_m = 0.0_f64;
+    for &dist_m in &SHADOW_DISTS_M {
+        let s_lat = (lat + upwind_dlat_per_m * dist_m).clamp(-89.5, 89.5);
+        let s_lon = lon + upwind_dlon_per_m * dist_m;
+        let h_up = f64::from(edit_effective_elev_m.sample_bilinear(s_lat, s_lon).max(0.0));
+        max_upwind_excess_m = max_upwind_excess_m.max(h_up - elev_m);
+    }
+    let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
+
+    let lift = if w_eff > 0.0 {
+        1.0 + params.windward_boost_gain * (w_eff / params.upslope_scale_mps).tanh()
+    } else {
+        1.0
+    };
+    // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
+    let lee_excess = (-w_eff - 0.012).max(0.0);
+    let lee = (-params.leeward_suppress_gain * (lee_excess / params.upslope_scale_mps)).exp();
+    let shadow =
+        (-params.shadow_suppress_gain * (barrier_excess_m / params.shadow_height_scale_m)).exp();
+
+    let factor = (lift * lee * shadow).clamp(params.min_factor, params.max_factor);
+    to_f32((p_syn * factor).max(0.0))
+}
+
 /// Downscales one month of synoptic precipitation (`mm/month`) onto `edit_effective_elev_m`
 /// using Smith & Barstad (2004) linear orographic uplift (`u · ∇h`) with advective cloud
 /// conversion/fallout smoothing and upwind barrier rain-shadow stripping.
@@ -487,9 +574,6 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     edit_effective_elev_m: &Grid<f32>,
     params: &OrographicDownscaleParams,
 ) -> Result<Grid<f32>, EngineError> {
-    const CONV_FRACS: [f64; 5] = [0.0, 0.25, 0.55, 0.90, 1.35];
-    const SHADOW_DISTS_M: [f64; 4] = [60_000.0, 120_000.0, 190_000.0, 270_000.0];
-
     let w = edit_effective_elev_m.width();
     let h = edit_effective_elev_m.height();
 
@@ -499,78 +583,16 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     let grad_step_m = dy_m.max(25_000.0);
 
     Grid::from_par_fn(w, h, |x, y| {
-        let lat = edit_effective_elev_m.lat_deg(y);
-        let lon = edit_effective_elev_m.lon_deg(x);
-        let p_syn = f64::from(precip_synoptic_mm.sample_bilinear(lat, lon)).max(0.0);
-        let elev_m = f64::from(*edit_effective_elev_m.get(x, y));
-
-        // Ocean cells receive pure synoptic precipitation without terrain modulation.
-        if elev_m < 0.0 || p_syn <= 0.0 {
-            return to_f32(p_syn);
-        }
-
-        let u = f64::from(wind_u_mps.sample_bilinear(lat, lon));
-        let v = f64::from(wind_v_mps.sample_bilinear(lat, lon));
-        let speed = u.hypot(v);
-        if speed < 0.25 {
-            return to_f32(p_syn);
-        }
-
-        let cos_lat = lat.to_radians().cos().max(0.08);
-        let dlon_per_m = DEG_LAT_PER_M / cos_lat;
-        // Unit upwind direction `(-u / speed, -v / speed)` in `(lon_deg, lat_deg)` per meter.
-        let upwind_dlon_per_m = -(u / speed) * dlon_per_m;
-        let upwind_dlat_per_m = -(v / speed) * DEG_LAT_PER_M;
-
-        // Smith–Barstad advective fallout scale `L_f = |u| * (τ_c + τ_f)` clamped to physical bounds.
-        let fallout_m = (speed * params.fallout_time_s).clamp(25_000.0, 110_000.0);
-
-        // Exponentially weighted upwind convolution of `u · ∇h` (models cloud formation + fallout drift).
-        let mut w_sum = 0.0_f64;
-        let mut wt_sum = 0.0_f64;
-        for &frac in &CONV_FRACS {
-            let s_m = frac * fallout_m;
-            let s_lat = (lat + upwind_dlat_per_m * s_m).clamp(-89.5, 89.5);
-            let s_lon = lon + upwind_dlon_per_m * s_m;
-
-            let w_orog = sample_orographic_vertical_vel(
-                edit_effective_elev_m,
-                s_lat,
-                s_lon,
-                u,
-                v,
-                grad_step_m,
-            );
-            let weight = (-frac).exp();
-            w_sum += weight * w_orog;
-            wt_sum += weight;
-        }
-        let w_eff = w_sum / wt_sum;
-
-        // Upwind ridge barrier height for rain-shadow moisture stripping (ignore gentle < 300 m plains).
-        let mut max_upwind_excess_m = 0.0_f64;
-        for &dist_m in &SHADOW_DISTS_M {
-            let s_lat = (lat + upwind_dlat_per_m * dist_m).clamp(-89.5, 89.5);
-            let s_lon = lon + upwind_dlon_per_m * dist_m;
-            let h_up = f64::from(edit_effective_elev_m.sample_bilinear(s_lat, s_lon).max(0.0));
-            max_upwind_excess_m = max_upwind_excess_m.max(h_up - elev_m);
-        }
-        let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
-
-        let lift = if w_eff > 0.0 {
-            1.0 + params.windward_boost_gain * (w_eff / params.upslope_scale_mps).tanh()
-        } else {
-            1.0
-        };
-        // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
-        let lee_excess = (-w_eff - 0.012).max(0.0);
-        let lee = (-params.leeward_suppress_gain * (lee_excess / params.upslope_scale_mps)).exp();
-        let shadow = (-params.shadow_suppress_gain
-            * (barrier_excess_m / params.shadow_height_scale_m))
-            .exp();
-
-        let factor = (lift * lee * shadow).clamp(params.min_factor, params.max_factor);
-        to_f32((p_syn * factor).max(0.0))
+        sample_orographic_precip_cell_mm(
+            precip_synoptic_mm,
+            wind_u_mps,
+            wind_v_mps,
+            edit_effective_elev_m,
+            x,
+            y,
+            grad_step_m,
+            params,
+        )
     })
 }
 
