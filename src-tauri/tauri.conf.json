@@ -2,11 +2,17 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AetherMaps",
   "version": "0.1.0",
-  "identifier": "com.aethermaps.app",
+  "identifier": "com.aethermaps.editor",
   "build": {
-    "beforeDevCommand": "pnpm --dir ui dev",
-    "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "pnpm --dir ui build",
+    "beforeDevCommand": {
+      "script": "pnpm dev",
+      "cwd": "../ui"
+    },
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": {
+      "script": "pnpm build",
+      "cwd": "../ui"
+    },
     "frontendDist": "../ui/dist"
   },
   "app": {

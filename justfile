@@ -30,6 +30,14 @@ serve-dev world="cordillera" port="41731":
 ui-dev:
     pnpm --dir ui dev
 
+# Launch the native Tauri v2 desktop app with Vite hot-reload
+desktop-dev:
+    ./ui/node_modules/.bin/tauri dev
+
+# Build a release native Tauri v2 desktop binary (embeds ui/dist)
+desktop-build:
+    ./ui/node_modules/.bin/tauri build --no-bundle
+
 # Run frontend typecheck, lint, unit tests, and production build
 ui-check:
     pnpm --dir ui typecheck
