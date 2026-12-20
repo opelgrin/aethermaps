@@ -1,7 +1,8 @@
 //! Output sinks (directory, ZIP file, ZIP memory), crop extractors, and PNG encoders.
 
+use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{Cursor, Seek, Write};
+use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use image::{GrayImage, ImageBuffer, ImageFormat, Luma, RgbImage};
@@ -10,11 +11,13 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{BilinearStencil, BilinearX, Grid};
 use crate::hydrology::LakeKind;
 use crate::project::CropPixels;
 
 use super::{BundleResolution, ExportFormat, ExportReport};
+
+const ZIP_FILE_BUF_BYTES: usize = 256 * 1024;
 
 /// Abstract output target writing either to a directory on disk or a ZIP stream.
 pub(super) enum OutputSink {
@@ -24,7 +27,7 @@ pub(super) enum OutputSink {
         total_bytes: u64,
     },
     ZipFile {
-        writer: ZipWriter<File>,
+        writer: ZipWriter<BufWriter<File>>,
         written: Vec<String>,
         total_bytes: u64,
     },
@@ -43,11 +46,15 @@ fn write_zip_entry<W: Write + Seek>(
     bytes: &[u8],
     precompressed: bool,
 ) -> Result<(), EngineError> {
-    let opts = SimpleFileOptions::default().compression_method(if precompressed {
-        CompressionMethod::Stored
+    let opts = if precompressed {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
     } else {
-        CompressionMethod::Deflated
-    });
+        // Fast Deflate (level 1) preserves standard ZIP compression for JSON, categorical masks,
+        // and ocean regions while avoiding multi-second hash-chain stalls on 33 MB f32 rasters.
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(1))
+    };
     writer
         .start_file(rel_path, opts)
         .map_err(|err| EngineError::ExportFailed {
@@ -87,7 +94,7 @@ impl OutputSink {
             detail: format!("failed to create `{}`: {err}", path.display()),
         })?;
         Ok(Self::ZipFile {
-            writer: ZipWriter::new(file),
+            writer: ZipWriter::new(BufWriter::with_capacity(ZIP_FILE_BUF_BYTES, file)),
             written: Vec::new(),
             total_bytes: 0,
         })
@@ -163,8 +170,11 @@ impl OutputSink {
                 written,
                 total_bytes,
             } => {
-                writer.finish().map_err(|err| EngineError::ExportFailed {
+                let mut buffered = writer.finish().map_err(|err| EngineError::ExportFailed {
                     detail: format!("zip finish failed: {err}"),
+                })?;
+                buffered.flush().map_err(|err| EngineError::ExportFailed {
+                    detail: format!("zip flush failed: {err}"),
                 })?;
                 let zip_len = fs::metadata(output_path).map_or(total_bytes, |m| m.len());
                 Ok(ExportReport {
@@ -208,67 +218,95 @@ pub(super) fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), EngineE
     })
 }
 
-pub(super) fn sample_sim_field_to_target(
-    sim_grid: &Grid<f32>,
+#[inline]
+const fn is_full_globe(grid_w: usize, grid_h: usize, crop: CropPixels) -> bool {
+    crop.x0 == 0 && crop.y0 == 0 && crop.width == grid_w && crop.height == grid_h
+}
+
+pub(super) fn sample_sim_field_to_target<'a>(
+    sim_grid: &'a Grid<f32>,
     target_grid: &Grid<f32>,
     crop: CropPixels,
     resolution: BundleResolution,
-) -> (Vec<f32>, f32, f32) {
+) -> (Cow<'a, [f32]>, f32, f32) {
     match resolution {
         BundleResolution::SimGrid => extract_cropped_f32(sim_grid, crop),
         BundleResolution::EditGrid => {
             let tw = target_grid.width();
+            let sim_xs: Vec<BilinearX> = (0..crop.width)
+                .map(|dx| {
+                    let x = (crop.x0 + dx) % tw;
+                    sim_grid.bilinear_x(target_grid.lon_deg(x))
+                })
+                .collect();
             let mut out = vec![0.0_f32; crop.width * crop.height];
             out.par_chunks_exact_mut(crop.width)
                 .enumerate()
                 .for_each(|(dy, row)| {
                     let y = crop.y0 + dy;
-                    let lat = target_grid.lat_deg(y);
-                    for (dx, dst) in row.iter_mut().enumerate() {
-                        let x = (crop.x0 + dx) % tw;
-                        let lon = target_grid.lon_deg(x);
-                        *dst = sim_grid.sample_bilinear(lat, lon);
+                    let by = sim_grid.bilinear_y(target_grid.lat_deg(y));
+                    for (dst, &bx) in row.iter_mut().zip(&sim_xs) {
+                        *dst = sim_grid.sample_stencil(BilinearStencil { x: bx, y: by });
                     }
                 });
             let (min_v, max_v) = slice_min_max(&out);
-            (out, min_v, max_v)
+            (Cow::Owned(out), min_v, max_v)
         }
     }
 }
 
-pub(super) fn extract_cropped_f32(grid: &Grid<f32>, crop: CropPixels) -> (Vec<f32>, f32, f32) {
-    let gw = grid.width();
-    let mut out = Vec::with_capacity(crop.width * crop.height);
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    for dy in 0..crop.height {
-        let y = crop.y0 + dy;
-        for dx in 0..crop.width {
-            let x = (crop.x0 + dx) % gw;
-            let v = *grid.get(x, y);
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-            out.push(v);
-        }
+pub(super) fn extract_cropped_f32(
+    grid: &Grid<f32>,
+    crop: CropPixels,
+) -> (Cow<'_, [f32]>, f32, f32) {
+    let (gw, gh) = (grid.width(), grid.height());
+    if is_full_globe(gw, gh, crop) {
+        let slice = grid.as_slice();
+        let (min_v, max_v) = slice_min_max(slice);
+        return (Cow::Borrowed(slice), min_v, max_v);
     }
-    if !min_v.is_finite() {
-        min_v = 0.0;
-        max_v = 0.0;
-    }
-    (out, min_v, max_v)
+
+    let mut out = vec![0.0_f32; crop.width * crop.height];
+    let src = grid.as_slice();
+    let contiguous_row = crop.x0 + crop.width <= gw;
+    out.par_chunks_exact_mut(crop.width)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let src_row = &src[(crop.y0 + dy) * gw..(crop.y0 + dy + 1) * gw];
+            if contiguous_row {
+                dst_row.copy_from_slice(&src_row[crop.x0..crop.x0 + crop.width]);
+            } else {
+                let first = gw - crop.x0;
+                dst_row[..first].copy_from_slice(&src_row[crop.x0..]);
+                dst_row[first..].copy_from_slice(&src_row[..crop.width - first]);
+            }
+        });
+    let (min_v, max_v) = slice_min_max(&out);
+    (Cow::Owned(out), min_v, max_v)
 }
 
-pub(super) fn extract_cropped_u8(grid: &Grid<u8>, crop: CropPixels) -> Vec<u8> {
-    let gw = grid.width();
-    let mut out = Vec::with_capacity(crop.width * crop.height);
-    for dy in 0..crop.height {
-        let y = crop.y0 + dy;
-        for dx in 0..crop.width {
-            let x = (crop.x0 + dx) % gw;
-            out.push(*grid.get(x, y));
-        }
+pub(super) fn extract_cropped_u8(grid: &Grid<u8>, crop: CropPixels) -> Cow<'_, [u8]> {
+    let (gw, gh) = (grid.width(), grid.height());
+    if is_full_globe(gw, gh, crop) {
+        return Cow::Borrowed(grid.as_slice());
     }
-    out
+
+    let mut out = vec![0_u8; crop.width * crop.height];
+    let src = grid.as_slice();
+    let contiguous_row = crop.x0 + crop.width <= gw;
+    out.par_chunks_exact_mut(crop.width)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let src_row = &src[(crop.y0 + dy) * gw..(crop.y0 + dy + 1) * gw];
+            if contiguous_row {
+                dst_row.copy_from_slice(&src_row[crop.x0..crop.x0 + crop.width]);
+            } else {
+                let first = gw - crop.x0;
+                dst_row[..first].copy_from_slice(&src_row[crop.x0..]);
+                dst_row[first..].copy_from_slice(&src_row[..crop.width - first]);
+            }
+        });
+    Cow::Owned(out)
 }
 
 pub(super) fn build_water_mask_cropped(
@@ -277,24 +315,27 @@ pub(super) fn build_water_mask_cropped(
     crop: CropPixels,
 ) -> Vec<u8> {
     let gw = elev.width();
-    let mut out = Vec::with_capacity(crop.width * crop.height);
-    for dy in 0..crop.height {
-        let y = crop.y0 + dy;
-        for dx in 0..crop.width {
-            let x = (crop.x0 + dx) % gw;
-            let e = *elev.get(x, y);
-            let id = if e < 0.0 {
-                0 // Ocean
-            } else {
-                match LakeKind::from_id(*lake_mask.get(x, y)).unwrap_or(LakeKind::None) {
-                    LakeKind::None => 1,       // Land
-                    LakeKind::Freshwater => 2, // Freshwater lake
-                    LakeKind::Endorheic => 3,  // Endorheic lake
-                }
-            };
-            out.push(id);
-        }
-    }
+    let elev_slice = elev.as_slice();
+    let lake_slice = lake_mask.as_slice();
+    let mut out = vec![0_u8; crop.width * crop.height];
+    out.par_chunks_exact_mut(crop.width)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let row_off = (crop.y0 + dy) * gw;
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let x = (crop.x0 + dx) % gw;
+                let idx = row_off + x;
+                *dst = if elev_slice[idx] < 0.0 {
+                    0 // Ocean
+                } else {
+                    match LakeKind::from_id(lake_slice[idx]).unwrap_or(LakeKind::None) {
+                        LakeKind::None => 1,       // Land
+                        LakeKind::Freshwater => 2, // Freshwater lake
+                        LakeKind::Endorheic => 3,  // Endorheic lake
+                    }
+                };
+            }
+        });
     out
 }
 
@@ -304,28 +345,30 @@ pub(super) fn build_river_mask_cropped(
     min_discharge_m3ps: f32,
 ) -> Vec<u8> {
     let gw = discharge.width();
+    let q_slice = discharge.as_slice();
     let min_ln = min_discharge_m3ps.ln();
-    let mut out = Vec::with_capacity(crop.width * crop.height);
-    for dy in 0..crop.height {
-        let y = crop.y0 + dy;
-        for dx in 0..crop.width {
-            let x = (crop.x0 + dx) % gw;
-            let q = *discharge.get(x, y);
-            let val = if q < min_discharge_m3ps {
-                0
-            } else {
-                let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped u8 intensity in 64..=255"
-                )]
-                let scaled = (64.0 + norm * 191.0).round() as u8;
-                scaled
-            };
-            out.push(val);
-        }
-    }
+    let mut out = vec![0_u8; crop.width * crop.height];
+    out.par_chunks_exact_mut(crop.width)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let row_off = (crop.y0 + dy) * gw;
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let x = (crop.x0 + dx) % gw;
+                let q = q_slice[row_off + x];
+                *dst = if q < min_discharge_m3ps {
+                    0
+                } else {
+                    let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "clamped u8 intensity in 64..=255"
+                    )]
+                    let scaled = (64.0 + norm * 191.0).round() as u8;
+                    scaled
+                };
+            }
+        });
     out
 }
 
@@ -406,15 +449,63 @@ pub(super) fn encode_rgb_png(img: &RgbImage) -> Result<Vec<u8>, EngineError> {
 }
 
 fn slice_min_max(data: &[f32]) -> (f32, f32) {
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in data {
-        min_v = min_v.min(v);
-        max_v = max_v.max(v);
-    }
+    let (min_v, max_v) = if data.len() >= 65_536 {
+        data.par_chunks(65_536)
+            .map(|chunk| {
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for &v in chunk {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo, hi)
+            })
+            .reduce(
+                || (f32::INFINITY, f32::NEG_INFINITY),
+                |(lo_a, hi_a), (lo_b, hi_b)| (lo_a.min(lo_b), hi_a.max(hi_b)),
+            )
+    } else {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in data {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        (lo, hi)
+    };
     if min_v.is_finite() {
         (min_v, max_v)
     } else {
         (0.0, 0.0)
+    }
+}
+
+pub(super) fn slice_min_max_u8(data: &[u8]) -> (u8, u8) {
+    if data.is_empty() {
+        return (0, 0);
+    }
+    if data.len() >= 65_536 {
+        data.par_chunks(65_536)
+            .map(|chunk| {
+                let mut lo = u8::MAX;
+                let mut hi = u8::MIN;
+                for &v in chunk {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo, hi)
+            })
+            .reduce(
+                || (u8::MAX, u8::MIN),
+                |(lo_a, hi_a), (lo_b, hi_b)| (lo_a.min(lo_b), hi_a.max(hi_b)),
+            )
+    } else {
+        let mut lo = u8::MAX;
+        let mut hi = u8::MIN;
+        for &v in data {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        (lo, hi)
     }
 }

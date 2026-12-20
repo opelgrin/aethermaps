@@ -580,17 +580,26 @@ export interface EngineBridge {
 const DIRTY_PATCH_HEADER_BYTES = 28;
 const LAYER_WIRE_HEADER_BYTES = 8;
 
-/** A raster layer with the exact dimensions the engine encoded it at. */
+/**
+ * A raster layer with the exact dimensions the engine encoded it at.
+ *
+ * `bytes` is a zero-copy `Uint8Array` view directly over the IPC `ArrayBuffer` (starting at byte
+ * offset `8`, which is 4-byte aligned for zero-copy `Float32Array` views).
+ */
 export interface LayerRaster {
-  buffer: ArrayBuffer;
+  bytes: Uint8Array;
   width: number;
   height: number;
 }
 
+/** Zero-copy `Float32Array` view over a 4-byte-aligned `LayerRaster.bytes` slice. */
+export function rasterAsFloat32(bytes: Uint8Array): Float32Array {
+  return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+}
+
 /**
  * Decodes the `[width:u32, height:u32, raster bytes...]` frame emitted by Rust
- * `LayerBinary::to_wire_bytes()`. Dimensions always describe the payload itself, never the
- * (possibly since-changed) configured grid.
+ * `WorldState::layer_wire_bytes()` zero-copy (no `ArrayBuffer.slice` copy).
  */
 export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
   if (frame.byteLength < LAYER_WIRE_HEADER_BYTES) {
@@ -606,7 +615,11 @@ export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
       `Layer byte length mismatch: ${payloadBytes} bytes for a ${width}×${height} raster`,
     );
   }
-  return { buffer: frame.slice(LAYER_WIRE_HEADER_BYTES), width, height };
+  return {
+    bytes: new Uint8Array(frame, LAYER_WIRE_HEADER_BYTES, payloadBytes),
+    width,
+    height,
+  };
 }
 
 /**

@@ -151,16 +151,19 @@ fn world_from_sphere_fn<F>(
 where
     F: Fn(f64, f64, [f64; 3]) -> f64 + Sync,
 {
-    let grid = Grid::from_par_fn(width, height, |x, y| {
+    let grid = Grid::from_par_rows(width, height, 0.0_f32, |y, row| {
         let lat_deg = lat_deg_for_row(y, height);
-        let lon_deg = lon_deg_for_col(x, width);
-        let xyz = SphericalNoise::unit_sphere(lat_deg.to_radians(), lon_deg.to_radians());
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "elevation stored in f32 meters"
-        )]
-        let val = elev_m(lat_deg, lon_deg, xyz) as f32;
-        val
+        let lat_rad = lat_deg.to_radians();
+        for (x, dst) in row.iter_mut().enumerate() {
+            let lon_deg = lon_deg_for_col(x, width);
+            let xyz = SphericalNoise::unit_sphere(lat_rad, lon_deg.to_radians());
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "elevation stored in f32 meters"
+            )]
+            let val = elev_m(lat_deg, lon_deg, xyz) as f32;
+            *dst = val;
+        }
     })?;
     WorldElevation::new(grid)
 }

@@ -20,8 +20,8 @@ export interface Camera3D {
 
 /** Sim-grid `u`/`v` vector components (`f32` LE) rendered as streamlines. */
 export interface VectorFieldData {
-  u: ArrayBuffer;
-  v: ArrayBuffer;
+  u: Uint8Array;
+  v: Uint8Array;
   width: number;
   height: number;
 }

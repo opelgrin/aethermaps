@@ -1,4 +1,5 @@
 import type { RiverNetwork } from "../bridge";
+import { rasterAsFloat32 } from "../bridge";
 import { buildViewProjMatrix3D, cameraPosition3D, worldHalfSpan2D } from "./camera";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
@@ -17,7 +18,18 @@ import {
   buildStreamlineGeometry,
   OVERLAY_VERTEX_STRIDE,
 } from "./streamlines";
+import {
+  clampTextureDims,
+  downsampleFloat32Raster,
+  downsampleFloat32SubRect,
+  downsampleUint8Raster,
+} from "./textureScale";
 import type { Camera2D, Camera3D, OverlayOptions, ViewMode } from "./types";
+
+export interface GpuCapabilities {
+  maxTextureSize: number;
+  floatLinearSupported: boolean;
+}
 
 interface OverlayBuffer {
   vao: WebGLVertexArrayObject;
@@ -32,6 +44,7 @@ const SHARED_SURFACE_UNIFORMS = [
   "u_dataUintTex",
   "u_dataSize",
   "u_lakeTex",
+  "u_lakeSize",
   "u_hasLakes",
   "u_lutTex",
   "u_layerMode",
@@ -81,6 +94,7 @@ function resolveUniforms<const Names extends readonly string[]>(
 export class MapRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly floatLinearSupported: boolean;
+  private readonly maxTextureSize: number;
 
   private readonly surface2DProg: WebGLProgram;
   private readonly globe3DProg: WebGLProgram;
@@ -110,10 +124,13 @@ export class MapRenderer {
   private readonly windBuf: OverlayBuffer;
   private readonly oceanBuf: OverlayBuffer;
 
+  private elevSrcSize: [number, number] = [1, 1];
   private elevSize: [number, number] = [1, 1];
+  private elevDownscaled = false;
   private dataSize: [number, number] = [1, 1];
   private dataFloatAlloc: [number, number] = [1, 1];
   private dataUintAlloc: [number, number] = [1, 1];
+  private lakeSize: [number, number] = [1, 1];
   private lakeAlloc: [number, number] = [1, 1];
   private hasElevation = false;
   private hasLakes = false;
@@ -134,6 +151,8 @@ export class MapRenderer {
     }
     this.gl = gl;
     this.floatLinearSupported = gl.getExtension("OES_texture_float_linear") !== null;
+    const rawMaxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
+    this.maxTextureSize = Number.isFinite(rawMaxTex) && rawMaxTex >= 64 ? rawMaxTex : 2048;
 
     this.surface2DProg = compileProgram(gl, SURFACE_2D_VERT, SURFACE_2D_FRAG);
     this.globe3DProg = compileProgram(gl, GLOBE_3D_VERT, GLOBE_3D_FRAG);
@@ -208,13 +227,30 @@ export class MapRenderer {
     this.oceanBuf = createOverlayBuffer(gl);
   }
 
-  setElevation(buffer: ArrayBuffer, width: number, height: number): void {
-    if (width <= 0 || height <= 0 || buffer.byteLength !== width * height * 4) {
+  getGpuCapabilities(): GpuCapabilities {
+    return {
+      maxTextureSize: this.maxTextureSize,
+      floatLinearSupported: this.floatLinearSupported,
+    };
+  }
+
+  setElevation(bytes: Uint8Array, width: number, height: number): void {
+    if (width <= 0 || height <= 0 || bytes.byteLength !== width * height * 4) {
       return;
     }
-    const reuse = this.hasElevation && this.elevSize[0] === width && this.elevSize[1] === height;
-    uploadR32F(this.gl, this.elevTex, new Float32Array(buffer), width, height, reuse);
-    this.elevSize = [width, height];
+    const scale = clampTextureDims(width, height, this.maxTextureSize);
+    const src = rasterAsFloat32(bytes);
+    const upload = scale.downscaled
+      ? downsampleFloat32Raster(src, width, height, scale.texWidth, scale.texHeight)
+      : src;
+    const reuse =
+      this.hasElevation &&
+      this.elevSize[0] === scale.texWidth &&
+      this.elevSize[1] === scale.texHeight;
+    uploadR32F(this.gl, this.elevTex, upload, scale.texWidth, scale.texHeight, reuse);
+    this.elevSrcSize = [width, height];
+    this.elevSize = [scale.texWidth, scale.texHeight];
+    this.elevDownscaled = scale.downscaled;
     this.hasElevation = true;
   }
 
@@ -224,6 +260,7 @@ export class MapRenderer {
     width: number,
     height: number,
     subData: Float32Array,
+    fullSourceElevation?: Float32Array,
   ): void {
     if (
       !this.hasElevation ||
@@ -231,8 +268,8 @@ export class MapRenderer {
       height <= 0 ||
       x < 0 ||
       y < 0 ||
-      x + width > this.elevSize[0] ||
-      y + height > this.elevSize[1] ||
+      x + width > this.elevSrcSize[0] ||
+      y + height > this.elevSrcSize[1] ||
       subData.length !== width * height
     ) {
       return;
@@ -240,11 +277,39 @@ export class MapRenderer {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.elevTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RED, gl.FLOAT, subData);
+    if (!this.elevDownscaled) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RED, gl.FLOAT, subData);
+      return;
+    }
+    if (!fullSourceElevation || fullSourceElevation.length !== this.elevSrcSize[0] * this.elevSrcSize[1]) {
+      return;
+    }
+    const patch = downsampleFloat32SubRect(
+      fullSourceElevation,
+      this.elevSrcSize[0],
+      this.elevSrcSize[1],
+      this.elevSize[0],
+      this.elevSize[1],
+      x,
+      y,
+      width,
+      height,
+    );
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      patch.x,
+      patch.y,
+      patch.width,
+      patch.height,
+      gl.RED,
+      gl.FLOAT,
+      patch.data,
+    );
   }
 
   setDataLayer(
-    buffer: ArrayBuffer,
+    bytes: Uint8Array,
     width: number,
     height: number,
     params: LayerShaderParams,
@@ -255,40 +320,59 @@ export class MapRenderer {
     if (params.mode === 0) {
       // Elevation texture is maintained authoritatively by setElevation(); only upload if dims
       // haven't been initialized yet so we never duplicate a 33.5 MB 4K texture transfer.
-      if (!this.hasElevation || this.elevSize[0] !== width || this.elevSize[1] !== height) {
-        this.setElevation(buffer, width, height);
+      if (!this.hasElevation || this.elevSrcSize[0] !== width || this.elevSrcSize[1] !== height) {
+        this.setElevation(bytes, width, height);
       }
       this.dataSize = [this.elevSize[0], this.elevSize[1]];
       return;
     }
 
     if (params.mode === 2) {
-      if (width <= 0 || height <= 0 || buffer.byteLength !== width * height) {
+      if (width <= 0 || height <= 0 || bytes.byteLength !== width * height) {
         return;
       }
-      const reuse = this.dataUintAlloc[0] === width && this.dataUintAlloc[1] === height;
-      uploadR8UI(this.gl, this.dataUintTex, new Uint8Array(buffer), width, height, reuse);
-      this.dataUintAlloc = [width, height];
-      this.dataSize = [width, height];
+      const scale = clampTextureDims(width, height, this.maxTextureSize);
+      const upload = scale.downscaled
+        ? downsampleUint8Raster(bytes, width, height, scale.texWidth, scale.texHeight)
+        : bytes;
+      const reuse =
+        this.dataUintAlloc[0] === scale.texWidth && this.dataUintAlloc[1] === scale.texHeight;
+      uploadR8UI(this.gl, this.dataUintTex, upload, scale.texWidth, scale.texHeight, reuse);
+      this.dataUintAlloc = [scale.texWidth, scale.texHeight];
+      this.dataSize = [scale.texWidth, scale.texHeight];
     } else {
-      if (width <= 0 || height <= 0 || buffer.byteLength !== width * height * 4) {
+      if (width <= 0 || height <= 0 || bytes.byteLength !== width * height * 4) {
         return;
       }
-      const reuse = this.dataFloatAlloc[0] === width && this.dataFloatAlloc[1] === height;
-      uploadR32F(this.gl, this.dataFloatTex, new Float32Array(buffer), width, height, reuse);
-      this.dataFloatAlloc = [width, height];
-      this.dataSize = [width, height];
+      const scale = clampTextureDims(width, height, this.maxTextureSize);
+      const src = rasterAsFloat32(bytes);
+      const upload = scale.downscaled
+        ? downsampleFloat32Raster(src, width, height, scale.texWidth, scale.texHeight)
+        : src;
+      const reuse =
+        this.dataFloatAlloc[0] === scale.texWidth && this.dataFloatAlloc[1] === scale.texHeight;
+      uploadR32F(this.gl, this.dataFloatTex, upload, scale.texWidth, scale.texHeight, reuse);
+      this.dataFloatAlloc = [scale.texWidth, scale.texHeight];
+      this.dataSize = [scale.texWidth, scale.texHeight];
     }
   }
 
-  setLakeMask(buffer: ArrayBuffer | null, width: number, height: number): void {
-    if (!buffer || width <= 0 || height <= 0 || buffer.byteLength !== width * height) {
+  setLakeMask(bytes: Uint8Array | null, width: number, height: number): void {
+    if (!bytes || width <= 0 || height <= 0 || bytes.byteLength !== width * height) {
       this.hasLakes = false;
       return;
     }
-    const reuse = this.hasLakes && this.lakeAlloc[0] === width && this.lakeAlloc[1] === height;
-    uploadR8UI(this.gl, this.lakeTex, new Uint8Array(buffer), width, height, reuse);
-    this.lakeAlloc = [width, height];
+    const scale = clampTextureDims(width, height, this.maxTextureSize);
+    const upload = scale.downscaled
+      ? downsampleUint8Raster(bytes, width, height, scale.texWidth, scale.texHeight)
+      : bytes;
+    const reuse =
+      this.hasLakes &&
+      this.lakeAlloc[0] === scale.texWidth &&
+      this.lakeAlloc[1] === scale.texHeight;
+    uploadR8UI(this.gl, this.lakeTex, upload, scale.texWidth, scale.texHeight, reuse);
+    this.lakeAlloc = [scale.texWidth, scale.texHeight];
+    this.lakeSize = [scale.texWidth, scale.texHeight];
     this.hasLakes = true;
   }
 
@@ -302,45 +386,45 @@ export class MapRenderer {
   }
 
   setWindField(
-    uBuffer: ArrayBuffer | null,
-    vBuffer: ArrayBuffer | null,
+    uBytes: Uint8Array | null,
+    vBytes: Uint8Array | null,
     width: number,
     height: number,
   ): void {
-    this.setVectorField(this.windBuf, "wind", uBuffer, vBuffer, width, height);
+    this.setVectorField(this.windBuf, "wind", uBytes, vBytes, width, height);
   }
 
   setOceanCurrentField(
-    uBuffer: ArrayBuffer | null,
-    vBuffer: ArrayBuffer | null,
+    uBytes: Uint8Array | null,
+    vBytes: Uint8Array | null,
     width: number,
     height: number,
   ): void {
-    this.setVectorField(this.oceanBuf, "ocean", uBuffer, vBuffer, width, height);
+    this.setVectorField(this.oceanBuf, "ocean", uBytes, vBytes, width, height);
   }
 
   private setVectorField(
     target: OverlayBuffer,
     kind: "wind" | "ocean",
-    uBuffer: ArrayBuffer | null,
-    vBuffer: ArrayBuffer | null,
+    uBytes: Uint8Array | null,
+    vBytes: Uint8Array | null,
     width: number,
     height: number,
   ): void {
     if (
-      !uBuffer ||
-      !vBuffer ||
+      !uBytes ||
+      !vBytes ||
       width <= 0 ||
       height <= 0 ||
-      uBuffer.byteLength !== width * height * 4 ||
-      vBuffer.byteLength !== width * height * 4
+      uBytes.byteLength !== width * height * 4 ||
+      vBytes.byteLength !== width * height * 4
     ) {
       uploadOverlayVertices(this.gl, target, new Float32Array(0));
       return;
     }
     const verts = buildStreamlineGeometry(
-      new Float32Array(uBuffer),
-      new Float32Array(vBuffer),
+      rasterAsFloat32(uBytes),
+      rasterAsFloat32(vBytes),
       width,
       height,
       { kind },
@@ -518,6 +602,7 @@ export class MapRenderer {
     gl.uniform1i(locs.u_dataUintTex, 2);
     gl.uniform2i(locs.u_dataSize, this.dataSize[0], this.dataSize[1]);
     gl.uniform1i(locs.u_lakeTex, 3);
+    gl.uniform2i(locs.u_lakeSize, this.lakeSize[0], this.lakeSize[1]);
     gl.uniform1i(locs.u_hasLakes, this.hasLakes ? 1 : 0);
     gl.uniform1i(locs.u_lutTex, 4);
 

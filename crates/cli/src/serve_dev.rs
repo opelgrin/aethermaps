@@ -11,10 +11,10 @@ use std::thread;
 
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
-    CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DirtyPatch,
-    EngineError, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver,
-    PlanetParams, SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, ViewportBookmark,
-    WorldSession, WorldState, sanitize_filename,
+    CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
+    ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
+    SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, ViewportBookmark, WorldSession,
+    WorldState, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -292,16 +292,21 @@ fn route(
         }
         (Method::Post, "/api/world/brush") => {
             let stroke: BrushStroke = read_json_body(request)?;
-            let patch = session.mutate_terrain(|w| w.apply_brush_patch(stroke))?;
-            Ok(dirty_patch_response(&patch))
+            let wire = session.mutate_terrain(|w| w.apply_brush_wire_bytes(stroke))?;
+            Ok(binary_octet_response(wire))
         }
         (Method::Post, "/api/world/undo" | "/api/world/redo") => {
             let redo = path.ends_with("redo");
-            let patch = session
-                .mutate_terrain(|w| Ok(if redo { w.redo_patch() } else { w.undo_patch() }))?;
-            Ok(patch.map_or_else(
+            let wire = session.mutate_terrain(|w| {
+                Ok(if redo {
+                    w.redo_wire_bytes()
+                } else {
+                    w.undo_wire_bytes()
+                })
+            })?;
+            Ok(wire.map_or_else(
                 || Response::empty(StatusCode(204)).boxed(),
-                |patch| dirty_patch_response(&patch),
+                binary_octet_response,
             ))
         }
         (Method::Post, "/api/world/new") => {
@@ -362,13 +367,10 @@ fn route(
 fn handle_layer(layer_name: &str, query: Option<&str>, session: &WorldSession) -> HandlerResult {
     let layer = LayerId::from_str(layer_name)?;
     let month = parse_optional_query::<usize>(query, "month")?;
-    let bin = session.with_world(|w| w.layer_binary(layer, month))?;
+    let wire = session.with_world(|w| w.layer_wire_bytes(layer, month))?;
 
     // Dimensions travel in the body header (same frame as the Tauri bridge).
-    let mut resp = Response::from_data(bin.to_wire_bytes()).boxed();
-    push_header(&mut resp, "Content-Type", "application/octet-stream");
-    push_header(&mut resp, "Cache-Control", "no-store");
-    Ok(resp)
+    Ok(binary_octet_response(wire))
 }
 
 fn handle_simulate(request: &mut Request, session: &Arc<WorldSession>) -> HandlerResult {
@@ -404,8 +406,8 @@ fn handle_simulate(request: &mut Request, session: &Arc<WorldSession>) -> Handle
     Ok(resp)
 }
 
-fn dirty_patch_response(patch: &DirtyPatch) -> ResponseBox {
-    let mut resp = Response::from_data(patch.to_wire_bytes()).boxed();
+fn binary_octet_response(bytes: Vec<u8>) -> ResponseBox {
+    let mut resp = Response::from_data(bytes).boxed();
     push_header(&mut resp, "Content-Type", "application/octet-stream");
     push_header(&mut resp, "Cache-Control", "no-store");
     resp

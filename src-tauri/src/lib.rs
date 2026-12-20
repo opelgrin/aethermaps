@@ -93,11 +93,7 @@ async fn fetch_layer_binary(
     month: Option<usize>,
 ) -> CommandResult<Response> {
     let layer_id = LayerId::from_str(&layer)?;
-    let bytes = world_cmd(&state, move |w| {
-        w.layer_binary(layer_id, month)
-            .map(|bin| bin.to_wire_bytes())
-    })
-    .await?;
+    let bytes = world_cmd(&state, move |w| w.layer_wire_bytes(layer_id, month)).await?;
     Ok(Response::new(bytes))
 }
 
@@ -148,19 +144,19 @@ async fn inspect_point(
 
 #[tauri::command]
 async fn apply_brush(state: SessionState<'_>, stroke: BrushStroke) -> CommandResult<Response> {
-    let bytes = terrain_cmd(&state, move |w| {
-        w.apply_brush_patch(stroke)
-            .map(|patch| patch.to_wire_bytes())
-    })
-    .await?;
+    let bytes = terrain_cmd(&state, move |w| w.apply_brush_wire_bytes(stroke)).await?;
     Ok(Response::new(bytes))
 }
 
 /// Shared Undo/Redo handler: returns the dirty patch bytes, or an empty body if nothing changed.
 async fn undo_redo(state: SessionState<'_>, redo: bool) -> CommandResult<Response> {
     let bytes = terrain_cmd(&state, move |w| {
-        let patch = if redo { w.redo_patch() } else { w.undo_patch() };
-        Ok(patch.map_or_else(Vec::new, |patch| patch.to_wire_bytes()))
+        let patch = if redo {
+            w.redo_wire_bytes()
+        } else {
+            w.undo_wire_bytes()
+        };
+        Ok(patch.unwrap_or_default())
     })
     .await?;
     Ok(Response::new(bytes))

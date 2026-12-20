@@ -72,6 +72,14 @@ baseline:
 diff a="target/agent-reports/baseline" b="target/agent-reports/current":
     cargo run --release -p aether-cli -- diff {{a}} {{b}}
 
+# Run repeatable 2K/4K timing & isolated peak-RSS benchmarks (writes JSON report)
+bench-hires out="target/agent-reports/bench.json" resolutions="2048x1024,4096x2048":
+    cargo run --release -p aether-cli -- bench --resolutions {{resolutions}} --out {{out}}
+
+# Compare a fresh 2K/4K benchmark run against a saved baseline report
+bench-compare baseline="target/agent-reports/bench-baseline.json" out="target/agent-reports/bench-current.json":
+    cargo run --release -p aether-cli -- bench --out {{out}} --compare {{baseline}}
+
 # Open generated PNG atlases for visual inspection
 open dir="target/agent-reports/current":
     #!/usr/bin/env sh

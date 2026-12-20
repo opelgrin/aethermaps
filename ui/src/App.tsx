@@ -502,9 +502,9 @@ export function App() {
           editHeight={session.elevation?.height ?? 0}
           dataWidth={session.loadedRaster?.width ?? 0}
           dataHeight={session.loadedRaster?.height ?? 0}
-          elevationBuffer={session.elevation?.buffer ?? null}
-          dataBuffer={session.loadedRaster?.buffer ?? null}
-          lakeMaskBuffer={session.lakeMask?.buffer ?? null}
+          elevationBuffer={session.elevation?.bytes ?? null}
+          dataBuffer={session.loadedRaster?.bytes ?? null}
+          lakeMaskBuffer={session.lakeMask?.bytes ?? null}
           rivers={session.rivers}
           windField={session.windField}
           oceanCurrentField={session.oceanCurrentField}

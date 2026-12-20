@@ -1,4 +1,5 @@
 mod atlas;
+mod bench;
 mod fixtures;
 mod font;
 mod palette;
@@ -201,6 +202,8 @@ enum Command {
     },
     /// Headless Creator & Game-Dev Export Pack sharing the exact `crates/engine` pipeline as the UI.
     Export(CliExportArgs),
+    /// Run isolated high-res (`2048×1024`, `4096×2048`) timing & peak-RSS benchmarks.
+    Bench(bench::BenchArgs),
 }
 
 #[derive(Debug, Args)]
@@ -357,6 +360,7 @@ fn main() -> Result<()> {
         Command::ServeDev(cfg) => run_serve_dev(&cfg),
         Command::PaletteTs { out, check } => palette_ts::run(&out, check),
         Command::Export(args) => run_cli_export(&args),
+        Command::Bench(args) => bench::run_bench(&args),
     }
 }
 

@@ -60,6 +60,7 @@ uniform usampler2D u_dataUintTex;
 uniform ivec2 u_dataSize;
 
 uniform usampler2D u_lakeTex;
+uniform ivec2 u_lakeSize;
 uniform int u_hasLakes;
 
 uniform sampler2D u_lutTex;
@@ -199,7 +200,7 @@ vec3 evaluateSurface(vec2 uv) {
   // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture
   uint lakeId = 0u;
   if (u_showLakes == 1 && u_hasLakes == 1 && isLand) {
-    lakeId = sampleR8UINearest(u_lakeTex, uv, u_elevSize);
+    lakeId = sampleR8UINearest(u_lakeTex, uv, u_lakeSize);
     if (lakeId == 1u) {
       color = vec3(0.18, 0.55, 0.82); // Freshwater exorheic lake
     } else if (lakeId == 2u) {
