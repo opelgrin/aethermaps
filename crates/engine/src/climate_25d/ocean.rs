@@ -106,7 +106,8 @@ fn zonal_wind_stress_pa(lat_rad: f64, amp_pa: f64) -> f64 {
     let trades = -0.68 * (-((abs_lat_deg - 14.0) / 13.0).powi(2)).exp();
     let westerlies = 1.00 * (-((abs_lat_deg - 43.0) / 12.0).powi(2)).exp();
     let polar = -0.40 * (-((abs_lat_deg - 70.0) / 10.0).powi(2)).exp();
-    let polar_taper = ((90.0 - abs_lat_deg) / 8.0).clamp(0.0, 1.0);
+    let polar_t = ((90.0 - abs_lat_deg) / 8.0).clamp(0.0, 1.0);
+    let polar_taper = polar_t * polar_t * (3.0 - 2.0 * polar_t);
     let smooth_taper = polar_taper * polar_taper * (3.0 - 2.0 * polar_taper);
     amp_pa * (trades + westerlies + polar) * smooth_taper
 }
