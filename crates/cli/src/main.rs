@@ -20,7 +20,7 @@ use aether_engine::{
     stream_edit_climate,
 };
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
 use crate::fixtures::{EarthFixtures, OceanSstContrast};
@@ -188,101 +188,83 @@ enum Command {
         out: Option<PathBuf>,
     },
     /// Serve the real Rust `WorldState` over localhost binary HTTP endpoints for UI dev & Playwright.
-    ServeDev {
-        /// Bind host address.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Bind TCP port.
-        #[arg(long, default_value_t = DEFAULT_DEV_PORT)]
-        port: u16,
-        /// Initial world preset to load.
-        #[arg(long, value_enum, default_value_t = DevWorldPreset::Cordillera)]
-        world: DevWorldPreset,
-        /// Directory containing Earth reference fixtures (used when `--world earth`).
-        #[arg(long, default_value = "fixtures")]
-        fixtures: PathBuf,
-        /// Edit grid width for procedural/synthetic startup worlds.
-        #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
-        edit_width: usize,
-        /// Edit grid height for procedural/synthetic startup worlds.
-        #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
-        edit_height: usize,
-        /// Optional deterministic seed override for startup terrain generation.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Run climate & hydrology simulation once before accepting requests.
-        #[arg(long, default_value_t = false)]
-        pre_simulate: bool,
-    },
+    ServeDev(ServeDevConfig),
     /// Headless Creator & Game-Dev Export Pack sharing the exact `crates/engine` pipeline as the UI.
-    Export {
-        /// Optional `.aether` project file to load (if omitted, generates `--world` preset).
-        #[arg(long)]
-        project: Option<PathBuf>,
-        /// Preset world to generate when `--project` is omitted.
-        #[arg(long, value_enum, default_value_t = DevWorldPreset::Cordillera)]
-        world: DevWorldPreset,
-        /// Output file or directory path (`.zip` extension automatically archives multi-file exports).
-        #[arg(long)]
-        out: PathBuf,
-        /// Export format (`png-render`, `heightmap-16bit`, `categorical-masks`, `game-data-bundle`).
-        #[arg(long, value_enum, default_value_t = CliExportFormat::GameDataBundle)]
-        format: CliExportFormat,
-        /// Display layer for `png-render` (e.g. `elevation`, `biome`, `koppen`, `temperature`, `precipitation`).
-        #[arg(long)]
-        layer: Option<String>,
-        /// Optional single month (`0..11`) for `png-render`.
-        #[arg(long)]
-        month: Option<usize>,
-        /// Emit all 12 months (`01_jan.png`..`12_dec.png`) for `png-render`.
-        #[arg(long, default_value_t = false)]
-        monthly_sequence: bool,
-        /// Disable hillshade on `png-render`.
-        #[arg(long, default_value_t = false)]
-        no_hillshade: bool,
-        /// Disable coastlines on `png-render`.
-        #[arg(long, default_value_t = false)]
-        no_coastlines: bool,
-        /// Disable lake overlay on `png-render`.
-        #[arg(long, default_value_t = false)]
-        no_lakes: bool,
-        /// Disable river overlay on `png-render`.
-        #[arg(long, default_value_t = false)]
-        no_rivers: bool,
-        /// Disable legend footer bar on `png-render`.
-        #[arg(long, default_value_t = false)]
-        no_legend: bool,
-        /// Optional saved bookmark name from `.aether` whose regional crop should be exported.
-        #[arg(long)]
-        bookmark: Option<String>,
-        /// Optional explicit regional crop `lat_min,lat_max,lon_min,lon_max` (degrees).
-        #[arg(long)]
-        crop: Option<String>,
-        /// Encoding for `game-data-bundle` (`raw-binary` or `png-16bit`).
-        #[arg(long, value_enum, default_value_t = CliBundleEncoding::RawBinary)]
-        encoding: CliBundleEncoding,
-        /// Resolution for monthly layers in `game-data-bundle` (`edit-grid` or `sim-grid`).
-        #[arg(long, value_enum, default_value_t = CliBundleResolution::EditGrid)]
-        bundle_res: CliBundleResolution,
-        /// Archive multi-file exports into a `.zip` file.
-        #[arg(long, default_value_t = false)]
-        zip: bool,
-        /// Comma-separated monthly layers for `game-data-bundle` (e.g. `temperature,precipitation,wind_u,wind_v`).
-        #[arg(long, value_delimiter = ',')]
-        monthly: Vec<String>,
-        /// Optional simulation grid width override.
-        #[arg(long)]
-        sim_width: Option<usize>,
-        /// Optional simulation grid height override.
-        #[arg(long)]
-        sim_height: Option<usize>,
-        /// Edit grid width when generating a preset world without `--project`.
-        #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
-        edit_width: usize,
-        /// Edit grid height when generating a preset world without `--project`.
-        #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
-        edit_height: usize,
-    },
+    Export(CliExportArgs),
+}
+
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI boolean flags map directly to export overlay and archive options"
+)]
+struct CliExportArgs {
+    /// Optional `.aether` project file to load (if omitted, generates `--world` preset).
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Preset world to generate when `--project` is omitted.
+    #[arg(long, value_enum, default_value_t = DevWorldPreset::Cordillera)]
+    world: DevWorldPreset,
+    /// Output file or directory path (`.zip` extension automatically archives multi-file exports).
+    #[arg(long)]
+    out: PathBuf,
+    /// Export format (`png-render`, `heightmap-16bit`, `categorical-masks`, `game-data-bundle`).
+    #[arg(long, value_enum, default_value_t = CliExportFormat::GameDataBundle)]
+    format: CliExportFormat,
+    /// Display layer for `png-render` (e.g. `elevation`, `biome`, `koppen`, `temperature`, `precipitation`).
+    #[arg(long)]
+    layer: Option<String>,
+    /// Optional single month (`0..11`) for `png-render`.
+    #[arg(long)]
+    month: Option<usize>,
+    /// Emit all 12 months (`01_jan.png`..`12_dec.png`) for `png-render`.
+    #[arg(long, default_value_t = false)]
+    monthly_sequence: bool,
+    /// Disable hillshade on `png-render`.
+    #[arg(long, default_value_t = false)]
+    no_hillshade: bool,
+    /// Disable coastlines on `png-render`.
+    #[arg(long, default_value_t = false)]
+    no_coastlines: bool,
+    /// Disable lake overlay on `png-render`.
+    #[arg(long, default_value_t = false)]
+    no_lakes: bool,
+    /// Disable river overlay on `png-render`.
+    #[arg(long, default_value_t = false)]
+    no_rivers: bool,
+    /// Disable legend footer bar on `png-render`.
+    #[arg(long, default_value_t = false)]
+    no_legend: bool,
+    /// Optional saved bookmark name from `.aether` whose regional crop should be exported.
+    #[arg(long)]
+    bookmark: Option<String>,
+    /// Optional explicit regional crop `lat_min,lat_max,lon_min,lon_max` (degrees).
+    #[arg(long)]
+    crop: Option<String>,
+    /// Encoding for `game-data-bundle` (`raw-binary` or `png-16bit`).
+    #[arg(long, value_enum, default_value_t = CliBundleEncoding::RawBinary)]
+    encoding: CliBundleEncoding,
+    /// Resolution for monthly layers in `game-data-bundle` (`edit-grid` or `sim-grid`).
+    #[arg(long, value_enum, default_value_t = CliBundleResolution::EditGrid)]
+    bundle_res: CliBundleResolution,
+    /// Archive multi-file exports into a `.zip` file.
+    #[arg(long, default_value_t = false)]
+    zip: bool,
+    /// Comma-separated monthly layers for `game-data-bundle` (e.g. `temperature,precipitation,wind_u,wind_v`).
+    #[arg(long, value_delimiter = ',')]
+    monthly: Vec<String>,
+    /// Optional simulation grid width override.
+    #[arg(long)]
+    sim_width: Option<usize>,
+    /// Optional simulation grid height override.
+    #[arg(long)]
+    sim_height: Option<usize>,
+    /// Edit grid width when generating a preset world without `--project`.
+    #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
+    edit_width: usize,
+    /// Edit grid height when generating a preset world without `--project`.
+    #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
+    edit_height: usize,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -362,96 +344,9 @@ fn main() -> Result<()> {
             let out_dir = out.unwrap_or_else(|| dir_b.join("diff"));
             run_diff(&dir_a, &dir_b, &out_dir)
         }
-        Command::ServeDev {
-            host,
-            port,
-            world,
-            fixtures,
-            edit_width,
-            edit_height,
-            seed,
-            pre_simulate,
-        } => run_serve_dev(&ServeDevConfig {
-            host,
-            port,
-            world,
-            fixtures_dir: fixtures,
-            edit_width,
-            edit_height,
-            seed,
-            pre_simulate,
-        }),
-        Command::Export {
-            project,
-            world,
-            out,
-            format,
-            layer,
-            month,
-            monthly_sequence,
-            no_hillshade,
-            no_coastlines,
-            no_lakes,
-            no_rivers,
-            no_legend,
-            bookmark,
-            crop,
-            encoding,
-            bundle_res,
-            zip,
-            monthly,
-            sim_width,
-            sim_height,
-            edit_width,
-            edit_height,
-        } => run_cli_export(&CliExportArgs {
-            project,
-            world,
-            out,
-            format: format.into(),
-            layer,
-            month,
-            monthly_sequence,
-            overlays: ExportOverlayConfig {
-                hillshade: !no_hillshade,
-                coastlines: !no_coastlines,
-                lakes: !no_lakes,
-                rivers: !no_rivers,
-                include_legend: !no_legend,
-            },
-            bookmark,
-            crop,
-            encoding: encoding.into(),
-            bundle_res: bundle_res.into(),
-            zip,
-            monthly,
-            sim_width,
-            sim_height,
-            edit_width,
-            edit_height,
-        }),
+        Command::ServeDev(cfg) => run_serve_dev(&cfg),
+        Command::Export(args) => run_cli_export(&args),
     }
-}
-
-struct CliExportArgs {
-    project: Option<PathBuf>,
-    world: DevWorldPreset,
-    out: PathBuf,
-    format: ExportFormat,
-    layer: Option<String>,
-    month: Option<usize>,
-    monthly_sequence: bool,
-    overlays: ExportOverlayConfig,
-    bookmark: Option<String>,
-    crop: Option<String>,
-    encoding: BundleEncoding,
-    bundle_res: BundleResolution,
-    zip: bool,
-    monthly: Vec<String>,
-    sim_width: Option<usize>,
-    sim_height: Option<usize>,
-    edit_width: usize,
-    edit_height: usize,
 }
 
 fn parse_crop_arg(raw: &str) -> Result<GeoCropBounds> {
@@ -515,7 +410,8 @@ fn run_cli_export(args: &CliExportArgs) -> Result<()> {
         None => None,
     };
 
-    let needs_sim = match args.format {
+    let format: ExportFormat = args.format.into();
+    let needs_sim = match format {
         ExportFormat::Heightmap16Bit => false,
         ExportFormat::PngRender => {
             parsed_layer != Some(LayerId::Elevation) || args.monthly_sequence
@@ -565,15 +461,21 @@ fn run_cli_export(args: &CliExportArgs) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let req = ExportRequest {
-        format: args.format,
+        format,
         destination_path: args.out.display().to_string(),
         layer: parsed_layer,
         month: args.month,
         include_monthly_sequence: args.monthly_sequence,
-        overlays: args.overlays,
+        overlays: ExportOverlayConfig {
+            hillshade: !args.no_hillshade,
+            coastlines: !args.no_coastlines,
+            lakes: !args.no_lakes,
+            rivers: !args.no_rivers,
+            include_legend: !args.no_legend,
+        },
         crop,
-        bundle_encoding: args.encoding,
-        bundle_resolution: args.bundle_res,
+        bundle_encoding: args.encoding.into(),
+        bundle_resolution: args.bundle_res.into(),
         as_zip: args.zip,
         include_rivers_json: true,
         monthly_layers,

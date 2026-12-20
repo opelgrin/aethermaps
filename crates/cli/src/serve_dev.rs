@@ -1,21 +1,23 @@
 //! Local binary HTTP dev bridge (`aether-cli serve-dev`) exposing the real Rust [`WorldState`]
 //! for browser development and headless Playwright visual verification.
 
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use aether_engine::{
-    BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, DirtyPatch, EngineError,
-    ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
-    SimConfig, SimObserver, SimProgress, SimProgressEvent, SimSummary, SyntheticWorldKind,
-    ViewportBookmark, WorldState,
+    BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, DEFAULT_EDIT_HEIGHT,
+    DEFAULT_EDIT_WIDTH, DirtyPatch, EngineError, ExportRequest, HeightmapImportConfig, LayerId,
+    NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SimObserver, SimProgress,
+    SimProgressEvent, SimSummary, SyntheticWorldKind, ViewportBookmark, WorldState,
+    execute_simulation, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
-use clap::ValueEnum;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -23,6 +25,10 @@ use crate::fixtures::EarthFixtures;
 
 /// Default localhost port for `aether-cli serve-dev`.
 pub(crate) const DEFAULT_DEV_PORT: u16 = 41731;
+/// Hard cap (`128 MiB`) on binary HTTP upload bodies (`.aether` archives / PNG heightmaps).
+const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Monotonic counter for unique temporary download filenames.
+static TEMP_DOWNLOAD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Initial world loaded by `aether-cli serve-dev`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -40,15 +46,31 @@ pub(crate) enum DevWorldPreset {
 }
 
 /// Configuration for `aether-cli serve-dev`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Args)]
 pub(crate) struct ServeDevConfig {
+    /// Bind host address.
+    #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    /// Bind TCP port.
+    #[arg(long, default_value_t = DEFAULT_DEV_PORT)]
     pub port: u16,
+    /// Initial world preset to load.
+    #[arg(long, value_enum, default_value_t = DevWorldPreset::Cordillera)]
     pub world: DevWorldPreset,
+    /// Directory containing Earth reference fixtures (used when `--world earth`).
+    #[arg(long = "fixtures", default_value = "fixtures")]
     pub fixtures_dir: PathBuf,
+    /// Edit grid width for procedural/synthetic startup worlds.
+    #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
     pub edit_width: usize,
+    /// Edit grid height for procedural/synthetic startup worlds.
+    #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
     pub edit_height: usize,
+    /// Optional deterministic seed override for startup terrain generation.
+    #[arg(long)]
     pub seed: Option<u64>,
+    /// Run climate & hydrology simulation once before accepting requests.
+    #[arg(long, default_value_t = false)]
     pub pre_simulate: bool,
 }
 
@@ -65,7 +87,7 @@ struct ErrorBody {
 }
 
 #[derive(Debug, Deserialize)]
-struct SimulateRequest {
+struct ParamsRequest {
     params: PlanetParams,
     sim_width: Option<usize>,
     sim_height: Option<usize>,
@@ -92,7 +114,27 @@ enum SimStreamLine {
 /// Shared runtime state backing the local HTTP dev server.
 struct ServerState {
     world: Mutex<WorldState>,
-    cancel_sim: AtomicBool,
+    sim_generation: AtomicU64,
+}
+
+impl ServerState {
+    fn bump_sim_generation(&self) -> u64 {
+        self.sim_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn with_world<T>(&self, f: impl FnOnce(&mut WorldState) -> T) -> Result<T, &'static str> {
+        let mut guard = self.world.lock().map_err(|_| "world state lock poisoned")?;
+        Ok(f(&mut guard))
+    }
+}
+
+/// Removes a temporary download file when dropped.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Builds the initial [`WorldState`] according to `cfg`.
@@ -155,7 +197,7 @@ pub(crate) fn run_serve_dev(cfg: &ServeDevConfig) -> Result<()> {
 
     let shared = Arc::new(ServerState {
         world: Mutex::new(world),
-        cancel_sim: AtomicBool::new(false),
+        sim_generation: AtomicU64::new(0),
     });
 
     for request in server.incoming_requests() {
@@ -192,64 +234,86 @@ fn handle_request(request: Request, state: &Arc<ServerState>) {
                 },
             );
         }
-        (Method::Get, "/api/world/meta") => {
-            let Ok(world) = state.world.lock() else {
-                respond_error(request, 500, "world state lock poisoned");
-                return;
-            };
-            let meta = world.meta();
-            drop(world);
-            respond_json(request, 200, &meta);
-        }
-        (Method::Get, "/api/world/inspect") => {
-            handle_inspect(request, query, state);
-        }
-        (Method::Get, "/api/world/rivers") => {
-            handle_rivers(request, query, state);
-        }
+        (Method::Get, "/api/world/meta") => match state.with_world(|w| w.meta()) {
+            Ok(meta) => respond_json(request, 200, &meta),
+            Err(msg) => respond_error(request, 500, msg),
+        },
+        (Method::Get, "/api/world/inspect") => handle_inspect(request, query, state),
+        (Method::Get, "/api/world/rivers") => handle_rivers(request, query, state),
         (Method::Get, p) if p.starts_with("/api/world/layer/") => {
             let layer_name = &p["/api/world/layer/".len()..];
             handle_layer(request, layer_name, query, state);
         }
-        (Method::Post, "/api/world/simulate") => {
-            handle_simulate(request, state);
-        }
-        (Method::Post, "/api/world/brush") => {
-            handle_brush(request, state);
-        }
-        (Method::Post, "/api/world/undo") => {
-            handle_undo_redo(request, state, false);
-        }
-        (Method::Post, "/api/world/redo") => {
-            handle_undo_redo(request, state, true);
-        }
+        (Method::Post, "/api/world/simulate") => handle_simulate(request, state),
+        (Method::Post, "/api/world/params") => handle_set_planet_params(request, state),
+        (Method::Post, "/api/world/brush") => handle_brush(request, state),
+        (Method::Post, "/api/world/undo") => handle_undo_redo(request, state, false),
+        (Method::Post, "/api/world/redo") => handle_undo_redo(request, state, true),
         (Method::Post, "/api/world/new") => {
-            handle_new_world(request, state);
+            handle_json_engine_post(request, state, true, |world, spec: NewWorldSpec| {
+                world.create_world(&spec)
+            });
         }
         (Method::Post, "/api/world/import-heightmap") => {
             handle_import_heightmap(request, query, state);
         }
         (Method::Post, "/api/world/rename") => {
-            handle_rename_world(request, state);
+            handle_json_engine_post(request, state, false, |world, body: RenameWorldRequest| {
+                Ok(world.rename_world(body.name))
+            });
         }
         (Method::Post, "/api/world/bookmarks") => {
-            handle_set_bookmarks(request, state);
+            handle_json_engine_post(request, state, false, |world, body: SetBookmarksRequest| {
+                world.set_bookmarks(body.bookmarks)
+            });
         }
-        (Method::Get, "/api/world/project/save") => {
-            handle_save_project(request, state);
-        }
-        (Method::Post, "/api/world/project/load") => {
-            handle_load_project(request, state);
-        }
+        (Method::Get, "/api/world/project/save") => handle_save_project(request, state),
+        (Method::Post, "/api/world/project/load") => handle_load_project(request, state),
         (Method::Post, "/api/world/export") => {
-            handle_export(request, state);
+            handle_json_engine_post(request, state, false, |world, req: ExportRequest| {
+                world.export_file(&req)
+            });
         }
-        (Method::Post, "/api/world/export-download") => {
-            handle_export_download(request, state);
+        (Method::Post, "/api/world/export-download") => handle_export_download(request, state),
+        _ => respond_error(request, 404, &format!("route not found: {path}")),
+    }
+}
+
+fn handle_json_engine_post<Req, Resp, F>(
+    mut request: Request,
+    state: &Arc<ServerState>,
+    cancel_active_sim: bool,
+    f: F,
+) where
+    Req: for<'de> Deserialize<'de>,
+    Resp: Serialize,
+    F: FnOnce(&mut WorldState, Req) -> std::result::Result<Resp, EngineError>,
+{
+    let body: Req = match read_json_body(&mut request) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
         }
-        _ => {
-            respond_error(request, 404, &format!("route not found: {path}"));
-        }
+    };
+    if cancel_active_sim {
+        state.bump_sim_generation();
+    }
+    match state.with_world(|w| f(w, body)) {
+        Ok(Ok(value)) => respond_json(request, 200, &value),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
+    }
+}
+
+const fn parse_optional_sim_config(
+    sim_width: Option<usize>,
+    sim_height: Option<usize>,
+) -> std::result::Result<Option<SimConfig>, &'static str> {
+    match (sim_width, sim_height) {
+        (Some(w), Some(h)) => Ok(Some(SimConfig::new(w, h))),
+        (None, None) => Ok(None),
+        _ => Err("sim_width and sim_height must both be provided or both omitted"),
     }
 }
 
@@ -270,15 +334,8 @@ fn handle_layer(request: Request, layer_name: &str, query: Option<&str>, state: 
         }
     };
 
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.layer_binary(layer, month);
-    drop(world);
-
-    match result {
-        Ok(bin) => {
+    match state.with_world(|w| w.layer_binary(layer, month)) {
+        Ok(Ok(bin)) => {
             let mut resp = Response::from_data(bin.bytes).with_status_code(StatusCode(200));
             add_cors_headers(&mut resp);
             push_header(&mut resp, "Content-Type", "application/octet-stream");
@@ -292,37 +349,24 @@ fn handle_layer(request: Request, layer_name: &str, query: Option<&str>, state: 
             }
             let _ = request.respond(resp);
         }
-        Err(err) => respond_engine_error(request, &err),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
 fn handle_rivers(request: Request, query: Option<&str>, state: &Arc<ServerState>) {
-    let min_q = match query_param(query, "min_discharge_m3ps") {
-        None | Some("") => None,
-        Some(raw) => {
-            if let Ok(v) = raw.parse::<f32>() {
-                Some(v)
-            } else {
-                respond_error(
-                    request,
-                    400,
-                    &format!("invalid float query parameter `min_discharge_m3ps`: `{raw}`"),
-                );
-                return;
-            }
+    let min_q = match parse_optional_query_f32(query, "min_discharge_m3ps") {
+        Ok(v) => v,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
         }
     };
 
-    let Ok(world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.river_network(min_q);
-    drop(world);
-
-    match result {
-        Ok(network) => respond_json(request, 200, &network),
-        Err(err) => respond_engine_error(request, &err),
+    match state.with_world(|w| w.river_network(min_q)) {
+        Ok(Ok(network)) => respond_json(request, 200, &network),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
@@ -342,21 +386,37 @@ fn handle_inspect(request: Request, query: Option<&str>, state: &Arc<ServerState
         }
     };
 
-    let Ok(world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.inspect_point(lat, lon);
-    drop(world);
+    match state.with_world(|w| w.inspect_point(lat, lon)) {
+        Ok(Ok(report)) => respond_json(request, 200, &report),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
+    }
+}
 
-    match result {
-        Ok(report) => respond_json(request, 200, &report),
-        Err(err) => respond_engine_error(request, &err),
+fn handle_set_planet_params(mut request: Request, state: &Arc<ServerState>) {
+    let req: ParamsRequest = match read_json_body(&mut request) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let sim_config = match parse_optional_sim_config(req.sim_width, req.sim_height) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            respond_error(request, 400, msg);
+            return;
+        }
+    };
+    match state.with_world(|w| w.set_planet_params(req.params, sim_config)) {
+        Ok(Ok(meta)) => respond_json(request, 200, &meta),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
 fn handle_simulate(mut request: Request, state: &Arc<ServerState>) {
-    let req: SimulateRequest = match read_json_body(&mut request) {
+    let req: ParamsRequest = match read_json_body(&mut request) {
         Ok(parsed) => parsed,
         Err(msg) => {
             respond_error(request, 400, &msg);
@@ -364,49 +424,94 @@ fn handle_simulate(mut request: Request, state: &Arc<ServerState>) {
         }
     };
 
-    let sim_config = match (req.sim_width, req.sim_height) {
-        (Some(w), Some(h)) => Some(SimConfig::new(w, h)),
-        (None, None) => None,
-        _ => {
-            respond_error(
-                request,
-                400,
-                "sim_width and sim_height must both be provided or both omitted",
-            );
+    let sim_config = match parse_optional_sim_config(req.sim_width, req.sim_height) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            respond_error(request, 400, msg);
             return;
         }
     };
 
-    // Signal any in-flight simulation to cancel before acquiring the lock.
-    state.cancel_sim.store(true, Ordering::SeqCst);
+    let my_gen = state.bump_sim_generation();
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let worker_state = Arc::clone(state);
     thread::spawn(move || {
-        let Ok(mut world) = worker_state.world.lock() else {
+        if worker_state.sim_generation.load(Ordering::Acquire) != my_gen {
             let _ = send_ndjson(
                 &tx,
                 &SimStreamLine::Error {
-                    error: "world state lock poisoned".to_string(),
+                    error: EngineError::Cancelled.to_string(),
                 },
             );
             return;
-        };
-        worker_state.cancel_sim.store(false, Ordering::SeqCst);
+        }
+
+        // Snapshot immutable terrain/config under a short lock so compute runs lock-free.
+        let snapshot =
+            match worker_state.with_world(|w| w.prepare_simulation(req.params, sim_config)) {
+                Ok(Ok(snap)) => snap,
+                Ok(Err(err)) => {
+                    let _ = send_ndjson(
+                        &tx,
+                        &SimStreamLine::Error {
+                            error: err.to_string(),
+                        },
+                    );
+                    return;
+                }
+                Err(msg) => {
+                    let _ = send_ndjson(
+                        &tx,
+                        &SimStreamLine::Error {
+                            error: msg.to_string(),
+                        },
+                    );
+                    return;
+                }
+            };
 
         let mut observer = ChannelObserver {
             tx: &tx,
-            cancel: &worker_state.cancel_sim,
+            generation: &worker_state.sim_generation,
+            my_gen,
         };
-        match world.run_simulation(req.params, sim_config, &mut observer) {
-            Ok(summary) => {
-                let _ = send_ndjson(&tx, &SimStreamLine::Complete { summary });
-            }
+        let output = match execute_simulation(&snapshot, &mut observer) {
+            Ok(out) => out,
             Err(err) => {
                 let _ = send_ndjson(
                     &tx,
                     &SimStreamLine::Error {
                         error: err.to_string(),
+                    },
+                );
+                return;
+            }
+        };
+
+        // Commit only if no newer simulation or terrain mutation superseded this generation.
+        match worker_state.with_world(|w| {
+            if worker_state.sim_generation.load(Ordering::Acquire) != my_gen {
+                return Err(EngineError::Cancelled);
+            }
+            Ok(w.commit_simulation(output))
+        }) {
+            Ok(Ok(summary)) => {
+                let _ = send_ndjson(&tx, &SimStreamLine::Complete { summary });
+            }
+            Ok(Err(err)) => {
+                let _ = send_ndjson(
+                    &tx,
+                    &SimStreamLine::Error {
+                        error: err.to_string(),
+                    },
+                );
+            }
+            Err(msg) => {
+                let _ = send_ndjson(
+                    &tx,
+                    &SimStreamLine::Error {
+                        error: msg.to_string(),
                     },
                 );
             }
@@ -435,32 +540,29 @@ fn handle_brush(mut request: Request, state: &Arc<ServerState>) {
         }
     };
 
-    state.cancel_sim.store(true, Ordering::SeqCst);
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.apply_brush_patch(stroke);
-    drop(world);
-
-    match result {
-        Ok(patch) => respond_dirty_patch(request, &patch),
-        Err(err) => respond_engine_error(request, &err),
+    state.bump_sim_generation();
+    match state.with_world(|w| w.apply_brush_patch(stroke)) {
+        Ok(Ok(patch)) => respond_dirty_patch(request, &patch),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
 fn handle_undo_redo(request: Request, state: &Arc<ServerState>, is_redo: bool) {
-    state.cancel_sim.store(true, Ordering::SeqCst);
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
+    state.bump_sim_generation();
+    let patch = match state.with_world(|w| {
+        if is_redo {
+            w.redo_patch()
+        } else {
+            w.undo_patch()
+        }
+    }) {
+        Ok(p) => p,
+        Err(msg) => {
+            respond_error(request, 500, msg);
+            return;
+        }
     };
-    let patch = if is_redo {
-        world.redo_patch()
-    } else {
-        world.undo_patch()
-    };
-    drop(world);
 
     if let Some(patch) = patch {
         respond_dirty_patch(request, &patch);
@@ -471,33 +573,10 @@ fn handle_undo_redo(request: Request, state: &Arc<ServerState>, is_redo: bool) {
     }
 }
 
-fn handle_new_world(mut request: Request, state: &Arc<ServerState>) {
-    let spec: NewWorldSpec = match read_json_body(&mut request) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            respond_error(request, 400, &msg);
-            return;
-        }
-    };
-
-    state.cancel_sim.store(true, Ordering::SeqCst);
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.create_world(&spec);
-    drop(world);
-
-    match result {
-        Ok(meta) => respond_json(request, 200, &meta),
-        Err(err) => respond_engine_error(request, &err),
-    }
-}
-
 fn handle_import_heightmap(mut request: Request, query: Option<&str>, state: &Arc<ServerState>) {
     let target_width = match parse_optional_query_usize(query, "width") {
         Ok(Some(w)) => w,
-        Ok(None) => aether_engine::DEFAULT_EDIT_WIDTH,
+        Ok(None) => DEFAULT_EDIT_WIDTH,
         Err(msg) => {
             respond_error(request, 400, &msg);
             return;
@@ -505,15 +584,40 @@ fn handle_import_heightmap(mut request: Request, query: Option<&str>, state: &Ar
     };
     let target_height = match parse_optional_query_usize(query, "height") {
         Ok(Some(h)) => h,
-        Ok(None) => aether_engine::DEFAULT_EDIT_HEIGHT,
+        Ok(None) => DEFAULT_EDIT_HEIGHT,
         Err(msg) => {
             respond_error(request, 400, &msg);
             return;
         }
     };
-    let min_elevation_m = parse_optional_query_f32(query, "min_elevation_m").unwrap_or(-5_000.0);
-    let max_elevation_m = parse_optional_query_f32(query, "max_elevation_m").unwrap_or(6_000.0);
-    let sea_level_norm = parse_optional_query_f32(query, "sea_level_norm").unwrap_or(0.45);
+    let min_elevation_m = match parse_optional_query_f32(query, "min_elevation_m") {
+        Ok(v) => v.unwrap_or(-5_000.0),
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let max_elevation_m = match parse_optional_query_f32(query, "max_elevation_m") {
+        Ok(v) => v.unwrap_or(6_000.0),
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let sea_level_norm = match parse_optional_query_f32(query, "sea_level_norm") {
+        Ok(v) => v.unwrap_or(0.45),
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
+    let seed = match parse_optional_query_u64(query, "seed") {
+        Ok(v) => v.unwrap_or(0xBA74_1AE7),
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
     let auto_bathymetry =
         query_param(query, "auto_bathymetry").is_some_and(|v| v == "true" || v == "1");
     let name = query_param(query, "name")
@@ -521,11 +625,13 @@ fn handle_import_heightmap(mut request: Request, query: Option<&str>, state: &Ar
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Imported Heightmap".to_string());
 
-    let mut png_bytes = Vec::new();
-    if let Err(err) = request.as_reader().read_to_end(&mut png_bytes) {
-        respond_error(request, 400, &format!("failed to read PNG body: {err}"));
-        return;
-    }
+    let png_bytes = match read_binary_body(&mut request, MAX_UPLOAD_BYTES) {
+        Ok(bytes) => bytes,
+        Err(msg) => {
+            respond_error(request, 400, &msg);
+            return;
+        }
+    };
 
     let cfg = HeightmapImportConfig {
         name,
@@ -535,20 +641,14 @@ fn handle_import_heightmap(mut request: Request, query: Option<&str>, state: &Ar
         max_elevation_m,
         sea_level_norm,
         auto_bathymetry,
-        seed: 0xBA74_1AE7,
+        seed,
     };
 
-    state.cancel_sim.store(true, Ordering::SeqCst);
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.import_heightmap(&png_bytes, &cfg);
-    drop(world);
-
-    match result {
-        Ok(meta) => respond_json(request, 200, &meta),
-        Err(err) => respond_engine_error(request, &err),
+    state.bump_sim_generation();
+    match state.with_world(|w| w.import_heightmap(&png_bytes, &cfg)) {
+        Ok(Ok(meta)) => respond_json(request, 200, &meta),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
@@ -560,53 +660,13 @@ fn respond_dirty_patch(request: Request, patch: &DirtyPatch) {
     let _ = request.respond(resp);
 }
 
-fn handle_rename_world(mut request: Request, state: &Arc<ServerState>) {
-    let body: RenameWorldRequest = match read_json_body(&mut request) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            respond_error(request, 400, &msg);
-            return;
-        }
-    };
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let meta = world.rename_world(body.name);
-    drop(world);
-    respond_json(request, 200, &meta);
-}
-
-fn handle_set_bookmarks(mut request: Request, state: &Arc<ServerState>) {
-    let body: SetBookmarksRequest = match read_json_body(&mut request) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            respond_error(request, 400, &msg);
-            return;
-        }
-    };
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.set_bookmarks(body.bookmarks);
-    drop(world);
-    match result {
-        Ok(meta) => respond_json(request, 200, &meta),
-        Err(err) => respond_engine_error(request, &err),
-    }
-}
-
 fn handle_save_project(request: Request, state: &Arc<ServerState>) {
-    let Ok(world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let filename = format!("{}.aether", slugify_name(&world.meta().name));
-    let result = world.save_project_bytes();
-    drop(world);
-    match result {
-        Ok(bytes) => {
+    let res = state.with_world(|w| {
+        let filename = format!("{}.aether", sanitize_filename(w.name()));
+        w.save_project_bytes().map(|bytes| (filename, bytes))
+    });
+    match res {
+        Ok(Ok((filename, bytes))) => {
             let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
             add_cors_headers(&mut resp);
             push_header(&mut resp, "Content-Type", "application/octet-stream");
@@ -614,52 +674,24 @@ fn handle_save_project(request: Request, state: &Arc<ServerState>) {
             push_header(&mut resp, "Cache-Control", "no-store");
             let _ = request.respond(resp);
         }
-        Err(err) => respond_engine_error(request, &err),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
 fn handle_load_project(mut request: Request, state: &Arc<ServerState>) {
-    let mut bytes = Vec::new();
-    if let Err(err) = request.as_reader().read_to_end(&mut bytes) {
-        respond_error(
-            request,
-            400,
-            &format!("failed to read project archive: {err}"),
-        );
-        return;
-    }
-    state.cancel_sim.store(true, Ordering::SeqCst);
-    let Ok(mut world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.load_project_bytes(&bytes);
-    drop(world);
-    match result {
-        Ok(meta) => respond_json(request, 200, &meta),
-        Err(err) => respond_engine_error(request, &err),
-    }
-}
-
-fn handle_export(mut request: Request, state: &Arc<ServerState>) {
-    let req: ExportRequest = match read_json_body(&mut request) {
-        Ok(parsed) => parsed,
+    let bytes = match read_binary_body(&mut request, MAX_UPLOAD_BYTES) {
+        Ok(b) => b,
         Err(msg) => {
             respond_error(request, 400, &msg);
             return;
         }
     };
-
-    let Ok(world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
-        return;
-    };
-    let result = world.export_file(&req);
-    drop(world);
-
-    match result {
-        Ok(report) => respond_json(request, 200, &report),
-        Err(err) => respond_engine_error(request, &err),
+    state.bump_sim_generation();
+    match state.with_world(|w| w.load_project_bytes(&bytes)) {
+        Ok(Ok(meta)) => respond_json(request, 200, &meta),
+        Ok(Err(err)) => respond_engine_error(request, &err),
+        Err(msg) => respond_error(request, 500, msg),
     }
 }
 
@@ -672,62 +704,57 @@ fn handle_export_download(mut request: Request, state: &Arc<ServerState>) {
         }
     };
 
-    let Ok(world) = state.world.lock() else {
-        respond_error(request, 500, "world state lock poisoned");
+    let seq = TEMP_DOWNLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path =
+        std::env::temp_dir().join(format!("aether_export_{}_{seq}.tmp", std::process::id()));
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let (filename, content_type) =
+        match state.with_world(|w| w.export_download_to_file(&req, &tmp_path)) {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(err)) => {
+                respond_engine_error(request, &err);
+                return;
+            }
+            Err(msg) => {
+                respond_error(request, 500, msg);
+                return;
+            }
+        };
+
+    let Ok(file) = File::open(&tmp_path) else {
+        respond_error(request, 500, "failed to open generated export artifact");
         return;
     };
-    let result = world.export_to_bytes(&req);
-    drop(world);
 
-    match result {
-        Ok(out) => {
-            let mut resp = Response::from_data(out.bytes).with_status_code(StatusCode(200));
-            add_cors_headers(&mut resp);
-            push_header(&mut resp, "Content-Type", out.content_type);
-            push_header(&mut resp, "X-Aether-Filename", &out.filename);
-            push_header(&mut resp, "Cache-Control", "no-store");
-            let _ = request.respond(resp);
-        }
-        Err(err) => respond_engine_error(request, &err),
-    }
-}
-
-fn slugify_name(name: &str) -> String {
-    let slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = slug.trim_matches('_');
-    if trimmed.is_empty() {
-        "world".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    let mut resp = Response::from_file(file).with_status_code(StatusCode(200));
+    add_cors_headers(&mut resp);
+    push_header(&mut resp, "Content-Type", content_type);
+    push_header(&mut resp, "X-Aether-Filename", &filename);
+    push_header(&mut resp, "Cache-Control", "no-store");
+    let _ = request.respond(resp);
 }
 
 struct ChannelObserver<'a> {
     tx: &'a mpsc::Sender<Vec<u8>>,
-    cancel: &'a AtomicBool,
+    generation: &'a AtomicU64,
+    my_gen: u64,
 }
 
 impl SimObserver for ChannelObserver<'_> {
     fn on_progress(&mut self, progress: SimProgress) {
-        let _ = send_ndjson(
-            self.tx,
-            &SimStreamLine::Progress {
-                progress: SimProgressEvent::from(progress),
-            },
-        );
+        if !self.is_cancelled() {
+            let _ = send_ndjson(
+                self.tx,
+                &SimStreamLine::Progress {
+                    progress: SimProgressEvent::from(progress),
+                },
+            );
+        }
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.generation.load(Ordering::Acquire) != self.my_gen
     }
 }
 
@@ -773,8 +800,30 @@ fn send_ndjson(tx: &mpsc::Sender<Vec<u8>>, line: &SimStreamLine) -> Result<()> {
         .map_err(|_| anyhow!("client disconnected from simulation stream"))
 }
 
-fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T, String> {
-    let mut body = String::new();
+fn read_binary_body(
+    request: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let hint = request.body_length().unwrap_or(0);
+    if hint > max_bytes {
+        return Err(format!("request body exceeds {max_bytes} byte limit"));
+    }
+    let mut bytes = Vec::with_capacity(hint);
+    let mut limited = request.as_reader().take((max_bytes as u64) + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read binary body: {err}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("request body exceeds {max_bytes} byte limit"));
+    }
+    Ok(bytes)
+}
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(
+    request: &mut Request,
+) -> std::result::Result<T, String> {
+    let hint = request.body_length().unwrap_or(0).min(8 * 1024 * 1024);
+    let mut body = String::with_capacity(hint);
     request
         .as_reader()
         .read_to_string(&mut body)
@@ -796,7 +845,10 @@ fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
         .find_map(|(k, v)| (k == key).then_some(v))
 }
 
-fn parse_optional_query_usize(query: Option<&str>, key: &str) -> Result<Option<usize>, String> {
+fn parse_optional_query_usize(
+    query: Option<&str>,
+    key: &str,
+) -> std::result::Result<Option<usize>, String> {
     match query_param(query, key) {
         None | Some("") => Ok(None),
         Some(raw) => raw
@@ -806,15 +858,37 @@ fn parse_optional_query_usize(query: Option<&str>, key: &str) -> Result<Option<u
     }
 }
 
-fn parse_required_query_f64(query: Option<&str>, key: &str) -> Result<f64, String> {
+fn parse_optional_query_u64(
+    query: Option<&str>,
+    key: &str,
+) -> std::result::Result<Option<u64>, String> {
+    match query_param(query, key) {
+        None | Some("") => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("invalid integer query parameter `{key}`: `{raw}`")),
+    }
+}
+
+fn parse_required_query_f64(query: Option<&str>, key: &str) -> std::result::Result<f64, String> {
     let raw = query_param(query, key)
         .ok_or_else(|| format!("missing required query parameter `{key}`"))?;
     raw.parse::<f64>()
         .map_err(|_| format!("invalid float query parameter `{key}`: `{raw}`"))
 }
 
-fn parse_optional_query_f32(query: Option<&str>, key: &str) -> Option<f32> {
-    query_param(query, key)?.parse::<f32>().ok()
+fn parse_optional_query_f32(
+    query: Option<&str>,
+    key: &str,
+) -> std::result::Result<Option<f32>, String> {
+    match query_param(query, key) {
+        None | Some("") => Ok(None),
+        Some(raw) => raw
+            .parse::<f32>()
+            .map(Some)
+            .map_err(|_| format!("invalid float query parameter `{key}`: `{raw}`")),
+    }
 }
 
 fn percent_decode_simple(raw: &str) -> String {
@@ -922,6 +996,13 @@ mod tests {
         );
         assert!(parse_optional_query_usize(Some("month=abc"), "month").is_err());
         assert!(
+            parse_optional_query_f32(Some("min_elevation_m=bogus"), "min_elevation_m").is_err()
+        );
+        assert_eq!(
+            parse_optional_query_u64(Some("seed=42"), "seed").expect("valid seed"),
+            Some(42)
+        );
+        assert!(
             (parse_required_query_f64(Some("lat=-12.5&lon=42.0"), "lat").expect("lat") + 12.5)
                 .abs()
                 < 1e-12
@@ -969,10 +1050,11 @@ mod tests {
         ));
 
         let (tx, rx) = mpsc::channel();
-        let cancel = AtomicBool::new(false);
+        let generation = AtomicU64::new(1);
         let mut observer = ChannelObserver {
             tx: &tx,
-            cancel: &cancel,
+            generation: &generation,
+            my_gen: 1,
         };
         let summary = world
             .run_simulation(
