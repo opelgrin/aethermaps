@@ -18,6 +18,7 @@ mod bundle;
 mod png_render;
 mod sink;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -230,6 +231,77 @@ pub struct ExportSource<'a> {
     pub climate: Option<&'a SimClimate>,
     /// Optional completed edit-grid classification and hydrology products.
     pub edit_products: Option<&'a EditProducts>,
+    /// Edit-grid climate rasters already downscaled over `effective_edit`, reused instead of
+    /// downscaling them again. Leave it [`Default`] when there are none.
+    pub cached: CachedEditClimate<'a>,
+}
+
+/// Borrowed edit-grid climate rasters already downscaled from [`ExportSource::climate`] over
+/// [`ExportSource::effective_edit`]. Each `None` entry is downscaled on demand instead.
+///
+/// Every entry must be bit-identical to the on-demand downscale it replaces
+/// ([`TemperatureClimate::downscale_month_c`], [`MoistureClimate::downscale_precip_month_mm`],
+/// [`TemperatureClimate::downscale_annual_mean_c`]) so exports do not depend on cache state.
+///
+/// [`TemperatureClimate::downscale_month_c`]: crate::TemperatureClimate::downscale_month_c
+/// [`MoistureClimate::downscale_precip_month_mm`]: crate::MoistureClimate::downscale_precip_month_mm
+/// [`TemperatureClimate::downscale_annual_mean_c`]: crate::TemperatureClimate::downscale_annual_mean_c
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CachedEditClimate<'a> {
+    /// Monthly downscaled surface temperature (`°C`), indexed by month `0..12`.
+    pub temp_monthly_c: [Option<&'a Grid<f32>>; MONTHS_PER_YEAR],
+    /// Monthly downscaled precipitation (`mm/month`), indexed by month `0..12`.
+    pub precip_monthly_mm: [Option<&'a Grid<f32>>; MONTHS_PER_YEAR],
+    /// Annual mean downscaled surface temperature (`°C`).
+    pub annual_temp_c: Option<&'a Grid<f32>>,
+}
+
+impl ExportSource<'_> {
+    fn climate_or_err(&self) -> Result<&SimClimate, EngineError> {
+        self.climate.ok_or(EngineError::SimulationRequired)
+    }
+
+    /// Edit-grid surface temperature (`°C`) for `month`, borrowed from [`Self::cached`] when
+    /// present and downscaled over [`Self::effective_edit`] otherwise.
+    pub(super) fn edit_temp_month_c(
+        &self,
+        month: usize,
+    ) -> Result<Cow<'_, Grid<f32>>, EngineError> {
+        if let Some(grid) = self.cached.temp_monthly_c.get(month).copied().flatten() {
+            return Ok(Cow::Borrowed(grid));
+        }
+        self.climate_or_err()?
+            .temperature
+            .downscale_month_c(month, self.effective_edit)
+            .map(Cow::Owned)
+    }
+
+    /// Edit-grid precipitation (`mm/month`) for `month`, borrowed from [`Self::cached`] when
+    /// present and downscaled over [`Self::effective_edit`] otherwise.
+    pub(super) fn edit_precip_month_mm(
+        &self,
+        month: usize,
+    ) -> Result<Cow<'_, Grid<f32>>, EngineError> {
+        if let Some(grid) = self.cached.precip_monthly_mm.get(month).copied().flatten() {
+            return Ok(Cow::Borrowed(grid));
+        }
+        self.climate_or_err()?
+            .moisture
+            .downscale_precip_month_mm(month, self.effective_edit)
+            .map(Cow::Owned)
+    }
+
+    /// Edit-grid annual mean surface temperature (`°C`), borrowed from [`Self::cached`] when
+    /// present and downscaled over [`Self::effective_edit`] otherwise.
+    pub(super) fn edit_annual_temp_c(&self) -> Result<Cow<'_, Grid<f32>>, EngineError> {
+        if let Some(grid) = self.cached.annual_temp_c {
+            return Ok(Cow::Borrowed(grid));
+        }
+        self.climate_or_err()?
+            .temperature
+            .downscale_annual_mean_c(self.effective_edit)
+            .map(Cow::Owned)
+    }
 }
 
 /// Sanitizes an arbitrary world name into an ASCII lowercase filename stem.
@@ -468,6 +540,7 @@ mod tests {
             effective_edit: &effective,
             climate: Some(&climate),
             edit_products: Some(&products),
+            cached: CachedEditClimate::default(),
         };
         let req = ExportRequest {
             format: ExportFormat::Heightmap16Bit,
@@ -531,6 +604,7 @@ mod tests {
             effective_edit: &effective,
             climate: Some(&climate),
             edit_products: Some(&products),
+            cached: CachedEditClimate::default(),
         };
 
         let render_req = ExportRequest {
@@ -587,6 +661,7 @@ mod tests {
             effective_edit: &effective,
             climate: Some(&climate),
             edit_products: Some(&products),
+            cached: CachedEditClimate::default(),
         };
 
         let req = ExportRequest {

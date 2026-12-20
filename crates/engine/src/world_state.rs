@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -19,12 +20,14 @@ use crate::climate::{
     SimObserver, SimProgress, SimStage, check_month,
 };
 use crate::climate_25d::simulate_climate;
-use crate::edit_products::{EditProducts, stream_edit_climate};
+use crate::edit_products::{
+    DownscaledMonths, EditProducts, stream_edit_climate, stream_edit_climate_keeping_months,
+};
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::export::{
-    ExportBytesResult, ExportReport, ExportRequest, ExportSource, export_download_to_file,
-    export_to_bytes, export_to_path,
+    CachedEditClimate, ExportBytesResult, ExportReport, ExportRequest, ExportSource,
+    export_download_to_file, export_to_bytes, export_to_path,
 };
 use crate::grid::{Grid, f32_to_le_bytes, wrap_lon_deg};
 use crate::hydrology::{DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, LakeKind, RiverNetwork};
@@ -461,7 +464,15 @@ pub struct CellClimateReport {
 /// Maximum edit-grid cell count (`1024×512`) that caches all 12 monthly downscaled rasters.
 /// Above this threshold (`2K`/`4K`), monthly downscale caches are bounded to 2 entries so peak
 /// RAM stays well under 100 MB instead of growing to ~800 MB.
+///
+/// At or below it, [`execute_simulation`] keeps the months its streaming pass downscales anyway
+/// and seeds the caches with them (plus the annual mean temperature), so the first monthly
+/// layer view or export does not downscale them again under the session lock.
 const FULL_MONTHLY_CACHE_CELL_LIMIT: usize = 524_288;
+
+const fn caches_all_months(edit_cells: usize) -> bool {
+    edit_cells <= FULL_MONTHLY_CACHE_CELL_LIMIT
+}
 
 /// Small LRU cache of monthly edit-grid `f32` rasters bounded to `max_entries`.
 #[derive(Debug)]
@@ -477,6 +488,24 @@ impl MonthlyGridLru {
             entries: VecDeque::with_capacity(cap),
             max_entries: cap,
         }
+    }
+
+    /// Fills the cache with `grids[month]` for each month, oldest first, keeping at most
+    /// `max_entries` (the latest months).
+    fn seed(&mut self, grids: Vec<Grid<f32>>) {
+        for (month, grid) in grids.into_iter().enumerate() {
+            if self.entries.len() >= self.max_entries {
+                self.entries.pop_front();
+            }
+            self.entries.push_back((month, grid));
+        }
+    }
+
+    /// Cached grid for `month`, without touching LRU order.
+    fn peek(&self, month: usize) -> Option<&Grid<f32>> {
+        self.entries
+            .iter()
+            .find_map(|(m, g)| (*m == month).then_some(g))
     }
 
     fn get_or_compute(
@@ -523,19 +552,42 @@ struct SimulationCache {
 }
 
 impl SimulationCache {
-    fn new(climate: SimClimate, edit_products: EditProducts, effective_edit: Grid<f32>) -> Self {
-        let max_monthly = if effective_edit.len() <= FULL_MONTHLY_CACHE_CELL_LIMIT {
+    /// `downscaled_months` and `annual_temp_edit_c` must have been downscaled from `climate` over
+    /// `effective_edit`; they pre-fill the on-demand caches.
+    fn new(
+        climate: SimClimate,
+        edit_products: EditProducts,
+        effective_edit: Grid<f32>,
+        downscaled_months: Option<DownscaledMonths>,
+        annual_temp_edit_c: Option<Grid<f32>>,
+    ) -> Self {
+        let max_monthly = if caches_all_months(effective_edit.len()) {
             MONTHS_PER_YEAR
         } else {
             2
         };
+        let mut downscaled_temp_monthly_c = MonthlyGridLru::new(max_monthly);
+        let mut downscaled_precip_monthly_mm = MonthlyGridLru::new(max_monthly);
+        if let Some(months) = downscaled_months {
+            downscaled_temp_monthly_c.seed(months.temp_c);
+            downscaled_precip_monthly_mm.seed(months.precip_mm);
+        }
         Self {
             climate,
             edit_products,
             effective_edit,
-            downscaled_temp_monthly_c: MonthlyGridLru::new(max_monthly),
-            downscaled_precip_monthly_mm: MonthlyGridLru::new(max_monthly),
-            annual_temp_edit_c: None,
+            downscaled_temp_monthly_c,
+            downscaled_precip_monthly_mm,
+            annual_temp_edit_c,
+        }
+    }
+
+    /// Borrows every cached downscaled edit-grid raster for the export pipeline.
+    fn cached_edit_climate(&self) -> CachedEditClimate<'_> {
+        CachedEditClimate {
+            temp_monthly_c: std::array::from_fn(|m| self.downscaled_temp_monthly_c.peek(m)),
+            precip_monthly_mm: std::array::from_fn(|m| self.downscaled_precip_monthly_mm.peek(m)),
+            annual_temp_c: self.annual_temp_edit_c.as_ref(),
         }
     }
 
@@ -623,12 +675,21 @@ pub fn execute_simulation(
     let effective_edit = snapshot
         .elevation
         .effective_grid(snapshot.params.sea_level_offset_m);
-    let edit_pass = stream_edit_climate(
+    // When the cache will hold all 12 months anyway, keep the ones this pass downscales instead
+    // of recomputing them on first view (inside the session lock).
+    let keep_months = caches_all_months(effective_edit.len());
+    let stream = if keep_months {
+        stream_edit_climate_keeping_months
+    } else {
+        stream_edit_climate
+    };
+    let mut edit_pass = stream(
         &climate,
         &effective_edit,
         &snapshot.params,
         &HydrologyConfig::default(),
     )?;
+    let downscaled_months = edit_pass.take_downscaled_months();
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
@@ -643,6 +704,12 @@ pub fn execute_simulation(
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
+
+    // The annual mean is downscaled from the annual sea-level mean (not averaged from the kept
+    // months, which would differ in the last bits); it costs about one temperature month.
+    let annual_temp_edit_c = keep_months
+        .then(|| climate.temperature.downscale_annual_mean_c(&effective_edit))
+        .transpose()?;
 
     let summary = build_sim_summary(
         &climate,
@@ -664,7 +731,13 @@ pub fn execute_simulation(
         sim_config: snapshot.sim_config,
         terrain_revision: snapshot.terrain_revision,
         world_settings: snapshot.world_settings,
-        cache: SimulationCache::new(climate, edit_products, effective_edit),
+        cache: SimulationCache::new(
+            climate,
+            edit_products,
+            effective_edit,
+            downscaled_months,
+            annual_temp_edit_c,
+        ),
     })
 }
 
@@ -680,6 +753,17 @@ pub struct WorldState {
     cache: Option<SimulationCache>,
     history: TileUndoStack,
     bookmarks: Vec<ViewportBookmark>,
+    /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
+    /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a
+    /// simulation can adopt new params without a terrain revision bump.
+    elevation_stats_cache: Mutex<Option<ElevationStatsEntry>>,
+}
+
+/// Cached `(min_m, max_m, land_fraction)` for one `(terrain_revision, sea_level_offset_m bits)`.
+#[derive(Debug, Clone, Copy)]
+struct ElevationStatsEntry {
+    key: (u64, u32),
+    stats: (f32, f32, f64),
 }
 
 impl WorldState {
@@ -696,6 +780,7 @@ impl WorldState {
             cache: None,
             history: TileUndoStack::default(),
             bookmarks: Vec::new(),
+            elevation_stats_cache: Mutex::new(None),
         }
     }
 
@@ -747,9 +832,7 @@ impl WorldState {
     /// Returns lightweight metadata for the current world without allocating a full grid copy.
     #[must_use]
     pub fn meta(&self) -> WorldMeta {
-        let sea_offset = self.params.sea_level_offset_m;
-        let (min_elevation_m, max_elevation_m, land_fraction) =
-            elevation_stats(self.elevation.sculpted_grid(), sea_offset);
+        let (min_elevation_m, max_elevation_m, land_fraction) = self.elevation_stats();
 
         WorldMeta {
             name: self.name.clone(),
@@ -770,6 +853,25 @@ impl WorldState {
             redo_depth: self.history.redo_depth(),
             bookmarks: self.bookmarks.clone(),
         }
+    }
+
+    /// Effective-elevation `(min_m, max_m, land_fraction)`, rescanning the grid only after the
+    /// terrain or sea level changed.
+    fn elevation_stats(&self) -> (f32, f32, f64) {
+        let sea_offset = self.params.sea_level_offset_m;
+        let key = (self.terrain_revision, sea_offset.to_bits());
+        let mut slot = self
+            .elevation_stats_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = *slot
+            && entry.key == key
+        {
+            return entry.stats;
+        }
+        let stats = elevation_stats(self.elevation.sculpted_grid(), sea_offset);
+        *slot = Some(ElevationStatsEntry { key, stats });
+        stats
     }
 
     /// Updates the authoritative planetary parameters and optional simulation grid configuration
@@ -1005,8 +1107,8 @@ impl WorldState {
 
     /// Extracts a raster layer encoded as raw little-endian bytes (`f32` or `u8`) for binary IPC.
     ///
-    /// Lazily computes and caches edit-grid monthly temperature/precipitation downscales on first
-    /// access.
+    /// Monthly edit-grid temperature/precipitation downscales come from the simulation's cache
+    /// (pre-filled up to `1024×512`); larger grids compute and cache them on first access.
     pub fn layer_binary(
         &mut self,
         layer: LayerId,
@@ -1367,6 +1469,11 @@ impl WorldState {
                 .expect("cache present when reusing effective_edit")
                 .effective_edit
         });
+        // Cached downscales are only valid over the cache's own effective grid.
+        let cached = match self.cache.as_ref() {
+            Some(c) if owned_effective.is_none() => c.cached_edit_climate(),
+            _ => CachedEditClimate::default(),
+        };
         let src = ExportSource {
             name: &self.name,
             engine_id: CLIMATE_ENGINE_25D_ID,
@@ -1375,6 +1482,7 @@ impl WorldState {
             effective_edit,
             climate: self.cache.as_ref().map(|c| &c.climate),
             edit_products: self.cache.as_ref().map(|c| &c.edit_products),
+            cached,
         };
         f(&src)
     }
@@ -1538,6 +1646,174 @@ mod tests {
             wire.len(),
             LayerBinary::WIRE_HEADER_BYTES + 36 * 18 * size_of::<f32>()
         );
+    }
+
+    fn bits(g: &Grid<f32>) -> Vec<u32> {
+        g.as_slice().iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn simulated_cordillera(seed: u64) -> WorldState {
+        let mut state =
+            WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 64, 32, Some(seed))
+                .expect("synthetic world");
+        state
+            .run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                &mut NoopObserver,
+            )
+            .expect("simulation");
+        state
+    }
+
+    #[test]
+    fn simulation_seeds_monthly_caches_with_exact_on_demand_downscales() {
+        let state = simulated_cordillera(5);
+        let cache = state.cache.as_ref().expect("cache");
+        let edit = &cache.effective_edit;
+        for m in 0..MONTHS_PER_YEAR {
+            let t = cache
+                .climate
+                .temperature
+                .downscale_month_c(m, edit)
+                .unwrap();
+            let p = cache
+                .climate
+                .moisture
+                .downscale_precip_month_mm(m, edit)
+                .unwrap();
+            let seeded_t = cache
+                .downscaled_temp_monthly_c
+                .peek(m)
+                .expect("temp seeded");
+            let seeded_p = cache
+                .downscaled_precip_monthly_mm
+                .peek(m)
+                .expect("precip seeded");
+            assert_eq!(bits(seeded_t), bits(&t), "temperature month {m}");
+            assert_eq!(bits(seeded_p), bits(&p), "precipitation month {m}");
+        }
+        let annual = cache
+            .climate
+            .temperature
+            .downscale_annual_mean_c(edit)
+            .unwrap();
+        let seeded_annual = cache.annual_temp_edit_c.as_ref().expect("annual seeded");
+        assert_eq!(bits(seeded_annual), bits(&annual));
+    }
+
+    #[test]
+    fn exports_reusing_cached_downscales_match_fresh_downscales_bytewise() {
+        let state = simulated_cordillera(21);
+        let cache = state.cache.as_ref().expect("cache");
+        let cached = cache.cached_edit_climate();
+        assert!(cached.temp_monthly_c.iter().all(Option::is_some));
+        assert!(cached.precip_monthly_mm.iter().all(Option::is_some));
+        assert!(cached.annual_temp_c.is_some());
+
+        let fresh_src = ExportSource {
+            name: &state.name,
+            engine_id: CLIMATE_ENGINE_25D_ID,
+            engine_version: CLIMATE_ENGINE_25D_VERSION,
+            params: state.params,
+            effective_edit: &cache.effective_edit,
+            climate: Some(&cache.climate),
+            edit_products: Some(&cache.edit_products),
+            cached: CachedEditClimate::default(),
+        };
+        let base = ExportRequest {
+            format: crate::ExportFormat::GameDataBundle,
+            destination_path: String::new(),
+            layer: None,
+            month: None,
+            include_monthly_sequence: false,
+            overlays: crate::ExportOverlayConfig::default(),
+            crop: None,
+            bundle_encoding: crate::BundleEncoding::RawBinary,
+            bundle_resolution: crate::BundleResolution::EditGrid,
+            as_zip: true,
+            include_rivers_json: false,
+            monthly_layers: vec![
+                crate::ExportMonthlyLayer::Temperature,
+                crate::ExportMonthlyLayer::Precipitation,
+                crate::ExportMonthlyLayer::SoilMoisture,
+                crate::ExportMonthlyLayer::Runoff,
+            ],
+        };
+        let png = |layer: LayerId, month: Option<usize>, sequence: bool| ExportRequest {
+            format: crate::ExportFormat::PngRender,
+            layer: Some(layer),
+            month,
+            include_monthly_sequence: sequence,
+            monthly_layers: Vec::new(),
+            ..base.clone()
+        };
+        let requests = [
+            base.clone(),
+            ExportRequest {
+                bundle_resolution: crate::BundleResolution::SimGrid,
+                ..base.clone()
+            },
+            png(LayerId::Temperature, None, false),
+            png(LayerId::Temperature, Some(3), false),
+            png(LayerId::Precipitation, Some(7), false),
+            png(LayerId::Precipitation, None, true),
+        ];
+        for req in &requests {
+            let reused = state.export_to_bytes(req).expect("export with cache");
+            let fresh = export_to_bytes(&fresh_src, req).expect("export without cache");
+            assert_eq!(reused, fresh, "{:?} {:?}", req.format, req.layer);
+        }
+    }
+
+    #[test]
+    fn meta_elevation_stats_track_terrain_and_sea_level_changes() {
+        let mut state = WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 64, 32, Some(3))
+            .expect("synthetic world");
+        let fresh = |s: &WorldState| {
+            elevation_stats(s.elevation.sculpted_grid(), s.params.sea_level_offset_m)
+        };
+        assert_eq!(state.elevation_stats(), fresh(&state));
+        assert_eq!(state.elevation_stats(), fresh(&state));
+
+        state
+            .apply_brush_patch(BrushStroke {
+                kind: crate::sculpt::BrushKind::Raise,
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                radius_km: 2_000.0,
+                strength: 1.0,
+                falloff: crate::sculpt::BrushFalloff::Smooth,
+                target_elevation_m: None,
+                lock: crate::sculpt::BrushLock::None,
+                stroke_id: Some(1),
+                seed: None,
+            })
+            .expect("brush");
+        let after_brush = state.meta();
+        assert_eq!(
+            (
+                after_brush.min_elevation_m,
+                after_brush.max_elevation_m,
+                after_brush.land_fraction
+            ),
+            fresh(&state)
+        );
+        state.undo_patch().expect("undo");
+        assert_eq!(state.elevation_stats(), fresh(&state));
+
+        // Committing a run adopts its params (including sea level) without a terrain revision bump.
+        let raised_sea = PlanetParams {
+            sea_level_offset_m: 400.0,
+            ..PlanetParams::default()
+        };
+        let revision = state.terrain_revision;
+        state
+            .run_simulation(raised_sea, Some(SimConfig::new(36, 18)), &mut NoopObserver)
+            .expect("simulation");
+        assert_eq!(state.terrain_revision, revision);
+        assert_eq!(state.elevation_stats(), fresh(&state));
+        assert!(state.meta().land_fraction < after_brush.land_fraction);
     }
 
     #[test]

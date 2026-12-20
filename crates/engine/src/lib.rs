@@ -38,15 +38,15 @@ pub use climate_25d::{
     Temperature25dConfig, simulate_climate, simulate_climate_with_config,
 };
 pub use edit_products::{
-    EditClimatePass, EditProducts, compute_edit_products, compute_edit_products_with_config,
-    stream_edit_climate,
+    DownscaledMonths, EditClimatePass, EditProducts, compute_edit_products,
+    compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
 };
 pub use elevation::WorldElevation;
 pub use error::EngineError;
 pub use export::{
-    BundleEncoding, BundleResolution, ExportBytesResult, ExportFormat, ExportMonthlyLayer,
-    ExportOverlayConfig, ExportReport, ExportRequest, ExportSource, export_download_to_file,
-    export_to_bytes, export_to_path, sanitize_filename,
+    BundleEncoding, BundleResolution, CachedEditClimate, ExportBytesResult, ExportFormat,
+    ExportMonthlyLayer, ExportOverlayConfig, ExportReport, ExportRequest, ExportSource,
+    export_download_to_file, export_to_bytes, export_to_path, sanitize_filename,
 };
 pub use grid::{
     EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,

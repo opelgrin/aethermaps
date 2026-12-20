@@ -66,26 +66,17 @@ pub(super) fn render_single_png(
     let (_, crop) = resolve_crop(req, ew, eh)?;
 
     let temp_grid = if layer == LayerId::Temperature {
-        let climate = src.climate.ok_or(EngineError::SimulationRequired)?;
-        Some(if let Some(m) = month {
-            climate.temperature.downscale_month_c(m, elev)?
-        } else {
-            climate.temperature.downscale_annual_mean_c(elev)?
+        Some(match month {
+            Some(m) => src.edit_temp_month_c(m)?,
+            None => src.edit_annual_temp_c()?,
         })
     } else {
         None
     };
 
-    let precip_grid = if layer == LayerId::Precipitation {
-        match month {
-            Some(m) => {
-                let climate = src.climate.ok_or(EngineError::SimulationRequired)?;
-                Some(climate.moisture.downscale_precip_month_mm(m, elev)?)
-            }
-            None => None,
-        }
-    } else {
-        None
+    let precip_grid = match month {
+        Some(m) if layer == LayerId::Precipitation => Some(src.edit_precip_month_mm(m)?),
+        _ => None,
     };
 
     let sst_grid = if layer == LayerId::Sst {

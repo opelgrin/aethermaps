@@ -6,8 +6,10 @@
 //! [`compute_hydrology`](crate::compute_hydrology) each need all 12 months, so running them
 //! separately downscales every month twice. [`compute_edit_products`] downscales each month once
 //! and feeds both the per-cell seasonal classification accumulators and the soil-bucket /
-//! annual water-balance sums in one parallel row pass. Only one month of downscaled `T`/`P` is
-//! alive at a time (never 12 full-resolution monthly rasters).
+//! annual water-balance sums in one parallel row pass. By default only one month of downscaled
+//! `T`/`P` is alive at a time (never 12 full-resolution monthly rasters);
+//! [`stream_edit_climate_keeping_months`] instead hands the 12 owned month pairs back to callers
+//! that would otherwise downscale them again (the editor's per-month layer caches and exports).
 //!
 //! Memory trade-off: both per-cell accumulators are alive together (~88 B/cell vs a ~48 B/cell
 //! peak when run separately), i.e. roughly +20 MB at `1024×512` but ~+340 MB at `4096×2048`.
@@ -47,6 +49,23 @@ pub struct EditClimatePass {
     classification: ClassificationMaps,
     water_balance: WaterBalanceGrids,
     cfg: HydrologyConfig,
+    downscaled_months: Option<DownscaledMonths>,
+}
+
+/// The 12 monthly edit-grid rasters downscaled by the streaming pass, kept when requested via
+/// [`stream_edit_climate_keeping_months`].
+///
+/// Each grid is bit-identical to [`TemperatureClimate::downscale_month_c`] /
+/// [`MoistureClimate::downscale_precip_month_mm`] over the grid the pass streamed over.
+///
+/// [`TemperatureClimate::downscale_month_c`]: crate::TemperatureClimate::downscale_month_c
+/// [`MoistureClimate::downscale_precip_month_mm`]: crate::MoistureClimate::downscale_precip_month_mm
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownscaledMonths {
+    /// Downscaled surface temperature (`°C`), indexed by month `0..12` (`Jan..Dec`).
+    pub temp_c: Vec<Grid<f32>>,
+    /// Downscaled orographic precipitation (`mm/month`), indexed by month `0..12` (`Jan..Dec`).
+    pub precip_mm: Vec<Grid<f32>>,
 }
 
 impl EditClimatePass {
@@ -54,6 +73,12 @@ impl EditClimatePass {
     #[must_use]
     pub const fn classification(&self) -> &ClassificationMaps {
         &self.classification
+    }
+
+    /// Takes the monthly rasters retained by [`stream_edit_climate_keeping_months`] (`None` for
+    /// [`stream_edit_climate`], or once taken).
+    pub const fn take_downscaled_months(&mut self) -> Option<DownscaledMonths> {
+        self.downscaled_months.take()
     }
 
     /// Routes the accumulated annual water balance over `edit_effective_elev_m` (which must be the
@@ -125,15 +150,40 @@ pub fn stream_edit_climate(
     params: &PlanetParams,
     cfg: &HydrologyConfig,
 ) -> Result<EditClimatePass, EngineError> {
+    stream_edit_climate_impl(climate, edit_effective_elev_m, params, cfg, false)
+}
+
+/// Like [`stream_edit_climate`], but keeps the 12 downscaled month pairs instead of dropping each
+/// after use; retrieve them with [`EditClimatePass::take_downscaled_months`].
+///
+/// Costs `24 × 4 B` per edit cell for as long as the caller keeps them (~48 MB at `1024×512`),
+/// so only use it when those rasters would otherwise be downscaled again.
+pub fn stream_edit_climate_keeping_months(
+    climate: &SimClimate,
+    edit_effective_elev_m: &Grid<f32>,
+    params: &PlanetParams,
+    cfg: &HydrologyConfig,
+) -> Result<EditClimatePass, EngineError> {
+    stream_edit_climate_impl(climate, edit_effective_elev_m, params, cfg, true)
+}
+
+fn stream_edit_climate_impl(
+    climate: &SimClimate,
+    edit_effective_elev_m: &Grid<f32>,
+    params: &PlanetParams,
+    cfg: &HydrologyConfig,
+    keep_months: bool,
+) -> Result<EditClimatePass, EngineError> {
     let w = edit_effective_elev_m.width();
     let elev_s = edit_effective_elev_m.as_slice();
 
     let mut seasonal = EditSeasonalAccumulator::new(edit_effective_elev_m);
     let mut water = WaterBalanceAccumulator::new(climate, edit_effective_elev_m, params, cfg)?;
 
-    stream_downscaled_months(
+    let downscaled_months = stream_downscaled_months(
         climate,
         edit_effective_elev_m,
+        keep_months,
         |month, temp_c, precip_mm| {
             let (water_month, water_cells) = water.month_cells_mut(month);
             seasonal
@@ -163,17 +213,26 @@ pub fn stream_edit_climate(
         classification,
         water_balance,
         cfg: *cfg,
+        downscaled_months,
     })
 }
 
 /// Downscales each month's temperature (`°C`) and precipitation (`mm/month`) onto
-/// `edit_effective_elev_m` once, handing row-major slices to `on_month(month, temp_c, precip_mm)`
-/// before moving on, so only one month of full-resolution rasters is alive at a time.
+/// `edit_effective_elev_m` once, handing row-major slices to `on_month(month, temp_c, precip_mm)`.
+///
+/// With `keep_months == false` each month is dropped before the next is downscaled, so only one
+/// month of full-resolution rasters is alive at a time and `None` is returned. With
+/// `keep_months == true` the owned grids are returned instead of dropped.
 pub(crate) fn stream_downscaled_months(
     climate: &SimClimate,
     edit_effective_elev_m: &Grid<f32>,
+    keep_months: bool,
     mut on_month: impl FnMut(usize, &[f32], &[f32]),
-) -> Result<(), EngineError> {
+) -> Result<Option<DownscaledMonths>, EngineError> {
+    let mut kept = keep_months.then(|| DownscaledMonths {
+        temp_c: Vec::with_capacity(MONTHS_PER_YEAR),
+        precip_mm: Vec::with_capacity(MONTHS_PER_YEAR),
+    });
     for month in 0..MONTHS_PER_YEAR {
         let temp_grid = climate
             .temperature
@@ -182,8 +241,12 @@ pub(crate) fn stream_downscaled_months(
             .moisture
             .downscale_precip_month_mm(month, edit_effective_elev_m)?;
         on_month(month, temp_grid.as_slice(), precip_grid.as_slice());
+        if let Some(kept) = kept.as_mut() {
+            kept.temp_c.push(temp_grid);
+            kept.precip_mm.push(precip_grid);
+        }
     }
-    Ok(())
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -228,6 +291,42 @@ mod tests {
         ] {
             assert_eq!(bits(fa), bits(fb));
         }
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn kept_months_match_on_demand_downscale_and_leave_products_unchanged() {
+        let world = generate_synthetic_world(
+            SyntheticWorldKind::Cordillera,
+            96,
+            48,
+            SyntheticWorldKind::Cordillera.default_seed(),
+        )
+        .unwrap();
+        let params = PlanetParams::default();
+        let sim =
+            simulate_climate(&world, &params, &SimConfig::new(48, 24), &mut NoopObserver).unwrap();
+        let edit = world.effective_grid(params.sea_level_offset_m);
+        let cfg = HydrologyConfig::default();
+
+        let mut plain = stream_edit_climate(&sim, &edit, &params, &cfg).unwrap();
+        assert!(plain.take_downscaled_months().is_none());
+
+        let mut keeping = stream_edit_climate_keeping_months(&sim, &edit, &params, &cfg).unwrap();
+        let months = keeping.take_downscaled_months().expect("months kept");
+        assert!(keeping.take_downscaled_months().is_none());
+        assert_eq!(months.temp_c.len(), MONTHS_PER_YEAR);
+        assert_eq!(months.precip_mm.len(), MONTHS_PER_YEAR);
+        let bits = |g: &Grid<f32>| g.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for m in 0..MONTHS_PER_YEAR {
+            let t = sim.temperature.downscale_month_c(m, &edit).unwrap();
+            let p = sim.moisture.downscale_precip_month_mm(m, &edit).unwrap();
+            assert_eq!(bits(&months.temp_c[m]), bits(&t));
+            assert_eq!(bits(&months.precip_mm[m]), bits(&p));
+        }
+
+        let a = plain.route_hydrology(&edit).unwrap();
+        let b = keeping.route_hydrology(&edit).unwrap();
         assert_eq!(a, b);
     }
 

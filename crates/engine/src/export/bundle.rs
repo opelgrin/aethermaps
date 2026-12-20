@@ -463,12 +463,7 @@ pub(super) fn write_game_data_bundle(
 
         // Spin up the Oudin soil bucket in-place (zero monthly grid allocations during year 1).
         let mut soil_storage = if needs_soil_or_runoff {
-            Some(spinup_soil_bucket(
-                climate,
-                target_grid,
-                src.params,
-                &hydro_cfg,
-            )?)
+            Some(spinup_soil_bucket(src, climate, target_grid, &hydro_cfg)?)
         } else {
             None
         };
@@ -495,38 +490,30 @@ pub(super) fn write_game_data_bundle(
             let need_temp = wants(ExportMonthlyLayer::Temperature) || needs_soil_or_runoff;
             let need_precip = wants(ExportMonthlyLayer::Precipitation) || needs_soil_or_runoff;
 
-            let owned_temp = if need_temp && req.bundle_resolution == BundleResolution::EditGrid {
-                Some(climate.temperature.downscale_month_c(m, elev)?)
-            } else {
-                None
-            };
-            let month_temp_ref: Option<&Grid<f32>> = if need_temp {
-                match req.bundle_resolution {
-                    BundleResolution::EditGrid => owned_temp.as_ref(),
+            // Edit-grid months are borrowed from the editor's cache when it holds them.
+            let month_temp: Option<Cow<'_, Grid<f32>>> = if need_temp {
+                Some(match req.bundle_resolution {
+                    BundleResolution::EditGrid => src.edit_temp_month_c(m)?,
                     BundleResolution::SimGrid => {
-                        Some(&climate.temperature.surface_temp_monthly_c[m])
+                        Cow::Borrowed(&climate.temperature.surface_temp_monthly_c[m])
                     }
-                }
+                })
             } else {
                 None
             };
+            let month_temp_ref = month_temp.as_deref();
 
-            let owned_precip = if need_precip && req.bundle_resolution == BundleResolution::EditGrid
-            {
-                Some(climate.moisture.downscale_precip_month_mm(m, elev)?)
-            } else {
-                None
-            };
-            let month_precip_ref: Option<&Grid<f32>> = if need_precip {
-                match req.bundle_resolution {
-                    BundleResolution::EditGrid => owned_precip.as_ref(),
+            let month_precip: Option<Cow<'_, Grid<f32>>> = if need_precip {
+                Some(match req.bundle_resolution {
+                    BundleResolution::EditGrid => src.edit_precip_month_mm(m)?,
                     BundleResolution::SimGrid => {
-                        Some(&climate.moisture.precip_synoptic_monthly_mm[m])
+                        Cow::Borrowed(&climate.moisture.precip_synoptic_monthly_mm[m])
                     }
-                }
+                })
             } else {
                 None
             };
+            let month_precip_ref = month_precip.as_deref();
 
             if wants(ExportMonthlyLayer::Temperature)
                 && let Some(tg) = month_temp_ref
@@ -763,31 +750,31 @@ pub(super) fn clip_river_network_to_crop(
 
 /// Spins up root-zone soil water storage (`mm`, `f64`) for 1 full annual cycle in-place without
 /// allocating throwaway output grids.
+///
+/// `target_elev` is either `src.effective_edit` (edit-grid months come from
+/// [`ExportSource::edit_temp_month_c`] / [`ExportSource::edit_precip_month_mm`], so cached months
+/// are reused) or `climate.sim_elevation_m` (sim-grid months are used directly).
 fn spinup_soil_bucket(
+    src: &ExportSource<'_>,
     climate: &SimClimate,
     target_elev: &Grid<f32>,
-    params: PlanetParams,
     cfg: &HydrologyConfig,
 ) -> Result<Vec<f64>, EngineError> {
     let mut storage = vec![cfg.soil_capacity_mm * 0.5; target_elev.len()];
     let is_sim = target_elev.width() == climate.sim_elevation_m.width()
         && target_elev.height() == climate.sim_elevation_m.height();
+    debug_assert!(is_sim || std::ptr::eq(target_elev, src.effective_edit));
 
     for m in 0..MONTHS_PER_YEAR {
-        let owned_t = (!is_sim)
-            .then(|| climate.temperature.downscale_month_c(m, target_elev))
-            .transpose()?;
-        let owned_p = (!is_sim)
-            .then(|| climate.moisture.downscale_precip_month_mm(m, target_elev))
-            .transpose()?;
-        let tg = owned_t
-            .as_ref()
-            .unwrap_or(&climate.temperature.surface_temp_monthly_c[m]);
-        let pg = owned_p
-            .as_ref()
-            .unwrap_or(&climate.moisture.precip_synoptic_monthly_mm[m]);
-
-        spinup_soil_bucket_month(&mut storage, target_elev, tg, pg, m, params, cfg);
+        let (tg, pg) = if is_sim {
+            (
+                Cow::Borrowed(&climate.temperature.surface_temp_monthly_c[m]),
+                Cow::Borrowed(&climate.moisture.precip_synoptic_monthly_mm[m]),
+            )
+        } else {
+            (src.edit_temp_month_c(m)?, src.edit_precip_month_mm(m)?)
+        };
+        spinup_soil_bucket_month(&mut storage, target_elev, &tg, &pg, m, src.params, cfg);
     }
     Ok(storage)
 }

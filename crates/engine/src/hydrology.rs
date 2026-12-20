@@ -389,6 +389,7 @@ pub fn compute_hydrology_with_config(
     crate::edit_products::stream_downscaled_months(
         climate,
         edit_effective_elev_m,
+        false,
         |month, t, p| {
             water.push_month(month, edit_effective_elev_m, t, p);
         },

@@ -947,6 +947,7 @@ pub fn classify_edit_grid(
     crate::edit_products::stream_downscaled_months(
         climate,
         edit_effective_elev_m,
+        false,
         |month, t, p| {
             seasonal.push_month(month, edit_effective_elev_m, t, p);
         },
