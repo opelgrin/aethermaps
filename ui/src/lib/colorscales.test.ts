@@ -1,42 +1,34 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  cellToLatLon,
-  colorForValue,
-  decodeRasterToRgba,
-  normalizedUvToLatLon,
-} from "./colorscales";
+import { buildLayerLut } from "../webgl/luts";
+import { colorForValue } from "./colorscales";
 
-describe("coordinate orientation and raster colorscales", () => {
-  it("obeys universal AetherMaps orientation (y=0 North +90, x=0 West -180)", () => {
-    const nw = cellToLatLon(0, 0, 360, 180);
-    expect(nw.lat).toBeCloseTo(89.5, 5);
-    expect(nw.lon).toBeCloseTo(-179.5, 5);
+describe("cartographic colorscales and GPU LUT generation", () => {
+  it("maps elevation, biome, koppen, and zone values matching Rust aether_engine::palette", () => {
+    const deepOcean = colorForValue("elevation", -3500, false);
+    expect(deepOcean[2]).toBeGreaterThan(deepOcean[0]);
 
-    const se = cellToLatLon(359, 179, 360, 180);
-    expect(se.lat).toBeCloseTo(-89.5, 5);
-    expect(se.lon).toBeCloseTo(179.5, 5);
+    const highPeak = colorForValue("elevation", 6500, false);
+    expect(highPeak[0]).toBeGreaterThan(240);
 
-    const center = normalizedUvToLatLon(0.5, 0.5);
-    expect(center.lat).toBeCloseTo(0, 5);
-    expect(center.lon).toBeCloseTo(0, 5);
+    expect(colorForValue("biome", 11, false)).toEqual([14, 112, 48]);
+    expect(colorForValue("koppen", 30, false)).toEqual([104, 104, 104]);
+    expect(colorForValue("zone", 1, false)).toEqual([12, 108, 62]);
+    expect(colorForValue("zone", 14, false)).toEqual([236, 242, 248]);
   });
 
-  it("decodes f32 elevation and u8 biome binary rasters into valid RGBA pixels", () => {
-    const elev = new Float32Array([-3000, 0, 2500, 6000]);
-    const elevRgba = decodeRasterToRgba(elev.buffer, 2, 2, "f32", "elevation", false);
-    expect(elevRgba).toHaveLength(16);
-    // Deep ocean should be blue-dominant; high mountain near snow white
-    expect(elevRgba[2]).toBeGreaterThan(elevRgba[0] ?? 0);
-    expect(elevRgba[12]).toBeGreaterThan(200);
-    expect(elevRgba[15]).toBe(255);
+  it("builds valid 256-entry GPU LUTs for continuous and categorical layers including zone", () => {
+    const zoneLut = buildLayerLut("zone", false);
+    expect(zoneLut.mode).toBe(2);
+    expect(zoneLut.legendMinLabel).toBe("14 Climate Zones");
+    expect(zoneLut.lutRgba.slice(1 * 4, 1 * 4 + 4)).toEqual(new Uint8Array([12, 108, 62, 255]));
 
-    const biomes = new Uint8Array([0, 11, 12, 14]);
-    const biomeRgba = decodeRasterToRgba(biomes.buffer, 2, 2, "u8", "biome", false);
-    expect(biomeRgba).toHaveLength(16);
-    expect(colorForValue("biome", 11, false)).toEqual([14, 112, 48]);
-    expect(biomeRgba[4]).toBe(14);
-    expect(biomeRgba[5]).toBe(112);
-    expect(biomeRgba[6]).toBe(48);
+    const elevLut = buildLayerLut("elevation", false);
+    expect(elevLut.mode).toBe(0);
+    expect(elevLut.lutRgba).toHaveLength(256 * 4);
+
+    const sstLut = buildLayerLut("sst", true);
+    expect(sstLut.mode).toBe(1);
+    expect(sstLut.seaIceHighlight).toBe(true);
   });
 });

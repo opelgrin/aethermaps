@@ -31,17 +31,22 @@ uniform int u_showCoastlines;
 uniform int u_showIsolines;
 uniform int u_showLakes;
 uniform int u_showGraticule;
+uniform int u_floatLinear;
 
 const float PI = 3.14159265359;
 const float EARTH_RADIUS_M = 6371000.0;
 
-// Hardware-independent exact bilinear sampling of R32F rasters with seamless longitude wrap-around
-// modulo width and clamped poles. Matches Rust Grid::sample_bilinear cell-center alignment.
+// Bilinear sampling of R32F rasters with seamless longitude wrap-around modulo width and clamped
+// poles. Uses hardware OES_texture_float_linear when available (1 tap instead of 4 texelFetch).
 float sampleR32FBilinear(sampler2D tex, vec2 uv, ivec2 size) {
-  float w = float(size.x);
-  float h = float(size.y);
   float uWrapped = fract(uv.x);
   float vClamped = clamp(uv.y, 0.0, 1.0);
+  if (u_floatLinear == 1) {
+    return texture(tex, vec2(uWrapped, vClamped)).r;
+  }
+
+  float w = float(size.x);
+  float h = float(size.y);
 
   float fx = uWrapped * w - 0.5;
   float fy = clamp(vClamped * h - 0.5, 0.0, h - 1.0);

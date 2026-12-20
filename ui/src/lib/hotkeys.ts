@@ -1,8 +1,7 @@
-import type { BrushKind, BrushLock } from "../bridge";
+import type { BrushFalloff, BrushKind, BrushLock } from "../bridge";
 
+export type { BrushFalloff };
 export type ActiveTool = "inspect" | BrushKind;
-
-export type BrushFalloff = "smooth" | "linear" | "sharp";
 
 export interface BrushSettings {
   radiusKm: number;

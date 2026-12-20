@@ -202,6 +202,22 @@ export const DEFAULT_PLANET_PARAMS: PlanetParams = {
   moisture_factor: 1.0,
 };
 
+/** Physical parameter bounds matching `crates/engine/src/params.rs`. */
+export const PLANET_PARAM_BOUNDS = {
+  global_temp_offset_c: { min: -8.0, max: 8.0, step: 0.5 },
+  axial_tilt_deg: { min: 10.0, max: 35.0, step: 0.5 },
+  sea_level_offset_m: { min: -500.0, max: 500.0, step: 10.0 },
+  moisture_factor: { min: 0.5, max: 1.5, step: 0.05 },
+} as const;
+
+export function slugifyFilename(name: string, fallback = "world"): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return slug || fallback;
+}
+
 export interface GeoCropBounds {
   lat_min_deg: number;
   lat_max_deg: number;
@@ -482,6 +498,10 @@ export interface EngineBridge {
     onProgress: ProgressCb,
     simGrid?: { width: number; height: number },
   ): Promise<SimSummary>;
+  setPlanetParams(
+    params: PlanetParams,
+    simGrid?: { width: number; height: number },
+  ): Promise<WorldMeta>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
   exportFile(req: ExportRequest): Promise<ExportReport>;
   exportInteractive(req: ExportRequest): Promise<ExportOutcome | null>;

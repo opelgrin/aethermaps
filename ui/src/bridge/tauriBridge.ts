@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
-import { decodeDirtyPatchWire } from "./types";
+import { decodeDirtyPatchWire, slugifyFilename } from "./types";
 import type {
   BrushStroke,
   CellClimateReport,
@@ -26,6 +26,9 @@ import type {
 
 const SIM_PROGRESS_EVENT = "sim-progress";
 const MENU_ACTION_EVENT = "menu-action";
+const IMPORT_CONFIG_HEADER = "x-aether-config";
+
+type BinaryIpcResult = ArrayBuffer | Uint8Array | number[];
 
 export class TauriBridge implements EngineBridge {
   getWorldMeta(): Promise<WorldMeta> {
@@ -33,19 +36,11 @@ export class TauriBridge implements EngineBridge {
   }
 
   async fetchLayerBinary(layer: LayerId, month?: number): Promise<ArrayBuffer> {
-    const result = await invoke<ArrayBuffer | Uint8Array | number[]>("fetch_layer_binary", {
+    const result = await invoke<BinaryIpcResult>("fetch_layer_binary", {
       layer,
       month: month ?? null,
     });
-    if (result instanceof ArrayBuffer) {
-      return result;
-    }
-    if (result instanceof Uint8Array) {
-      const copy = new Uint8Array(result.byteLength);
-      copy.set(result);
-      return copy.buffer;
-    }
-    return new Uint8Array(result).buffer;
+    return toArrayBuffer(result);
   }
 
   fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork> {
@@ -55,18 +50,20 @@ export class TauriBridge implements EngineBridge {
   }
 
   async applyBrush(stroke: BrushStroke): Promise<DirtyPatch> {
-    const raw = await invoke<ArrayBuffer | Uint8Array | number[]>("apply_brush", { stroke });
+    const raw = await invoke<BinaryIpcResult>("apply_brush", { stroke });
     return decodeDirtyPatchWire(toArrayBuffer(raw));
   }
 
-  async undoTerrain(): Promise<DirtyPatch | null> {
-    const raw = await invoke<ArrayBuffer | Uint8Array | number[]>("undo_terrain");
-    const buf = toArrayBuffer(raw);
-    return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  undoTerrain(): Promise<DirtyPatch | null> {
+    return this.invokeOptionalDirtyPatch("undo_terrain");
   }
 
-  async redoTerrain(): Promise<DirtyPatch | null> {
-    const raw = await invoke<ArrayBuffer | Uint8Array | number[]>("redo_terrain");
+  redoTerrain(): Promise<DirtyPatch | null> {
+    return this.invokeOptionalDirtyPatch("redo_terrain");
+  }
+
+  private async invokeOptionalDirtyPatch(command: string): Promise<DirtyPatch | null> {
+    const raw = await invoke<BinaryIpcResult>(command);
     const buf = toArrayBuffer(raw);
     return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
   }
@@ -76,9 +73,10 @@ export class TauriBridge implements EngineBridge {
   }
 
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta> {
-    return invoke<WorldMeta>("import_heightmap", {
-      pngBytes: Array.from(new Uint8Array(pngBytes)),
-      cfg,
+    return invoke<WorldMeta>("import_heightmap", new Uint8Array(pngBytes), {
+      headers: {
+        [IMPORT_CONFIG_HEADER]: JSON.stringify(cfg),
+      },
     });
   }
 
@@ -90,11 +88,22 @@ export class TauriBridge implements EngineBridge {
     return invoke<WorldMeta>("set_bookmarks", { bookmarks });
   }
 
+  setPlanetParams(
+    params: PlanetParams,
+    simGrid?: { width: number; height: number },
+  ): Promise<WorldMeta> {
+    return invoke<WorldMeta>("set_planet_params", {
+      params,
+      simWidth: simGrid?.width ?? null,
+      simHeight: simGrid?.height ?? null,
+    });
+  }
+
   async saveProject(existingPath?: string | null): Promise<SaveProjectOutcome | null> {
     let targetPath = existingPath ?? null;
     if (!targetPath) {
       const meta = await this.getWorldMeta();
-      const slug = meta.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "world";
+      const slug = slugifyFilename(meta.name);
       const chosen = await saveDialog({
         title: "Save AetherMaps Project",
         defaultPath: `${slug}.aether`,
@@ -157,7 +166,7 @@ export class TauriBridge implements EngineBridge {
 
   async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
     const meta = await this.getWorldMeta();
-    const slug = meta.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "world";
+    const slug = slugifyFilename(meta.name);
 
     const isSinglePng = req.format === "png_render" && !req.include_monthly_sequence;
     const isSingleHeightmapPng = req.format === "heightmap16_bit" && !req.as_zip;
@@ -207,7 +216,7 @@ export class TauriBridge implements EngineBridge {
   }
 }
 
-function toArrayBuffer(result: ArrayBuffer | Uint8Array | number[]): ArrayBuffer {
+function toArrayBuffer(result: BinaryIpcResult): ArrayBuffer {
   if (result instanceof ArrayBuffer) {
     return result;
   }

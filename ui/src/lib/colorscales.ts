@@ -91,6 +91,24 @@ const BIOME_PALETTE: readonly Rgb[] = [
   [142, 136, 148], // 14 ALPINE
 ];
 
+const ZONE_PALETTE: readonly Rgb[] = [
+  OCEAN_FILL, // 0 OCEAN
+  [12, 108, 62], // 1 TROPICAL_WET
+  [36, 152, 92], // 2 TROPICAL_MONSOON
+  [140, 194, 78], // 3 TROPICAL_DRY
+  [232, 92, 54], // 4 HOT_DESERT
+  [238, 156, 132], // 5 COLD_DESERT
+  [236, 174, 62], // 6 HOT_STEPPE
+  [226, 208, 122], // 7 COLD_STEPPE
+  [240, 224, 64], // 8 MEDITERRANEAN
+  [152, 222, 96], // 9 SUBTROPICAL
+  [74, 186, 118], // 10 OCEANIC
+  [82, 184, 212], // 11 CONTINENTAL
+  [42, 118, 138], // 12 SUBARCTIC
+  [168, 176, 184], // 13 TUNDRA
+  [236, 242, 248], // 14 ICE_CAP
+];
+
 const KOPPEN_PALETTE: readonly Rgb[] = [
   OCEAN_FILL, // 0 OCEAN
   [0, 0, 255], // 1 Af
@@ -182,6 +200,8 @@ export function colorForValue(
       return BIOME_PALETTE[value] ?? OCEAN_FILL;
     case "koppen":
       return KOPPEN_PALETTE[value] ?? OCEAN_FILL;
+    case "zone":
+      return ZONE_PALETTE[value] ?? OCEAN_FILL;
     case "temperature":
       return sampleRamp(TEMP_STOPS, value);
     case "precipitation":
@@ -199,82 +219,4 @@ export function colorForValue(
     default:
       return sampleRamp(TEMP_STOPS, value);
   }
-}
-
-/**
- * Universal AetherMaps grid orientation:
- * y = 0 is North (+90°), y = height - 1 is South (-90°),
- * x = 0 is West (-180°), x = width - 1 is East (+180°).
- */
-export function cellToLatLon(
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-): { lat: number; lon: number } {
-  const lat = 90.0 - ((y + 0.5) * 180.0) / height;
-  const lon = -180.0 + ((x + 0.5) * 360.0) / width;
-  return { lat, lon };
-}
-
-export function normalizedUvToLatLon(
-  u: number,
-  v: number,
-): { lat: number; lon: number } {
-  const clampedU = Math.max(0, Math.min(1, u));
-  const clampedV = Math.max(0, Math.min(1, v));
-  return {
-    lat: 90.0 - clampedV * 180.0,
-    lon: -180.0 + clampedU * 360.0,
-  };
-}
-
-export function decodeRasterToRgba(
-  buffer: ArrayBuffer,
-  width: number,
-  height: number,
-  dtype: "f32" | "u8",
-  layer: LayerId,
-  isMonthly: boolean,
-  elevationBuffer?: ArrayBuffer,
-): Uint8ClampedArray {
-  const total = width * height;
-  const rgba = new Uint8ClampedArray(total * 4);
-  const elev =
-    elevationBuffer && elevationBuffer.byteLength === total * 4
-      ? new Float32Array(elevationBuffer)
-      : null;
-
-  if (dtype === "u8") {
-    const data = new Uint8Array(buffer);
-    for (let i = 0; i < total; i++) {
-      const rgb = colorForValue(layer, data[i] ?? 0, isMonthly);
-      const o = i * 4;
-      rgba[o] = rgb[0];
-      rgba[o + 1] = rgb[1];
-      rgba[o + 2] = rgb[2];
-      rgba[o + 3] = 255;
-    }
-    return rgba;
-  }
-
-  const data = new Float32Array(buffer);
-  for (let i = 0; i < total; i++) {
-    const val = data[i] ?? 0;
-    let rgb = colorForValue(layer, val, isMonthly);
-    // Subtle land/ocean distinction for hydrology layers
-    if (
-      elev &&
-      (layer === "soil_moisture" || layer === "runoff" || layer === "discharge") &&
-      (elev[i] ?? 0) < 0
-    ) {
-      rgb = OCEAN_FILL;
-    }
-    const o = i * 4;
-    rgba[o] = rgb[0];
-    rgba[o + 1] = rgb[1];
-    rgba[o + 2] = rgb[2];
-    rgba[o + 3] = 255;
-  }
-  return rgba;
 }

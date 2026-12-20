@@ -70,7 +70,12 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
       maskLand: false,
       seaIceHighlight: false,
       lutRgba,
-      legendMinLabel: layer === "biome" ? "14 Biomes" : "30 Köppen Classes",
+      legendMinLabel:
+        layer === "biome"
+          ? "14 Biomes"
+          : layer === "zone"
+            ? "14 Climate Zones"
+            : "30 Köppen Classes",
       legendMaxLabel: "Categorical",
     };
   }

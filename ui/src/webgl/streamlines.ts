@@ -18,7 +18,23 @@ export interface StreamlineBuildOptions {
  * whose half-width scales smoothly with `log10(discharge_m3ps)`.
  */
 export function buildRiverRibbonGeometry(network: RiverNetwork): Float32Array {
-  const out: number[] = [];
+  let segmentCount = 0;
+  for (const poly of network.polylines) {
+    const pts = poly.vertices;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (a && b && Math.abs(b[0] - a[0]) <= 180) {
+        segmentCount += 1;
+      }
+    }
+  }
+  if (segmentCount === 0) {
+    return new Float32Array(0);
+  }
+
+  const out = new Float32Array(segmentCount * 6 * OVERLAY_VERTEX_STRIDE);
+  let cursor = 0;
   const logMin = Math.log10(Math.max(network.min_discharge_m3ps, 1));
   const logMax = Math.log10(Math.max(network.max_discharge_m3ps, network.min_discharge_m3ps * 10));
   const logSpan = Math.max(logMax - logMin, 1e-3);
@@ -51,8 +67,9 @@ export function buildRiverRibbonGeometry(network: RiverNetwork): Float32Array {
       const colA = riverColor(tA);
       const colB = riverColor(tB);
 
-      pushQuad(
+      cursor = writeQuad(
         out,
+        cursor,
         a[0],
         a[1],
         na[0] * hwA,
@@ -67,7 +84,7 @@ export function buildRiverRibbonGeometry(network: RiverNetwork): Float32Array {
     }
   }
 
-  return new Float32Array(out);
+  return out;
 }
 
 /**
@@ -330,6 +347,50 @@ function streamlineColor(
   }
   // Crisp luminous wind ribbons
   return [0.90, 0.96, 1.0, alpha * 0.9];
+}
+
+function writeQuad(
+  out: Float32Array,
+  offset: number,
+  ax: number,
+  ay: number,
+  apx: number,
+  apy: number,
+  colA: readonly [number, number, number, number],
+  bx: number,
+  by: number,
+  bpx: number,
+  bpy: number,
+  colB: readonly [number, number, number, number],
+): number {
+  let o = offset;
+  o = writeVertex(out, o, ax, ay, apx, apy, colA);
+  o = writeVertex(out, o, ax, ay, -apx, -apy, colA);
+  o = writeVertex(out, o, bx, by, bpx, bpy, colB);
+  o = writeVertex(out, o, ax, ay, -apx, -apy, colA);
+  o = writeVertex(out, o, bx, by, -bpx, -bpy, colB);
+  o = writeVertex(out, o, bx, by, bpx, bpy, colB);
+  return o;
+}
+
+function writeVertex(
+  out: Float32Array,
+  offset: number,
+  lon: number,
+  lat: number,
+  px: number,
+  py: number,
+  col: readonly [number, number, number, number],
+): number {
+  out[offset] = lon;
+  out[offset + 1] = lat;
+  out[offset + 2] = px;
+  out[offset + 3] = py;
+  out[offset + 4] = col[0];
+  out[offset + 5] = col[1];
+  out[offset + 6] = col[2];
+  out[offset + 7] = col[3];
+  return offset + OVERLAY_VERTEX_STRIDE;
 }
 
 function pushQuad(

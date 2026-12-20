@@ -41,6 +41,24 @@ export class HttpDevBridge implements EngineBridge {
     this.fetchImpl = fetchImpl;
   }
 
+  private async postJson<T>(path: string, payload: unknown): Promise<T> {
+    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await assertOk(resp);
+    return (await resp.json()) as T;
+  }
+
+  private async postOptionalDirtyPatch(path: string): Promise<DirtyPatch | null> {
+    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, { method: "POST" });
+    if (resp.status === 204) return null;
+    await assertOk(resp);
+    const buf = await resp.arrayBuffer();
+    return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  }
+
   async getWorldMeta(): Promise<WorldMeta> {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/meta`);
     await assertOk(resp);
@@ -74,34 +92,16 @@ export class HttpDevBridge implements EngineBridge {
     return decodeDirtyPatchWire(await resp.arrayBuffer());
   }
 
-  async undoTerrain(): Promise<DirtyPatch | null> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/undo`, {
-      method: "POST",
-    });
-    if (resp.status === 204) return null;
-    await assertOk(resp);
-    const buf = await resp.arrayBuffer();
-    return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  undoTerrain(): Promise<DirtyPatch | null> {
+    return this.postOptionalDirtyPatch("/api/world/undo");
   }
 
-  async redoTerrain(): Promise<DirtyPatch | null> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/redo`, {
-      method: "POST",
-    });
-    if (resp.status === 204) return null;
-    await assertOk(resp);
-    const buf = await resp.arrayBuffer();
-    return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  redoTerrain(): Promise<DirtyPatch | null> {
+    return this.postOptionalDirtyPatch("/api/world/redo");
   }
 
-  async createWorld(spec: NewWorldSpec): Promise<WorldMeta> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/new`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(spec),
-    });
-    await assertOk(resp);
-    return (await resp.json()) as WorldMeta;
+  createWorld(spec: NewWorldSpec): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/world/new", spec);
   }
 
   async importHeightmap(
@@ -117,6 +117,9 @@ export class HttpDevBridge implements EngineBridge {
       sea_level_norm: String(cfg.sea_level_norm),
       auto_bathymetry: String(cfg.auto_bathymetry),
     });
+    if (cfg.seed !== undefined) {
+      params.set("seed", String(cfg.seed));
+    }
     const resp = await this.fetchImpl(
       `${this.baseUrl}/api/world/import-heightmap?${params.toString()}`,
       {
@@ -129,24 +132,23 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as WorldMeta;
   }
 
-  async renameWorld(name: string): Promise<WorldMeta> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/rename`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    await assertOk(resp);
-    return (await resp.json()) as WorldMeta;
+  renameWorld(name: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/world/rename", { name });
   }
 
-  async setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/bookmarks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ bookmarks }),
+  setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/world/bookmarks", { bookmarks });
+  }
+
+  setPlanetParams(
+    params: PlanetParams,
+    simGrid?: { width: number; height: number },
+  ): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/world/params", {
+      params,
+      sim_width: simGrid?.width ?? null,
+      sim_height: simGrid?.height ?? null,
     });
-    await assertOk(resp);
-    return (await resp.json()) as WorldMeta;
   }
 
   async saveProject(): Promise<SaveProjectOutcome | null> {
@@ -229,14 +231,8 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as CellClimateReport;
   }
 
-  async exportFile(req: ExportRequest): Promise<ExportReport> {
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/export`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(req),
-    });
-    await assertOk(resp);
-    return (await resp.json()) as ExportReport;
+  exportFile(req: ExportRequest): Promise<ExportReport> {
+    return this.postJson<ExportReport>("/api/world/export", req);
   }
 
   async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
