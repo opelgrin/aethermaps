@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { Dices, FolderOpen, ImageUp, Mountain, Sparkles, Waves, X } from "lucide-react";
 
-import { DEFAULT_PLANET_PARAMS, PLANET_PARAM_BOUNDS, SIM_GRID_PRESETS } from "../bridge";
+import { DEFAULT_PLANET_PARAMS, errorText, PLANET_PARAM_BOUNDS, SIM_GRID_PRESETS } from "../bridge";
 import type { HeightmapImportConfig, NewWorldSpec, PlanetParams } from "../bridge";
 import { ModalDialog } from "./ui/ModalDialog";
 import { StudioSlider } from "./ui/StudioSlider";
@@ -229,7 +229,7 @@ export function NewWorldModal({
         URL.revokeObjectURL(url);
       }
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalError(errorText(err));
     }
   };
 
@@ -302,7 +302,7 @@ export function NewWorldModal({
       }
       onClose();
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalError(errorText(err));
     }
   };
 

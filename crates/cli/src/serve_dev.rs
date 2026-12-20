@@ -10,10 +10,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use aether_engine::{
-    BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, DEFAULT_EDIT_HEIGHT,
-    DEFAULT_EDIT_WIDTH, DirtyPatch, EngineError, ExportRequest, HeightmapImportConfig, LayerId,
-    NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SimProgressEvent, SimSummary,
-    SyntheticWorldKind, ViewportBookmark, WorldSession, WorldState, sanitize_filename,
+    BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
+    CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, DirtyPatch,
+    EngineError, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver,
+    PlanetParams, SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, ViewportBookmark,
+    WorldSession, WorldState, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -82,7 +83,10 @@ struct HealthResponse<'a> {
 
 #[derive(Debug, Serialize)]
 struct ErrorBody {
+    /// Human-readable message (kept as `error` for existing clients).
     error: String,
+    /// Stable machine-readable code; clients branch on this, never on `error`.
+    code: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,10 +111,10 @@ struct SetBookmarksRequest {
 enum SimStreamLine {
     Progress { progress: SimProgressEvent },
     Complete { summary: SimSummary },
-    Error { error: String },
+    Error { code: &'static str, error: String },
 }
 
-/// Handler failure mapped onto an HTTP status + JSON `{error}` body.
+/// Handler failure mapped onto an HTTP status + JSON `{error, code}` body.
 #[derive(Debug)]
 enum HttpError {
     BadRequest(String),
@@ -380,6 +384,7 @@ fn handle_simulate(request: &mut Request, session: &Arc<WorldSession>) -> Handle
         let last = match result {
             Ok(summary) => SimStreamLine::Complete { summary },
             Err(err) => SimStreamLine::Error {
+                code: err.code(),
                 error: err.to_string(),
             },
         };
@@ -610,13 +615,13 @@ const fn engine_error_status(err: &EngineError) -> u16 {
 }
 
 fn error_response(err: &HttpError) -> ResponseBox {
-    let (status, error) = match err {
-        HttpError::BadRequest(msg) => (400, msg.clone()),
-        HttpError::NotFound(msg) => (404, msg.clone()),
-        HttpError::Internal(msg) => (500, msg.clone()),
-        HttpError::Engine(err) => (engine_error_status(err), err.to_string()),
+    let (status, code, error) = match err {
+        HttpError::BadRequest(msg) => (400, CODE_BAD_REQUEST, msg.clone()),
+        HttpError::NotFound(msg) => (404, CODE_NOT_FOUND, msg.clone()),
+        HttpError::Internal(msg) => (500, CODE_INTERNAL, msg.clone()),
+        HttpError::Engine(err) => (engine_error_status(err), err.code(), err.to_string()),
     };
-    json_response(status, &ErrorBody { error })
+    json_response(status, &ErrorBody { error, code })
 }
 
 fn add_cors_headers(resp: &mut ResponseBox) {
@@ -741,5 +746,57 @@ mod tests {
             .with_world(|w| w.layer_binary(LayerId::Biome, None))
             .expect("biome available after sim");
         assert_eq!(biome.bytes.len(), 32 * 16);
+    }
+
+    #[test]
+    fn error_bodies_carry_stable_codes() {
+        fn body(err: &HttpError) -> (u16, serde_json::Value) {
+            let resp = error_response(err);
+            let status = resp.status_code().0;
+            let mut raw = String::new();
+            let mut reader = resp.into_reader();
+            reader.read_to_string(&mut raw).expect("read body");
+            (status, serde_json::from_str(&raw).expect("json body"))
+        }
+
+        let (status, v) = body(&HttpError::Engine(EngineError::SimulationRequired));
+        assert_eq!(status, 409);
+        assert_eq!(v["code"], "simulation_required");
+        assert_eq!(v["error"], "climate simulation has not been run yet");
+
+        let (status, v) = body(&HttpError::Engine(EngineError::Cancelled));
+        assert_eq!((status, v["code"].as_str()), (499, Some("cancelled")));
+
+        let (status, v) = body(&bad_request("bad query"));
+        assert_eq!((status, v["code"].as_str()), (400, Some("bad_request")));
+
+        let (status, v) = body(&HttpError::NotFound("nope".into()));
+        assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+
+        let (status, v) = body(&HttpError::Internal("boom".into()));
+        assert_eq!((status, v["code"].as_str()), (500, Some("internal")));
+    }
+
+    #[test]
+    fn stream_error_line_carries_code() {
+        let (tx, rx) = mpsc::channel();
+        let err = EngineError::Cancelled;
+        send_ndjson(
+            &tx,
+            &SimStreamLine::Error {
+                code: err.code(),
+                error: err.to_string(),
+            },
+        )
+        .expect("send");
+        drop(tx);
+        let mut raw = String::new();
+        ChannelReader::new(rx)
+            .read_to_string(&mut raw)
+            .expect("read");
+        let line: serde_json::Value = serde_json::from_str(raw.trim()).expect("json");
+        assert_eq!(line["type"], "error");
+        assert_eq!(line["code"], "cancelled");
+        assert_eq!(line["error"], "simulation cancelled");
     }
 }

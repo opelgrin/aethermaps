@@ -1,4 +1,4 @@
-import { decodeDirtyPatchWire, decodeLayerWire } from "./types";
+import { BridgeError, decodeDirtyPatchWire, decodeLayerWire, ERROR_CODES } from "./types";
 import type {
   BrushStroke,
   CellClimateReport,
@@ -20,14 +20,16 @@ import type {
   WorldMeta,
 } from "./types";
 
+/** JSON error body from `serve-dev`: `error` is the human message, `code` the stable identifier. */
 interface ErrorPayload {
   error?: string;
+  code?: string;
 }
 
 type SimStreamEvent =
   | { type: "progress"; progress: SimProgress }
   | { type: "complete"; summary: SimSummary }
-  | { type: "error"; error: string };
+  | { type: "error"; error: string; code?: string };
 
 const DEFAULT_DEV_API_URL = "http://127.0.0.1:41731";
 
@@ -203,7 +205,10 @@ export class HttpDevBridge implements EngineBridge {
     }
 
     if (!summary) {
-      throw new Error("Simulation stream ended without a completion summary");
+      throw new BridgeError(
+        ERROR_CODES.streamInterrupted,
+        "Simulation stream ended without a completion summary",
+      );
     }
     return summary;
   }
@@ -258,7 +263,7 @@ function consumeStreamLines(
     } else if (event.type === "complete") {
       summary = event.summary;
     } else if (event.type === "error") {
-      throw new Error(event.error);
+      throw new BridgeError(event.code ?? ERROR_CODES.unknown, event.error);
     }
   }
   return summary;
@@ -270,7 +275,10 @@ function parseSimulationStreamLines(
 ): SimSummary {
   const summary = consumeStreamLines(lines, onProgress, null);
   if (!summary) {
-    throw new Error("Simulation stream ended without a completion summary");
+    throw new BridgeError(
+        ERROR_CODES.streamInterrupted,
+        "Simulation stream ended without a completion summary",
+      );
   }
   return summary;
 }
@@ -279,14 +287,18 @@ async function assertOk(resp: Response): Promise<void> {
   if (resp.ok) {
     return;
   }
-  let detail = `${resp.status} ${resp.statusText}`;
+  let code: string = ERROR_CODES.unknown;
+  let message = `${resp.status} ${resp.statusText}`;
   try {
     const payload = (await resp.json()) as ErrorPayload;
     if (typeof payload.error === "string" && payload.error.length > 0) {
-      detail = payload.error;
+      message = payload.error;
+    }
+    if (typeof payload.code === "string" && payload.code.length > 0) {
+      code = payload.code;
     }
   } catch {
     // Response was not JSON; fall back to HTTP status text.
   }
-  throw new Error(detail);
+  throw new BridgeError(code, message);
 }

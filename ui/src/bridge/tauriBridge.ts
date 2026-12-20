@@ -1,8 +1,15 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
-import { decodeDirtyPatchWire, decodeLayerWire, slugifyFilename } from "./types";
+import {
+  BridgeError,
+  decodeDirtyPatchWire,
+  decodeLayerWire,
+  ERROR_CODES,
+  slugifyFilename,
+  toBridgeError,
+} from "./types";
 import type {
   LayerRaster,
   BrushStroke,
@@ -30,6 +37,18 @@ const MENU_ACTION_EVENT = "menu-action";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
 
 type BinaryIpcResult = ArrayBuffer | Uint8Array | number[];
+
+/**
+ * `invoke` that rejects with a `BridgeError`. The Rust shell rejects with a serialized
+ * `{ code, message }` object, which the bare Tauri API surfaces as a non-`Error` value.
+ */
+async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
+  try {
+    return await tauriInvoke<T>(cmd, args, options);
+  } catch (err) {
+    throw toBridgeError(err);
+  }
+}
 
 export class TauriBridge implements EngineBridge {
   getWorldMeta(): Promise<WorldMeta> {
@@ -135,7 +154,9 @@ export class TauriBridge implements EngineBridge {
   }
 
   loadProjectFromBytes(): Promise<WorldMeta> {
-    return Promise.reject(new Error("Use openProjectDialog() in Tauri desktop mode"));
+    return Promise.reject(
+      new BridgeError(ERROR_CODES.unsupported, "Use openProjectDialog() in Tauri desktop mode"),
+    );
   }
 
   async runSimulation(

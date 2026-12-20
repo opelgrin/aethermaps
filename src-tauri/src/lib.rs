@@ -6,9 +6,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use aether_engine::{
-    BrushStroke, CellClimateReport, EngineError, ExportReport, ExportRequest,
-    HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams, RiverNetwork, SimConfig,
-    SimSummary, ViewportBookmark, WorldMeta, WorldSession, WorldState,
+    BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErrorPayload,
+    ExportReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams,
+    RiverNetwork, SimConfig, SimSummary, ViewportBookmark, WorldMeta, WorldSession, WorldState,
 };
 #[cfg(not(target_os = "macos"))]
 use tauri::Manager;
@@ -27,20 +27,44 @@ const IMPORT_CONFIG_HEADER: &str = "x-aether-config";
 
 type SessionState<'a> = State<'a, Arc<WorldSession>>;
 
+/// Error returned by every command: serialized as `{ code, message }` so the UI can branch on the
+/// stable `code` and only display `message`.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct CommandError(ErrorPayload);
+
+impl CommandError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self(ErrorPayload::new(CODE_BAD_REQUEST, message))
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self(ErrorPayload::new(CODE_INTERNAL, message))
+    }
+}
+
+impl From<EngineError> for CommandError {
+    fn from(err: EngineError) -> Self {
+        Self(ErrorPayload::from(err))
+    }
+}
+
+type CommandResult<T> = Result<T, CommandError>;
+
 /// Runs blocking engine work for one IPC command on the blocking thread pool.
-async fn run_session_task<T, F>(state: &SessionState<'_>, f: F) -> Result<T, String>
+async fn run_session_task<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&WorldSession) -> Result<T, EngineError> + Send + 'static,
 {
     let shared = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || f(&shared).map_err(|err| err.to_string()))
+    tauri::async_runtime::spawn_blocking(move || f(&shared).map_err(CommandError::from))
         .await
-        .map_err(|err| format!("worker task failed: {err}"))?
+        .map_err(|err| CommandError::internal(format!("worker task failed: {err}")))?
 }
 
 /// Read-or-metadata command that leaves any in-flight simulation running.
-async fn world_cmd<T, F>(state: &SessionState<'_>, f: F) -> Result<T, String>
+async fn world_cmd<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
@@ -49,7 +73,7 @@ where
 }
 
 /// Terrain-replacing command that cancels any in-flight simulation first.
-async fn terrain_cmd<T, F>(state: &SessionState<'_>, f: F) -> Result<T, String>
+async fn terrain_cmd<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
@@ -58,7 +82,7 @@ where
 }
 
 #[tauri::command]
-async fn get_world_meta(state: SessionState<'_>) -> Result<WorldMeta, String> {
+async fn get_world_meta(state: SessionState<'_>) -> CommandResult<WorldMeta> {
     world_cmd(&state, |w| Ok(w.meta())).await
 }
 
@@ -67,8 +91,8 @@ async fn fetch_layer_binary(
     state: SessionState<'_>,
     layer: String,
     month: Option<usize>,
-) -> Result<Response, String> {
-    let layer_id = LayerId::from_str(&layer).map_err(|err| err.to_string())?;
+) -> CommandResult<Response> {
+    let layer_id = LayerId::from_str(&layer)?;
     let bytes = world_cmd(&state, move |w| {
         w.layer_binary(layer_id, month)
             .map(|bin| bin.to_wire_bytes())
@@ -84,8 +108,8 @@ async fn run_simulation(
     params: PlanetParams,
     sim_width: Option<usize>,
     sim_height: Option<usize>,
-) -> Result<SimSummary, String> {
-    let sim_config = SimConfig::from_optional(sim_width, sim_height).map_err(|e| e.to_string())?;
+) -> CommandResult<SimSummary> {
+    let sim_config = SimConfig::from_optional(sim_width, sim_height)?;
     run_session_task(&state, move |session| {
         session.run_simulation(params, sim_config, |event| {
             let _ = app.emit(SIM_PROGRESS_EVENT, event);
@@ -100,8 +124,8 @@ async fn set_planet_params(
     params: PlanetParams,
     sim_width: Option<usize>,
     sim_height: Option<usize>,
-) -> Result<WorldMeta, String> {
-    let sim_config = SimConfig::from_optional(sim_width, sim_height).map_err(|e| e.to_string())?;
+) -> CommandResult<WorldMeta> {
+    let sim_config = SimConfig::from_optional(sim_width, sim_height)?;
     world_cmd(&state, move |w| w.set_planet_params(params, sim_config)).await
 }
 
@@ -109,7 +133,7 @@ async fn set_planet_params(
 async fn fetch_river_network(
     state: SessionState<'_>,
     min_discharge_m3ps: Option<f32>,
-) -> Result<RiverNetwork, String> {
+) -> CommandResult<RiverNetwork> {
     world_cmd(&state, move |w| w.river_network(min_discharge_m3ps)).await
 }
 
@@ -118,12 +142,12 @@ async fn inspect_point(
     state: SessionState<'_>,
     lat: f64,
     lon: f64,
-) -> Result<CellClimateReport, String> {
+) -> CommandResult<CellClimateReport> {
     world_cmd(&state, move |w| w.inspect_point(lat, lon)).await
 }
 
 #[tauri::command]
-async fn apply_brush(state: SessionState<'_>, stroke: BrushStroke) -> Result<Response, String> {
+async fn apply_brush(state: SessionState<'_>, stroke: BrushStroke) -> CommandResult<Response> {
     let bytes = terrain_cmd(&state, move |w| {
         w.apply_brush_patch(stroke)
             .map(|patch| patch.to_wire_bytes())
@@ -133,7 +157,7 @@ async fn apply_brush(state: SessionState<'_>, stroke: BrushStroke) -> Result<Res
 }
 
 /// Shared Undo/Redo handler: returns the dirty patch bytes, or an empty body if nothing changed.
-async fn undo_redo(state: SessionState<'_>, redo: bool) -> Result<Response, String> {
+async fn undo_redo(state: SessionState<'_>, redo: bool) -> CommandResult<Response> {
     let bytes = terrain_cmd(&state, move |w| {
         let patch = if redo { w.redo_patch() } else { w.undo_patch() };
         Ok(patch.map_or_else(Vec::new, |patch| patch.to_wire_bytes()))
@@ -143,17 +167,17 @@ async fn undo_redo(state: SessionState<'_>, redo: bool) -> Result<Response, Stri
 }
 
 #[tauri::command]
-async fn undo_terrain(state: SessionState<'_>) -> Result<Response, String> {
+async fn undo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
     undo_redo(state, false).await
 }
 
 #[tauri::command]
-async fn redo_terrain(state: SessionState<'_>) -> Result<Response, String> {
+async fn redo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
     undo_redo(state, true).await
 }
 
 #[tauri::command]
-async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> Result<WorldMeta, String> {
+async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> CommandResult<WorldMeta> {
     terrain_cmd(&state, move |w| w.create_world(&spec)).await
 }
 
@@ -163,20 +187,27 @@ async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> Result<Wor
 async fn import_heightmap(
     state: SessionState<'_>,
     request: Request<'_>,
-) -> Result<WorldMeta, String> {
+) -> CommandResult<WorldMeta> {
     let raw_cfg = request
         .headers()
         .get(IMPORT_CONFIG_HEADER)
-        .ok_or_else(|| format!("missing `{IMPORT_CONFIG_HEADER}` header"))?
+        .ok_or_else(|| {
+            CommandError::bad_request(format!("missing `{IMPORT_CONFIG_HEADER}` header"))
+        })?
         .to_str()
-        .map_err(|_| format!("invalid UTF-8 in `{IMPORT_CONFIG_HEADER}` header"))?;
-    let cfg: HeightmapImportConfig = serde_json::from_str(raw_cfg)
-        .map_err(|err| format!("invalid heightmap import config JSON: {err}"))?;
+        .map_err(|_| {
+            CommandError::bad_request(format!("invalid UTF-8 in `{IMPORT_CONFIG_HEADER}` header"))
+        })?;
+    let cfg: HeightmapImportConfig = serde_json::from_str(raw_cfg).map_err(|err| {
+        CommandError::bad_request(format!("invalid heightmap import config JSON: {err}"))
+    })?;
 
     let png_bytes = match request.body() {
         InvokeBody::Raw(bytes) => bytes.clone(),
         InvokeBody::Json(_) => {
-            return Err("import_heightmap requires raw binary PNG payload".to_string());
+            return Err(CommandError::bad_request(
+                "import_heightmap requires raw binary PNG payload",
+            ));
         }
     };
 
@@ -184,7 +215,7 @@ async fn import_heightmap(
 }
 
 #[tauri::command]
-async fn rename_world(state: SessionState<'_>, name: String) -> Result<WorldMeta, String> {
+async fn rename_world(state: SessionState<'_>, name: String) -> CommandResult<WorldMeta> {
     world_cmd(&state, move |w| Ok(w.rename_world(name))).await
 }
 
@@ -192,22 +223,22 @@ async fn rename_world(state: SessionState<'_>, name: String) -> Result<WorldMeta
 async fn set_bookmarks(
     state: SessionState<'_>,
     bookmarks: Vec<ViewportBookmark>,
-) -> Result<WorldMeta, String> {
+) -> CommandResult<WorldMeta> {
     world_cmd(&state, move |w| w.set_bookmarks(bookmarks)).await
 }
 
 #[tauri::command]
-async fn save_project_path(state: SessionState<'_>, path: String) -> Result<usize, String> {
+async fn save_project_path(state: SessionState<'_>, path: String) -> CommandResult<usize> {
     world_cmd(&state, move |w| w.save_project_path(&PathBuf::from(&path))).await
 }
 
 #[tauri::command]
-async fn load_project_path(state: SessionState<'_>, path: String) -> Result<WorldMeta, String> {
+async fn load_project_path(state: SessionState<'_>, path: String) -> CommandResult<WorldMeta> {
     terrain_cmd(&state, move |w| w.load_project_path(&PathBuf::from(&path))).await
 }
 
 #[tauri::command]
-async fn export_file(state: SessionState<'_>, req: ExportRequest) -> Result<ExportReport, String> {
+async fn export_file(state: SessionState<'_>, req: ExportRequest) -> CommandResult<ExportReport> {
     world_cmd(&state, move |w| w.export_file(&req)).await
 }
 
@@ -414,4 +445,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running AetherMaps desktop shell");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_errors_serialize_as_code_and_message() {
+        let cancelled =
+            serde_json::to_value(CommandError::from(EngineError::Cancelled)).expect("serializes");
+        assert_eq!(
+            cancelled,
+            serde_json::json!({ "code": "cancelled", "message": "simulation cancelled" })
+        );
+
+        let bad = serde_json::to_value(CommandError::bad_request("nope")).expect("serializes");
+        assert_eq!(
+            bad,
+            serde_json::json!({ "code": "bad_request", "message": "nope" })
+        );
+    }
+
+    #[test]
+    fn unknown_layer_names_surface_a_typed_code() {
+        let err = CommandError::from(LayerId::from_str("bogus").expect_err("unknown layer"));
+        let value = serde_json::to_value(err).expect("serializes");
+        assert_eq!(value["code"], "unknown_layer");
+    }
 }

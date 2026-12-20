@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 
-import { DISPLAY_LAYERS } from "../bridge";
+import { DISPLAY_LAYERS, errorText } from "../bridge";
 import type {
   BundleEncoding,
   BundleResolution,
@@ -183,7 +183,7 @@ export function ExportModal({
         setLastOutcome(outcome);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }

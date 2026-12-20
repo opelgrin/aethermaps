@@ -478,6 +478,76 @@ export interface RiverNetwork {
   polylines: RiverPolyline[];
 }
 
+/**
+ * Stable machine-readable error codes. Engine codes mirror `EngineError::code()` in
+ * `crates/engine/src/error.rs`; shell codes mirror `CODE_*` there; client codes are raised by the
+ * bridges themselves. UI logic must branch on these, never on message text.
+ */
+export const ERROR_CODES = {
+  // Engine (`EngineError::code`).
+  invalidDimensions: "invalid_dimensions",
+  bufferLengthMismatch: "buffer_length_mismatch",
+  invalidParameter: "invalid_parameter",
+  nonFiniteValue: "non_finite_value",
+  gridDimensionMismatch: "grid_dimension_mismatch",
+  solverNotConverged: "solver_not_converged",
+  cancelled: "cancelled",
+  sessionPoisoned: "session_poisoned",
+  simulationRequired: "simulation_required",
+  unknownLayer: "unknown_layer",
+  invalidImage: "invalid_image",
+  invalidProject: "invalid_project",
+  exportFailed: "export_failed",
+  notImplemented: "not_implemented",
+  // Shell (`CODE_*`).
+  badRequest: "bad_request",
+  notFound: "not_found",
+  internal: "internal",
+  // Client side.
+  unknown: "unknown",
+  streamInterrupted: "stream_interrupted",
+  unsupported: "unsupported",
+} as const;
+
+export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
+
+/** Error thrown by every `EngineBridge` method: a stable `code` plus a human-readable `message`. */
+export class BridgeError extends Error {
+  /** Known codes are listed in `ERROR_CODES`; a newer backend may send others. */
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BridgeError";
+    this.code = code;
+  }
+}
+
+/**
+ * Normalizes anything thrown across the engine boundary into a `BridgeError`. Understands the
+ * `{ code, message }` payload Tauri rejects with, legacy plain-string rejections, and `Error`s.
+ */
+export function toBridgeError(err: unknown): BridgeError {
+  if (err instanceof BridgeError) return err;
+  if (typeof err === "object" && err !== null) {
+    const { code, message } = err as { code?: unknown; message?: unknown };
+    if (typeof code === "string" && typeof message === "string") {
+      return new BridgeError(code, message);
+    }
+  }
+  if (err instanceof Error) return new BridgeError(ERROR_CODES.unknown, err.message);
+  return new BridgeError(ERROR_CODES.unknown, String(err));
+}
+
+/** Human-readable text for any thrown value (never inspect it to make decisions; use the code). */
+export function errorText(err: unknown): string {
+  return toBridgeError(err).message;
+}
+
+export function hasErrorCode(err: unknown, code: ErrorCode): boolean {
+  return err instanceof BridgeError ? err.code === code : toBridgeError(err).code === code;
+}
+
 export interface EngineBridge {
   getWorldMeta(): Promise<WorldMeta>;
   fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster>;

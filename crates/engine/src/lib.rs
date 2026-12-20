@@ -42,7 +42,7 @@ pub use edit_products::{
     compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
 };
 pub use elevation::WorldElevation;
-pub use error::EngineError;
+pub use error::{CODE_BAD_REQUEST, CODE_INTERNAL, CODE_NOT_FOUND, EngineError, ErrorPayload};
 pub use export::{
     BundleEncoding, BundleResolution, CachedEditClimate, ExportBytesResult, ExportFormat,
     ExportMonthlyLayer, ExportOverlayConfig, ExportReport, ExportRequest, ExportSource,

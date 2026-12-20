@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { DEFAULT_PLANET_PARAMS, LAYER_SPECS } from "../bridge";
+import { DEFAULT_PLANET_PARAMS, ERROR_CODES, errorText, hasErrorCode, LAYER_SPECS } from "../bridge";
 import type {
   BrushStroke,
   CellClimateReport,
@@ -79,12 +79,9 @@ function writeRecentProjects(entries: readonly RecentProjectEntry[]): void {
   }
 }
 
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
+/** A superseded simulation: expected whenever a terrain edit lands mid-run, never user-facing. */
 function isCancelledError(err: unknown): boolean {
-  return errorText(err).toLowerCase().includes("simulation cancelled");
+  return hasErrorCode(err, ERROR_CODES.cancelled);
 }
 
 /** Default river-network extraction threshold (mirrors engine `DEFAULT_RIVER_MIN_DISCHARGE_M3PS`). */

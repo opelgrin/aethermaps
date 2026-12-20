@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_PLANET_PARAMS, decodeDirtyPatchWire, decodeLayerWire, HttpDevBridge } from "./index";
+import {
+  BridgeError,
+  DEFAULT_PLANET_PARAMS,
+  decodeDirtyPatchWire,
+  decodeLayerWire,
+  ERROR_CODES,
+  errorText,
+  hasErrorCode,
+  HttpDevBridge,
+  toBridgeError,
+} from "./index";
 import type { SimProgress, SimSummary, WorldMeta } from "./types";
 
 describe("HttpDevBridge", () => {
@@ -124,18 +134,104 @@ describe("HttpDevBridge", () => {
     expect(() => decodeLayerWire(new ArrayBuffer(4))).toThrow("too small");
   });
 
-  it("propagates structured backend errors", async () => {
+  it("throws BridgeError with the backend code and message for HTTP failures", async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => {
-      return new Response(JSON.stringify({ error: "climate simulation has not been run yet" }), {
-        status: 409,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({
+          error: "climate simulation has not been run yet",
+          code: "simulation_required",
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      );
     });
 
     const bridge = new HttpDevBridge("http://127.0.0.1:41731", fetchMock);
-    await expect(bridge.fetchLayerBinary("biome")).rejects.toThrow(
-      "climate simulation has not been run yet",
+    const err = await bridge.fetchLayerBinary("biome").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BridgeError);
+    expect((err as BridgeError).code).toBe(ERROR_CODES.simulationRequired);
+    expect((err as BridgeError).message).toBe("climate simulation has not been run yet");
+  });
+
+  it("falls back to the unknown code when the error body is not typed JSON", async () => {
+    const plain = new HttpDevBridge(
+      "http://127.0.0.1:41731",
+      vi.fn<typeof fetch>(async () => new Response("boom", { status: 502, statusText: "Bad Gateway" })),
     );
+    const err = await plain.getWorldMeta().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BridgeError);
+    expect((err as BridgeError).code).toBe(ERROR_CODES.unknown);
+    expect((err as BridgeError).message).toBe("502 Bad Gateway");
+
+    const legacy = new HttpDevBridge(
+      "http://127.0.0.1:41731",
+      vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ error: "old server" }), { status: 400 })),
+    );
+    const legacyErr = await legacy.getWorldMeta().catch((e: unknown) => e);
+    expect((legacyErr as BridgeError).code).toBe(ERROR_CODES.unknown);
+    expect((legacyErr as BridgeError).message).toBe("old server");
+  });
+
+  it("surfaces a coded error line on the simulation stream, after progress events", async () => {
+    const ndjson = [
+      JSON.stringify({
+        type: "progress",
+        progress: { stage: "OceanGyresAndSst", stage_label: "x", fraction: 0.1, message: "m" },
+      }),
+      JSON.stringify({ type: "error", code: "cancelled", error: "simulation cancelled" }),
+    ].join("\n");
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(ndjson, { status: 200, headers: { "Content-Type": "application/x-ndjson" } }),
+    );
+
+    const bridge = new HttpDevBridge("http://127.0.0.1:41731", fetchMock);
+    const seen: SimProgress[] = [];
+    const err = await bridge
+      .runSimulation(DEFAULT_PLANET_PARAMS, (p) => seen.push(p))
+      .catch((e: unknown) => e);
+
+    expect(seen).toHaveLength(1);
+    expect(err).toBeInstanceOf(BridgeError);
+    expect((err as BridgeError).code).toBe(ERROR_CODES.cancelled);
+    expect(hasErrorCode(err, ERROR_CODES.cancelled)).toBe(true);
+    expect(errorText(err)).toBe("simulation cancelled");
+  });
+
+  it("treats a stream error line without a code as unknown, and a truncated stream as interrupted", async () => {
+    const respond = (body: string) =>
+      new HttpDevBridge(
+        "http://127.0.0.1:41731",
+        vi.fn<typeof fetch>(async () => new Response(body, { status: 200 })),
+      );
+
+    const uncoded = await respond(JSON.stringify({ type: "error", error: "legacy" }))
+      .runSimulation(DEFAULT_PLANET_PARAMS, () => {})
+      .catch((e: unknown) => e);
+    expect((uncoded as BridgeError).code).toBe(ERROR_CODES.unknown);
+    expect((uncoded as BridgeError).message).toBe("legacy");
+
+    const truncated = await respond("")
+      .runSimulation(DEFAULT_PLANET_PARAMS, () => {})
+      .catch((e: unknown) => e);
+    expect((truncated as BridgeError).code).toBe(ERROR_CODES.streamInterrupted);
+  });
+
+  it("does not infer the error kind from message wording", () => {
+    // A message that merely mentions cancellation must not be classified as cancelled.
+    expect(hasErrorCode(new Error("simulation cancelled"), ERROR_CODES.cancelled)).toBe(false);
+    expect(hasErrorCode("simulation cancelled", ERROR_CODES.cancelled)).toBe(false);
+    expect(hasErrorCode(new BridgeError("internal", "simulation cancelled"), ERROR_CODES.cancelled)).toBe(false);
+  });
+
+  it("normalizes Tauri-style { code, message } rejections into BridgeError", () => {
+    const err = toBridgeError({ code: "cancelled", message: "simulation cancelled" });
+    expect(err).toBeInstanceOf(BridgeError);
+    expect(err.code).toBe(ERROR_CODES.cancelled);
+    expect(toBridgeError("plain string").message).toBe("plain string");
+    expect(toBridgeError("plain string").code).toBe(ERROR_CODES.unknown);
+    expect(toBridgeError(new Error("e")).message).toBe("e");
+    const same = new BridgeError("x", "y");
+    expect(toBridgeError(same)).toBe(same);
   });
 
   it("decodes binary DirtyPatch frames zero-copy", () => {
