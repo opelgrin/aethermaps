@@ -61,6 +61,8 @@ import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TimelineBar } from "./components/TimelineBar";
 import { ToolRail } from "./components/ToolRail";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
+import { WelcomeModal } from "./components/WelcomeModal";
+import type { RecentProjectEntry } from "./components/WelcomeModal";
 import type {
   BrushStampEvent,
   HoverSample,
@@ -93,6 +95,53 @@ const MIN_CENTER_CANVAS_PX = 320;
 
 const LEFT_PANEL_STORAGE_KEY = "aethermaps.leftPanelWidthPx";
 const RIGHT_PANEL_STORAGE_KEY = "aethermaps.rightPanelWidthPx";
+const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
+const RECENT_PROJECTS_STORAGE_KEY = "aethermaps.recentProjects";
+const MAX_RECENT_PROJECTS = 5;
+
+function readShowWelcome(): boolean {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("skipWelcome") === "1") return false;
+    const raw = window.localStorage.getItem(SHOW_WELCOME_STORAGE_KEY);
+    return raw !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function readRecentProjects(): RecentProjectEntry[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RecentProjectEntry =>
+          typeof item === "object" &&
+          item !== null &&
+          typeof (item as RecentProjectEntry).name === "string" &&
+          typeof (item as RecentProjectEntry).editWidth === "number" &&
+          typeof (item as RecentProjectEntry).editHeight === "number" &&
+          typeof (item as RecentProjectEntry).updatedAt === "string",
+      )
+      .slice(0, MAX_RECENT_PROJECTS);
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentProjects(entries: readonly RecentProjectEntry[]): void {
+  try {
+    window.localStorage.setItem(
+      RECENT_PROJECTS_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, MAX_RECENT_PROJECTS)),
+    );
+  } catch {
+    // Ignore restricted storage environments.
+  }
+}
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
   try {
@@ -166,7 +215,21 @@ export function App() {
   } | null>(null);
   const [leftTab, setLeftTab] = useState<"layers" | "planet">("layers");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [welcomeOpen, setWelcomeOpen] = useState<boolean>(() => readShowWelcome());
+  const [showWelcomeOnStartup, setShowWelcomeOnStartup] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SHOW_WELCOME_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [recentProjects, setRecentProjects] = useState<RecentProjectEntry[]>(() =>
+    readRecentProjects(),
+  );
   const [newWorldOpen, setNewWorldOpen] = useState(false);
+  const [newWorldInitialTab, setNewWorldInitialTab] = useState<
+    "procedural" | "import" | "blank"
+  >("procedural");
   const [exportOpen, setExportOpen] = useState(false);
   const [appMenuOpen, setAppMenuOpen] = useState(false);
   const [bookmarksMenuOpen, setBookmarksMenuOpen] = useState(false);
@@ -591,6 +654,33 @@ export function App() {
     [bridge, handleSimulate, resetWorldSession, showToast],
   );
 
+  const recordRecentProject = useCallback(
+    (entry: Omit<RecentProjectEntry, "updatedAt">) => {
+      const nextEntry: RecentProjectEntry = {
+        ...entry,
+        updatedAt: new Date().toISOString(),
+      };
+      setRecentProjects((prev) => {
+        const filtered = prev.filter((item) =>
+          entry.path ? item.path !== entry.path : item.name !== entry.name,
+        );
+        const updated = [nextEntry, ...filtered].slice(0, MAX_RECENT_PROJECTS);
+        writeRecentProjects(updated);
+        return updated;
+      });
+    },
+    [],
+  );
+
+  const handleToggleShowWelcome = useCallback((show: boolean) => {
+    setShowWelcomeOnStartup(show);
+    try {
+      window.localStorage.setItem(SHOW_WELCOME_STORAGE_KEY, show ? "true" : "false");
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }, []);
+
   const handleSaveProject = useCallback(
     async (forceSaveAs = false) => {
       setAppMenuOpen(false);
@@ -602,12 +692,20 @@ export function App() {
           setProjectPath(res.path);
         }
         setProjectDirty(false);
+        if (meta) {
+          recordRecentProject({
+            name: meta.name,
+            path: res.path,
+            editWidth: meta.edit_width,
+            editHeight: meta.edit_height,
+          });
+        }
         showToast(`Saved ${res.filename} (${(res.bytes / 1024).toFixed(0)} KB)`);
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : String(err));
       }
     },
-    [bridge, projectPath, showToast],
+    [bridge, meta, projectPath, recordRecentProject, showToast],
   );
 
   const handleOpenProject = useCallback(async () => {
@@ -619,6 +717,12 @@ export function App() {
         if (!res) return;
         setProjectPath(res.path);
         await resetWorldSession(res.meta);
+        recordRecentProject({
+          name: res.meta.name,
+          path: res.path,
+          editWidth: res.meta.edit_width,
+          editHeight: res.meta.edit_height,
+        });
         showToast(`Opened ${res.meta.name} (${res.meta.edit_width}×${res.meta.edit_height})`);
       } else {
         projectFileInputRef.current?.click();
@@ -626,7 +730,29 @@ export function App() {
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     }
-  }, [bridge, resetWorldSession, runtimeMode, showToast]);
+  }, [bridge, recordRecentProject, resetWorldSession, runtimeMode, showToast]);
+
+  const handleOpenRecentPath = useCallback(
+    async (entry: RecentProjectEntry) => {
+      if (!entry.path || !bridge.loadProjectFromPath) return;
+      try {
+        setErrorMessage(null);
+        const loadedMeta = await bridge.loadProjectFromPath(entry.path);
+        setProjectPath(entry.path);
+        await resetWorldSession(loadedMeta);
+        recordRecentProject({
+          name: loadedMeta.name,
+          path: entry.path,
+          editWidth: loadedMeta.edit_width,
+          editHeight: loadedMeta.edit_height,
+        });
+        showToast(`Opened ${loadedMeta.name} (${loadedMeta.edit_width}×${loadedMeta.edit_height})`);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [bridge, recordRecentProject, resetWorldSession, showToast],
+  );
 
   const handleProjectFilePicked = useCallback(
     async (file: File | undefined) => {
@@ -637,6 +763,12 @@ export function App() {
         const loadedMeta = await bridge.loadProjectFromBytes(bytes);
         setProjectPath(null);
         await resetWorldSession(loadedMeta);
+        recordRecentProject({
+          name: loadedMeta.name,
+          path: null,
+          editWidth: loadedMeta.edit_width,
+          editHeight: loadedMeta.edit_height,
+        });
         showToast(`Opened ${loadedMeta.name} (${loadedMeta.edit_width}×${loadedMeta.edit_height})`);
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : String(err));
@@ -646,7 +778,7 @@ export function App() {
         }
       }
     },
-    [bridge, resetWorldSession, showToast],
+    [bridge, recordRecentProject, resetWorldSession, showToast],
   );
 
   const handleCommitTitle = useCallback(async () => {
@@ -788,7 +920,9 @@ export function App() {
         saveProjectAs: () => void handleSaveProject(true),
         exportPack: () => setExportOpen(true),
         closeModals: () => {
-          if (exportOpen) {
+          if (welcomeOpen) {
+            setWelcomeOpen(false);
+          } else if (exportOpen) {
             setExportOpen(false);
           } else if (newWorldOpen) {
             setNewWorldOpen(false);
@@ -843,6 +977,7 @@ export function App() {
     selectTool,
     shortcutsOpen,
     toggleZenMode,
+    welcomeOpen,
   ]);
 
   // Listen to native macOS/Windows/Linux OS menu bar events when running in Tauri desktop
@@ -1103,6 +1238,7 @@ export function App() {
                     data-testid="menu-new-project"
                     onClick={() => {
                       setAppMenuOpen(false);
+                      setNewWorldInitialTab("procedural");
                       setNewWorldOpen(true);
                     }}
                     className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
@@ -1169,6 +1305,19 @@ export function App() {
                     <kbd className="font-mono text-[10px] text-slate-500">⇧⌘E</kbd>
                   </button>
                   <div className="my-1 h-px bg-slate-800" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppMenuOpen(false);
+                      setWelcomeOpen(true);
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-slate-300 hover:bg-slate-800"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Globe2 className="h-3.5 w-3.5 text-slate-400" />
+                      Welcome Screen
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -2130,10 +2279,36 @@ export function App() {
       </footer>
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {welcomeOpen && (
+        <WelcomeModal
+          open={welcomeOpen}
+          busy={creatingWorld || simRunning}
+          engineLabel={meta ? `${meta.engine_id} v${meta.engine_version}` : "aether-2.5d"}
+          showOnStartup={showWelcomeOnStartup}
+          recentProjects={recentProjects}
+          isTauri={runtimeMode === "tauri"}
+          onToggleShowOnStartup={handleToggleShowWelcome}
+          onClose={() => setWelcomeOpen(false)}
+          onOpenNewProject={(initialTab) => {
+            setNewWorldInitialTab(initialTab);
+            setNewWorldOpen(true);
+          }}
+          onOpenProject={() => void handleOpenProject()}
+          onOpenRecentPath={(entry) => void handleOpenRecentPath(entry)}
+          onLaunchSample={async (spec) => {
+            await handleCreateWorld(spec, {
+              autoSimulate: true,
+              simGrid: { width: 180, height: 90 },
+              params: DEFAULT_PLANET_PARAMS,
+            });
+          }}
+        />
+      )}
       {newWorldOpen && (
         <NewWorldModal
           open={newWorldOpen}
           busy={creatingWorld}
+          initialTab={newWorldInitialTab}
           onClose={() => setNewWorldOpen(false)}
           onOpenProject={() => void handleOpenProject()}
           onCreateWorld={handleCreateWorld}

@@ -475,6 +475,7 @@ export interface EngineBridge {
   setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta>;
   saveProject(existingPath?: string | null): Promise<SaveProjectOutcome | null>;
   openProjectDialog(): Promise<{ meta: WorldMeta; path: string | null } | null>;
+  loadProjectFromPath?(path: string): Promise<WorldMeta>;
   loadProjectFromBytes(bytes: ArrayBuffer): Promise<WorldMeta>;
   runSimulation(
     params: PlanetParams,

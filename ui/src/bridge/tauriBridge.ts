@@ -120,6 +120,10 @@ export class TauriBridge implements EngineBridge {
     return { meta, path: selected };
   }
 
+  loadProjectFromPath(path: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("load_project_path", { path });
+  }
+
   loadProjectFromBytes(): Promise<WorldMeta> {
     return Promise.reject(new Error("Use openProjectDialog() in Tauri desktop mode"));
   }

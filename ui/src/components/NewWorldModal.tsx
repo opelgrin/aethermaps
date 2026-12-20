@@ -15,6 +15,7 @@ export interface NewProjectOptions {
 interface NewWorldModalProps {
   open: boolean;
   busy: boolean;
+  initialTab?: "procedural" | "import" | "blank";
   onClose: () => void;
   onOpenProject: () => void;
   onCreateWorld: (spec: NewWorldSpec, options: NewProjectOptions) => Promise<void>;
@@ -92,19 +93,26 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
 export function NewWorldModal({
   open,
   busy,
+  initialTab = "procedural",
   onClose,
   onOpenProject,
   onCreateWorld,
   onImportHeightmap,
 }: NewWorldModalProps) {
-  const [tab, setTab] = useState<"procedural" | "import" | "blank">("procedural");
+  const [tab, setTab] = useState<"procedural" | "import" | "blank">(initialTab);
   const [resIdx, setResIdx] = useState(0);
   const [simIdx, setSimIdx] = useState(0);
   const [climatePresetId, setClimatePresetId] = useState<string>("earth");
   const [autoSimulate, setAutoSimulate] = useState(false);
 
   // Project naming + Procedural state
-  const [projectName, setProjectName] = useState("New Aether World");
+  const [projectName, setProjectName] = useState(
+    initialTab === "blank"
+      ? "Blank Ocean"
+      : initialTab === "import"
+        ? "Imported World"
+        : "New Aether World",
+  );
   const [nameTouched, setNameTouched] = useState(false);
   const [archetype, setArchetype] = useState<ProceduralArchetype>("procedural");
   const [seed, setSeed] = useState(42_001);

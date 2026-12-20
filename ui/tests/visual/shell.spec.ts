@@ -50,10 +50,14 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
     await expect(page.getByTestId("runtime-badge")).toHaveCount(0);
     expect(await countCanvasNonBgPixels(canvas)).toBeGreaterThan(5_000);
 
-    // 1. Open Figma-style App/File menu -> New Project dialog
-    await page.getByTestId("app-menu-btn").click();
-    await expect(page.getByTestId("app-menu-dropdown")).toBeVisible();
-    await page.getByTestId("menu-new-project").click();
+    // 0. Blender-style Welcome Sheet appears on launch, can launch New Project directly!
+    await expect(page.getByTestId("welcome-modal")).toBeVisible();
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "phase24_00_welcome_sheet.png"),
+      animations: "disabled",
+    });
+    await page.getByTestId("welcome-new-project").click();
+    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
     await expect(page.getByTestId("new-world-modal")).toBeVisible();
 
     await page.screenshot({
