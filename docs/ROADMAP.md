@@ -126,9 +126,47 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 
 ## Phase 3 — Polish, Scale & Distribution
 
-- Profile & optimize `4096×2048` editing, downscaling, and Priority-Flood hydrology memory/latency.
-- Theme polish (dark/light), keyboard shortcuts, comparison split-view (optional A/B planetary preset comparison).
-- Cross-platform Tauri bundler configuration (macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`).
+**Goal:** Harden performance at `4096×2048`, give the editor a refined dual-theme design system, close desktop UX/security gaps, and ship downloadable cross-platform builds via GitHub Releases.
+
+**Already complete from Phase 2:**
+- Keyboard shortcuts (`ui/src/lib/hotkeys.ts`), `?` shortcuts guide, native menus/accelerators, and text-field Undo/Redo forwarding.
+- Baseline 2K/4K memory guardrails (`FULL_MONTHLY_CACHE_CELL_LIMIT` capping monthly LRU caches above `1024×512`, streaming monthly downscales in `edit_products.rs`, `u32::MAX` sentinels in `hydrology.rs`, and streaming exports).
+- Shared `WorldSession`, typed `{ code, message }` error boundary, single-source palette (`palette.rs` → `palette.generated.ts`), and WebGL2 uniform caching + `texSubImage2D` dirty-rect updates.
+
+### 3.1 Scale & `4096×2048` Performance
+- Profile and record a `4096×2048` (plus `2048×1024` reference) baseline covering brush sculpting latency, Priority-Flood hydrology time & peak RSS, `stream_edit_climate` peak RSS (including the fused-pass accumulator trade-off noted in `crates/engine/src/edit_products.rs`), 33 MB binary IPC transfer time, and `.aether` save/load + export throughput.
+- Optimize measured bottlenecks only (e.g., sequential classify-then-hydrology fallback above a cell threshold if fused peak RSS hurts, Priority-Flood memory/latency tuning, or dirty-patch / undo memory tuning at 4K).
+- Guard WebGL2 texture allocation against `MAX_TEXTURE_SIZE` (and handle missing `OES_texture_float_linear` cleanly) so large grids degrade gracefully on lower-end GPUs.
+- Add a repeatable high-res benchmark/profiling command (e.g. `just` recipe or `aether-cli` option) for regression checks.
+
+### 3.2 Design Tokens, Dual Themes & Visual Polish
+- Migrate raw Tailwind `slate-*` / `sky-*` styling and the hardcoded `<html class="dark">` setup to semantic CSS tokens (e.g., canvas, surface, border, text, muted, accent, status).
+- Implement **Dark and Light modes** with a restrained, low-saturation cartographic palette so UI chrome stands out cleanly without fighting high-saturation map LUTs (e.g., warm paper/stone light mode and deep abyssal charcoal dark mode with a muted compass/teal accent).
+- Expand Playwright visual verification (`ui/tests/visual/`) beyond the single end-to-end spec to cover key states (3D globe, overlays, climograph, and both themes).
+
+### 3.3 Desktop UX & Hardening
+- Add **unsaved-changes guards** before window close (`onCloseRequested` / `beforeunload`) and before replacing the current world via New or Open when `projectDirty` is true.
+- Register **`.aether` file association** in `src-tauri/tauri.conf.json` and handle OS "open with" / double-click launch arguments in `src-tauri/src/lib.rs`.
+- Tighten Tauri **Content Security Policy** (replacing `"csp": null` in `src-tauri/tauri.conf.json`) and verify desktop IPC/WebGL2 behavior under it.
+
+### 3.4 Versioning, Cross-Platform Packaging & GitHub Releases
+- **Versioning (`0.x.y` pre-1.0) & release prep:**
+  - Keep `Cargo.toml` (`[workspace.package] version`) as the canonical SemVer version (`CLIMATE_ENGINE_25D_VERSION` derives from `env!("CARGO_PKG_VERSION")`; keep `AETHER_PROJECT_SCHEMA_VERSION` independent for save-format compatibility).
+  - Keep `src-tauri/tauri.conf.json` (or omit `"version"` so Tauri inherits from `src-tauri/Cargo.toml`) and `ui/package.json` in sync.
+  - Add a `just release <X.Y.Z>` recipe to bump manifest versions (+ `Cargo.lock`), roll `[Unreleased]` → `[X.Y.Z]` in `CHANGELOG.md`, commit, and tag `v<X.Y.Z>` on `main` (keep non-release milestone tags like `phase-1-climate-frozen` distinct from `v*` release tags).
+- Enable `bundle.active` in `src-tauri/tauri.conf.json`, generate full platform icon sets (`.icns`, `.ico`, multi-size PNGs), and populate bundle metadata (category, license, copyright, description).
+- Configure installers:
+  - **macOS:** `.dmg`
+  - **Windows:** `.msi` / NSIS `.exe`
+  - **Linux:** `.AppImage`, `.deb`, and `.rpm` (confirm `rpmbuild` availability in CI)
+- Add a tag-triggered (`v*`) GitHub Actions release workflow that verifies the tag is on `main` and matches `Cargo.toml` / `tauri.conf.json` / `ui/package.json`, builds unsigned cross-platform installers, and publishes a GitHub Release with notes from `CHANGELOG.md` (with clear macOS Gatekeeper / Windows SmartScreen notes; code signing, notarization, and auto-updater are deferred post-Phase 3).
+
+### Phase 3 Release Gate
+- [ ] `4096×2048` profile recorded with no OOM/hang and `MAX_TEXTURE_SIZE` guard verified.
+- [ ] Semantic tokens + dark/light themes visually verified in Playwright and desktop builds.
+- [ ] Unsaved-changes guard, `.aether` file association, and tightened CSP verified.
+- [ ] `just release <X.Y.Z>` and CI tag/version check verified; `v*` workflow publishes downloadable installers for macOS, Windows, and Linux (`.AppImage`, `.deb`, `.rpm`).
+- [ ] Manual smoke test passed on **macOS, Windows, and Fedora Linux** (install/launch, open `.aether`, sculpt, simulate, export, theme toggle).
 
 ---
 
@@ -138,6 +176,7 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
 
 ### Near-Term Post-MVP (First Extensions)
 - **Hydraulic & Thermal Erosion:** Multi-threaded CPU or GPU erosion brushes and global passes to carve dendritic valleys, alluvial fans, river deltas, and glacial fjords into the edit heightfield.
+- **A/B Planetary Preset Comparison Split-View:** Side-by-side or wipe comparison between two climate parameter sets or simulation snapshots inside the editor canvas.
 - **Lake–Climate Feedback (Inland Seas & Lake-Effect Coupling):** Couple Stage 5 emergent lakes back into climate without runaway oscillation by (a) partial re-solve of Stages 3 & 4 only using area-weighted fractional sim-grid lake cover `f_lake` capped by actual hydrological evaporation (so giant elevated inland seas—and smaller lakes at high sim resolutions like `720×360`—resolve natively), and (b) a fast edit-grid upwind plume for sub-grid regional lake-effect precipitation and shore thermal moderation `(1 - f_lake)`.
 - **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), seasonal snowpack, and meltwater-driven spring flood pulses in hydrology.
 - **GPU Compute (`wgpu`) Live Mode:** Accelerate the 2.5D PDEs and edit-grid downscaling on GPU for near-instant (`<300 ms`) live climate previews while sculpting or real-time `360×180` simulation grids.
