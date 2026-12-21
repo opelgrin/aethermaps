@@ -91,7 +91,11 @@ interface CustomTerrainPreset {
 }
 
 const CUSTOM_TERRAIN_PRESETS: readonly CustomTerrainPreset[] = [
-  { id: "earth", label: "Earth-like", params: DEFAULT_CUSTOM_TERRAIN_PARAMS },
+  {
+    id: "earth",
+    label: "Earth-like",
+    params: { ...DEFAULT_CUSTOM_TERRAIN_PARAMS, ocean_fraction: 0.7 },
+  },
   {
     id: "pangaea",
     label: "Pangaea",
@@ -764,7 +768,7 @@ export function NewWorldModal({
                         </div>
                         <button
                           type="button"
-                          title="Reset custom parameters to Earth-like defaults"
+                          title="Reset custom parameters to defaults"
                           onClick={() => setCustomParams(DEFAULT_CUSTOM_TERRAIN_PARAMS)}
                           className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[10px] text-ink-subtle transition hover:bg-hover hover:text-ink"
                         >

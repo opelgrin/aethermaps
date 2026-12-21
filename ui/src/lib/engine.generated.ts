@@ -56,9 +56,9 @@ export const BIOME_NAMES: readonly string[] = [
 ];
 
 export const DEFAULT_CUSTOM_TERRAIN_PARAMS = {
-  ocean_fraction: 0.7,
-  fragmentation: 0.35,
-  coastline_ruggedness: 0.45,
+  ocean_fraction: 0.6,
+  fragmentation: 0.25,
+  coastline_ruggedness: 0.3,
   mountain_height_m: 5200,
   mountain_coverage: 0.45,
   latitude_bias: 0,
