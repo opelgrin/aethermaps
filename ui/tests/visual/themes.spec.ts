@@ -120,7 +120,7 @@ test.describe("Phase 3.2 Cartographic Dual Themes & Key Editor States", () => {
     });
     await page.keyboard.press("v");
 
-    // 3D Globe view in Light chrome + dark obsidian backdrop
+    // 3D Globe view in Light chrome + Atlas Plate rag-paper backdrop
     await page.getByTestId("map-legend").click();
     await page.getByTestId("layer-btn-biome").click();
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");

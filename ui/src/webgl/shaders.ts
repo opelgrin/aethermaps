@@ -266,6 +266,8 @@ ${SHARED_SURFACE_GLSL}
 
 uniform vec2 u_centerDeg;   // (centerLon, centerLat)
 uniform vec2 u_halfSpanDeg; // (halfLonDeg, halfLatDeg)
+uniform vec3 u_backdropColor;
+uniform vec3 u_frameBorderColor;
 
 in vec2 v_ndc;
 out vec4 fragColor;
@@ -275,11 +277,10 @@ void main() {
   float latDeg = u_centerDeg.y + v_ndc.y * u_halfSpanDeg.y;
 
   if (latDeg > 90.0 || latDeg < -90.0) {
-    // Polar outer frame border & deep space canvas backdrop
+    // Polar outer frame border & theme-matched canvas backdrop
     float dist = max(latDeg - 90.0, -90.0 - latDeg);
     float border = 1.0 - smoothstep(0.0, max(fwidth(latDeg) * 1.6, 0.15), dist);
-    vec3 bg = vec3(0.024, 0.036, 0.062);
-    fragColor = vec4(mix(bg, vec3(0.22, 0.34, 0.48), border * 0.7), 1.0);
+    fragColor = vec4(mix(u_backdropColor, u_frameBorderColor, border * 0.7), 1.0);
     return;
   }
 
@@ -311,6 +312,8 @@ void main() {
 export const GLOBE_3D_FRAG = /* glsl */ `#version 300 es
 ${SHARED_SURFACE_GLSL}
 
+uniform float u_isLightTheme;
+
 in vec2 v_uv;
 in vec3 v_normal;
 in vec3 v_viewDir;
@@ -325,13 +328,17 @@ void main() {
   // Soft orbital lighting (high ambient so all longitudes stay crisp for inspection)
   vec3 lightDir = normalize(V * 0.75 + vec3(-0.45, 0.45, 0.25));
   float ndl = max(dot(N, lightDir), 0.0);
-  float diffuse = 0.74 + 0.32 * ndl;
+  float diffuse = u_isLightTheme > 0.5 ? (0.78 + 0.26 * ndl) : (0.74 + 0.32 * ndl);
 
-  // Subtle atmospheric Fresnel limb glow
+  // Dark theme uses an atmospheric orbital rim glow; light theme uses a subtle engraved limb tint
+  // so the globe separates cleanly against the Atlas Plate rag-paper backdrop.
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4);
-  vec3 atmos = vec3(0.32, 0.66, 0.98) * fresnel * 0.55;
+  vec3 lit = base * diffuse;
+  vec3 shaded = u_isLightTheme > 0.5
+    ? mix(lit, vec3(0.45, 0.48, 0.50), fresnel * 0.38)
+    : (lit + vec3(0.32, 0.66, 0.98) * fresnel * 0.55);
 
-  fragColor = vec4(clamp(base * diffuse + atmos, 0.0, 1.0), 1.0);
+  fragColor = vec4(clamp(shaded, 0.0, 1.0), 1.0);
 }
 `;
 

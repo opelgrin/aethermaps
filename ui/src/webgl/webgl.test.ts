@@ -146,6 +146,7 @@ interface MockGlCalls {
   texSubImages: { x: number; y: number; width: number; height: number }[];
   texFilters: number[];
   uniforms1i: Map<string, number>;
+  clearColors: [number, number, number, number][];
 }
 
 function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }): {
@@ -157,6 +158,7 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     texSubImages: [],
     texFilters: [],
     uniforms1i: new Map(),
+    clearColors: [],
   };
   let nextId = 1;
   const gl = {
@@ -254,7 +256,9 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     },
     isContextLost: () => false,
     viewport: () => undefined,
-    clearColor: () => undefined,
+    clearColor: (r: number, g: number, b: number, a: number) => {
+      calls.clearColors.push([r, g, b, a]);
+    },
     clear: () => undefined,
     disable: () => undefined,
     enable: () => undefined,
@@ -266,6 +270,7 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     uniform1f: () => undefined,
     uniform2i: () => undefined,
     uniform2f: () => undefined,
+    uniform3f: () => undefined,
     drawArrays: () => undefined,
   };
   const canvas = {
@@ -337,9 +342,21 @@ describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
     expect((lastSub?.x ?? 0) + (lastSub?.width ?? 0)).toBeLessThanOrEqual(128);
     expect((lastSub?.y ?? 0) + (lastSub?.height ?? 0)).toBeLessThanOrEqual(64);
 
-    // Render sets u_floatLinear = 0 for manual shader bilinear fallback.
+    // Render sets u_floatLinear = 0 for manual shader bilinear fallback and respects theme backdrop.
     renderer.render("2d", 640, 320, DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D, DEFAULT_OVERLAY_OPTIONS);
     expect(calls.uniforms1i.get("u_floatLinear")).toBe(0);
+    expect(calls.clearColors[calls.clearColors.length - 1]?.[0] ?? 1).toBeLessThan(0.1);
+
+    renderer.render(
+      "2d",
+      640,
+      320,
+      DEFAULT_CAMERA_2D,
+      DEFAULT_CAMERA_3D,
+      DEFAULT_OVERLAY_OPTIONS,
+      "light",
+    );
+    expect(calls.clearColors[calls.clearColors.length - 1]?.[0] ?? 0).toBeGreaterThan(0.8);
     renderer.dispose();
   });
 });
