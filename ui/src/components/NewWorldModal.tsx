@@ -36,11 +36,12 @@ import { colorForValue } from "../lib/colorscales";
 import { ModalDialog } from "./ui/ModalDialog";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
+  elevationToDisplay,
   elevationUnit,
   formatElevation,
+  formatElevationInput,
   formatTempDelta,
-  ftToM,
-  mToFt,
+  parseElevationInput,
   type UnitSystem,
 } from "../lib/units";
 import { StudioSlider } from "./ui/StudioSlider";
@@ -56,6 +57,11 @@ export interface ImportProjectOptions extends NewProjectOptions {
 }
 
 type NewWorldTab = "procedural" | "import" | "blank";
+
+/** Defaults and accepted limits of the elevation form fields, in metres. */
+const BLANK_DEPTH_M = { initial: -2500, min: -9500, max: -1 };
+const HEIGHTMAP_MIN_M = { initial: -5000, min: -10000, max: -10 };
+const HEIGHTMAP_MAX_M = { initial: 6000, min: 10, max: 10000 };
 
 function defaultProjectName(tab: NewWorldTab, pngFilename: string | null = null): string {
   if (tab === "blank") return "Blank Ocean";
@@ -291,25 +297,23 @@ function renderElevationPreview(
 interface ClimatePreset {
   id: string;
   label: string;
-  extra?: string;
   params: PlanetParams;
+  /** Text shown after the temperature offset. */
+  detail: (params: PlanetParams, unitSystem: UnitSystem) => string;
 }
 
 function formatClimatePresetDesc(preset: ClimatePreset, unitSystem: UnitSystem): string {
-  const { global_temp_offset_c, axial_tilt_deg, sea_level_offset_m, moisture_factor } =
-    preset.params;
-  const temp = formatTempDelta(global_temp_offset_c, unitSystem, {
-    decimals: Number.isInteger(global_temp_offset_c) ? 0 : 1,
-    signed: global_temp_offset_c !== 0,
+  const offsetC = preset.params.global_temp_offset_c;
+  const temp = formatTempDelta(offsetC, unitSystem, {
+    decimals: Number.isInteger(offsetC) ? 0 : 1,
+    signed: offsetC !== 0,
   });
-  if (preset.extra) {
-    return `${temp} · ${axial_tilt_deg}° axial tilt · ${preset.extra}`;
-  }
-  if (sea_level_offset_m !== 0) {
-    const sea = formatElevation(sea_level_offset_m, unitSystem, { signed: true });
-    return `${temp} · ${sea} sea · ${moisture_factor.toFixed(2)}× moisture`;
-  }
-  return `${temp} · ${axial_tilt_deg.toFixed(1)}° tilt · ${moisture_factor.toFixed(1)}× moisture`;
+  return `${temp} · ${preset.detail(preset.params, unitSystem)}`;
+}
+
+function seaLevelDetail(params: PlanetParams, unitSystem: UnitSystem): string {
+  const sea = formatElevation(params.sea_level_offset_m, unitSystem, { signed: true });
+  return `${sea} sea · ${params.moisture_factor.toFixed(2)}× moisture`;
 }
 
 const CLIMATE_PRESETS: readonly ClimatePreset[] = [
@@ -317,6 +321,7 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
     id: "earth",
     label: "Earth-like",
     params: DEFAULT_PLANET_PARAMS,
+    detail: (p) => `${p.axial_tilt_deg.toFixed(1)}° tilt · ${p.moisture_factor.toFixed(1)}× moisture`,
   },
   {
     id: "ice_age",
@@ -327,6 +332,7 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
       sea_level_offset_m: -100.0,
       moisture_factor: 0.85,
     },
+    detail: seaLevelDetail,
   },
   {
     id: "greenhouse",
@@ -337,15 +343,16 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
       sea_level_offset_m: 65.0,
       moisture_factor: 1.25,
     },
+    detail: seaLevelDetail,
   },
   {
     id: "high_tilt",
     label: "High Seasonality",
-    extra: "extreme summers",
     params: {
       ...DEFAULT_PLANET_PARAMS,
       axial_tilt_deg: PLANET_PARAM_BOUNDS.axial_tilt_deg.max,
     },
+    detail: (p) => `${p.axial_tilt_deg}° axial tilt · extreme summers`,
   },
 ];
 
@@ -360,7 +367,6 @@ export function NewWorldModal({
   onImportHeightmap,
 }: NewWorldModalProps) {
   const unitSystem = useUnitSystem();
-  const isImperial = unitSystem === "imperial";
   const elevUnit = elevationUnit(unitSystem);
   const [tab, setTab] = useState<NewWorldTab>(initialTab);
   const [resIdx, setResIdx] = useState(0);
@@ -388,7 +394,7 @@ export function NewWorldModal({
 
   // Blank ocean state (stored in active display unit)
   const [blankDepthText, setBlankDepthText] = useState(() =>
-    String(isImperial ? Math.round(mToFt(-2500)) : -2500),
+    formatElevationInput(BLANK_DEPTH_M.initial, unitSystem),
   );
 
   // PNG Heightmap import state (elevation bounds stored in active display unit)
@@ -397,10 +403,10 @@ export function NewWorldModal({
   const [previewBitmap, setPreviewBitmap] = useState<ImageData | null>(null);
   const [seaLevelNorm, setSeaLevelNorm] = useState(0.45);
   const [minElevText, setMinElevText] = useState(() =>
-    String(isImperial ? Math.round(mToFt(-5000)) : -5000),
+    formatElevationInput(HEIGHTMAP_MIN_M.initial, unitSystem),
   );
   const [maxElevText, setMaxElevText] = useState(() =>
-    String(isImperial ? Math.round(mToFt(6000)) : 6000),
+    formatElevationInput(HEIGHTMAP_MAX_M.initial, unitSystem),
   );
   const [autoBathymetry, setAutoBathymetry] = useState(true);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -576,11 +582,14 @@ export function NewWorldModal({
 
     try {
       if (tab === "blank") {
-        const blankDepthDisplay = Number(blankDepthText);
-        const blankDepthM = isImperial ? ftToM(blankDepthDisplay) : blankDepthDisplay;
-        if (!Number.isFinite(blankDepthM) || blankDepthM >= 0 || blankDepthM < -9500) {
+        const blankDepthM = parseElevationInput(
+          blankDepthText,
+          unitSystem,
+          Object.values(BLANK_DEPTH_M),
+        );
+        if (!Number.isFinite(blankDepthM) || blankDepthM >= 0 || blankDepthM < BLANK_DEPTH_M.min) {
           setLocalError(
-            `Initial seabed depth must be between ${formatElevation(-9500, unitSystem)} and ${formatElevation(-1, unitSystem)}.`,
+            `Initial seabed depth must be between ${formatElevation(BLANK_DEPTH_M.min, unitSystem)} and ${formatElevation(BLANK_DEPTH_M.max, unitSystem)}.`,
           );
           return;
         }
@@ -600,19 +609,33 @@ export function NewWorldModal({
           setLocalError("Choose an 8-bit or 16-bit PNG heightmap file first.");
           return;
         }
-        const minElevDisplay = Number(minElevText);
-        const maxElevDisplay = Number(maxElevText);
-        const minElevM = isImperial ? ftToM(minElevDisplay) : minElevDisplay;
-        const maxElevM = isImperial ? ftToM(maxElevDisplay) : maxElevDisplay;
-        if (!Number.isFinite(minElevM) || minElevM < -10000 || minElevM > -10) {
+        const minElevM = parseElevationInput(
+          minElevText,
+          unitSystem,
+          Object.values(HEIGHTMAP_MIN_M),
+        );
+        const maxElevM = parseElevationInput(
+          maxElevText,
+          unitSystem,
+          Object.values(HEIGHTMAP_MAX_M),
+        );
+        if (
+          !Number.isFinite(minElevM) ||
+          minElevM < HEIGHTMAP_MIN_M.min ||
+          minElevM > HEIGHTMAP_MIN_M.max
+        ) {
           setLocalError(
-            `Min Depth must be between ${formatElevation(-10000, unitSystem)} and ${formatElevation(-10, unitSystem)}.`,
+            `Min Depth must be between ${formatElevation(HEIGHTMAP_MIN_M.min, unitSystem)} and ${formatElevation(HEIGHTMAP_MIN_M.max, unitSystem)}.`,
           );
           return;
         }
-        if (!Number.isFinite(maxElevM) || maxElevM < 10 || maxElevM > 10000) {
+        if (
+          !Number.isFinite(maxElevM) ||
+          maxElevM < HEIGHTMAP_MAX_M.min ||
+          maxElevM > HEIGHTMAP_MAX_M.max
+        ) {
           setLocalError(
-            `Max Peak must be between ${formatElevation(10, unitSystem)} and ${formatElevation(10000, unitSystem)}.`,
+            `Max Peak must be between ${formatElevation(HEIGHTMAP_MAX_M.min, unitSystem)} and ${formatElevation(HEIGHTMAP_MAX_M.max, unitSystem)}.`,
           );
           return;
         }
@@ -985,9 +1008,9 @@ export function NewWorldModal({
                     <input
                       type="number"
                       value={blankDepthText}
-                      max={isImperial ? Math.floor(mToFt(-50)) : -50}
-                      min={isImperial ? Math.ceil(mToFt(-9500)) : -9500}
-                      step={isImperial ? 500 : 250}
+                      max={Math.floor(elevationToDisplay(-50, unitSystem))}
+                      min={formatElevationInput(BLANK_DEPTH_M.min, unitSystem)}
+                      step={unitSystem === "imperial" ? 500 : 250}
                       onChange={(e) => setBlankDepthText(e.target.value)}
                       className="w-full rounded-sm border border-line-strong bg-sunken px-2.5 py-1.5 font-mono text-ink focus:border-brass focus:outline-none"
                     />

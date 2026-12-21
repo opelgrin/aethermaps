@@ -339,7 +339,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                     <div>
                       <div className="text-[10px] text-ink-subtle">Mean Temp</div>
                       <div className="font-mono text-ink">
-                        {inspection.mean_temp_c !== null && inspection.mean_temp_c !== undefined
+                        {inspection.mean_temp_c !== null
                           ? formatTemp(inspection.mean_temp_c, unitSystem)
                           : "—"}
                       </div>

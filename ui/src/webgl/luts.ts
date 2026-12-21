@@ -2,6 +2,8 @@ import type { LayerId } from "../bridge";
 import { colorForValue } from "../lib/colorscales";
 import { DISCHARGE_LOG10_MAX, SEA_ICE_THRESHOLD_C } from "../lib/palette.generated";
 import {
+  dischargeUnit,
+  formatDischarge,
   formatElevation,
   formatPrecip,
   formatTemp,
@@ -24,21 +26,48 @@ export interface LayerShaderParams {
   /** Subtle sea-ice highlight at or below `SEA_ICE_THRESHOLD_C` (SST layer). */
   seaIceHighlight: boolean;
   lutRgba: Uint8Array;
-  legendMinLabel: string;
-  legendMaxLabel: string;
+}
+
+/**
+ * Value range covered by `layer`'s LUT, shared by the texture builder and the legend labels.
+ * Discharge is in `log10(m³/s)`; categorical layers span the `u8` IDs.
+ */
+function layerRange(layer: LayerId, isMonthly: boolean): { minVal: number; maxVal: number } {
+  switch (layer) {
+    case "elevation":
+      return { minVal: -6000, maxVal: 6500 };
+    case "biome":
+    case "koppen":
+    case "zone":
+      return { minVal: 0, maxVal: 255 };
+    case "precipitation":
+      return { minVal: 0, maxVal: isMonthly ? 300 : 3600 };
+    case "soil_moisture":
+      return { minVal: 0, maxVal: 1 };
+    case "runoff":
+      return { minVal: 0, maxVal: 2400 };
+    case "discharge":
+      return { minVal: 0, maxVal: DISCHARGE_LOG10_MAX };
+    case "sst":
+      return { minVal: SEA_ICE_THRESHOLD_C, maxVal: 32 };
+    case "temperature":
+    default:
+      return { minVal: -45, maxVal: 42 };
+  }
 }
 
 /** Formats the legend endpoint labels for `layer` without rebuilding the WebGL LUT texture. */
 export function getLayerLegendLabels(
   layer: LayerId,
   isMonthly: boolean,
-  unitSystem: UnitSystem = "metric",
+  unitSystem: UnitSystem,
 ): { minLabel: string; maxLabel: string } {
+  const { minVal, maxVal } = layerRange(layer, isMonthly);
   switch (layer) {
     case "elevation":
       return {
-        minLabel: formatElevation(-6000, unitSystem),
-        maxLabel: formatElevation(6500, unitSystem, { signed: true }),
+        minLabel: formatElevation(minVal, unitSystem),
+        maxLabel: formatElevation(maxVal, unitSystem, { signed: true }),
       };
     case "biome":
       return { minLabel: "14 Biomes", maxLabel: "Categorical" };
@@ -46,42 +75,38 @@ export function getLayerLegendLabels(
       return { minLabel: "14 Climate Zones", maxLabel: "Categorical" };
     case "koppen":
       return { minLabel: "30 Köppen Classes", maxLabel: "Categorical" };
-    case "temperature":
-      return {
-        minLabel: formatTemp(-45, unitSystem, { decimals: 0 }),
-        maxLabel: formatTemp(42, unitSystem, { decimals: 0, signed: true }),
-      };
     case "precipitation":
+    case "runoff": {
+      const suffix = layer === "precipitation" && isMonthly ? "/mo" : "/yr";
       return {
-        minLabel: formatPrecip(0, unitSystem, { decimals: 0 }),
-        maxLabel: isMonthly
-          ? formatPrecip(300, unitSystem, { suffix: "/mo", decimals: 0, plus: true })
-          : formatPrecip(3600, unitSystem, { suffix: "/yr", decimals: 0, plus: true }),
+        minLabel: formatPrecip(minVal, unitSystem, {
+          suffix: layer === "runoff" ? "/yr" : "",
+          decimals: 0,
+        }),
+        maxLabel: formatPrecip(maxVal, unitSystem, { suffix, decimals: 0, plus: true }),
       };
+    }
     case "soil_moisture":
       return { minLabel: "0% (Arid)", maxLabel: "100% (Wet)" };
-    case "runoff":
-      return {
-        minLabel: formatPrecip(0, unitSystem, { suffix: "/yr", decimals: 0 }),
-        maxLabel: formatPrecip(2400, unitSystem, { suffix: "/yr", decimals: 0, plus: true }),
-      };
     case "discharge":
-      if (unitSystem === "imperial") {
-        return {
-          minLabel: `${Math.round(m3psToCfs(1))} ft³/s`,
-          maxLabel: `${(m3psToCfs(1e5) / 1e6).toFixed(1)}M ft³/s`,
-        };
-      }
-      return { minLabel: "1 m³/s", maxLabel: "10⁵ m³/s" };
+      // The top endpoint is the rounded decade, slightly below the LUT's `maxVal`.
+      return {
+        minLabel: formatDischarge(1, unitSystem),
+        maxLabel:
+          unitSystem === "imperial"
+            ? `${(m3psToCfs(1e5) / 1e6).toFixed(1)}M ${dischargeUnit(unitSystem)}`
+            : "10⁵ m³/s",
+      };
     case "sst":
       return {
-        minLabel: `${formatTemp(SEA_ICE_THRESHOLD_C, unitSystem, { decimals: 0 })} (Ice)`,
-        maxLabel: formatTemp(32, unitSystem, { decimals: 0, signed: true }),
+        minLabel: `${formatTemp(minVal, unitSystem, { decimals: 0 })} (Ice)`,
+        maxLabel: formatTemp(maxVal, unitSystem, { decimals: 0, signed: true }),
       };
+    case "temperature":
     default:
       return {
-        minLabel: formatTemp(-45, unitSystem, { decimals: 0 }),
-        maxLabel: formatTemp(42, unitSystem, { decimals: 0, signed: true }),
+        minLabel: formatTemp(minVal, unitSystem, { decimals: 0 }),
+        maxLabel: formatTemp(maxVal, unitSystem, { decimals: 0, signed: true }),
       };
   }
 }
@@ -94,32 +119,30 @@ export function getLayerLegendLabels(
  */
 export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderParams {
   const lutRgba = new Uint8Array(LUT_WIDTH * 4);
+  const { minVal, maxVal } = layerRange(layer, isMonthly);
 
   if (layer === "elevation") {
     for (let i = 0; i < 128; i++) {
       const t = i / 127;
-      const elev = -6000 + t * 5999.9;
+      const elev = minVal + t * (-minVal - 0.1);
       const rgb = colorForValue("elevation", elev, false);
       writeLutTexel(lutRgba, i, rgb);
     }
     for (let i = 0; i < 128; i++) {
       const t = i / 127;
-      const elev = t * 6500;
+      const elev = t * maxVal;
       const rgb = colorForValue("elevation", elev, false);
       writeLutTexel(lutRgba, 128 + i, rgb);
     }
-    const labels = getLayerLegendLabels("elevation", false, "metric");
     return {
       mode: 0,
-      minVal: -6000,
-      maxVal: 6500,
+      minVal,
+      maxVal,
       logScale: false,
       maskOcean: false,
       maskLand: false,
       seaIceHighlight: false,
       lutRgba,
-      legendMinLabel: labels.minLabel,
-      legendMaxLabel: labels.maxLabel,
     };
   }
 
@@ -128,65 +151,22 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
       const rgb = colorForValue(layer, id, false);
       writeLutTexel(lutRgba, id, rgb);
     }
-    const labels = getLayerLegendLabels(layer, false, "metric");
     return {
       mode: 2,
-      minVal: 0,
-      maxVal: 255,
+      minVal,
+      maxVal,
       logScale: false,
       maskOcean: true,
       maskLand: false,
       seaIceHighlight: false,
       lutRgba,
-      legendMinLabel: labels.minLabel,
-      legendMaxLabel: labels.maxLabel,
     };
   }
 
-  const labels = getLayerLegendLabels(layer, isMonthly, "metric");
-  let minVal = -45;
-  let maxVal = 42;
-  let logScale = false;
-  let maskOcean = false;
-  let maskLand = false;
-  let seaIceHighlight = false;
-
-  switch (layer) {
-    case "temperature":
-      minVal = -45;
-      maxVal = 42;
-      break;
-    case "precipitation":
-      minVal = 0;
-      maxVal = isMonthly ? 300 : 3600;
-      break;
-    case "soil_moisture":
-      minVal = 0;
-      maxVal = 1;
-      maskOcean = true;
-      break;
-    case "runoff":
-      minVal = 0;
-      maxVal = 2400;
-      maskOcean = true;
-      break;
-    case "discharge":
-      minVal = 0;
-      maxVal = DISCHARGE_LOG10_MAX; // log10(m^3/s)
-      logScale = true;
-      maskOcean = true;
-      break;
-    case "sst":
-      minVal = SEA_ICE_THRESHOLD_C;
-      maxVal = 32;
-      maskLand = true;
-      seaIceHighlight = true;
-      break;
-    default:
-      minVal = -45;
-      maxVal = 42;
-      break;
-  }
+  const logScale = layer === "discharge";
+  const maskOcean = layer === "soil_moisture" || layer === "runoff" || layer === "discharge";
+  const maskLand = layer === "sst";
+  const seaIceHighlight = layer === "sst";
 
   for (let i = 0; i < LUT_WIDTH; i++) {
     const t = i / (LUT_WIDTH - 1);
@@ -206,8 +186,6 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
     maskLand,
     seaIceHighlight,
     lutRgba,
-    legendMinLabel: labels.minLabel,
-    legendMaxLabel: labels.maxLabel,
   };
 }
 

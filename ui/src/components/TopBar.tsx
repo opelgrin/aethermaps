@@ -23,9 +23,25 @@ import {
 import { SIM_GRID_PRESETS } from "../bridge";
 import type { RuntimeMode, ViewportBookmark, WorldMeta } from "../bridge";
 import type { ResolvedTheme } from "../lib/theme";
-import { formatUnitSystemSummary, type UnitSystem } from "../lib/units";
+import type { UnitSystem } from "../lib/units";
 import type { ViewMode } from "../webgl/types";
 import { AetherMark } from "./ui/AetherMark";
+
+/** Unit toggle copy, keyed by the active unit system. */
+const UNIT_TOGGLE = {
+  metric: {
+    short: "°C·m",
+    menuLabel: "Switch to Imperial (°F, ft, in, mi)",
+    ariaLabel: "Switch to imperial units",
+    title: "Units: Metric (°C, m, mm, km) — click for Imperial",
+  },
+  imperial: {
+    short: "°F·ft",
+    menuLabel: "Switch to Metric (°C, m, mm, km)",
+    ariaLabel: "Switch to metric units",
+    title: "Units: Imperial (°F, ft, in, mi) — click for Metric",
+  },
+} as const;
 
 interface TopBarProps {
   meta: WorldMeta | null;
@@ -142,6 +158,7 @@ export const TopBar = memo(function TopBar({
   onToggleTheme,
   onToggleUnitSystem,
 }: TopBarProps) {
+  const unitToggle = UNIT_TOGGLE[unitSystem];
   const closeMenuThen = (action: () => void) => () => {
     onSetAppMenuOpen(false);
     action();
@@ -251,11 +268,7 @@ export const TopBar = memo(function TopBar({
                   testId="menu-toggle-units"
                   icon={Ruler}
                   iconClassName="text-ink-muted"
-                  label={
-                    unitSystem === "metric"
-                      ? `Switch to Imperial (${formatUnitSystemSummary("imperial")})`
-                      : `Switch to Metric (${formatUnitSystemSummary("metric")})`
-                  }
+                  label={unitToggle.menuLabel}
                   onSelect={closeMenuThen(onToggleUnitSystem)}
                 />
                 <MenuItem
@@ -540,18 +553,12 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           data-testid="unit-toggle-btn"
-          aria-label={
-            unitSystem === "metric" ? "Switch to imperial units" : "Switch to metric units"
-          }
-          title={
-            unitSystem === "metric"
-              ? `Units: Metric (${formatUnitSystemSummary("metric")}) — click for Imperial`
-              : `Units: Imperial (${formatUnitSystemSummary("imperial")}) — click for Metric`
-          }
+          aria-label={unitToggle.ariaLabel}
+          title={unitToggle.title}
           onClick={onToggleUnitSystem}
           className="inline-flex h-[26px] items-center justify-center rounded-sm border border-line-strong bg-panel-raised px-1.5 font-mono text-[10px] font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
         >
-          {unitSystem === "metric" ? "°C·m" : "°F·ft"}
+          {unitToggle.short}
         </button>
 
         <button

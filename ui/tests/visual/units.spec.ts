@@ -105,7 +105,12 @@ test.describe("Metric & Imperial Display Units", () => {
       path: path.join(SCREENSHOT_DIR, "units_03_imperial_new_world_dark.png"),
       animations: "disabled",
     });
-    await page.keyboard.press("Escape");
+
+    // The deepest seabed quoted in feet (-9500 m) must be accepted as typed
+    await page.getByRole("tab", { name: "Blank Ocean" }).click();
+    await page.locator('input[type="number"]').fill("-31168");
+    await page.getByRole("button", { name: "Create Project" }).click();
+    await expect(page.getByTestId("climate-preset-ice_age")).toBeHidden();
 
     // Toggle back to Metric via app menu
     await page.getByTestId("app-menu-btn").click();

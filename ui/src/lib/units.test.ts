@@ -7,6 +7,7 @@ import {
   formatDischarge,
   formatDistanceKm,
   formatElevation,
+  formatElevationInput,
   formatPrecip,
   formatTemp,
   formatTempDelta,
@@ -17,6 +18,7 @@ import {
   mmToIn,
   mpsToMph,
   mToFt,
+  parseElevationInput,
   persistUnitSystem,
   readStoredUnitSystem,
   UNIT_SYSTEM_STORAGE_KEY,
@@ -83,6 +85,18 @@ describe("unit conversions and formatting", () => {
     expect(formatWindSpeed(10, "imperial")).toBe("22.4 mph");
     expect(formatDischarge(100, "metric")).toBe("100 m³/s");
     expect(formatDischarge(100, "imperial")).toBe("3531 ft³/s");
+  });
+
+  it("parses elevation form fields without drifting from metric defaults and limits", () => {
+    const anchorsM = [-2500, -9500, -1];
+    for (const system of ["metric", "imperial"] as const) {
+      for (const meters of anchorsM) {
+        const shown = formatElevationInput(meters, system);
+        expect(parseElevationInput(shown, system, anchorsM)).toBe(meters);
+      }
+    }
+    expect(parseElevationInput("-1000", "metric", anchorsM)).toBe(-1000);
+    expect(parseElevationInput("-1000", "imperial", anchorsM)).toBeCloseTo(-304.8, 6);
   });
 
   it("formats legend labels for metric and imperial without changing LUT scales", () => {

@@ -39,23 +39,19 @@ function formatSampleValue(layer: LayerId, value: number, unitSystem: UnitSystem
   if (spec.dtype === "u8") {
     return `#${value}`;
   }
-  switch (layer) {
-    case "elevation":
+  switch (spec.unit) {
+    case "m":
       return formatElevation(value, unitSystem, { decimals: 1 });
-    case "temperature":
-    case "sst":
+    case "°C":
       return formatTemp(value, unitSystem, { decimals: 1 });
-    case "precipitation":
+    case "mm":
       return formatPrecip(value, unitSystem);
-    case "runoff":
+    case "mm/yr":
       return formatPrecip(value, unitSystem, { suffix: "/yr" });
-    case "discharge":
+    case "m³/s":
       return formatDischarge(value, unitSystem, { decimals: 1 });
-    case "wind_u":
-    case "wind_v":
-    case "ocean_current_u":
-    case "ocean_current_v":
-      return formatWindSpeed(value, unitSystem, { decimals: 1 });
+    case "m/s":
+      return formatWindSpeed(value, unitSystem);
     default:
       return `${value.toFixed(1)} ${spec.unit}`;
   }

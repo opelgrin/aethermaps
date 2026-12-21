@@ -75,11 +75,8 @@ export function usePanelLayout() {
 
   const toggleZenMode = useCallback(() => {
     if (isZen) {
-      const saved = savedPanelsRef.current;
-      // With nothing saved to restore, leaving Zen reveals the right panel.
-      const next = saved.layers || saved.right ? saved : { layers: false, right: true };
-      setLayersPopoverOpen(next.layers);
-      setRightPanelOpen(next.right);
+      setLayersPopoverOpen(savedPanelsRef.current.layers);
+      setRightPanelOpen(savedPanelsRef.current.right);
     } else {
       savedPanelsRef.current = { layers: layersPopoverOpen, right: rightPanelOpen };
       setLayersPopoverOpen(false);

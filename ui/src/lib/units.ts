@@ -2,11 +2,11 @@ export type UnitSystem = "metric" | "imperial";
 
 export const UNIT_SYSTEM_STORAGE_KEY = "aethermaps.units";
 
-export const FT_PER_M = 3.280839895013123;
-export const IN_PER_MM = 1 / 25.4;
-export const MI_PER_KM = 0.621371192237334;
-export const MPH_PER_MPS = 2.236936292054402;
-export const CFS_PER_M3PS = 35.31466672148859;
+const FT_PER_M = 3.280839895013123;
+const IN_PER_MM = 1 / 25.4;
+const MI_PER_KM = 0.621371192237334;
+const MPH_PER_MPS = 2.236936292054402;
+const CFS_PER_M3PS = 35.31466672148859;
 
 export function readStoredUnitSystem(): UnitSystem {
   try {
@@ -60,6 +60,44 @@ export function m3psToCfs(m3ps: number): number {
   return m3ps * CFS_PER_M3PS;
 }
 
+/** Converts a metric elevation to the active display unit (unrounded). */
+export function elevationToDisplay(meters: number, system: UnitSystem): number {
+  return system === "imperial" ? mToFt(meters) : meters;
+}
+
+/** Converts a value entered in the active display unit back to metres. */
+function elevationFromDisplay(value: number, system: UnitSystem): number {
+  return system === "imperial" ? ftToM(value) : value;
+}
+
+/** Whole-unit text for an elevation form field. */
+export function formatElevationInput(meters: number, system: UnitSystem): string {
+  return String(Math.round(elevationToDisplay(meters, system)));
+}
+
+/**
+ * Parses an elevation form field into metres. A value that matches one of `anchorsM` (the field's
+ * defaults and limits) as displayed returns that anchor exactly, so rounding to whole feet neither
+ * shifts an untouched default nor rejects a quoted limit.
+ */
+export function parseElevationInput(
+  text: string,
+  system: UnitSystem,
+  anchorsM: readonly number[],
+): number {
+  const value = Number(text);
+  const anchor = anchorsM.find((m) => Number(formatElevationInput(m, system)) === value);
+  return anchor ?? elevationFromDisplay(value, system);
+}
+
+export function tempToDisplay(tempC: number, system: UnitSystem): number {
+  return system === "imperial" ? cToF(tempC) : tempC;
+}
+
+export function precipToDisplay(mm: number, system: UnitSystem): number {
+  return system === "imperial" ? mmToIn(mm) : mm;
+}
+
 export function tempUnit(system: UnitSystem): "°C" | "°F" {
   return system === "imperial" ? "°F" : "°C";
 }
@@ -72,11 +110,11 @@ export function precipUnit(system: UnitSystem): "mm" | "in" {
   return system === "imperial" ? "in" : "mm";
 }
 
-export function distanceUnit(system: UnitSystem): "km" | "mi" {
+function distanceUnit(system: UnitSystem): "km" | "mi" {
   return system === "imperial" ? "mi" : "km";
 }
 
-export function speedUnit(system: UnitSystem): "m/s" | "mph" {
+function speedUnit(system: UnitSystem): "m/s" | "mph" {
   return system === "imperial" ? "mph" : "m/s";
 }
 
@@ -90,26 +128,30 @@ function formatNumber(
   signed: boolean,
   grouped: boolean,
 ): string {
-  const fixed = value.toFixed(decimals);
-  const normalized = Number(fixed) === 0 ? (0).toFixed(decimals) : fixed;
-  const numeric = Number(normalized);
+  // `+ 0` folds a rounded "-0" into 0.
+  const rounded = Number(value.toFixed(decimals)) + 0;
   const body = grouped
-    ? numeric.toLocaleString(undefined, {
+    ? rounded.toLocaleString(undefined, {
         minimumFractionDigits: decimals,
         maximumFractionDigits: decimals,
       })
-    : normalized;
-  if (signed && numeric >= 0 && !body.startsWith("+")) {
-    return `+${body}`;
-  }
-  return body;
+    : rounded.toFixed(decimals);
+  return signed && rounded >= 0 ? `+${body}` : body;
 }
 
-export interface TempFormatOptions {
+interface TempFormatOptions {
   decimals?: number;
   signed?: boolean;
   space?: boolean;
   unit?: boolean;
+}
+
+/** Shared suffix handling; `value` is already in the display unit. */
+function withTempUnit(value: number, system: UnitSystem, opts: TempFormatOptions): string {
+  const { decimals = 1, signed = false, space = true, unit = true } = opts;
+  const num = formatNumber(value, decimals, signed, false);
+  if (!unit) return num;
+  return `${num}${space ? " " : ""}${tempUnit(system)}`;
 }
 
 export function formatTemp(
@@ -117,11 +159,7 @@ export function formatTemp(
   system: UnitSystem,
   opts: TempFormatOptions = {},
 ): string {
-  const { decimals = 1, signed = false, space = true, unit = true } = opts;
-  const val = system === "imperial" ? cToF(tempC) : tempC;
-  const num = formatNumber(val, decimals, signed, false);
-  if (!unit) return num;
-  return `${num}${space ? " " : ""}${tempUnit(system)}`;
+  return withTempUnit(tempToDisplay(tempC, system), system, opts);
 }
 
 export function formatTempDelta(
@@ -129,14 +167,10 @@ export function formatTempDelta(
   system: UnitSystem,
   opts: TempFormatOptions = {},
 ): string {
-  const { decimals = 1, signed = false, space = true, unit = true } = opts;
-  const val = system === "imperial" ? deltaCToF(deltaC) : deltaC;
-  const num = formatNumber(val, decimals, signed, false);
-  if (!unit) return num;
-  return `${num}${space ? " " : ""}${tempUnit(system)}`;
+  return withTempUnit(system === "imperial" ? deltaCToF(deltaC) : deltaC, system, opts);
 }
 
-export interface ElevationFormatOptions {
+interface ElevationFormatOptions {
   signed?: boolean;
   grouped?: boolean;
   decimals?: number;
@@ -148,12 +182,12 @@ export function formatElevation(
   opts: ElevationFormatOptions = {},
 ): string {
   const { signed = false, grouped = false, decimals = 0 } = opts;
-  const val = system === "imperial" ? mToFt(elevM) : elevM;
+  const val = elevationToDisplay(elevM, system);
   const num = formatNumber(val, decimals, signed, grouped);
   return `${num} ${elevationUnit(system)}`;
 }
 
-export interface PrecipFormatOptions {
+interface PrecipFormatOptions {
   suffix?: "" | "/yr" | "/mo";
   decimals?: number;
   plus?: boolean;
@@ -174,29 +208,19 @@ export function formatPrecip(
           ? 1
           : 2
         : 0;
-  const val = system === "imperial" ? mmToIn(mm) : mm;
+  const val = precipToDisplay(mm, system);
   const num = formatNumber(val, decimals, false, false);
   return `${num}${plus ? "+" : ""}${space ? " " : ""}${precipUnit(system)}${suffix}`;
 }
 
-export function formatDistanceKm(
-  km: number,
-  system: UnitSystem,
-  opts: { space?: boolean } = {},
-): string {
-  const { space = false } = opts;
+export function formatDistanceKm(km: number, system: UnitSystem): string {
   const val = system === "imperial" ? kmToMi(km) : km;
-  return `${Math.round(val)}${space ? " " : ""}${distanceUnit(system)}`;
+  return `${Math.round(val)}${distanceUnit(system)}`;
 }
 
-export function formatWindSpeed(
-  mps: number,
-  system: UnitSystem,
-  opts: { decimals?: number } = {},
-): string {
-  const { decimals = 1 } = opts;
+export function formatWindSpeed(mps: number, system: UnitSystem): string {
   const val = system === "imperial" ? mpsToMph(mps) : mps;
-  return `${formatNumber(val, decimals, false, false)} ${speedUnit(system)}`;
+  return `${formatNumber(val, 1, false, false)} ${speedUnit(system)}`;
 }
 
 export function formatDischarge(
@@ -207,8 +231,4 @@ export function formatDischarge(
   const { decimals = 0 } = opts;
   const val = system === "imperial" ? m3psToCfs(m3ps) : m3ps;
   return `${formatNumber(val, decimals, false, false)} ${dischargeUnit(system)}`;
-}
-
-export function formatUnitSystemSummary(system: UnitSystem): string {
-  return system === "imperial" ? "°F, ft, in, mi" : "°C, m, mm, km";
 }

@@ -3,11 +3,11 @@ import { memo, useMemo, useState } from "react";
 import { MONTH_LABELS } from "../lib/colorscales";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
-  cToF,
   formatPrecip,
   formatTemp,
-  mmToIn,
+  precipToDisplay,
   precipUnit,
+  tempToDisplay,
   tempUnit,
 } from "../lib/units";
 
@@ -28,6 +28,12 @@ const PAD_BOTTOM = 18;
 const PLOT_W = CHART_W - PAD_LEFT - PAD_RIGHT;
 const PLOT_H = CHART_H - PAD_TOP - PAD_BOTTOM;
 
+/** Axis bounds & rounding steps in display units; the temperature bounds always bracket freezing. */
+const AXES = {
+  metric: { tFloor: -10, tCeil: 30, tStep: 10, tPad: 4, pStep: 50 },
+  imperial: { tFloor: 10, tCeil: 90, tStep: 20, tPad: 5, pStep: 2 },
+} as const;
+
 /**
  * Compact Walter-Lieth style annual climograph rendered strictly with theme CSS tokens:
  * - Muted slate-blue monthly precipitation bars (right axis, mm/month)
@@ -43,27 +49,23 @@ export const Climograph = memo(function Climograph({
 }: ClimographProps) {
   const [hoveredMonth, setHoveredMonth] = useState<number | null>(null);
   const unitSystem = useUnitSystem();
-  const isImperial = unitSystem === "imperial";
 
   const layout = useMemo(() => {
     if (monthlyTempC.length !== 12 || monthlyPrecipMm.length !== 12) {
       return null;
     }
-    const displayTemps = isImperial ? monthlyTempC.map(cToF) : monthlyTempC;
-    const displayPrecips = isImperial ? monthlyPrecipMm.map(mmToIn) : monthlyPrecipMm;
+    const displayTemps = monthlyTempC.map((t) => tempToDisplay(t, unitSystem));
+    const displayPrecips = monthlyPrecipMm.map((p) => precipToDisplay(p, unitSystem));
 
+    const { tFloor, tCeil, tStep, tPad, pStep } = AXES[unitSystem];
     const minT = Math.min(...displayTemps);
     const maxT = Math.max(...displayTemps);
-    const tMinBound = isImperial
-      ? Math.min(10, Math.floor((minT - 5) / 20) * 20)
-      : Math.min(-10, Math.floor((minT - 4) / 10) * 10);
-    const tMaxBound = isImperial
-      ? Math.max(90, Math.ceil((maxT + 5) / 20) * 20)
-      : Math.max(30, Math.ceil((maxT + 4) / 10) * 10);
-    const tSpan = Math.max(tMaxBound - tMinBound, isImperial ? 20 : 10);
+    const tMinBound = Math.min(tFloor, Math.floor((minT - tPad) / tStep) * tStep);
+    const tMaxBound = Math.max(tCeil, Math.ceil((maxT + tPad) / tStep) * tStep);
+    const tSpan = tMaxBound - tMinBound;
 
-    const maxP = Math.max(...displayPrecips, isImperial ? 2 : 50);
-    const pMaxBound = isImperial ? Math.ceil(maxP / 2) * 2 : Math.ceil(maxP / 50) * 50;
+    const maxP = Math.max(...displayPrecips, pStep);
+    const pMaxBound = Math.ceil(maxP / pStep) * pStep;
 
     const colW = PLOT_W / 12;
     const xForMonth = (m: number) => PAD_LEFT + (m + 0.5) * colW;
@@ -74,9 +76,8 @@ export const Climograph = memo(function Climograph({
       .map((t, m) => `${xForMonth(m).toFixed(1)},${yForTemp(t).toFixed(1)}`)
       .join(" ");
 
-    const freezingVal = isImperial ? 32 : 0;
-    const zeroY =
-      tMinBound <= freezingVal && tMaxBound >= freezingVal ? yForTemp(freezingVal) : null;
+    const freezingVal = tempToDisplay(0, unitSystem);
+    const zeroY = yForTemp(freezingVal);
     return {
       displayTemps,
       displayPrecips,
@@ -91,7 +92,7 @@ export const Climograph = memo(function Climograph({
       linePoints,
       zeroY,
     };
-  }, [monthlyTempC, monthlyPrecipMm, isImperial]);
+  }, [monthlyTempC, monthlyPrecipMm, unitSystem]);
 
   if (!layout) {
     return null;
@@ -166,18 +167,16 @@ export const Climograph = memo(function Climograph({
         />
 
         {/* 0 °C freezing reference line */}
-        {zeroY !== null && (
-          <line
-            x1={PAD_LEFT}
-            x2={PAD_LEFT + PLOT_W}
-            y1={zeroY}
-            y2={zeroY}
-            stroke="var(--aether-verdigris)"
-            strokeOpacity="0.55"
-            strokeWidth="0.75"
-            strokeDasharray="2.5 2.5"
-          />
-        )}
+        <line
+          x1={PAD_LEFT}
+          x2={PAD_LEFT + PLOT_W}
+          y1={zeroY}
+          y2={zeroY}
+          stroke="var(--aether-verdigris)"
+          strokeOpacity="0.55"
+          strokeWidth="0.75"
+          strokeDasharray="2.5 2.5"
+        />
 
         {/* Active / hovered month column highlight */}
         {focusMonth !== null && (
@@ -249,18 +248,16 @@ export const Climograph = memo(function Climograph({
         >
           {tMaxBound}°
         </text>
-        {zeroY !== null && (
-          <text
-            x={PAD_LEFT - 3}
-            y={zeroY + 2.5}
-            textAnchor="end"
-            fontSize="6.5"
-            fill="var(--aether-verdigris)"
-            fontFamily="var(--font-mono)"
-          >
-            {freezingVal}°
-          </text>
-        )}
+        <text
+          x={PAD_LEFT - 3}
+          y={zeroY + 2.5}
+          textAnchor="end"
+          fontSize="6.5"
+          fill="var(--aether-verdigris)"
+          fontFamily="var(--font-mono)"
+        >
+          {freezingVal}°
+        </text>
         <text
           x={PAD_LEFT - 3}
           y={PAD_TOP + PLOT_H}
