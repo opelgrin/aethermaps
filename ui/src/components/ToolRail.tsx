@@ -56,7 +56,7 @@ export const ToolRail = memo(function ToolRail({
       <nav
         aria-label="Editor tools"
         data-testid="tool-rail"
-        className="pointer-events-auto flex flex-col items-center gap-1 rounded-xl border border-slate-700/70 bg-slate-950/82 p-1.5 shadow-2xl backdrop-blur-md"
+        className="pointer-events-auto flex flex-col items-center gap-1 rounded-md border border-line-strong/80 bg-panel/92 p-1.5 shadow-atlas backdrop-blur-md"
       >
         <RailButton
           testId="tool-btn-inspect"
@@ -69,7 +69,7 @@ export const ToolRail = memo(function ToolRail({
           <Hand className="h-4 w-4" />
         </RailButton>
 
-        <div className="my-1 h-px w-6 bg-slate-800" />
+        <div className="my-1 h-px w-5 bg-line" />
 
         {BRUSH_TOOL_ORDER.map((brush) => (
           <RailButton
@@ -86,7 +86,7 @@ export const ToolRail = memo(function ToolRail({
           </RailButton>
         ))}
 
-        <div className="my-1 h-px w-6 bg-slate-800" />
+        <div className="my-1 h-px w-5 bg-line" />
 
         <RailButton
           testId="toggle-layers-btn"
@@ -151,8 +151,8 @@ function RailButton({
   children,
 }: RailButtonProps) {
   const activeStyle = subtleActive
-    ? "bg-slate-800 text-sky-300 ring-1 ring-slate-700"
-    : "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/50";
+    ? "bg-hover text-ink ring-1 ring-line-strong"
+    : "bg-brass-soft text-brass ring-1 ring-brass-line";
 
   return (
     <Tooltip.Root>
@@ -164,12 +164,18 @@ function RailButton({
           aria-pressed={active}
           disabled={disabled}
           onClick={onClick}
-          className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+          className={`relative flex h-8 w-8 items-center justify-center rounded-sm transition ${
             active
               ? activeStyle
-              : "text-slate-400 hover:bg-slate-800/80 hover:text-slate-100"
+              : "text-ink-muted hover:bg-hover hover:text-ink"
           } disabled:cursor-not-allowed disabled:opacity-35`}
         >
+          {active && !subtleActive && (
+            <span
+              aria-hidden="true"
+              className="absolute top-1.5 bottom-1.5 -left-1.5 w-[2px] rounded-r-xs bg-brass"
+            />
+          )}
           {children}
         </button>
       </Tooltip.Trigger>
@@ -177,15 +183,15 @@ function RailButton({
         <Tooltip.Content
           side="right"
           sideOffset={10}
-          className="z-50 max-w-56 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-xs text-slate-100 shadow-xl backdrop-blur-md"
+          className="z-50 max-w-56 rounded-md border border-line-strong bg-panel-raised/96 px-2.5 py-1.5 text-xs text-ink shadow-atlas backdrop-blur-md"
         >
           <div className="flex items-center justify-between gap-3 font-medium">
             <span>{label}</span>
-            <kbd className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+            <kbd className="rounded-xs border border-line bg-sunken px-1.5 py-0.5 font-mono text-[10px] text-brass">
               {hotkey}
             </kbd>
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-400">{description}</div>
+          <div className="mt-0.5 text-[11px] text-ink-muted">{description}</div>
         </Tooltip.Content>
       </Tooltip.Portal>
     </Tooltip.Root>

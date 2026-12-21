@@ -20,9 +20,9 @@ const PLOT_W = CHART_W - PAD_LEFT - PAD_RIGHT;
 const PLOT_H = CHART_H - PAD_TOP - PAD_BOTTOM;
 
 /**
- * Compact Walter-Lieth style annual climograph:
- * - Sky-blue monthly precipitation bars (right axis, mm/month)
- * - Amber-coral monthly temperature line (left axis, °C) with 0 °C freezing reference
+ * Compact Walter-Lieth style annual climograph rendered strictly with theme CSS tokens:
+ * - Muted slate-blue monthly precipitation bars (right axis, mm/month)
+ * - Muted terracotta monthly temperature line (left axis, °C) with 0 °C freezing reference
  * - Bidirectional sync with the editor's active month timeline (click a month to scrub)
  */
 export const Climograph = memo(function Climograph({
@@ -83,21 +83,23 @@ export const Climograph = memo(function Climograph({
   return (
     <div
       data-testid="cell-climograph"
-      className="flex flex-col gap-1.5 rounded-lg border border-slate-800 bg-slate-950/75 p-2.5"
+      className="flex flex-col gap-1.5 rounded-sm border border-line bg-sunken/75 p-2.5"
     >
       <div className="flex h-4 items-center justify-between gap-2 text-[10px] whitespace-nowrap">
-        <span className="shrink-0 font-semibold tracking-wider text-slate-400 uppercase">
+        <span className="shrink-0 font-semibold tracking-[0.14em] text-ink-subtle uppercase">
           {isLand ? "Climograph" : "SST & Precip"}
         </span>
         {focusMonth !== null && focusTemp !== null && focusPrecip !== null ? (
           <span
             data-testid="climograph-focus-readout"
-            className="truncate font-mono text-[10px] text-sky-300 tabular-nums"
+            className="truncate font-mono text-[10px] text-brass tabular-nums"
           >
             {MONTH_LABELS[focusMonth]}: {focusTemp.toFixed(1)}°C · {Math.round(focusPrecip)}mm
           </span>
         ) : (
-          <span className="truncate font-mono text-[10px] text-slate-500">Click bar for month</span>
+          <span className="truncate font-mono text-[10px] text-ink-subtle">
+            Click bar for month
+          </span>
         )}
       </div>
 
@@ -107,13 +109,14 @@ export const Climograph = memo(function Climograph({
         role="img"
         aria-label="Monthly temperature and precipitation climograph"
       >
-        {/* Horizontal reference grid */}
+        {/* Fine drafting reference rules */}
         <line
           x1={PAD_LEFT}
           x2={PAD_LEFT + PLOT_W}
           y1={PAD_TOP}
           y2={PAD_TOP}
-          stroke="rgba(148,163,184,0.14)"
+          stroke="var(--aether-line)"
+          strokeOpacity="0.65"
           strokeWidth="0.75"
         />
         <line
@@ -121,7 +124,7 @@ export const Climograph = memo(function Climograph({
           x2={PAD_LEFT + PLOT_W}
           y1={PAD_TOP + PLOT_H}
           y2={PAD_TOP + PLOT_H}
-          stroke="rgba(148,163,184,0.28)"
+          stroke="var(--aether-line-strong)"
           strokeWidth="0.75"
         />
 
@@ -132,7 +135,8 @@ export const Climograph = memo(function Climograph({
             x2={PAD_LEFT + PLOT_W}
             y1={zeroY}
             y2={zeroY}
-            stroke="rgba(125,211,252,0.35)"
+            stroke="var(--aether-verdigris)"
+            strokeOpacity="0.55"
             strokeWidth="0.75"
             strokeDasharray="2.5 2.5"
           />
@@ -145,8 +149,9 @@ export const Climograph = memo(function Climograph({
             y={PAD_TOP}
             width={colW}
             height={PLOT_H}
-            fill="rgba(56,189,248,0.12)"
-            rx="1.5"
+            fill="var(--aether-brass)"
+            fillOpacity="0.12"
+            rx="1"
           />
         )}
 
@@ -163,14 +168,9 @@ export const Climograph = memo(function Climograph({
               y={barTop}
               width={Math.max(2, colW - 4.4)}
               height={barH}
-              rx="1"
-              fill={
-                isSelected
-                  ? "rgba(56,189,248,0.88)"
-                  : isHovered
-                    ? "rgba(56,189,248,0.72)"
-                    : "rgba(56,189,248,0.42)"
-              }
+              rx="0.75"
+              fill="var(--aether-precip)"
+              fillOpacity={isSelected ? 0.92 : isHovered ? 0.76 : 0.45}
             />
           );
         })}
@@ -178,7 +178,7 @@ export const Climograph = memo(function Climograph({
         {/* Temperature curve */}
         <polyline
           fill="none"
-          stroke="#fb923c"
+          stroke="var(--aether-terracotta)"
           strokeWidth="1.75"
           strokeLinejoin="round"
           strokeLinecap="round"
@@ -194,9 +194,9 @@ export const Climograph = memo(function Climograph({
               cx={xForMonth(m)}
               cy={yForTemp(t)}
               r={isFocus ? 2.8 : 1.5}
-              fill={isFocus ? "#fef3c7" : "#fb923c"}
-              stroke={isFocus ? "#f97316" : "none"}
-              strokeWidth={isFocus ? 1.2 : 0}
+              fill={isFocus ? "var(--aether-panel-raised)" : "var(--aether-terracotta)"}
+              stroke={isFocus ? "var(--aether-terracotta)" : "none"}
+              strokeWidth={isFocus ? 1.4 : 0}
             />
           );
         })}
@@ -207,8 +207,8 @@ export const Climograph = memo(function Climograph({
           y={PAD_TOP + 3}
           textAnchor="end"
           fontSize="7"
-          fill="#fb923c"
-          fontFamily="ui-monospace, monospace"
+          fill="var(--aether-terracotta)"
+          fontFamily="var(--font-mono)"
         >
           {tMaxBound}°
         </text>
@@ -218,8 +218,8 @@ export const Climograph = memo(function Climograph({
             y={zeroY + 2.5}
             textAnchor="end"
             fontSize="6.5"
-            fill="#7dd3fc"
-            fontFamily="ui-monospace, monospace"
+            fill="var(--aether-verdigris)"
+            fontFamily="var(--font-mono)"
           >
             0°
           </text>
@@ -229,8 +229,8 @@ export const Climograph = memo(function Climograph({
           y={PAD_TOP + PLOT_H}
           textAnchor="end"
           fontSize="7"
-          fill="#94a3b8"
-          fontFamily="ui-monospace, monospace"
+          fill="var(--aether-ink-subtle)"
+          fontFamily="var(--font-mono)"
         >
           {tMinBound}°
         </text>
@@ -241,8 +241,8 @@ export const Climograph = memo(function Climograph({
           y={PAD_TOP + 3}
           textAnchor="start"
           fontSize="7"
-          fill="#38bdf8"
-          fontFamily="ui-monospace, monospace"
+          fill="var(--aether-precip)"
+          fontFamily="var(--font-mono)"
         >
           {pMaxBound}
         </text>
@@ -251,8 +251,8 @@ export const Climograph = memo(function Climograph({
           y={PAD_TOP + PLOT_H}
           textAnchor="start"
           fontSize="7"
-          fill="#64748b"
-          fontFamily="ui-monospace, monospace"
+          fill="var(--aether-ink-subtle)"
+          fontFamily="var(--font-mono)"
         >
           mm
         </text>
@@ -267,8 +267,9 @@ export const Climograph = memo(function Climograph({
                 y={CHART_H - 4}
                 textAnchor="middle"
                 fontSize="7"
+                fontFamily="var(--font-mono)"
                 fontWeight={isFocus ? 700 : 500}
-                fill={isFocus ? "#38bdf8" : "#94a3b8"}
+                fill={isFocus ? "var(--aether-brass)" : "var(--aether-ink-subtle)"}
               >
                 {label[0]}
               </text>
@@ -289,13 +290,13 @@ export const Climograph = memo(function Climograph({
         })}
       </svg>
 
-      <div className="flex items-center justify-between text-[10px] text-slate-500">
-        <span className="flex items-center gap-1">
-          <span className="inline-block h-1.5 w-2.5 rounded-full bg-orange-400" />
+      <div className="flex items-center justify-between text-[10px] text-ink-subtle">
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block h-1 w-3 rounded-full bg-terracotta" />
           Temp (°C)
         </span>
-        <span className="flex items-center gap-1">
-          <span className="inline-block h-2 w-2 rounded-xs bg-sky-400/75" />
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block h-2 w-2 rounded-xs bg-precip/80" />
           Precip (mm/mo)
         </span>
       </div>

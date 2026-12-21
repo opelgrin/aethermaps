@@ -69,33 +69,33 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
       role="dialog"
       aria-label="Layers and Overlays"
       data-testid="layers-popover"
-      className="pointer-events-auto flex max-h-[calc(100vh-140px)] w-64 flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-slate-950/94 shadow-2xl backdrop-blur-md"
+      className="pointer-events-auto flex max-h-[calc(100vh-120px)] w-64 flex-col overflow-hidden rounded-md border border-line-strong bg-panel-raised/96 shadow-atlas backdrop-blur-md"
     >
-      <div className="flex items-center justify-between border-b border-slate-800/90 px-3 py-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-slate-300 uppercase">
-          <Layers className="h-3.5 w-3.5 text-sky-400" />
+      <div className="flex items-center justify-between border-b border-line px-3 py-1.5">
+        <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.14em] text-ink-muted uppercase">
+          <Layers className="h-3.5 w-3.5 text-verdigris" />
           <span>Layers &amp; Overlays</span>
         </div>
         <div className="flex items-center gap-1.5">
-          <kbd className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 font-mono text-[9px] text-slate-400">
+          <kbd className="rounded-xs border border-line bg-sunken px-1 py-0.5 font-mono text-[9px] text-ink-subtle">
             L
           </kbd>
           <button
             type="button"
             title="Close (Esc / L)"
             onClick={onClose}
-            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="rounded-xs p-0.5 text-ink-muted transition hover:bg-hover hover:text-ink"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-2.5">
-        <section aria-label="Data Layer" className="flex flex-col gap-2">
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
+        <section aria-label="Data Layer" className="flex flex-col gap-1.5">
           {LAYER_GROUPS.map((group) => (
             <div key={group.label} className="flex flex-col gap-0.5">
-              <div className="px-1.5 pb-0.5 text-[9px] font-semibold tracking-wider text-slate-500 uppercase">
+              <div className="px-1.5 pb-0.5 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
                 {group.label}
               </div>
               {group.layers.map((layer) => {
@@ -109,16 +109,16 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
                     disabled={disabled}
                     title={disabled ? "Run simulation first (⌘↵)" : undefined}
                     onClick={() => onSelectLayer(layer.id)}
-                    className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium transition ${
+                    className={`flex items-center gap-2 rounded-sm border px-2 py-1 text-left text-xs font-medium transition ${
                       active
-                        ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/50"
-                        : "text-slate-300 hover:bg-slate-800/80 hover:text-slate-100"
+                        ? "border-verdigris-line bg-verdigris-soft text-ink"
+                        : "border-transparent text-ink-muted hover:bg-hover hover:text-ink"
                     } disabled:cursor-not-allowed disabled:opacity-40`}
                   >
                     <span
                       aria-hidden="true"
                       className={`h-1.5 w-1.5 shrink-0 rounded-full transition ${
-                        active ? "bg-sky-400" : "bg-slate-600"
+                        active ? "bg-verdigris" : "bg-line-strong"
                       }`}
                     />
                     <span className="truncate">{layer.label}</span>
@@ -129,11 +129,8 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
           ))}
         </section>
 
-        <section
-          aria-label="Overlays"
-          className="border-t border-slate-800/90 pt-2.5"
-        >
-          <div className="mb-1.5 flex items-center gap-1 px-1 text-[9px] font-semibold tracking-wider text-slate-500 uppercase">
+        <section aria-label="Overlays" className="border-t border-line pt-2">
+          <div className="mb-1.5 flex items-center gap-1.5 px-1 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
             <Eye className="h-3 w-3" />
             <span>Overlays</span>
           </div>
@@ -149,13 +146,19 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
                   disabled={disabled}
                   title={disabled ? "Run simulation first (⌘↵)" : undefined}
                   onClick={() => onToggleOverlay(item.key)}
-                  className={`rounded-md px-2 py-1 text-left text-[11px] font-medium transition ${
+                  className={`flex items-center gap-1.5 rounded-sm border px-2 py-1 text-left text-[11px] font-medium transition ${
                     enabled
-                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                      : "bg-slate-800/60 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                      ? "border-verdigris-line bg-verdigris-soft text-ink"
+                      : "border-line bg-sunken/60 text-ink-muted hover:border-line-strong hover:text-ink"
                   } disabled:cursor-not-allowed disabled:opacity-40`}
                 >
-                  {item.label}
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      enabled ? "bg-verdigris" : "bg-line-strong/80"
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}

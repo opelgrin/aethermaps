@@ -8,7 +8,7 @@ interface StudioSliderProps {
   step: number;
   valueText?: string;
   unit?: string;
-  accent?: "sky" | "amber";
+  accent?: "brass" | "verdigris";
   layout?: "stacked" | "inline";
   trackWidthClass?: string;
   valueWidthClass?: string;
@@ -23,7 +23,7 @@ export function StudioSlider({
   step,
   valueText,
   unit = "",
-  accent = "sky",
+  accent = "brass",
   layout = "stacked",
   trackWidthClass = "w-full",
   valueWidthClass = "",
@@ -31,12 +31,12 @@ export function StudioSlider({
 }: StudioSliderProps) {
   const formatted =
     valueText ?? `${value.toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0)}${unit}`;
-  const rangeBg = accent === "amber" ? "bg-amber-400" : "bg-sky-500";
+  const rangeBg = accent === "verdigris" ? "bg-verdigris" : "bg-brass";
   const thumbBorder =
-    accent === "amber"
-      ? "border-amber-300 focus:ring-amber-400"
-      : "border-sky-300 focus:ring-sky-400";
-  const textColor = accent === "amber" ? "text-amber-200" : "text-sky-300";
+    accent === "verdigris"
+      ? "border-verdigris focus:ring-verdigris/40"
+      : "border-brass focus:ring-brass/40";
+  const textColor = accent === "verdigris" ? "text-verdigris" : "text-brass";
 
   const sliderControl = (
     <Slider.Root
@@ -52,14 +52,14 @@ export function StudioSlider({
         }
       }}
     >
-      <Slider.Track className="relative h-1.5 grow rounded-full bg-slate-800">
+      <Slider.Track className="relative h-[3px] grow rounded-full bg-line-strong/70">
         <Slider.Range className={`absolute h-full rounded-full ${rangeBg}`} />
       </Slider.Track>
       <Slider.Thumb
         aria-label={label}
         className={`block ${
           layout === "inline" ? "h-3 w-3" : "h-3.5 w-3.5"
-        } rounded-full border bg-slate-950 shadow focus:ring-2 focus:outline-none ${thumbBorder}`}
+        } rounded-full border-2 bg-panel-raised shadow-xs transition-transform hover:scale-110 focus:ring-2 focus:outline-none ${thumbBorder}`}
       />
     </Slider.Root>
   );
@@ -67,9 +67,9 @@ export function StudioSlider({
   if (layout === "inline") {
     return (
       <div className="flex items-center gap-1.5">
-        <span className="text-[11px] text-slate-400">{label}</span>
+        <span className="text-[11px] text-ink-muted">{label}</span>
         {sliderControl}
-        <span className={`font-mono text-[11px] text-slate-200 ${valueWidthClass}`}>
+        <span className={`font-mono text-[11px] text-ink ${valueWidthClass}`}>
           {formatted}
         </span>
       </div>
@@ -79,7 +79,7 @@ export function StudioSlider({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between text-xs">
-        <span className="text-slate-300">{label}</span>
+        <span className="text-ink-muted">{label}</span>
         <span className={`font-mono text-[11px] ${textColor}`}>{formatted}</span>
       </div>
       {sliderControl}

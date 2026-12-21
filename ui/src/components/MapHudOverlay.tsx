@@ -61,7 +61,7 @@ export const MapHudOverlay = memo(function MapHudOverlay({
         hudTransitionDisabled ? "" : "transition-[left,right] duration-150"
       }`}
     >
-      {/* Clickable Active Layer Colorscale Legend + Upward Popover */}
+      {/* Engraved Map-Collar Active Layer Legend + Upward Layers Popover */}
       <div className="pointer-events-auto relative shrink-0">
         {layerPopoverOpen && layerPopoverContent && (
           <>
@@ -81,39 +81,49 @@ export const MapHudOverlay = memo(function MapHudOverlay({
           aria-expanded={layerPopoverOpen}
           title="Switch data layer & overlays (L)"
           onClick={onToggleLayerPopover}
-          className={`relative z-40 flex flex-col gap-1 rounded-lg border bg-slate-950/88 px-2.5 py-1.5 text-left text-[11px] text-slate-200 shadow-xl backdrop-blur-md transition ${
+          className={`relative z-40 flex flex-col gap-1 rounded-md border bg-panel/92 px-2.5 py-1.5 text-left text-[11px] text-ink shadow-atlas backdrop-blur-md transition ${
             layerPopoverOpen
-              ? "border-sky-500/60 ring-1 ring-sky-500/35"
-              : "border-slate-700/70 hover:border-slate-600 hover:bg-slate-900/92"
+              ? "border-verdigris-line"
+              : "border-line-strong/80 hover:border-line-strong hover:bg-panel-raised/95"
           }`}
         >
-          <div className="flex items-center justify-between gap-2.5 font-medium">
+          <div className="flex items-center justify-between gap-3 font-medium">
             <span className="flex items-center gap-1.5">
-              <Layers className="h-3 w-3 text-sky-400" />
+              <Layers className="h-3 w-3 text-verdigris" />
               <span>{layerLabel}</span>
             </span>
-            <span className="flex items-center gap-1 font-mono text-[10px] text-slate-400 uppercase">
+            <span className="flex items-center gap-1 font-mono text-[10px] text-ink-subtle uppercase">
               <span>{viewMode === "2d" ? `${zoom2d.toFixed(1)}×` : "3D"}</span>
               <ChevronUp
                 className={`h-3 w-3 transition-transform duration-150 ${
-                  layerPopoverOpen ? "rotate-180 text-sky-400" : "text-slate-400"
+                  layerPopoverOpen ? "rotate-180 text-verdigris" : "text-ink-subtle"
                 }`}
               />
             </span>
           </div>
           {legendGradientCss ? (
-            <>
+            <div className="flex flex-col gap-0.5">
               <div
-                className="h-1.5 w-36 rounded-xs border border-slate-700/80"
+                className="h-2 w-40 rounded-xs border border-line-strong/80"
                 style={{ background: legendGradientCss }}
               />
-              <div className="flex justify-between font-mono text-[9px] text-slate-400">
+              {/* Engraved scale-collar tick marks */}
+              <div aria-hidden="true" className="flex justify-between px-px">
+                <span className="h-1 w-px bg-ink-subtle/70" />
+                <span className="h-0.5 w-px bg-ink-subtle/40" />
+                <span className="h-1 w-px bg-ink-subtle/60" />
+                <span className="h-0.5 w-px bg-ink-subtle/40" />
+                <span className="h-1 w-px bg-ink-subtle/70" />
+              </div>
+              <div className="flex justify-between font-mono text-[9px] text-ink-muted">
                 <span>{lutPreview.legendMinLabel}</span>
                 <span>{lutPreview.legendMaxLabel}</span>
               </div>
-            </>
+            </div>
           ) : (
-            <div className="text-[10px] text-slate-400">{lutPreview.legendMinLabel}</div>
+            <div className="font-mono text-[10px] text-ink-muted">
+              {lutPreview.legendMinLabel}
+            </div>
           )}
         </button>
       </div>
@@ -126,13 +136,13 @@ export const MapHudOverlay = memo(function MapHudOverlay({
       )}
 
       {/* Viewport Navigation Controls */}
-      <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-700/70 bg-slate-950/82 p-1 shadow-xl backdrop-blur-md">
+      <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-md border border-line-strong/80 bg-panel/92 p-1 shadow-atlas backdrop-blur-md">
         <button
           type="button"
           title="Zoom in (+)"
           data-testid="zoom-in-btn"
           onClick={onZoomIn}
-          className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          className="rounded-xs p-1.5 text-ink-muted transition hover:bg-hover hover:text-ink"
         >
           <Plus className="h-3.5 w-3.5" />
         </button>
@@ -141,16 +151,17 @@ export const MapHudOverlay = memo(function MapHudOverlay({
           title="Zoom out (-)"
           data-testid="zoom-out-btn"
           onClick={onZoomOut}
-          className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          className="rounded-xs p-1.5 text-ink-muted transition hover:bg-hover hover:text-ink"
         >
           <Minus className="h-3.5 w-3.5" />
         </button>
+        <div className="mx-0.5 h-3.5 w-px bg-line" />
         <button
           type="button"
           title="Reset camera (0)"
           data-testid="reset-view-btn"
           onClick={onResetCamera}
-          className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          className="rounded-xs p-1.5 text-ink-muted transition hover:bg-hover hover:text-ink"
         >
           <Maximize2 className="h-3.5 w-3.5" />
         </button>

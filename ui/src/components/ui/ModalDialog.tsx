@@ -20,8 +20,8 @@ export function ModalDialog({
   testId,
   ariaLabel,
   maxWidthClass = "max-w-lg",
-  backdropClassName = "bg-slate-950/75 backdrop-blur-xs",
-  panelClassName = "rounded-xl bg-slate-900",
+  backdropClassName = "bg-backdrop/60 backdrop-blur-[2px]",
+  panelClassName = "rounded-md bg-panel-raised",
   children,
 }: ModalDialogProps) {
   const backdropPointerDownRef = useRef(false);
@@ -48,7 +48,7 @@ export function ModalDialog({
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
-        className={`flex max-h-[90vh] w-full flex-col overflow-hidden border border-slate-700/80 shadow-2xl ${maxWidthClass} ${panelClassName}`}
+        className={`flex max-h-[90vh] w-full flex-col overflow-hidden border border-line-strong shadow-atlas ${maxWidthClass} ${panelClassName}`}
         onClick={(e) => e.stopPropagation()}
       >
         {children}

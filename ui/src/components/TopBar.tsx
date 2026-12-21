@@ -10,16 +10,19 @@ import {
   Keyboard,
   Map as MapIcon,
   Maximize2,
+  Moon,
   Play,
   Plus,
   Redo2,
   Save,
+  Sun,
   Trash2,
   Undo2,
 } from "lucide-react";
 
 import { SIM_GRID_PRESETS } from "../bridge";
 import type { RuntimeMode, SimProgress, ViewportBookmark, WorldMeta } from "../bridge";
+import type { ResolvedTheme } from "../lib/theme";
 import type { ViewMode } from "../webgl/types";
 
 interface TopBarProps {
@@ -34,6 +37,7 @@ interface TopBarProps {
   simProgress: SimProgress | null;
   simStale: boolean;
   isZen: boolean;
+  theme: ResolvedTheme;
   appMenuOpen: boolean;
   bookmarksMenuOpen: boolean;
   onSetAppMenuOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
@@ -54,6 +58,7 @@ interface TopBarProps {
   onChangeSimGrid: (grid: { width: number; height: number }) => void;
   onSimulate: () => void;
   onToggleZen: () => void;
+  onToggleTheme: () => void;
 }
 
 interface MenuItemProps {
@@ -81,15 +86,15 @@ function MenuItem({
       type="button"
       data-testid={testId}
       onClick={onSelect}
-      className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left hover:bg-slate-800 ${
-        muted ? "text-slate-300" : "text-slate-200"
+      className={`flex w-full items-center justify-between rounded-sm px-2.5 py-1.5 text-left transition hover:bg-hover ${
+        muted ? "text-ink-muted" : "text-ink"
       }`}
     >
       <span className="flex items-center gap-2">
         <Icon className={`h-3.5 w-3.5 ${iconClassName}`} />
         {label}
       </span>
-      {shortcut && <kbd className="font-mono text-[10px] text-slate-500">{shortcut}</kbd>}
+      {shortcut && <kbd className="font-mono text-[10px] text-ink-subtle">{shortcut}</kbd>}
     </button>
   );
 }
@@ -106,6 +111,7 @@ export const TopBar = memo(function TopBar({
   simProgress,
   simStale,
   isZen,
+  theme,
   appMenuOpen,
   bookmarksMenuOpen,
   onSetAppMenuOpen,
@@ -126,6 +132,7 @@ export const TopBar = memo(function TopBar({
   onChangeSimGrid,
   onSimulate,
   onToggleZen,
+  onToggleTheme,
 }: TopBarProps) {
   const closeMenuThen = (action: () => void) => () => {
     onSetAppMenuOpen(false);
@@ -149,8 +156,8 @@ export const TopBar = memo(function TopBar({
   };
 
   return (
-    <header className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/95 px-3">
-      {/* Left: Figma-style App/File Menu + Project Title + Undo/Redo */}
+    <header className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-line bg-panel px-3">
+      {/* Left: App/File Menu + Project Title + Undo/Redo */}
       <div className="flex items-center gap-2">
         <div className="relative">
           <button
@@ -161,13 +168,15 @@ export const TopBar = memo(function TopBar({
               onSetAppMenuOpen((o) => !o);
               onSetBookmarksMenuOpen(false);
             }}
-            className={`flex items-center gap-1.5 rounded-md px-2 py-1 font-semibold tracking-tight transition ${
-              appMenuOpen ? "bg-slate-800 text-white" : "text-slate-100 hover:bg-slate-800/80"
+            className={`flex items-center gap-1.5 rounded-sm px-2 py-1 tracking-tight transition ${
+              appMenuOpen ? "bg-hover text-ink" : "text-ink hover:bg-hover/80"
             }`}
           >
-            <Globe2 className="h-4 w-4 text-sky-400" />
-            <span className="text-sm">AetherMaps</span>
-            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            <Globe2 className="h-4 w-4 text-brass" />
+            <span className="font-display text-[15px] font-semibold tracking-tight">
+              AetherMaps
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 text-ink-subtle" />
           </button>
 
           {appMenuOpen && (
@@ -175,12 +184,12 @@ export const TopBar = memo(function TopBar({
               <div className="fixed inset-0 z-30" onClick={() => onSetAppMenuOpen(false)} />
               <div
                 data-testid="app-menu-dropdown"
-                className="absolute top-full left-0 z-40 mt-1.5 w-56 rounded-xl border border-slate-700/80 bg-slate-900/98 p-1.5 text-xs shadow-2xl backdrop-blur-md"
+                className="absolute top-full left-0 z-40 mt-1.5 w-56 rounded-md border border-line-strong bg-panel-raised p-1.5 text-xs shadow-atlas"
               >
                 <MenuItem
                   testId="menu-new-project"
                   icon={FilePlus2}
-                  iconClassName="text-sky-400"
+                  iconClassName="text-brass"
                   label="New Project…"
                   shortcut="⌘N"
                   onSelect={closeMenuThen(onNewProject)}
@@ -188,16 +197,16 @@ export const TopBar = memo(function TopBar({
                 <MenuItem
                   testId="menu-open-project"
                   icon={FolderOpen}
-                  iconClassName="text-sky-400"
+                  iconClassName="text-brass"
                   label="Open .aether…"
                   shortcut="⌘O"
                   onSelect={closeMenuThen(onOpenProject)}
                 />
-                <div className="my-1 h-px bg-slate-800" />
+                <div className="my-1 h-px bg-line" />
                 <MenuItem
                   testId="menu-save-project"
                   icon={Save}
-                  iconClassName="text-emerald-400"
+                  iconClassName="text-verdigris"
                   label="Save Project"
                   shortcut="⌘S"
                   onSelect={closeMenuThen(() => onSaveProject(false))}
@@ -206,33 +215,40 @@ export const TopBar = memo(function TopBar({
                   <MenuItem
                     testId="menu-save-as-project"
                     icon={Save}
-                    iconClassName="text-slate-400"
+                    iconClassName="text-ink-muted"
                     label="Save As…"
                     shortcut="⇧⌘S"
                     onSelect={closeMenuThen(() => onSaveProject(true))}
                   />
                 )}
-                <div className="my-1 h-px bg-slate-800" />
+                <div className="my-1 h-px bg-line" />
                 <MenuItem
                   testId="menu-export-pack"
                   icon={Download}
-                  iconClassName="text-sky-400"
+                  iconClassName="text-brass"
                   label="Export Pack…"
                   shortcut="⇧⌘E"
                   onSelect={closeMenuThen(onOpenExport)}
                 />
-                <div className="my-1 h-px bg-slate-800" />
+                <div className="my-1 h-px bg-line" />
+                <MenuItem
+                  muted
+                  icon={theme === "dark" ? Sun : Moon}
+                  iconClassName="text-ink-muted"
+                  label={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
+                  onSelect={closeMenuThen(onToggleTheme)}
+                />
                 <MenuItem
                   muted
                   icon={Globe2}
-                  iconClassName="text-slate-400"
+                  iconClassName="text-ink-muted"
                   label="Welcome Screen"
                   onSelect={closeMenuThen(onOpenWelcome)}
                 />
                 <MenuItem
                   muted
                   icon={Keyboard}
-                  iconClassName="text-slate-400"
+                  iconClassName="text-ink-muted"
                   label="Keyboard Shortcuts"
                   shortcut="?"
                   onSelect={closeMenuThen(onOpenShortcuts)}
@@ -243,7 +259,7 @@ export const TopBar = memo(function TopBar({
         </div>
 
         {meta && (
-          <div className="hidden items-center gap-1.5 border-l border-slate-800 pl-2 lg:flex">
+          <div className="hidden items-center gap-1.5 border-l border-line pl-2 lg:flex">
             {editingTitle ? (
               <input
                 type="text"
@@ -255,7 +271,7 @@ export const TopBar = memo(function TopBar({
                   if (e.key === "Enter") commitTitle();
                   if (e.key === "Escape") setEditingTitle(false);
                 }}
-                className="w-36 rounded border border-sky-500/60 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+                className="w-36 rounded-xs border border-brass-line bg-sunken px-1.5 py-0.5 text-xs text-ink focus:outline-none"
               />
             ) : (
               <button
@@ -266,13 +282,13 @@ export const TopBar = memo(function TopBar({
                   setTitleDraft(meta.name);
                   setEditingTitle(true);
                 }}
-                className="flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs text-slate-300 hover:bg-slate-800/80 hover:text-white"
+                className="flex items-center gap-1.5 rounded-sm px-1.5 py-0.5 text-xs text-ink-muted transition hover:bg-hover hover:text-ink"
               >
-                <span className="max-w-44 truncate font-medium">{meta.name}</span>
+                <span className="max-w-44 truncate font-medium text-ink">{meta.name}</span>
                 {projectDirty && (
-                  <span title="Unsaved changes" className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  <span title="Unsaved changes" className="h-1.5 w-1.5 rounded-full bg-brass" />
                 )}
-                <span className="font-mono text-[10px] text-slate-500">
+                <span className="font-mono text-[10px] text-ink-subtle">
                   {meta.edit_width}×{meta.edit_height}
                 </span>
               </button>
@@ -280,14 +296,14 @@ export const TopBar = memo(function TopBar({
           </div>
         )}
 
-        <div className="flex items-center gap-0.5 border-l border-slate-800 pl-2">
+        <div className="flex items-center gap-0.5 border-l border-line pl-2">
           <button
             type="button"
             data-testid="undo-btn"
             disabled={!canUndo}
             title="Undo terrain edit (⌘Z)"
             onClick={onUndo}
-            className="rounded p-1 text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:text-slate-600 disabled:hover:bg-transparent"
+            className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
           >
             <Undo2 className="h-3.5 w-3.5" />
           </button>
@@ -297,7 +313,7 @@ export const TopBar = memo(function TopBar({
             disabled={!canRedo}
             title="Redo terrain edit (⇧⌘Z)"
             onClick={onRedo}
-            className="rounded p-1 text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:text-slate-600 disabled:hover:bg-transparent"
+            className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
           >
             <Redo2 className="h-3.5 w-3.5" />
           </button>
@@ -306,19 +322,19 @@ export const TopBar = memo(function TopBar({
 
       {/* Center: 2D / 3D Globe Toggle + Viewport Bookmarks Popover */}
       <div className="flex items-center gap-2">
-        <div className="flex items-center rounded-md border border-slate-700/80 bg-slate-950 p-0.5 text-xs">
+        <div className="flex items-center gap-0.5 rounded-sm border border-line-strong bg-sunken p-0.5 text-xs">
           <button
             type="button"
             data-testid="view-mode-2d"
             title="2D Equirectangular Map (G)"
             onClick={() => onSetViewMode("2d")}
-            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-medium transition ${
+            className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-0.5 font-medium transition ${
               viewMode === "2d"
-                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-panel-raised text-ink shadow-xs"
+                : "text-ink-muted hover:text-ink"
             }`}
           >
-            <MapIcon className="h-3.5 w-3.5" />
+            <MapIcon className={`h-3.5 w-3.5 ${viewMode === "2d" ? "text-brass" : ""}`} />
             <span>2D Map</span>
           </button>
           <button
@@ -326,13 +342,13 @@ export const TopBar = memo(function TopBar({
             data-testid="view-mode-3d"
             title="3D Globe Preview (G)"
             onClick={() => onSetViewMode("3d")}
-            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-medium transition ${
+            className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-0.5 font-medium transition ${
               viewMode === "3d"
-                ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-panel-raised text-ink shadow-xs"
+                : "text-ink-muted hover:text-ink"
             }`}
           >
-            <Globe2 className="h-3.5 w-3.5" />
+            <Globe2 className={`h-3.5 w-3.5 ${viewMode === "3d" ? "text-brass" : ""}`} />
             <span>3D Globe</span>
           </button>
         </div>
@@ -347,16 +363,16 @@ export const TopBar = memo(function TopBar({
               onSetBookmarksMenuOpen((o) => !o);
               onSetAppMenuOpen(false);
             }}
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1.5 rounded-sm border px-2 py-1 text-xs font-medium transition ${
               bookmarksMenuOpen
-                ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
-                : "border-slate-700/80 bg-slate-800/70 text-slate-300 hover:bg-slate-800"
+                ? "border-brass-line bg-brass-soft text-ink"
+                : "border-line-strong bg-panel-raised text-ink-muted hover:bg-hover hover:text-ink"
             }`}
           >
-            <Bookmark className="h-3 w-3 text-amber-400" />
+            <Bookmark className="h-3 w-3 text-brass" />
             <span className="hidden sm:inline">Bookmarks</span>
             {(meta?.bookmarks?.length ?? 0) > 0 && (
-              <span className="rounded bg-slate-900 px-1 font-mono text-[10px] text-sky-300">
+              <span className="rounded-xs border border-line bg-sunken px-1 font-mono text-[10px] text-brass">
                 {meta?.bookmarks.length}
               </span>
             )}
@@ -367,10 +383,10 @@ export const TopBar = memo(function TopBar({
               <div className="fixed inset-0 z-30" onClick={() => onSetBookmarksMenuOpen(false)} />
               <div
                 data-testid="bookmarks-popover"
-                className="absolute top-full left-1/2 z-40 mt-1.5 w-68 -translate-x-1/2 rounded-xl border border-slate-700/80 bg-slate-900/98 p-2.5 text-xs shadow-2xl backdrop-blur-md"
+                className="absolute top-full left-1/2 z-40 mt-1.5 w-68 -translate-x-1/2 rounded-md border border-line-strong bg-panel-raised p-2.5 text-xs shadow-atlas"
               >
-                <div className="mb-2 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                  Viewport Bookmarks & Regional Crops
+                <div className="mb-2 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
+                  Viewport Bookmarks &amp; Regional Crops
                 </div>
                 <div className="mb-2 flex gap-1.5">
                   <input
@@ -382,21 +398,21 @@ export const TopBar = memo(function TopBar({
                     onKeyDown={(e) => {
                       if (e.key === "Enter") void handleSaveBm();
                     }}
-                    className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    className="min-w-0 flex-1 rounded-sm border border-line-strong bg-sunken px-2 py-1 text-xs text-ink placeholder:text-ink-subtle focus:border-brass focus:outline-none"
                   />
                   <button
                     type="button"
                     data-testid="bookmark-save-btn"
                     onClick={() => void handleSaveBm()}
-                    className="inline-flex items-center gap-1 rounded-md bg-sky-500 px-2 py-1 font-semibold text-slate-950 hover:bg-sky-400"
+                    className="inline-flex items-center gap-1 rounded-sm bg-ink px-2 py-1 font-semibold text-ink-on-solid transition hover:bg-ink/90"
                   >
-                    <Plus className="h-3 w-3" />
+                    <Plus className="h-3 w-3 text-brass" />
                     Save
                   </button>
                 </div>
 
                 {(meta?.bookmarks?.length ?? 0) === 0 ? (
-                  <p className="py-2 text-center text-[11px] text-slate-500">
+                  <p className="py-2 text-center text-[11px] text-ink-subtle">
                     Zoom to any region and save a bookmark to jump back or export regional crops.
                   </p>
                 ) : (
@@ -405,7 +421,7 @@ export const TopBar = memo(function TopBar({
                       <div
                         key={bm.id}
                         data-testid={`bookmark-item-${bm.name}`}
-                        className="flex items-center justify-between gap-1 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1.5"
+                        className="flex items-center justify-between gap-1 rounded-sm border border-line bg-sunken/70 px-2 py-1.5"
                       >
                         <button
                           type="button"
@@ -415,10 +431,10 @@ export const TopBar = memo(function TopBar({
                           }}
                           className="min-w-0 flex-1 text-left"
                         >
-                          <div className="truncate font-medium text-slate-200 hover:text-sky-300">
+                          <div className="truncate font-medium text-ink hover:text-brass">
                             {bm.name}
                           </div>
-                          <div className="font-mono text-[10px] text-slate-500">
+                          <div className="font-mono text-[10px] text-ink-subtle">
                             {bm.center_lat_deg.toFixed(0)}°, {bm.center_lon_deg.toFixed(0)}° ·{" "}
                             {bm.zoom.toFixed(1)}×
                           </div>
@@ -427,7 +443,7 @@ export const TopBar = memo(function TopBar({
                           type="button"
                           title="Delete bookmark"
                           onClick={() => onDeleteBookmark(bm.id)}
-                          className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                          className="rounded-xs p-1 text-ink-subtle transition hover:bg-hover hover:text-danger"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -441,10 +457,10 @@ export const TopBar = memo(function TopBar({
         </div>
       </div>
 
-      {/* Right Actions: Export + Split Sim-Res / Simulate + Zen */}
-      <div className="flex items-center gap-2">
+      {/* Right Actions: Export + Split Sim-Res / Simulate + Theme + Zen */}
+      <div className="flex items-center gap-1.5">
         {simRunning && simProgress && (
-          <div data-testid="sim-progress" className="flex items-center gap-1.5 text-xs text-sky-300">
+          <div data-testid="sim-progress" className="flex items-center gap-1.5 text-xs text-brass">
             <Activity className="h-3.5 w-3.5 animate-pulse" />
             <span className="hidden xl:inline">
               {simProgress.stage_label} ({Math.round(simProgress.fraction * 100)}%)
@@ -457,13 +473,13 @@ export const TopBar = memo(function TopBar({
           data-testid="export-btn"
           title="Creator & Game-Dev Export Pack (⇧⌘E)"
           onClick={onOpenExport}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
+          className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
         >
-          <Download className="h-3 w-3 text-sky-400" />
+          <Download className="h-3 w-3 text-brass" />
           <span className="hidden sm:inline">Export</span>
         </button>
 
-        <div className="flex items-center overflow-hidden rounded-md border border-sky-500/50 bg-slate-950 shadow-xs">
+        <div className="flex items-center overflow-hidden rounded-sm border border-line-strong bg-sunken">
           <select
             aria-label="Simulation grid resolution"
             data-testid="sim-res-select"
@@ -477,7 +493,7 @@ export const TopBar = memo(function TopBar({
                 onChangeSimGrid({ width: w, height: h });
               }
             }}
-            className="h-6.5 border-r border-slate-800 bg-slate-900 px-1.5 font-mono text-[10px] text-slate-300 focus:outline-none disabled:opacity-50"
+            className="h-6.5 border-r border-line bg-panel-raised px-1.5 font-mono text-[10px] text-ink-muted focus:outline-none disabled:opacity-50"
           >
             {SIM_GRID_PRESETS.map((preset) => (
               <option key={preset.id} value={`${preset.width}x${preset.height}`}>
@@ -491,28 +507,39 @@ export const TopBar = memo(function TopBar({
             title="Run climate & hydrology simulation (⌘↵)"
             disabled={simRunning || !meta}
             onClick={onSimulate}
-            className="relative inline-flex h-6.5 items-center gap-1.5 bg-sky-500 px-2.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {simStale && (
               <span
                 title="Parameters or terrain changed since last simulation"
-                className="h-2 w-2 rounded-full bg-amber-950 ring-2 ring-amber-300"
+                className="h-1.5 w-1.5 rounded-full bg-brass"
               />
             )}
-            <Play className="h-3 w-3 fill-current" />
+            <Play className="h-3 w-3 fill-brass text-brass" />
             <span>{simRunning ? "Simulating..." : "Simulate"}</span>
           </button>
         </div>
 
         <button
           type="button"
+          data-testid="theme-toggle-btn"
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          title={theme === "dark" ? "Light theme (Atlas Plate)" : "Dark theme (Obsidian Slate)"}
+          onClick={onToggleTheme}
+          className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-sm border border-line-strong bg-panel-raised text-ink-muted transition hover:bg-hover hover:text-ink"
+        >
+          {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        </button>
+
+        <button
+          type="button"
           data-testid="zen-mode-btn"
           title="Toggle Zen Focus Mode (Tab)"
           onClick={onToggleZen}
-          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition ${
+          className={`inline-flex items-center gap-1 rounded-sm border px-2 py-1 text-xs font-medium transition ${
             isZen
-              ? "border-sky-500/50 bg-sky-500/20 text-sky-300"
-              : "border-slate-700/80 bg-slate-800/70 text-slate-300 hover:bg-slate-800"
+              ? "border-brass-line bg-brass-soft text-brass"
+              : "border-line-strong bg-panel-raised text-ink-muted hover:bg-hover hover:text-ink"
           }`}
         >
           <Maximize2 className="h-3 w-3" />

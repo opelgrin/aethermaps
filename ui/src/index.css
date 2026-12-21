@@ -1,5 +1,190 @@
 @import "tailwindcss";
 
+/*
+ * AetherMaps Cartographic Design System
+ * -------------------------------------
+ * Two restrained, low-saturation themes derived from physical atlas materials so
+ * UI chrome recedes cleanly and the map's color ramps carry the full chroma budget:
+ *   - Dark  ("Obsidian Slate"): neutral warm-graphite drafting surface + ivory ink
+ *   - Light ("Atlas Plate"):    neutral warm-stone rag paper + charcoal India ink
+ * Accents: burnished brass (focus, pins, compass marks) & muted verdigris (data/hydro).
+ *
+ * Theme switching stays 100% CSP-safe (no inline script in index.html):
+ * `:root` defaults to Dark, `@media (prefers-color-scheme: light)` switches when no
+ * explicit `data-theme` override is set, and `[data-theme="dark" | "light"]` overrides.
+ */
+
+:root {
+  color-scheme: dark;
+
+  --aether-canvas: #0d0e0f;
+  --aether-panel: #161715;
+  --aether-panel-raised: #1f201d;
+  --aether-sunken: #111210;
+  --aether-hover: #262823;
+  --aether-backdrop: #080908;
+
+  --aether-line: #2d2f29;
+  --aether-line-strong: #43463d;
+
+  --aether-ink: #e8e4da;
+  --aether-ink-on-solid: #141513;
+  --aether-ink-muted: #a6a094;
+  --aether-ink-subtle: #8b8579;
+
+  --aether-brass: #c49c57;
+  --aether-brass-soft: #2c2417;
+  --aether-brass-line: #6e5730;
+
+  --aether-verdigris: #6aa0a4;
+  --aether-verdigris-soft: #172728;
+  --aether-verdigris-line: #3b6366;
+
+  --aether-terracotta: #d9825b;
+  --aether-precip: #659db8;
+
+  --aether-danger: #de847c;
+  --aether-danger-soft: #2a1817;
+  --aether-danger-line: #6f3a36;
+
+  --aether-success: #7eb08e;
+  --aether-success-soft: #17261c;
+  --aether-success-line: #3b5e47;
+
+  --aether-pin-ring: #f5f2ea;
+  --aether-shadow: 0 12px 32px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.36);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --aether-canvas: #dcd7cd;
+    --aether-panel: #f4f1eb;
+    --aether-panel-raised: #faf8f4;
+    --aether-sunken: #e8e3d9;
+    --aether-hover: #dfd9cd;
+    --aether-backdrop: #1e1c17;
+
+    --aether-line: #cec8bc;
+    --aether-line-strong: #b0a99b;
+
+    --aether-ink: #1f1d19;
+    --aether-ink-on-solid: #faf8f4;
+    --aether-ink-muted: #524e45;
+    --aether-ink-subtle: #6d685d;
+
+    --aether-brass: #8a6223;
+    --aether-brass-soft: #ece2cf;
+    --aether-brass-line: #c2a778;
+
+    --aether-verdigris: #295c60;
+    --aether-verdigris-soft: #dce7e7;
+    --aether-verdigris-line: #8fb2b4;
+
+    --aether-terracotta: #aa4c2e;
+    --aether-precip: #356c85;
+
+    --aether-danger: #983a34;
+    --aether-danger-soft: #f5e4e2;
+    --aether-danger-line: #d4a09c;
+
+    --aether-success: #2c6242;
+    --aether-success-soft: #e0ede4;
+    --aether-success-line: #95bca3;
+
+    --aether-pin-ring: #faf8f4;
+    --aether-shadow: 0 10px 28px rgba(31, 29, 25, 0.14), 0 1px 3px rgba(31, 29, 25, 0.1);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --aether-canvas: #dcd7cd;
+  --aether-panel: #f4f1eb;
+  --aether-panel-raised: #faf8f4;
+  --aether-sunken: #e8e3d9;
+  --aether-hover: #dfd9cd;
+  --aether-backdrop: #1e1c17;
+
+  --aether-line: #cec8bc;
+  --aether-line-strong: #b0a99b;
+
+  --aether-ink: #1f1d19;
+  --aether-ink-on-solid: #faf8f4;
+  --aether-ink-muted: #524e45;
+  --aether-ink-subtle: #6d685d;
+
+  --aether-brass: #8a6223;
+  --aether-brass-soft: #ece2cf;
+  --aether-brass-line: #c2a778;
+
+  --aether-verdigris: #295c60;
+  --aether-verdigris-soft: #dce7e7;
+  --aether-verdigris-line: #8fb2b4;
+
+  --aether-terracotta: #aa4c2e;
+  --aether-precip: #356c85;
+
+  --aether-danger: #983a34;
+  --aether-danger-soft: #f5e4e2;
+  --aether-danger-line: #d4a09c;
+
+  --aether-success: #2c6242;
+  --aether-success-soft: #e0ede4;
+  --aether-success-line: #95bca3;
+
+  --aether-pin-ring: #faf8f4;
+  --aether-shadow: 0 10px 28px rgba(31, 29, 25, 0.14), 0 1px 3px rgba(31, 29, 25, 0.1);
+}
+
+@theme inline {
+  --color-canvas: var(--aether-canvas);
+  --color-panel: var(--aether-panel);
+  --color-panel-raised: var(--aether-panel-raised);
+  --color-sunken: var(--aether-sunken);
+  --color-hover: var(--aether-hover);
+  --color-backdrop: var(--aether-backdrop);
+
+  --color-line: var(--aether-line);
+  --color-line-strong: var(--aether-line-strong);
+
+  --color-ink: var(--aether-ink);
+  --color-ink-on-solid: var(--aether-ink-on-solid);
+  --color-ink-muted: var(--aether-ink-muted);
+  --color-ink-subtle: var(--aether-ink-subtle);
+
+  --color-brass: var(--aether-brass);
+  --color-brass-soft: var(--aether-brass-soft);
+  --color-brass-line: var(--aether-brass-line);
+
+  --color-verdigris: var(--aether-verdigris);
+  --color-verdigris-soft: var(--aether-verdigris-soft);
+  --color-verdigris-line: var(--aether-verdigris-line);
+
+  --color-terracotta: var(--aether-terracotta);
+  --color-precip: var(--aether-precip);
+
+  --color-danger: var(--aether-danger);
+  --color-danger-soft: var(--aether-danger-soft);
+  --color-danger-line: var(--aether-danger-line);
+
+  --color-success: var(--aether-success);
+  --color-success-soft: var(--aether-success-soft);
+  --color-success-line: var(--aether-success-line);
+
+  --color-pin-ring: var(--aether-pin-ring);
+
+  --font-display: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif;
+  --font-sans: "Inter", "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  --font-mono: "IBM Plex Mono", "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo,
+    Monaco, Consolas, monospace;
+
+  --shadow-atlas: var(--aether-shadow);
+}
+
 @layer base {
   html,
   body,
@@ -7,5 +192,35 @@
     height: 100%;
     width: 100%;
     overflow: hidden;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--aether-canvas);
+    color: var(--aether-ink);
+  }
+
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Subtle hairline scrollbars matching active theme */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--aether-line-strong) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--aether-line-strong);
+    border-radius: 3px;
   }
 }

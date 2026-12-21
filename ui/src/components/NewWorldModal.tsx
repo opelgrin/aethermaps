@@ -617,10 +617,10 @@ export function NewWorldModal({
       maxWidthClass="max-w-5xl"
     >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-2.5">
+        <div className="flex items-center justify-between border-b border-line bg-panel px-5 py-2.5">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">New Project</h2>
-            <p className="text-[11px] text-slate-400">
+            <h2 className="text-sm font-semibold text-ink">New Project</h2>
+            <p className="text-[11px] text-ink-muted">
               Configure world terrain source, edit/simulation grids, and initial planetary climate.
             </p>
           </div>
@@ -628,7 +628,7 @@ export function NewWorldModal({
             type="button"
             aria-label="Close modal"
             onClick={onClose}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink"
           >
             <X className="h-4 w-4" />
           </button>
@@ -637,7 +637,7 @@ export function NewWorldModal({
         {/* Two-Column Studio Dialog Body */}
         <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[1.2fr_1fr]">
           {/* Left Column: Terrain Source */}
-          <div className="flex flex-col border-b border-slate-800 md:border-r md:border-b-0">
+          <div className="flex flex-col border-b border-line md:border-r md:border-b-0">
             <Tabs.Root
               value={tab}
               onValueChange={(v) =>
@@ -645,11 +645,11 @@ export function NewWorldModal({
               }
               className="flex flex-1 flex-col"
             >
-              <Tabs.List className="grid grid-cols-3 gap-1 border-b border-slate-800 bg-slate-950/60 px-3.5 py-1.5 text-xs">
+              <Tabs.List className="grid grid-cols-3 gap-1 border-b border-line bg-sunken/60 px-3.5 py-1.5 text-xs">
                 <Tabs.Trigger
                   value="procedural"
                   data-testid="new-world-tab-procedural"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-slate-400 transition data-[state=active]:bg-sky-500/20 data-[state=active]:text-sky-300"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
                 >
                   <Mountain className="h-3.5 w-3.5" />
                   <span>Procedural</span>
@@ -657,7 +657,7 @@ export function NewWorldModal({
                 <Tabs.Trigger
                   value="import"
                   data-testid="new-world-tab-import"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-slate-400 transition data-[state=active]:bg-sky-500/20 data-[state=active]:text-sky-300"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
                 >
                   <ImageUp className="h-3.5 w-3.5" />
                   <span>Heightmap PNG</span>
@@ -665,7 +665,7 @@ export function NewWorldModal({
                 <Tabs.Trigger
                   value="blank"
                   data-testid="new-world-tab-blank"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 font-medium text-slate-400 transition data-[state=active]:bg-sky-500/20 data-[state=active]:text-sky-300"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
                 >
                   <Waves className="h-3.5 w-3.5" />
                   <span>Blank Ocean</span>
@@ -675,7 +675,7 @@ export function NewWorldModal({
               <div className="flex flex-1 flex-col gap-2 p-3 text-xs">
                 <Tabs.Content value="procedural" className="flex flex-col gap-2">
                   <div>
-                    <div className="mb-1.5 text-[11px] font-medium text-slate-400">
+                    <div className="mb-1.5 text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase">
                       Landform Archetype
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
@@ -685,36 +685,36 @@ export function NewWorldModal({
                           type="button"
                           data-testid={`archetype-${a.id}`}
                           onClick={() => setArchetype(a.id)}
-                          className={`flex flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition ${
+                          className={`flex flex-col items-start rounded-sm border px-2.5 py-1.5 text-left transition ${
                             archetype === a.id
-                              ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                              : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                              ? "border-brass-line bg-brass-soft/65 text-ink"
+                              : "border-line bg-sunken/60 text-ink-muted hover:border-line-strong hover:text-ink"
                           }`}
                         >
-                          <span className="font-medium">{a.label}</span>
-                          <span className="text-[10px] text-slate-400">{a.desc}</span>
+                          <span className="font-medium text-ink">{a.label}</span>
+                          <span className="text-[10px] text-ink-muted">{a.desc}</span>
                         </button>
                       ))}
                       <button
                         type="button"
                         data-testid="archetype-custom"
                         onClick={() => setArchetype("custom")}
-                        className={`col-span-2 flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                        className={`col-span-2 flex items-center justify-between rounded-sm border px-2.5 py-1.5 text-left transition ${
                           archetype === "custom"
-                            ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                            : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                            ? "border-brass-line bg-brass-soft/65 text-ink"
+                            : "border-line bg-sunken/60 text-ink-muted hover:border-line-strong hover:text-ink"
                         }`}
                       >
                         <div className="flex items-center gap-2">
-                          <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+                          <SlidersHorizontal className="h-3.5 w-3.5 text-brass" />
                           <div>
-                            <div className="font-medium">Custom Generator</div>
-                            <div className="text-[10px] text-slate-400">
+                            <div className="font-medium text-ink">Custom Generator</div>
+                            <div className="text-[10px] text-ink-muted">
                               Tune ocean coverage, continent layout, coastlines &amp; mountains
                             </div>
                           </div>
                         </div>
-                        <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        <span className="rounded-xs border border-line bg-panel-raised px-1.5 py-0.5 font-mono text-[9px] text-ink-muted">
                           7 controls
                         </span>
                       </button>
@@ -722,7 +722,7 @@ export function NewWorldModal({
                   </div>
 
                   <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">
+                    <label className="mb-1 block text-[11px] text-ink-muted">
                       Deterministic Seed
                     </label>
                     <div className="flex gap-1.5">
@@ -730,13 +730,13 @@ export function NewWorldModal({
                         type="number"
                         value={seedText}
                         onChange={(e) => setSeedText(e.target.value)}
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="w-full rounded-sm border border-line-strong bg-sunken px-2.5 py-1.5 font-mono text-ink focus:border-brass focus:outline-none"
                       />
                       <button
                         type="button"
                         title="Randomize seed"
                         onClick={() => setSeedText(String(Math.floor(Math.random() * 999_999) + 1))}
-                        className="rounded-md border border-slate-700 bg-slate-800 px-2.5 text-slate-200 hover:bg-slate-700"
+                        className="rounded-sm border border-line-strong bg-panel px-2.5 text-ink-muted transition hover:bg-hover hover:text-ink"
                       >
                         <Dices className="h-3.5 w-3.5" />
                       </button>
@@ -746,7 +746,7 @@ export function NewWorldModal({
                   {archetype === "custom" && (
                     <div
                       data-testid="custom-terrain-panel"
-                      className="flex flex-col gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5"
+                      className="flex flex-col gap-2 rounded-sm border border-line bg-sunken/60 p-2.5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
                         <div className="flex flex-wrap gap-1">
@@ -765,10 +765,10 @@ export function NewWorldModal({
                                 type="button"
                                 data-testid={`custom-preset-${preset.id}`}
                                 onClick={() => setCustomParams(preset.params)}
-                                className={`rounded border px-2 py-0.5 text-[10px] font-medium transition ${
+                                className={`rounded-xs border px-2 py-0.5 text-[10px] font-medium transition ${
                                   active
-                                    ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                                    : "border-slate-700/80 bg-slate-900 text-slate-300 hover:border-sky-500/50 hover:text-sky-200"
+                                    ? "border-brass-line bg-brass-soft text-brass"
+                                    : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
                                 }`}
                               >
                                 {preset.label}
@@ -780,7 +780,7 @@ export function NewWorldModal({
                           type="button"
                           title="Reset custom parameters to Earth-like defaults"
                           onClick={() => setCustomParams(DEFAULT_CUSTOM_TERRAIN_PARAMS)}
-                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                          className="inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[10px] text-ink-subtle transition hover:bg-hover hover:text-ink"
                         >
                           <RotateCcw className="h-2.5 w-2.5" />
                           <span>Reset</span>
@@ -837,12 +837,12 @@ export function NewWorldModal({
                         />
                       </div>
 
-                      <div className="border-t border-slate-800/80 pt-2">
+                      <div className="border-t border-line pt-2">
                         <button
                           type="button"
                           data-testid="custom-more-options-toggle"
                           onClick={() => setShowMoreCustom((prev) => !prev)}
-                          className="flex w-full items-center justify-between text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                          className="flex w-full items-center justify-between text-[11px] font-medium text-ink-muted transition hover:text-ink"
                         >
                           <span>More Options (Latitude &amp; Continental Shelves)</span>
                           {showMoreCustom ? (
@@ -879,16 +879,16 @@ export function NewWorldModal({
                 </Tabs.Content>
 
                 <Tabs.Content value="import" className="flex flex-col gap-3">
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-slate-700 bg-slate-950/60 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2 rounded-sm border border-dashed border-line-strong bg-sunken/60 px-3 py-2.5">
                     <div className="min-w-0">
-                      <div className="font-medium text-slate-200">
+                      <div className="font-medium text-ink">
                         {pngFilename ?? "Select 8-bit or 16-bit PNG heightmap"}
                       </div>
-                      <div className="text-[10px] text-slate-400">
+                      <div className="text-[10px] text-ink-muted">
                         Equirectangular grayscale; bilinear-resampled with seamless ±180° wrap
                       </div>
                     </div>
-                    <label className="shrink-0 cursor-pointer rounded-md bg-slate-800 px-3 py-1.5 font-medium text-slate-100 hover:bg-slate-700">
+                    <label className="shrink-0 cursor-pointer rounded-sm border border-line-strong bg-panel-raised px-3 py-1.5 font-medium text-ink transition hover:bg-hover">
                       <span>Browse…</span>
                       <input
                         type="file"
@@ -901,7 +901,7 @@ export function NewWorldModal({
                   </div>
 
                   {previewBitmap && (
-                    <div className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
+                    <div className="overflow-hidden rounded-sm border border-line bg-sunken">
                       <canvas
                         ref={previewCanvasRef}
                         data-testid="heightmap-preview-canvas"
@@ -912,25 +912,25 @@ export function NewWorldModal({
 
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">
+                      <label className="mb-1 block text-[11px] text-ink-muted">
                         Min Depth (m)
                       </label>
                       <input
                         type="number"
                         value={minElevText}
                         onChange={(e) => setMinElevText(e.target.value)}
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="w-full rounded-sm border border-line-strong bg-sunken px-2 py-1 font-mono text-ink focus:border-brass focus:outline-none"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">
+                      <label className="mb-1 block text-[11px] text-ink-muted">
                         Max Peak (m)
                       </label>
                       <input
                         type="number"
                         value={maxElevText}
                         onChange={(e) => setMaxElevText(e.target.value)}
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
+                        className="w-full rounded-sm border border-line-strong bg-sunken px-2 py-1 font-mono text-ink focus:border-brass focus:outline-none"
                       />
                     </div>
                   </div>
@@ -945,24 +945,24 @@ export function NewWorldModal({
                     onChange={setSeaLevelNorm}
                   />
 
-                  <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-300">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-sm border border-line bg-sunken/60 px-3 py-2 text-[11px] text-ink-muted">
                     <input
                       type="checkbox"
                       data-testid="auto-bathymetry-checkbox"
                       checked={autoBathymetry}
                       onChange={(e) => setAutoBathymetry(e.target.checked)}
-                      className="h-3.5 w-3.5 rounded accent-sky-500"
+                      className="h-3.5 w-3.5 rounded-xs accent-verdigris"
                     />
                     <span>
-                      <strong className="font-medium text-slate-200">Auto-Bathymetry:</strong>{" "}
-                      synthesize continental shelves & abyssal relief from coastlines
+                      <strong className="font-medium text-ink">Auto-Bathymetry:</strong>{" "}
+                      synthesize continental shelves &amp; abyssal relief from coastlines
                     </span>
                   </label>
                 </Tabs.Content>
 
                 <Tabs.Content value="blank" className="flex flex-col gap-3">
                   <div>
-                    <label className="mb-1 block text-[11px] text-slate-400">
+                    <label className="mb-1 block text-[11px] text-ink-muted">
                       Initial Seabed Depth (m)
                     </label>
                     <input
@@ -972,14 +972,20 @@ export function NewWorldModal({
                       min={-9500}
                       step={250}
                       onChange={(e) => setBlankDepthText(e.target.value)}
-                      className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
+                      className="w-full rounded-sm border border-line-strong bg-sunken px-2.5 py-1.5 font-mono text-ink focus:border-brass focus:outline-none"
                     />
                   </div>
-                  <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-[11px] text-slate-400">
+                  <p className="rounded-sm border border-line bg-sunken/60 p-3 text-[11px] leading-relaxed text-ink-muted">
                     Starts with a uniform abyssal ocean canvas ready to sculpt continents, mountain
                     chains, and archipelagos from scratch with brushes{" "}
-                    <kbd className="rounded bg-slate-800 px-1 font-mono text-[10px]">1</kbd>–
-                    <kbd className="rounded bg-slate-800 px-1 font-mono text-[10px]">6</kbd>.
+                    <kbd className="rounded-xs border border-line bg-panel-raised px-1 font-mono text-[10px] text-ink">
+                      1
+                    </kbd>
+                    –
+                    <kbd className="rounded-xs border border-line bg-panel-raised px-1 font-mono text-[10px] text-ink">
+                      6
+                    </kbd>
+                    .
                   </p>
                 </Tabs.Content>
               </div>
@@ -987,10 +993,10 @@ export function NewWorldModal({
           </div>
 
           {/* Right Column: Live Preview, Project, Grid & Planetary Settings */}
-          <div className="flex flex-col gap-2 bg-slate-950/40 p-3 text-xs">
+          <div className="flex flex-col gap-2 bg-sunken/40 p-3 text-xs">
             {/* Live Rust-backed Equirectangular Preview (stays pinned while adjusting sliders) */}
             {tab === "procedural" && onPreviewTerrain && (
-              <div className="relative overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
+              <div className="relative overflow-hidden rounded-sm border border-line bg-sunken">
                 <canvas
                   ref={terrainPreviewCanvasRef}
                   data-testid="terrain-preview-canvas"
@@ -998,10 +1004,10 @@ export function NewWorldModal({
                 />
                 <div
                   data-testid="terrain-preview-stats"
-                  className="flex items-center justify-between border-t border-slate-800/80 bg-slate-950/90 px-2.5 py-1 font-mono text-[10px] text-slate-400"
+                  className="flex items-center justify-between border-t border-line bg-panel px-2.5 py-1 font-mono text-[10px] text-ink-muted"
                 >
                   {previewError ? (
-                    <span className="truncate text-rose-300">{previewError}</span>
+                    <span className="truncate text-danger">{previewError}</span>
                   ) : previewStats ? (
                     <span>
                       {Math.round(previewStats.oceanPct)}% ocean · {Math.round(previewStats.minM)} m
@@ -1010,7 +1016,7 @@ export function NewWorldModal({
                   ) : (
                     <span>Generating preview…</span>
                   )}
-                  <span className="text-slate-500">
+                  <span className="text-ink-subtle">
                     {previewLoading ? "Updating…" : "256×128 live preview"}
                   </span>
                 </div>
@@ -1018,7 +1024,7 @@ export function NewWorldModal({
             )}
 
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">
+              <label className="mb-1 block text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase">
                 Project Name
               </label>
               <input
@@ -1029,12 +1035,12 @@ export function NewWorldModal({
                   setProjectName(e.target.value);
                   setNameTouched(true);
                 }}
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 focus:border-sky-500 focus:outline-none"
+                className="w-full rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-ink focus:border-brass focus:outline-none"
               />
             </div>
 
             <div>
-              <div className="mb-1.5 text-[11px] font-medium text-slate-400">
+              <div className="mb-1.5 text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase">
                 Edit Grid Resolution
               </div>
               <div className="grid grid-cols-3 gap-1.5">
@@ -1044,21 +1050,21 @@ export function NewWorldModal({
                     type="button"
                     data-testid={`res-btn-${r.width}`}
                     onClick={() => setResIdx(idx)}
-                    className={`flex flex-col items-start rounded-lg border px-2 py-1.5 text-left transition ${
+                    className={`flex flex-col items-start rounded-sm border px-2 py-1.5 text-left transition ${
                       resIdx === idx
-                        ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                        : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
+                        ? "border-brass-line bg-brass-soft/65 text-ink"
+                        : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
                     }`}
                   >
-                    <span className="font-mono text-[10px] font-semibold">{r.label}</span>
-                    <span className="text-[9px] text-slate-400">{r.hint}</span>
+                    <span className="font-mono text-[10px] font-semibold text-ink">{r.label}</span>
+                    <span className="text-[9px] text-ink-muted">{r.hint}</span>
                   </button>
                 ))}
               </div>
             </div>
 
             <div>
-              <div className="mb-1 text-[11px] font-medium text-slate-400">
+              <div className="mb-1 text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase">
                 Simulation Grid Resolution
               </div>
               <div className="grid grid-cols-4 gap-1.5">
@@ -1068,16 +1074,16 @@ export function NewWorldModal({
                     type="button"
                     data-testid={`new-sim-res-${s.width}`}
                     onClick={() => setSimIdx(idx)}
-                    className={`flex flex-col items-start rounded-lg border px-1.5 py-1 text-left transition ${
+                    className={`flex flex-col items-start rounded-sm border px-1.5 py-1 text-left transition ${
                       simIdx === idx
-                        ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                        : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
+                        ? "border-brass-line bg-brass-soft/65 text-ink"
+                        : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
                     }`}
                   >
-                    <span className="font-mono text-[10px] font-semibold">
+                    <span className="font-mono text-[10px] font-semibold text-ink">
                       {s.width}×{s.height}
                     </span>
-                    <span className="truncate text-[9px] text-slate-400">
+                    <span className="truncate text-[9px] text-ink-muted">
                       {s.hint.split(" · ")[0]}
                     </span>
                   </button>
@@ -1086,8 +1092,8 @@ export function NewWorldModal({
             </div>
 
             <div>
-              <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-slate-400">
-                <Sparkles className="h-3 w-3 text-sky-400" />
+              <div className="mb-1 flex items-center gap-1 text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase">
+                <Sparkles className="h-3 w-3 text-brass" />
                 <span>Planetary Climate Preset</span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
@@ -1097,14 +1103,14 @@ export function NewWorldModal({
                     type="button"
                     data-testid={`climate-preset-${preset.id}`}
                     onClick={() => setClimatePresetId(preset.id)}
-                    className={`flex flex-col items-start rounded-lg border px-2 py-1 text-left transition ${
+                    className={`flex flex-col items-start rounded-sm border px-2 py-1 text-left transition ${
                       climatePresetId === preset.id
-                        ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                        : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
+                        ? "border-brass-line bg-brass-soft/65 text-ink"
+                        : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
                     }`}
                   >
-                    <span className="text-[11px] font-medium">{preset.label}</span>
-                    <span className="text-[9px] text-slate-400">{preset.desc}</span>
+                    <span className="text-[11px] font-medium text-ink">{preset.label}</span>
+                    <span className="text-[9px] text-ink-muted">{preset.desc}</span>
                   </button>
                 ))}
               </div>
@@ -1114,13 +1120,13 @@ export function NewWorldModal({
         </div>
 
         {localError && (
-          <div className="mx-5 mt-3 rounded-md border border-rose-800 bg-rose-950/80 px-3 py-1.5 text-[11px] text-rose-200">
+          <div className="mx-5 mt-3 rounded-sm border border-danger-line bg-danger-soft px-3 py-1.5 text-[11px] text-danger">
             {localError}
           </div>
         )}
 
         {/* Footer */}
-        <div className="flex items-center justify-between gap-2 border-t border-slate-800 bg-slate-950/60 px-5 py-2.5">
+        <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-5 py-2.5">
           <button
             type="button"
             data-testid="open-project-from-modal-btn"
@@ -1128,21 +1134,21 @@ export function NewWorldModal({
               onClose();
               onOpenProject();
             }}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-sm border border-line-strong bg-panel-raised px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-hover"
           >
-            <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+            <FolderOpen className="h-3.5 w-3.5 text-brass" />
             <span>Open .aether…</span>
           </button>
 
           <div className="flex items-center gap-3">
             {tab !== "blank" && (
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted hover:text-ink">
                 <input
                   type="checkbox"
                   data-testid="auto-simulate-checkbox"
                   checked={autoSimulate}
                   onChange={(e) => setAutoSimulate(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded accent-sky-500"
+                  className="h-3.5 w-3.5 rounded-xs accent-brass"
                 />
                 <span>Auto-simulate climate</span>
               </label>
@@ -1150,7 +1156,7 @@ export function NewWorldModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              className="rounded-sm border border-line-strong px-3 py-1.5 text-xs font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
             >
               Cancel
             </button>
@@ -1159,7 +1165,7 @@ export function NewWorldModal({
               data-testid="create-world-submit-btn"
               disabled={busy}
               onClick={() => void handleSubmit()}
-              className="rounded-md bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-sm bg-ink px-4 py-1.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy ? "Creating..." : tab === "import" ? "Import & Create" : "Create Project"}
             </button>

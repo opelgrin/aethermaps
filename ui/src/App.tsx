@@ -25,6 +25,13 @@ import {
   isEditableEventTarget,
 } from "./lib/hotkeys";
 import type { ActiveTool, BrushSettings } from "./lib/hotkeys";
+import {
+  applyThemePreference,
+  persistThemePreference,
+  readStoredThemePreference,
+  resolveTheme,
+} from "./lib/theme";
+import type { ResolvedTheme, ThemePreference } from "./lib/theme";
 import type { ViewMode } from "./webgl/types";
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
@@ -84,6 +91,28 @@ export function App() {
   const [brushSettings, setBrushSettings] = useState<BrushSettings>(DEFAULT_BRUSH_SETTINGS);
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [themePref, setThemePref] = useState<ThemePreference>(() => readStoredThemePreference());
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveTheme(readStoredThemePreference()),
+  );
+
+  useEffect(() => {
+    applyThemePreference(themePref);
+    if (themePref !== "system" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => setResolvedTheme(applyThemePreference("system"));
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [themePref]);
+
+  const toggleTheme = useCallback(() => {
+    const next: ResolvedTheme = resolvedTheme === "dark" ? "light" : "dark";
+    persistThemePreference(next);
+    setThemePref(next);
+    setResolvedTheme(applyThemePreference(next));
+  }, [resolvedTheme]);
 
   const showToast = useCallback((msg: string) => setToastMessage(msg), []);
   useEffect(() => {
@@ -432,7 +461,7 @@ export function App() {
     <div
       data-testid="app-shell"
       data-runtime={runtimeMode}
-      className="flex h-full w-full flex-col bg-slate-950 text-slate-100"
+      className="flex h-full w-full flex-col bg-canvas text-ink"
     >
       {/* Hidden file input for opening .aether archives in browser / Playwright dev mode */}
       <input
@@ -462,6 +491,7 @@ export function App() {
         simProgress={session.simProgress}
         simStale={session.simStale}
         isZen={layout.isZen}
+        theme={resolvedTheme}
         appMenuOpen={appMenuOpen}
         bookmarksMenuOpen={bookmarksMenuOpen}
         onSetAppMenuOpen={setAppMenuOpen}
@@ -482,13 +512,14 @@ export function App() {
         onChangeSimGrid={session.updateSimGrid}
         onSimulate={simulate}
         onToggleZen={toggleZenMode}
+        onToggleTheme={toggleTheme}
       />
 
       {session.errorMessage && (
         <div
           role="alert"
           data-testid="error-banner"
-          className="border-b border-rose-800 bg-rose-950/90 px-4 py-1.5 text-xs text-rose-200"
+          className="border-b border-danger-line bg-danger-soft px-4 py-1.5 text-xs text-danger"
         >
           {session.errorMessage}
         </div>
@@ -585,7 +616,7 @@ export function App() {
       </div>
 
       {toastMessage && (
-        <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900/95 px-3 py-1.5 text-xs text-slate-200 shadow-xl backdrop-blur-md">
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-sm border border-line-strong bg-panel-raised/96 px-3 py-1.5 text-xs text-ink shadow-atlas backdrop-blur-md">
           {toastMessage}
         </div>
       )}

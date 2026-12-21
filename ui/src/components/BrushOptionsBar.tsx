@@ -36,13 +36,13 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
   return (
     <div
       data-testid="brush-options-bar"
-      className="pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-xl border border-slate-700/70 bg-slate-950/86 px-2.5 py-1.5 text-xs whitespace-nowrap shadow-2xl backdrop-blur-md"
+      className="pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-xs whitespace-nowrap shadow-atlas backdrop-blur-md"
     >
-      <div className="flex items-center gap-1.5 font-semibold text-sky-300">
+      <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.06em] text-brass uppercase">
         <span>{meta?.shortLabel ?? brushKind}</span>
       </div>
 
-      <div className="h-3.5 w-px bg-slate-800" />
+      <div className="h-3.5 w-px bg-line" />
 
       <StudioSlider
         label="Size"
@@ -74,29 +74,29 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
         <StudioSlider
           label="Target"
           layout="inline"
-          accent="amber"
+          accent="verdigris"
           value={settings.targetElevationM}
           min={-4000}
           max={6000}
           step={100}
           valueText={`${settings.targetElevationM} m`}
           trackWidthClass="w-20"
-          valueWidthClass="w-14 text-amber-200"
+          valueWidthClass="w-14 text-verdigris"
           onChange={(targetElevationM) => onChange({ ...settings, targetElevationM })}
         />
       )}
 
       {/* Falloff */}
-      <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
+      <div className="flex items-center gap-0.5 rounded-sm border border-line bg-sunken p-0.5 text-[11px]">
         {FALLOFF_OPTIONS.map((opt) => (
           <button
             key={opt.value}
             type="button"
             onClick={() => onChange({ ...settings, falloff: opt.value })}
-            className={`rounded px-1.5 py-0.5 font-medium ${
+            className={`rounded-xs px-1.5 py-0.5 font-medium transition ${
               settings.falloff === opt.value
-                ? "bg-sky-500/20 text-sky-300"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-brass-soft text-brass"
+                : "text-ink-muted hover:text-ink"
             }`}
           >
             {opt.label}
@@ -105,16 +105,16 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
       </div>
 
       {/* Land/Ocean Lock */}
-      <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950/70 p-0.5 text-[11px]">
+      <div className="flex items-center gap-0.5 rounded-sm border border-line bg-sunken p-0.5 text-[11px]">
         {LOCK_OPTIONS.map((opt) => (
           <button
             key={opt.value}
             type="button"
             onClick={() => onChange({ ...settings, lock: opt.value })}
-            className={`rounded px-1.5 py-0.5 font-medium ${
+            className={`rounded-xs px-1.5 py-0.5 font-medium transition ${
               settings.lock === opt.value
-                ? "bg-emerald-500/20 text-emerald-300"
-                : "text-slate-400 hover:text-slate-200"
+                ? "bg-verdigris-soft text-verdigris"
+                : "text-ink-muted hover:text-ink"
             }`}
           >
             {opt.label}
@@ -126,7 +126,7 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
         type="button"
         title="Return to Inspect / Hand tool (V)"
         onClick={onExitBrush}
-        className="ml-auto rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+        className="ml-auto rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink"
       >
         <X className="h-3.5 w-3.5" />
       </button>
