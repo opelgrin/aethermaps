@@ -526,6 +526,7 @@ export function useWorldSession({
 
       simRunningRef.current = true;
       setSimRunning(true);
+      setSimProgress(null);
       setErrorMessage(null);
       try {
         const summary = await bridge.runSimulation(

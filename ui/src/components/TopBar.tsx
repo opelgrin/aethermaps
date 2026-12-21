@@ -1,6 +1,5 @@
 import { memo, useState } from "react";
 import {
-  Activity,
   Bookmark,
   ChevronDown,
   Download,
@@ -21,7 +20,7 @@ import {
 } from "lucide-react";
 
 import { SIM_GRID_PRESETS } from "../bridge";
-import type { RuntimeMode, SimProgress, ViewportBookmark, WorldMeta } from "../bridge";
+import type { RuntimeMode, ViewportBookmark, WorldMeta } from "../bridge";
 import type { ResolvedTheme } from "../lib/theme";
 import type { ViewMode } from "../webgl/types";
 import { AetherMark } from "./ui/AetherMark";
@@ -35,7 +34,6 @@ interface TopBarProps {
   viewMode: ViewMode;
   simGrid: { width: number; height: number };
   simRunning: boolean;
-  simProgress: SimProgress | null;
   simStale: boolean;
   isZen: boolean;
   theme: ResolvedTheme;
@@ -109,7 +107,6 @@ export const TopBar = memo(function TopBar({
   viewMode,
   simGrid,
   simRunning,
-  simProgress,
   simStale,
   isZen,
   theme,
@@ -157,7 +154,7 @@ export const TopBar = memo(function TopBar({
   };
 
   return (
-    <header className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-line bg-panel px-3">
+    <header className="relative z-30 flex h-11 shrink-0 items-center justify-between border-b border-line bg-panel px-3 whitespace-nowrap">
       {/* Left: App/File Menu + Project Title + Undo/Redo */}
       <div className="flex items-center gap-2">
         <div className="relative">
@@ -174,7 +171,7 @@ export const TopBar = memo(function TopBar({
             }`}
           >
             <AetherMark compact className="h-[18px] w-[18px] shrink-0" />
-            <span className="font-display text-[15px] font-semibold tracking-tight">
+            <span className="hidden font-display text-[15px] font-semibold tracking-tight xl:inline">
               AetherMaps
             </span>
             <ChevronDown className="h-3.5 w-3.5 text-ink-subtle" />
@@ -292,7 +289,7 @@ export const TopBar = memo(function TopBar({
                 {projectDirty && (
                   <span title="Unsaved changes" className="h-1.5 w-1.5 rounded-full bg-brass" />
                 )}
-                <span className="font-mono text-[10px] text-ink-subtle">
+                <span className="hidden font-mono text-[10px] text-ink-subtle xl:inline">
                   {meta.edit_width}×{meta.edit_height}
                 </span>
               </button>
@@ -374,7 +371,7 @@ export const TopBar = memo(function TopBar({
             }`}
           >
             <Bookmark className="h-3 w-3 text-brass" />
-            <span className="hidden sm:inline">Bookmarks</span>
+            <span className="hidden xl:inline">Bookmarks</span>
             {(meta?.bookmarks?.length ?? 0) > 0 && (
               <span className="rounded-xs border border-line bg-sunken px-1 font-mono text-[10px] text-brass">
                 {meta?.bookmarks.length}
@@ -463,15 +460,6 @@ export const TopBar = memo(function TopBar({
 
       {/* Right Actions: Export + Split Sim-Res / Simulate + Theme + Zen */}
       <div className="flex items-center gap-1.5">
-        {simRunning && simProgress && (
-          <div data-testid="sim-progress" className="flex items-center gap-1.5 text-xs text-brass">
-            <Activity className="h-3.5 w-3.5 animate-pulse" />
-            <span className="hidden xl:inline">
-              {simProgress.stage_label} ({Math.round(simProgress.fraction * 100)}%)
-            </span>
-          </div>
-        )}
-
         <button
           type="button"
           data-testid="export-btn"
@@ -480,7 +468,7 @@ export const TopBar = memo(function TopBar({
           className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
         >
           <Download className="h-3 w-3 text-brass" />
-          <span className="hidden sm:inline">Export</span>
+          <span className="hidden xl:inline">Export</span>
         </button>
 
         <div className="flex items-center overflow-hidden rounded-sm border border-line-strong bg-sunken">
@@ -513,14 +501,20 @@ export const TopBar = memo(function TopBar({
             onClick={onSimulate}
             className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {simStale && (
-              <span
-                title="Parameters or terrain changed since last simulation"
-                className="h-1.5 w-1.5 rounded-full bg-brass"
-              />
-            )}
+            {/* Dot and both labels always take space, so the button never changes width. */}
+            <span
+              title={simStale ? "Parameters or terrain changed since last simulation" : undefined}
+              className={`h-1.5 w-1.5 rounded-full bg-brass ${simStale ? "" : "invisible"}`}
+            />
             <Play className="h-3 w-3 fill-brass text-brass" />
-            <span>{simRunning ? "Simulating..." : "Simulate"}</span>
+            <span className="grid">
+              <span className={`col-start-1 row-start-1 ${simRunning ? "invisible" : ""}`}>
+                Simulate
+              </span>
+              <span className={`col-start-1 row-start-1 ${simRunning ? "" : "invisible"}`}>
+                Simulating...
+              </span>
+            </span>
           </button>
         </div>
 

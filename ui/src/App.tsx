@@ -12,6 +12,7 @@ import { TelemetryFooter } from "./components/TelemetryFooter";
 import type { TelemetryFooterHandle } from "./components/TelemetryFooter";
 import { TimelineBar } from "./components/TimelineBar";
 import { ToolRail } from "./components/ToolRail";
+import { SimProgressCard } from "./components/SimProgressCard";
 import { TopBar } from "./components/TopBar";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
@@ -555,7 +556,6 @@ export function App() {
         viewMode={viewMode}
         simGrid={session.simGrid}
         simRunning={session.simRunning}
-        simProgress={session.simProgress}
         simStale={session.simStale}
         isZen={layout.isZen}
         theme={resolvedTheme}
@@ -655,6 +655,17 @@ export function App() {
                 onChange={setBrushSettings}
                 onExitBrush={() => setActiveTool("inspect")}
               />
+            </div>
+          )}
+
+          {session.simRunning && (
+            <div
+              style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
+              className={`pointer-events-none absolute flex justify-center ${
+                showBrushBar ? "top-16" : "top-3"
+              } ${layout.resizingPanel !== null ? "" : "transition-[left,right] duration-150"}`}
+            >
+              <SimProgressCard progress={session.simProgress} />
             </div>
           )}
 
