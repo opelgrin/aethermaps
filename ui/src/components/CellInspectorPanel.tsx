@@ -444,7 +444,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
               value={params.sea_level_offset_m}
               min={PLANET_PARAM_BOUNDS.sea_level_offset_m.min}
               max={PLANET_PARAM_BOUNDS.sea_level_offset_m.max}
-              step={25}
+              step={PLANET_PARAM_BOUNDS.sea_level_offset_m.step}
               unit="m"
               onChange={(v) => onUpdateParam("sea_level_offset_m", v)}
             />

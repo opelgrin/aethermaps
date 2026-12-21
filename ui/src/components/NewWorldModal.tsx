@@ -290,7 +290,7 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
   {
     id: "earth",
     label: "Earth-like",
-    desc: "0 °C · 23.4° tilt · 1.0× moisture",
+    desc: `${DEFAULT_PLANET_PARAMS.global_temp_offset_c} °C · ${DEFAULT_PLANET_PARAMS.axial_tilt_deg.toFixed(1)}° tilt · ${DEFAULT_PLANET_PARAMS.moisture_factor.toFixed(1)}× moisture`,
     params: DEFAULT_PLANET_PARAMS,
   },
   {
@@ -309,8 +309,8 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
     label: "Greenhouse",
     desc: "+4.5 °C · +65 m sea · 1.25× moisture",
     params: {
+      ...DEFAULT_PLANET_PARAMS,
       global_temp_offset_c: 4.5,
-      axial_tilt_deg: 23.44,
       sea_level_offset_m: 65.0,
       moisture_factor: 1.25,
     },
@@ -318,12 +318,10 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
   {
     id: "high_tilt",
     label: "High Seasonality",
-    desc: "0 °C · 35° axial tilt · extreme summers",
+    desc: `${DEFAULT_PLANET_PARAMS.global_temp_offset_c} °C · ${PLANET_PARAM_BOUNDS.axial_tilt_deg.max}° axial tilt · extreme summers`,
     params: {
-      global_temp_offset_c: 0.0,
+      ...DEFAULT_PLANET_PARAMS,
       axial_tilt_deg: PLANET_PARAM_BOUNDS.axial_tilt_deg.max,
-      sea_level_offset_m: 0.0,
-      moisture_factor: 1.0,
     },
   },
 ];

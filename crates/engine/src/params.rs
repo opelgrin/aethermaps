@@ -30,6 +30,40 @@ pub const MAX_MOISTURE_FACTOR: f32 = 1.5;
 /// Default atmospheric moisture multiplier.
 pub const DEFAULT_MOISTURE_FACTOR: f32 = 1.0;
 
+/// One parameter field with its supported inclusive range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundedParam {
+    /// Field name, identical to the serialized key.
+    pub name: &'static str,
+    /// Current value of the field.
+    pub value: f32,
+    /// Minimum allowed value.
+    pub min: f32,
+    /// Maximum allowed value.
+    pub max: f32,
+}
+
+impl BoundedParam {
+    /// Rejects a value that is non-finite or outside `min..=max`.
+    pub(crate) fn check(self) -> Result<(), EngineError> {
+        let Self {
+            name,
+            value,
+            min,
+            max,
+        } = self;
+        if !value.is_finite() || value < min || value > max {
+            return Err(EngineError::InvalidParameter {
+                name,
+                value,
+                min,
+                max,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Four bounded Earth-like worldbuilding knobs.
 ///
 /// Planetary radius, gravity, and rotation rate stay fixed at Earth values;
@@ -58,33 +92,55 @@ impl Default for PlanetParams {
 }
 
 impl PlanetParams {
+    /// Every field with its supported range, in declaration order.
+    #[must_use]
+    pub fn bounded_fields(&self) -> [BoundedParam; 4] {
+        // Destructured so that adding a field without bounds fails to compile.
+        let Self {
+            global_temp_offset_c,
+            axial_tilt_deg,
+            sea_level_offset_m,
+            moisture_factor,
+        } = *self;
+        let param = |name, value, min, max| BoundedParam {
+            name,
+            value,
+            min,
+            max,
+        };
+        [
+            param(
+                "global_temp_offset_c",
+                global_temp_offset_c,
+                MIN_GLOBAL_TEMP_OFFSET_C,
+                MAX_GLOBAL_TEMP_OFFSET_C,
+            ),
+            param(
+                "axial_tilt_deg",
+                axial_tilt_deg,
+                MIN_AXIAL_TILT_DEG,
+                MAX_AXIAL_TILT_DEG,
+            ),
+            param(
+                "sea_level_offset_m",
+                sea_level_offset_m,
+                MIN_SEA_LEVEL_OFFSET_M,
+                MAX_SEA_LEVEL_OFFSET_M,
+            ),
+            param(
+                "moisture_factor",
+                moisture_factor,
+                MIN_MOISTURE_FACTOR,
+                MAX_MOISTURE_FACTOR,
+            ),
+        ]
+    }
+
     /// Validates that every parameter is finite and within its bounded physical range.
     pub fn validate(&self) -> Result<(), EngineError> {
-        check_range(
-            "global_temp_offset_c",
-            self.global_temp_offset_c,
-            MIN_GLOBAL_TEMP_OFFSET_C,
-            MAX_GLOBAL_TEMP_OFFSET_C,
-        )?;
-        check_range(
-            "axial_tilt_deg",
-            self.axial_tilt_deg,
-            MIN_AXIAL_TILT_DEG,
-            MAX_AXIAL_TILT_DEG,
-        )?;
-        check_range(
-            "sea_level_offset_m",
-            self.sea_level_offset_m,
-            MIN_SEA_LEVEL_OFFSET_M,
-            MAX_SEA_LEVEL_OFFSET_M,
-        )?;
-        check_range(
-            "moisture_factor",
-            self.moisture_factor,
-            MIN_MOISTURE_FACTOR,
-            MAX_MOISTURE_FACTOR,
-        )?;
-        Ok(())
+        self.bounded_fields()
+            .into_iter()
+            .try_for_each(BoundedParam::check)
     }
 
     /// Returns a copy with all parameters clamped to their valid bounds.
@@ -118,18 +174,6 @@ impl PlanetParams {
             ),
         }
     }
-}
-
-fn check_range(name: &'static str, value: f32, min: f32, max: f32) -> Result<(), EngineError> {
-    if !value.is_finite() || value < min || value > max {
-        return Err(EngineError::InvalidParameter {
-            name,
-            value,
-            min,
-            max,
-        });
-    }
-    Ok(())
 }
 
 const fn clamp_or_default(value: f32, min: f32, max: f32, default: f32) -> f32 {
