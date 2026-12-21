@@ -34,6 +34,15 @@ import type {
 } from "../bridge";
 import { colorForValue } from "../lib/colorscales";
 import { ModalDialog } from "./ui/ModalDialog";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import {
+  elevationUnit,
+  formatElevation,
+  formatTempDelta,
+  ftToM,
+  mToFt,
+  type UnitSystem,
+} from "../lib/units";
 import { StudioSlider } from "./ui/StudioSlider";
 
 export interface NewProjectOptions {
@@ -282,21 +291,36 @@ function renderElevationPreview(
 interface ClimatePreset {
   id: string;
   label: string;
-  desc: string;
+  extra?: string;
   params: PlanetParams;
+}
+
+function formatClimatePresetDesc(preset: ClimatePreset, unitSystem: UnitSystem): string {
+  const { global_temp_offset_c, axial_tilt_deg, sea_level_offset_m, moisture_factor } =
+    preset.params;
+  const temp = formatTempDelta(global_temp_offset_c, unitSystem, {
+    decimals: Number.isInteger(global_temp_offset_c) ? 0 : 1,
+    signed: global_temp_offset_c !== 0,
+  });
+  if (preset.extra) {
+    return `${temp} · ${axial_tilt_deg}° axial tilt · ${preset.extra}`;
+  }
+  if (sea_level_offset_m !== 0) {
+    const sea = formatElevation(sea_level_offset_m, unitSystem, { signed: true });
+    return `${temp} · ${sea} sea · ${moisture_factor.toFixed(2)}× moisture`;
+  }
+  return `${temp} · ${axial_tilt_deg.toFixed(1)}° tilt · ${moisture_factor.toFixed(1)}× moisture`;
 }
 
 const CLIMATE_PRESETS: readonly ClimatePreset[] = [
   {
     id: "earth",
     label: "Earth-like",
-    desc: `${DEFAULT_PLANET_PARAMS.global_temp_offset_c} °C · ${DEFAULT_PLANET_PARAMS.axial_tilt_deg.toFixed(1)}° tilt · ${DEFAULT_PLANET_PARAMS.moisture_factor.toFixed(1)}× moisture`,
     params: DEFAULT_PLANET_PARAMS,
   },
   {
     id: "ice_age",
     label: "Ice Age",
-    desc: "-5 °C · -100 m sea · 0.85× moisture",
     params: {
       global_temp_offset_c: -5.0,
       axial_tilt_deg: 22.5,
@@ -307,7 +331,6 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
   {
     id: "greenhouse",
     label: "Greenhouse",
-    desc: "+4.5 °C · +65 m sea · 1.25× moisture",
     params: {
       ...DEFAULT_PLANET_PARAMS,
       global_temp_offset_c: 4.5,
@@ -318,7 +341,7 @@ const CLIMATE_PRESETS: readonly ClimatePreset[] = [
   {
     id: "high_tilt",
     label: "High Seasonality",
-    desc: `${DEFAULT_PLANET_PARAMS.global_temp_offset_c} °C · ${PLANET_PARAM_BOUNDS.axial_tilt_deg.max}° axial tilt · extreme summers`,
+    extra: "extreme summers",
     params: {
       ...DEFAULT_PLANET_PARAMS,
       axial_tilt_deg: PLANET_PARAM_BOUNDS.axial_tilt_deg.max,
@@ -336,6 +359,9 @@ export function NewWorldModal({
   onCreateWorld,
   onImportHeightmap,
 }: NewWorldModalProps) {
+  const unitSystem = useUnitSystem();
+  const isImperial = unitSystem === "imperial";
+  const elevUnit = elevationUnit(unitSystem);
   const [tab, setTab] = useState<NewWorldTab>(initialTab);
   const [resIdx, setResIdx] = useState(0);
   const [simIdx, setSimIdx] = useState(0);
@@ -360,16 +386,22 @@ export function NewWorldModal({
   const terrainPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewReqIdRef = useRef(0);
 
-  // Blank ocean state
-  const [blankDepthText, setBlankDepthText] = useState("-2500");
+  // Blank ocean state (stored in active display unit)
+  const [blankDepthText, setBlankDepthText] = useState(() =>
+    String(isImperial ? Math.round(mToFt(-2500)) : -2500),
+  );
 
-  // PNG Heightmap import state
+  // PNG Heightmap import state (elevation bounds stored in active display unit)
   const [pngBytes, setPngBytes] = useState<ArrayBuffer | null>(null);
   const [pngFilename, setPngFilename] = useState<string | null>(null);
   const [previewBitmap, setPreviewBitmap] = useState<ImageData | null>(null);
   const [seaLevelNorm, setSeaLevelNorm] = useState(0.45);
-  const [minElevText, setMinElevText] = useState("-5000");
-  const [maxElevText, setMaxElevText] = useState("6000");
+  const [minElevText, setMinElevText] = useState(() =>
+    String(isImperial ? Math.round(mToFt(-5000)) : -5000),
+  );
+  const [maxElevText, setMaxElevText] = useState(() =>
+    String(isImperial ? Math.round(mToFt(6000)) : 6000),
+  );
   const [autoBathymetry, setAutoBathymetry] = useState(true);
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -544,9 +576,12 @@ export function NewWorldModal({
 
     try {
       if (tab === "blank") {
-        const blankDepthM = Number(blankDepthText);
+        const blankDepthDisplay = Number(blankDepthText);
+        const blankDepthM = isImperial ? ftToM(blankDepthDisplay) : blankDepthDisplay;
         if (!Number.isFinite(blankDepthM) || blankDepthM >= 0 || blankDepthM < -9500) {
-          setLocalError("Initial seabed depth must be between -9500 m and -1 m.");
+          setLocalError(
+            `Initial seabed depth must be between ${formatElevation(-9500, unitSystem)} and ${formatElevation(-1, unitSystem)}.`,
+          );
           return;
         }
         await onCreateWorld({ ...common, mode: "blank_ocean", depth_m: blankDepthM }, options);
@@ -565,14 +600,20 @@ export function NewWorldModal({
           setLocalError("Choose an 8-bit or 16-bit PNG heightmap file first.");
           return;
         }
-        const minElevM = Number(minElevText);
-        const maxElevM = Number(maxElevText);
+        const minElevDisplay = Number(minElevText);
+        const maxElevDisplay = Number(maxElevText);
+        const minElevM = isImperial ? ftToM(minElevDisplay) : minElevDisplay;
+        const maxElevM = isImperial ? ftToM(maxElevDisplay) : maxElevDisplay;
         if (!Number.isFinite(minElevM) || minElevM < -10000 || minElevM > -10) {
-          setLocalError("Min Depth must be between -10000 m and -10 m.");
+          setLocalError(
+            `Min Depth must be between ${formatElevation(-10000, unitSystem)} and ${formatElevation(-10, unitSystem)}.`,
+          );
           return;
         }
         if (!Number.isFinite(maxElevM) || maxElevM < 10 || maxElevM > 10000) {
-          setLocalError("Max Peak must be between 10 m and 10000 m.");
+          setLocalError(
+            `Max Peak must be between ${formatElevation(10, unitSystem)} and ${formatElevation(10000, unitSystem)}.`,
+          );
           return;
         }
         if (minElevM >= maxElevM) {
@@ -803,7 +844,9 @@ export function NewWorldModal({
                           label="Peak Relief"
                           value={customParams.mountain_height_m}
                           {...CUSTOM_TERRAIN_BOUNDS.mountain_height_m}
-                          valueText={`${Math.round(customParams.mountain_height_m).toLocaleString()} m`}
+                          valueText={formatElevation(customParams.mountain_height_m, unitSystem, {
+                            grouped: true,
+                          })}
                           onChange={(v) => updateCustomParam("mountain_height_m", v)}
                         />
                         <StudioSlider
@@ -887,7 +930,7 @@ export function NewWorldModal({
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
                       <label className="mb-1 block text-[11px] text-ink-muted">
-                        Min Depth (m)
+                        Min Depth ({elevUnit})
                       </label>
                       <input
                         type="number"
@@ -898,7 +941,7 @@ export function NewWorldModal({
                     </div>
                     <div>
                       <label className="mb-1 block text-[11px] text-ink-muted">
-                        Max Peak (m)
+                        Max Peak ({elevUnit})
                       </label>
                       <input
                         type="number"
@@ -937,14 +980,14 @@ export function NewWorldModal({
                 <Tabs.Content value="blank" className="flex flex-col gap-3">
                   <div>
                     <label className="mb-1 block text-[11px] text-ink-muted">
-                      Initial Seabed Depth (m)
+                      Initial Seabed Depth ({elevUnit})
                     </label>
                     <input
                       type="number"
                       value={blankDepthText}
-                      max={-50}
-                      min={-9500}
-                      step={250}
+                      max={isImperial ? Math.floor(mToFt(-50)) : -50}
+                      min={isImperial ? Math.ceil(mToFt(-9500)) : -9500}
+                      step={isImperial ? 500 : 250}
                       onChange={(e) => setBlankDepthText(e.target.value)}
                       className="w-full rounded-sm border border-line-strong bg-sunken px-2.5 py-1.5 font-mono text-ink focus:border-brass focus:outline-none"
                     />
@@ -984,8 +1027,9 @@ export function NewWorldModal({
                     <span className="truncate text-danger">{previewError}</span>
                   ) : previewStats ? (
                     <span>
-                      {Math.round(previewStats.oceanPct)}% ocean · {Math.round(previewStats.minM)} m
-                      to +{Math.round(previewStats.maxM)} m
+                      {Math.round(previewStats.oceanPct)}% ocean ·{" "}
+                      {formatElevation(previewStats.minM, unitSystem)} to{" "}
+                      {formatElevation(previewStats.maxM, unitSystem, { signed: true })}
                     </span>
                   ) : (
                     <span>Generating preview…</span>
@@ -1084,7 +1128,9 @@ export function NewWorldModal({
                     }`}
                   >
                     <span className="text-[11px] font-medium text-ink">{preset.label}</span>
-                    <span className="text-[9px] text-ink-muted">{preset.desc}</span>
+                    <span className="text-[9px] text-ink-muted">
+                      {formatClimatePresetDesc(preset, unitSystem)}
+                    </span>
                   </button>
                 ))}
               </div>

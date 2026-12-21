@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   Redo2,
+  Ruler,
   Save,
   Sun,
   Trash2,
@@ -22,6 +23,7 @@ import {
 import { SIM_GRID_PRESETS } from "../bridge";
 import type { RuntimeMode, ViewportBookmark, WorldMeta } from "../bridge";
 import type { ResolvedTheme } from "../lib/theme";
+import { formatUnitSystemSummary, type UnitSystem } from "../lib/units";
 import type { ViewMode } from "../webgl/types";
 import { AetherMark } from "./ui/AetherMark";
 
@@ -37,6 +39,7 @@ interface TopBarProps {
   simStale: boolean;
   isZen: boolean;
   theme: ResolvedTheme;
+  unitSystem: UnitSystem;
   appMenuOpen: boolean;
   bookmarksMenuOpen: boolean;
   onSetAppMenuOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
@@ -58,6 +61,7 @@ interface TopBarProps {
   onSimulate: () => void;
   onToggleZen: () => void;
   onToggleTheme: () => void;
+  onToggleUnitSystem: () => void;
 }
 
 interface MenuItemProps {
@@ -114,6 +118,7 @@ export const TopBar = memo(function TopBar({
   simStale,
   isZen,
   theme,
+  unitSystem,
   appMenuOpen,
   bookmarksMenuOpen,
   onSetAppMenuOpen,
@@ -135,6 +140,7 @@ export const TopBar = memo(function TopBar({
   onSimulate,
   onToggleZen,
   onToggleTheme,
+  onToggleUnitSystem,
 }: TopBarProps) {
   const closeMenuThen = (action: () => void) => () => {
     onSetAppMenuOpen(false);
@@ -239,6 +245,18 @@ export const TopBar = memo(function TopBar({
                   iconClassName="text-ink-muted"
                   label={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
                   onSelect={closeMenuThen(onToggleTheme)}
+                />
+                <MenuItem
+                  muted
+                  testId="menu-toggle-units"
+                  icon={Ruler}
+                  iconClassName="text-ink-muted"
+                  label={
+                    unitSystem === "metric"
+                      ? `Switch to Imperial (${formatUnitSystemSummary("imperial")})`
+                      : `Switch to Metric (${formatUnitSystemSummary("metric")})`
+                  }
+                  onSelect={closeMenuThen(onToggleUnitSystem)}
                 />
                 <MenuItem
                   muted
@@ -518,6 +536,23 @@ export const TopBar = memo(function TopBar({
             </span>
           </button>
         </div>
+
+        <button
+          type="button"
+          data-testid="unit-toggle-btn"
+          aria-label={
+            unitSystem === "metric" ? "Switch to imperial units" : "Switch to metric units"
+          }
+          title={
+            unitSystem === "metric"
+              ? `Units: Metric (${formatUnitSystemSummary("metric")}) — click for Imperial`
+              : `Units: Imperial (${formatUnitSystemSummary("imperial")}) — click for Metric`
+          }
+          onClick={onToggleUnitSystem}
+          className="inline-flex h-[26px] items-center justify-center rounded-sm border border-line-strong bg-panel-raised px-1.5 font-mono text-[10px] font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
+        >
+          {unitSystem === "metric" ? "°C·m" : "°F·ft"}
+        </button>
 
         <button
           type="button"

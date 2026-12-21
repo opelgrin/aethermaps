@@ -1,0 +1,122 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { getLayerLegendLabels } from "../webgl/luts";
+import {
+  cToF,
+  deltaCToF,
+  formatDischarge,
+  formatDistanceKm,
+  formatElevation,
+  formatPrecip,
+  formatTemp,
+  formatTempDelta,
+  formatWindSpeed,
+  ftToM,
+  kmToMi,
+  m3psToCfs,
+  mmToIn,
+  mpsToMph,
+  mToFt,
+  persistUnitSystem,
+  readStoredUnitSystem,
+  UNIT_SYSTEM_STORAGE_KEY,
+} from "./units";
+
+describe("unit conversions and formatting", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("defaults to metric and persists explicit unit system overrides", () => {
+    expect(readStoredUnitSystem()).toBe("metric");
+    persistUnitSystem("imperial");
+    expect(window.localStorage.getItem(UNIT_SYSTEM_STORAGE_KEY)).toBe("imperial");
+    expect(readStoredUnitSystem()).toBe("imperial");
+    persistUnitSystem("metric");
+    expect(readStoredUnitSystem()).toBe("metric");
+  });
+
+  it("falls back to metric for unrecognized stored values", () => {
+    window.localStorage.setItem(UNIT_SYSTEM_STORAGE_KEY, "kelvin");
+    expect(readStoredUnitSystem()).toBe("metric");
+  });
+
+  it("converts absolute temperatures and temperature deltas accurately", () => {
+    expect(cToF(0)).toBeCloseTo(32, 6);
+    expect(cToF(100)).toBeCloseTo(212, 6);
+    expect(cToF(-40)).toBeCloseTo(-40, 6);
+    expect(deltaCToF(5)).toBeCloseTo(9, 6);
+    expect(deltaCToF(-5)).toBeCloseTo(-9, 6);
+
+    expect(formatTemp(0, "metric")).toBe("0.0 °C");
+    expect(formatTemp(0, "imperial")).toBe("32.0 °F");
+    expect(formatTemp(-0.01, "metric", { decimals: 1 })).toBe("0.0 °C");
+    expect(formatTemp(42, "imperial", { decimals: 0, signed: true })).toBe("+108 °F");
+
+    expect(formatTempDelta(5, "imperial", { decimals: 0, signed: true })).toBe("+9 °F");
+    expect(formatTempDelta(-5, "imperial", { decimals: 0, signed: true })).toBe("-9 °F");
+    expect(formatTempDelta(4.5, "imperial", { decimals: 1, signed: true })).toBe("+8.1 °F");
+    expect(formatTempDelta(0, "metric", { decimals: 1, signed: true, unit: false })).toBe("+0.0");
+  });
+
+  it("round-trips elevation and formats distance, precip, wind, and discharge", () => {
+    expect(ftToM(mToFt(2500))).toBeCloseTo(2500, 6);
+    expect(mmToIn(25.4)).toBeCloseTo(1, 6);
+    expect(kmToMi(100)).toBeCloseTo(62.1371, 3);
+    expect(mpsToMph(10)).toBeCloseTo(22.3694, 3);
+    expect(m3psToCfs(1)).toBeCloseTo(35.3147, 3);
+
+    expect(formatElevation(1000, "metric")).toBe("1000 m");
+    expect(formatElevation(1000, "imperial")).toBe("3281 ft");
+    expect(formatElevation(6500, "metric", { signed: true })).toBe("+6500 m");
+
+    expect(formatPrecip(25.4, "metric")).toBe("25 mm");
+    expect(formatPrecip(25.4, "imperial")).toBe("1.00 in");
+    expect(formatPrecip(254, "imperial", { suffix: "/yr" })).toBe("10.0 in/yr");
+    expect(formatPrecip(3600, "imperial", { suffix: "/yr", decimals: 0, plus: true })).toBe(
+      "142+ in/yr",
+    );
+
+    expect(formatDistanceKm(160, "metric")).toBe("160km");
+    expect(formatDistanceKm(160, "imperial")).toBe("99mi");
+    expect(formatWindSpeed(10, "metric")).toBe("10.0 m/s");
+    expect(formatWindSpeed(10, "imperial")).toBe("22.4 mph");
+    expect(formatDischarge(100, "metric")).toBe("100 m³/s");
+    expect(formatDischarge(100, "imperial")).toBe("3531 ft³/s");
+  });
+
+  it("formats legend labels for metric and imperial without changing LUT scales", () => {
+    expect(getLayerLegendLabels("temperature", false, "metric")).toEqual({
+      minLabel: "-45 °C",
+      maxLabel: "+42 °C",
+    });
+    expect(getLayerLegendLabels("temperature", false, "imperial")).toEqual({
+      minLabel: "-49 °F",
+      maxLabel: "+108 °F",
+    });
+    expect(getLayerLegendLabels("elevation", false, "imperial")).toEqual({
+      minLabel: "-19685 ft",
+      maxLabel: "+21325 ft",
+    });
+    expect(getLayerLegendLabels("precipitation", true, "imperial")).toEqual({
+      minLabel: "0 in",
+      maxLabel: "12+ in/mo",
+    });
+    expect(getLayerLegendLabels("precipitation", false, "imperial")).toEqual({
+      minLabel: "0 in",
+      maxLabel: "142+ in/yr",
+    });
+    expect(getLayerLegendLabels("runoff", false, "imperial")).toEqual({
+      minLabel: "0 in/yr",
+      maxLabel: "94+ in/yr",
+    });
+    expect(getLayerLegendLabels("discharge", false, "imperial")).toEqual({
+      minLabel: "35 ft³/s",
+      maxLabel: "3.5M ft³/s",
+    });
+    expect(getLayerLegendLabels("sst", true, "imperial")).toEqual({
+      minLabel: "29 °F (Ice)",
+      maxLabel: "+90 °F",
+    });
+  });
+});

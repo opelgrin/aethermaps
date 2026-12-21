@@ -4,6 +4,8 @@ import { X } from "lucide-react";
 import type { BrushKind, BrushLock } from "../bridge";
 import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { BrushFalloff, BrushSettings } from "../lib/hotkeys";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import { formatDistanceKm, formatElevation } from "../lib/units";
 import { StudioSlider } from "./ui/StudioSlider";
 
 interface BrushOptionsBarProps {
@@ -31,6 +33,7 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
   onChange,
   onExitBrush,
 }: BrushOptionsBarProps) {
+  const unitSystem = useUnitSystem();
   const meta = BRUSH_TOOL_ORDER.find((b) => b.kind === brushKind);
 
   return (
@@ -51,9 +54,9 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
         min={40}
         max={1800}
         step={20}
-        valueText={`${settings.radiusKm}km`}
+        valueText={formatDistanceKm(settings.radiusKm, unitSystem)}
         trackWidthClass="w-16"
-        valueWidthClass="w-11"
+        valueWidthClass="w-12"
         onChange={(radiusKm) => onChange({ ...settings, radiusKm })}
       />
 
@@ -79,9 +82,9 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
           min={-4000}
           max={6000}
           step={100}
-          valueText={`${settings.targetElevationM} m`}
+          valueText={formatElevation(settings.targetElevationM, unitSystem)}
           trackWidthClass="w-20"
-          valueWidthClass="w-14 text-verdigris"
+          valueWidthClass="w-16 text-verdigris"
           onChange={(targetElevationM) => onChange({ ...settings, targetElevationM })}
         />
       )}

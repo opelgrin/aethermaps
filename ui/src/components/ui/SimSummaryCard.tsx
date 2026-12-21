@@ -1,6 +1,8 @@
 import { memo } from "react";
 
 import type { RiverNetwork, SimSummary } from "../../bridge";
+import { useUnitSystem } from "../../hooks/useUnitSystem";
+import { formatPrecip, formatTemp } from "../../lib/units";
 
 interface SimSummaryCardProps {
   summary: SimSummary;
@@ -17,6 +19,7 @@ export const SimSummaryCard = memo(function SimSummaryCard({
   testId,
   compact = false,
 }: SimSummaryCardProps) {
+  const unitSystem = useUnitSystem();
   return (
     <div
       data-testid={testId}
@@ -29,10 +32,10 @@ export const SimSummaryCard = memo(function SimSummaryCard({
         <span className="text-ink-muted">Runtime</span>
         <span className="text-right font-mono">{summary.elapsed_ms.toFixed(0)} ms</span>
         <span className="text-ink-muted">Mean Temp</span>
-        <span className="text-right font-mono">{summary.temp_mean_c.toFixed(1)} °C</span>
+        <span className="text-right font-mono">{formatTemp(summary.temp_mean_c, unitSystem)}</span>
         <span className="text-ink-muted">Mean Precip</span>
         <span className="text-right font-mono">
-          {Math.round(summary.global_mean_precip_mm_yr)} mm/yr
+          {formatPrecip(summary.global_mean_precip_mm_yr, unitSystem, { suffix: "/yr" })}
         </span>
         {compact ? (
           <>
