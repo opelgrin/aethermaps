@@ -169,6 +169,82 @@ impl KoppenClass {
         }
     }
 
+    /// Conventional mixed-case code (`BWh`) for display; [`Self::code`] is the uppercased form.
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Ocean => "Ocean",
+            Self::Af => "Af",
+            Self::Am => "Am",
+            Self::Aw => "Aw",
+            Self::BWh => "BWh",
+            Self::BWk => "BWk",
+            Self::BSh => "BSh",
+            Self::BSk => "BSk",
+            Self::Csa => "Csa",
+            Self::Csb => "Csb",
+            Self::Csc => "Csc",
+            Self::Cwa => "Cwa",
+            Self::Cwb => "Cwb",
+            Self::Cwc => "Cwc",
+            Self::Cfa => "Cfa",
+            Self::Cfb => "Cfb",
+            Self::Cfc => "Cfc",
+            Self::Dsa => "Dsa",
+            Self::Dsb => "Dsb",
+            Self::Dsc => "Dsc",
+            Self::Dsd => "Dsd",
+            Self::Dwa => "Dwa",
+            Self::Dwb => "Dwb",
+            Self::Dwc => "Dwc",
+            Self::Dwd => "Dwd",
+            Self::Dfa => "Dfa",
+            Self::Dfb => "Dfb",
+            Self::Dfc => "Dfc",
+            Self::Dfd => "Dfd",
+            Self::Et => "ET",
+            Self::Ef => "EF",
+        }
+    }
+
+    /// Human-readable class name shown by the editor.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Ocean => "Ocean",
+            Self::Af => "Tropical rainforest",
+            Self::Am => "Tropical monsoon",
+            Self::Aw => "Tropical savanna",
+            Self::BWh => "Hot desert",
+            Self::BWk => "Cold desert",
+            Self::BSh => "Hot semi-arid",
+            Self::BSk => "Cold semi-arid",
+            Self::Csa => "Hot-summer Mediterranean",
+            Self::Csb => "Warm-summer Mediterranean",
+            Self::Csc => "Cold-summer Mediterranean",
+            Self::Cwa => "Monsoon humid subtropical",
+            Self::Cwb => "Subtropical highland",
+            Self::Cwc => "Cold subtropical highland",
+            Self::Cfa => "Humid subtropical",
+            Self::Cfb => "Temperate oceanic",
+            Self::Cfc => "Subpolar oceanic",
+            Self::Dsa => "Dry-summer hot continental",
+            Self::Dsb => "Dry-summer warm continental",
+            Self::Dsc => "Dry-summer subarctic",
+            Self::Dsd => "Dry-summer severe subarctic",
+            Self::Dwa => "Monsoon hot continental",
+            Self::Dwb => "Monsoon warm continental",
+            Self::Dwc => "Monsoon subarctic",
+            Self::Dwd => "Monsoon severe subarctic",
+            Self::Dfa => "Hot-summer continental",
+            Self::Dfb => "Warm-summer continental",
+            Self::Dfc => "Subarctic",
+            Self::Dfd => "Severe subarctic",
+            Self::Et => "Tundra",
+            Self::Ef => "Ice cap",
+        }
+    }
+
     /// Maps each 30-class Köppen-Geiger climate to its 14-class [`ClimateZone`],
     /// matching `fixtures/earth_zone_180x90.png` identically.
     #[must_use]
@@ -451,6 +527,28 @@ impl Biome {
             Self::HotDesert => "HOT_DESERT",
             Self::ColdDesert => "COLD_DESERT",
             Self::Alpine => "ALPINE",
+        }
+    }
+
+    /// Human-readable biome name shown by the editor.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Ocean => "Ocean",
+            Self::IceSheet => "Ice Sheet",
+            Self::Tundra => "Tundra",
+            Self::BorealForest => "Boreal Forest",
+            Self::TemperateRainforest => "Temperate Rainforest",
+            Self::TemperateDeciduousForest => "Temperate Deciduous Forest",
+            Self::TemperateGrassland => "Temperate Grassland",
+            Self::Mediterranean => "Mediterranean",
+            Self::SubtropicalScrub => "Subtropical Scrub",
+            Self::Savanna => "Savanna",
+            Self::TropicalSeasonalForest => "Tropical Seasonal Forest",
+            Self::TropicalRainforest => "Tropical Rainforest",
+            Self::HotDesert => "Hot Desert",
+            Self::ColdDesert => "Cold Desert",
+            Self::Alpine => "Alpine",
         }
     }
 }
@@ -1124,6 +1222,17 @@ pub fn koppen_agreement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_labels_agree_with_canonical_codes() {
+        for class in (0..=KoppenClass::MAX_ID).filter_map(KoppenClass::from_id) {
+            assert_eq!(class.symbol().to_ascii_uppercase(), class.code());
+        }
+        for biome in (0..=Biome::MAX_ID).filter_map(Biome::from_id) {
+            let code = biome.display_name().to_ascii_uppercase().replace(' ', "_");
+            assert_eq!(code, biome.code());
+        }
+    }
     use crate::climate::{NoopObserver, SimConfig};
     use crate::climate_25d::simulate_climate;
     use crate::params::PlanetParams;

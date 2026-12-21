@@ -44,8 +44,7 @@ use crate::sculpt::{
     encode_dirty_patch_wire_bytes, encode_effective_rect_f32,
 };
 use crate::terrain::{
-    CustomTerrainParams, ProceduralTerrainConfig, SyntheticWorldKind, generate_custom_world,
-    generate_procedural_world, generate_synthetic_world,
+    CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
 use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
@@ -359,8 +358,8 @@ pub enum NewWorldTerrain {
         name: String,
         /// Deterministic terrain seed.
         seed: u64,
-        /// Optional intuitive customization parameters. When `None`, uses the classic procedural
-        /// continent generator defaults.
+        /// Optional intuitive customization parameters. When `None`, uses
+        /// [`CustomTerrainParams::default`].
         #[serde(default)]
         custom: Option<CustomTerrainParams>,
     },
@@ -434,17 +433,7 @@ fn build_terrain_elevation(
             WorldElevation::new(grid)
         }
         NewWorldTerrain::Procedural { seed, custom, .. } => {
-            if let Some(params) = custom {
-                generate_custom_world(width, height, *seed, params)
-            } else {
-                let cfg = ProceduralTerrainConfig {
-                    seed: *seed,
-                    width,
-                    height,
-                    ..ProceduralTerrainConfig::default()
-                };
-                generate_procedural_world(&cfg)
-            }
+            generate_procedural_world(width, height, *seed, &custom.unwrap_or_default())
         }
         NewWorldTerrain::Synthetic { preset, seed, .. } => {
             let actual_seed = seed.unwrap_or_else(|| preset.default_seed());
@@ -873,13 +862,8 @@ impl WorldState {
         height: usize,
         seed: u64,
     ) -> Result<Self, EngineError> {
-        let cfg = ProceduralTerrainConfig {
-            seed,
-            width,
-            height,
-            ..ProceduralTerrainConfig::default()
-        };
-        let elevation = generate_procedural_world(&cfg)?;
+        let elevation =
+            generate_procedural_world(width, height, seed, &CustomTerrainParams::default())?;
         Ok(Self::from_elevation(name, elevation))
     }
 

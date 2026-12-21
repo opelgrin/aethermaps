@@ -1,5 +1,9 @@
-// Human-readable names for the engine's Köppen-Geiger and biome class ids. The order mirrors the
-// enums in `crates/engine/src/classification.rs`; `climateClasses.test.ts` fails if they drift.
+// Lookups over the engine's Köppen-Geiger and biome names, which are generated from
+// `crates/engine/src/classification.rs` into `engine.generated.ts`.
+
+import { BIOME_NAMES, KOPPEN_TABLE, OCEAN_CLASS_NAME } from "./engine.generated";
+
+export { BIOME_NAMES };
 
 export interface KoppenInfo {
   id: number;
@@ -12,40 +16,6 @@ export interface KoppenGroup {
   label: string;
   classes: readonly KoppenInfo[];
 }
-
-/** `[code, name]` in engine id order, starting at id 1 (`0 = ocean`). */
-const KOPPEN_TABLE: readonly (readonly [string, string])[] = [
-  ["Af", "Tropical rainforest"],
-  ["Am", "Tropical monsoon"],
-  ["Aw", "Tropical savanna"],
-  ["BWh", "Hot desert"],
-  ["BWk", "Cold desert"],
-  ["BSh", "Hot semi-arid"],
-  ["BSk", "Cold semi-arid"],
-  ["Csa", "Hot-summer Mediterranean"],
-  ["Csb", "Warm-summer Mediterranean"],
-  ["Csc", "Cold-summer Mediterranean"],
-  ["Cwa", "Monsoon humid subtropical"],
-  ["Cwb", "Subtropical highland"],
-  ["Cwc", "Cold subtropical highland"],
-  ["Cfa", "Humid subtropical"],
-  ["Cfb", "Temperate oceanic"],
-  ["Cfc", "Subpolar oceanic"],
-  ["Dsa", "Dry-summer hot continental"],
-  ["Dsb", "Dry-summer warm continental"],
-  ["Dsc", "Dry-summer subarctic"],
-  ["Dsd", "Dry-summer severe subarctic"],
-  ["Dwa", "Monsoon hot continental"],
-  ["Dwb", "Monsoon warm continental"],
-  ["Dwc", "Monsoon subarctic"],
-  ["Dwd", "Monsoon severe subarctic"],
-  ["Dfa", "Hot-summer continental"],
-  ["Dfb", "Warm-summer continental"],
-  ["Dfc", "Subarctic"],
-  ["Dfd", "Severe subarctic"],
-  ["ET", "Tundra"],
-  ["EF", "Ice cap"],
-];
 
 export const KOPPEN_CLASSES: readonly KoppenInfo[] = KOPPEN_TABLE.map(([code, name], i) => ({
   id: i + 1,
@@ -66,24 +36,6 @@ export const KOPPEN_GROUPS: readonly KoppenGroup[] = GROUP_LABELS.map(([letter, 
   classes: KOPPEN_CLASSES.filter((c) => c.code.startsWith(letter)),
 }));
 
-/** Biome names in engine id order, starting at id 1 (`0 = ocean`). */
-export const BIOME_NAMES: readonly string[] = [
-  "Ice Sheet",
-  "Tundra",
-  "Boreal Forest",
-  "Temperate Rainforest",
-  "Temperate Deciduous Forest",
-  "Temperate Grassland",
-  "Mediterranean",
-  "Subtropical Scrub",
-  "Savanna",
-  "Tropical Seasonal Forest",
-  "Tropical Rainforest",
-  "Hot Desert",
-  "Cold Desert",
-  "Alpine",
-];
-
 export function koppenById(id: number): KoppenInfo | null {
   return KOPPEN_CLASSES[id - 1] ?? null;
 }
@@ -95,7 +47,7 @@ export function koppenByCode(code: string): KoppenInfo | null {
 }
 
 export function biomeNameById(id: number): string | null {
-  return id === 0 ? "Ocean" : (BIOME_NAMES[id - 1] ?? null);
+  return id === 0 ? OCEAN_CLASS_NAME : (BIOME_NAMES[id - 1] ?? null);
 }
 
 /** Class ids (excluding ocean) that occur at least once in a categorical raster. */

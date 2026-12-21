@@ -7,34 +7,17 @@ use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col};
 use crate::noise::SphericalNoise;
 
-/// Configuration for the general-purpose procedural Earth-like continent generator.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ProceduralTerrainConfig {
-    /// Explicit RNG seed for deterministic terrain synthesis.
-    pub seed: u64,
-    /// Output grid width.
-    pub width: usize,
-    /// Output grid height.
-    pub height: usize,
-    /// Base spherical frequency of continental plates (`~1.5..3.0`).
-    pub continent_freq: f64,
-    /// Bias controlling land vs. ocean proportion (`-0.2..+0.2`; `0.0` ≈ ~32% land).
-    pub land_bias: f64,
-    /// Peak height scale for ridged mountain chains in meters.
-    pub mountain_scale_m: f32,
-}
-
-impl Default for ProceduralTerrainConfig {
-    fn default() -> Self {
-        Self {
-            seed: 2026,
-            width: crate::DEFAULT_EDIT_WIDTH,
-            height: crate::DEFAULT_EDIT_HEIGHT,
-            continent_freq: 1.9,
-            land_bias: -0.04,
-            mountain_scale_m: 5_200.0,
-        }
-    }
+/// One [`CustomTerrainParams`] field with its supported inclusive range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundedParam {
+    /// Field name, identical to the serialized key.
+    pub name: &'static str,
+    /// Current value of the field.
+    pub value: f32,
+    /// Minimum allowed value.
+    pub min: f32,
+    /// Maximum allowed value.
+    pub max: f32,
 }
 
 /// User-facing, intuitive parameters for customizable procedural world generation.
@@ -45,11 +28,11 @@ impl Default for ProceduralTerrainConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomTerrainParams {
-    /// Target area-weighted fraction of ocean (`0.25..=0.92`, default `0.70` ≈ Earth).
+    /// Target area-weighted fraction of ocean (`0.25..=0.92`, default `0.60`; Earth is ≈ `0.70`).
     pub ocean_fraction: f32,
-    /// Landmass breakup (`0.0` = giant continents, `1.0` = scattered islands; default `0.35`).
+    /// Landmass breakup (`0.0` = giant continents, `1.0` = scattered islands; default `0.25`).
     pub fragmentation: f32,
-    /// Coastline warp & bay complexity (`0.0` = smooth, `1.0` = jagged/fjords; default `0.45`).
+    /// Coastline warp & bay complexity (`0.0` = smooth, `1.0` = jagged/fjords; default `0.30`).
     pub coastline_ruggedness: f32,
     /// Peak mountain relief scale in meters (`1500.0..=8000.0`, default `5200.0`).
     pub mountain_height_m: f32,
@@ -64,9 +47,9 @@ pub struct CustomTerrainParams {
 impl Default for CustomTerrainParams {
     fn default() -> Self {
         Self {
-            ocean_fraction: 0.70,
-            fragmentation: 0.35,
-            coastline_ruggedness: 0.45,
+            ocean_fraction: 0.60,
+            fragmentation: 0.25,
+            coastline_ruggedness: 0.30,
             mountain_height_m: 5_200.0,
             mountain_coverage: 0.45,
             latitude_bias: 0.0,
@@ -85,28 +68,55 @@ impl CustomTerrainParams {
     /// Maximum allowed `mountain_height_m`.
     pub const MAX_MOUNTAIN_HEIGHT_M: f32 = 8_000.0;
 
-    /// Validates that all parameters are finite and within supported physical bounds.
-    pub fn validate(&self) -> Result<(), EngineError> {
-        let checks = [
-            (
+    /// Every field with its supported range, in declaration order.
+    #[must_use]
+    pub fn bounded_fields(&self) -> [BoundedParam; 7] {
+        // Destructured so that adding a field without bounds fails to compile.
+        let Self {
+            ocean_fraction,
+            fragmentation,
+            coastline_ruggedness,
+            mountain_height_m,
+            mountain_coverage,
+            latitude_bias,
+            shelf_width,
+        } = *self;
+        let param = |name, value, min, max| BoundedParam {
+            name,
+            value,
+            min,
+            max,
+        };
+        [
+            param(
                 "ocean_fraction",
-                self.ocean_fraction,
+                ocean_fraction,
                 Self::MIN_OCEAN_FRACTION,
                 Self::MAX_OCEAN_FRACTION,
             ),
-            ("fragmentation", self.fragmentation, 0.0, 1.0),
-            ("coastline_ruggedness", self.coastline_ruggedness, 0.0, 1.0),
-            (
+            param("fragmentation", fragmentation, 0.0, 1.0),
+            param("coastline_ruggedness", coastline_ruggedness, 0.0, 1.0),
+            param(
                 "mountain_height_m",
-                self.mountain_height_m,
+                mountain_height_m,
                 Self::MIN_MOUNTAIN_HEIGHT_M,
                 Self::MAX_MOUNTAIN_HEIGHT_M,
             ),
-            ("mountain_coverage", self.mountain_coverage, 0.0, 1.0),
-            ("latitude_bias", self.latitude_bias, -1.0, 1.0),
-            ("shelf_width", self.shelf_width, 0.0, 1.0),
-        ];
-        for (name, value, min, max) in checks {
+            param("mountain_coverage", mountain_coverage, 0.0, 1.0),
+            param("latitude_bias", latitude_bias, -1.0, 1.0),
+            param("shelf_width", shelf_width, 0.0, 1.0),
+        ]
+    }
+
+    /// Validates that all parameters are finite and within supported physical bounds.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        for BoundedParam {
+            name,
+            value,
+            min,
+            max,
+        } in self.bounded_fields()
+        {
             if !value.is_finite() || value < min || value > max {
                 return Err(EngineError::InvalidParameter {
                     name,
@@ -167,44 +177,16 @@ impl SyntheticWorldKind {
     }
 }
 
-/// Generates a deterministic procedural world using domain-warped spherical FBM + ridged mountains.
-pub fn generate_procedural_world(
-    config: &ProceduralTerrainConfig,
-) -> Result<WorldElevation, EngineError> {
-    let continent_noise = SphericalNoise::new(config.seed);
-    let ridge_noise = SphericalNoise::new(config.seed.wrapping_add(1_047_293));
-    let detail_noise = SphericalNoise::new(config.seed.wrapping_add(7_368_787));
-
-    world_from_sphere_fn(config.width, config.height, |_, _, xyz| {
-        let plate = continent_noise.warped_fbm_sphere(xyz, config.continent_freq, 0.32, 6)
-            + config.land_bias;
-        let detail = detail_noise.fbm_sphere(xyz, config.continent_freq * 4.5, 4, 2.1, 0.48);
-
-        if plate >= 0.0 {
-            let inland = smoothstep(0.0, 0.45, plate);
-            let ridge_band =
-                ridge_noise.ridged_sphere(xyz, config.continent_freq * 2.2, 5, 2.1, 0.5);
-            let belt_mask = smoothstep(0.32, 0.78, ridge_band);
-            let base_land = 80.0 + 1_450.0 * plate.powf(0.85) + 260.0 * detail;
-            let mountains =
-                f64::from(config.mountain_scale_m) * inland * belt_mask * ridge_band.powf(1.3);
-            (base_land + mountains).clamp(1.0, 8_200.0)
-        } else {
-            PROCEDURAL_OCEAN.depth_m(-plate, detail)
-        }
-    })
-}
-
-/// Generates a deterministic customizable procedural world driven by user-friendly geographic
-/// parameters ([`CustomTerrainParams`]).
+/// Generates a deterministic procedural world (domain-warped spherical FBM + ridged mountains)
+/// driven by user-friendly geographic parameters ([`CustomTerrainParams`]).
 ///
-/// Runs in two passes over the grid:
+/// The small-scale detail noise is sampled once per cell and shared by two passes over the grid:
 /// 1. Evaluates the raw continental plate field (including fragmentation, coastline warp, and
 ///    latitude bias) and computes an area-weighted (`cos(lat)`) quantile threshold for
 ///    `params.ocean_fraction`.
 /// 2. Evaluates final land elevation (mountain height + coverage) and ocean bathymetry
 ///    (continental shelf width) relative to the exact sea-level cutoff.
-pub fn generate_custom_world(
+pub fn generate_procedural_world(
     width: usize,
     height: usize,
     seed: u64,
@@ -230,8 +212,13 @@ pub fn generate_custom_world(
     let coast_detail_amp = 0.015 + 0.165 * rugged;
     let elev_detail_m = 100.0 + 320.0 * rugged;
 
+    // Shared by coastline shape and relief, so it is kept rather than evaluated twice.
+    let details = grid_from_sphere_fn(width, height, |_, _, _, _, xyz| {
+        detail_noise.fbm_sphere(xyz, continent_freq * 4.2, 4, 2.1, 0.48)
+    })?;
+
     // Pass 1: raw plate field (stored compactly as f32).
-    let plates = grid_from_sphere_fn(width, height, |_, _, lat_deg, _, xyz| {
+    let plates = grid_from_sphere_fn(width, height, |x, y, lat_deg, _, xyz| {
         let sin_lat = lat_deg.to_radians().sin();
         // Zero-mean spherical Legendre polynomial P2: -0.5 at equator, +1.0 at poles.
         // Positive `latitude_bias` favors equatorial land; negative favors polar continents.
@@ -244,8 +231,7 @@ pub fn generate_custom_world(
         } else {
             0.0
         };
-        let coast_detail =
-            coast_detail_amp * detail_noise.fbm_sphere(xyz, continent_freq * 4.2, 4, 2.1, 0.48);
+        let coast_detail = coast_detail_amp * f64::from(*details.get(x, y));
 
         macro_plate + island_term + coast_detail + lat_offset
     })?;
@@ -271,7 +257,7 @@ pub fn generate_custom_world(
     // Pass 2: convert shifted plate field into physical elevation (m).
     let grid = grid_from_sphere_fn(width, height, |x, y, _, _, xyz| {
         let mask = f64::from(*plates.get(x, y)) - sea_cutoff;
-        let detail = detail_noise.fbm_sphere(xyz, continent_freq * 4.5, 4, 2.1, 0.48);
+        let detail = f64::from(*details.get(x, y));
 
         if mask >= 0.0 {
             let inland = smoothstep(0.0, 0.42, mask);
@@ -535,16 +521,6 @@ const DEFAULT_OCEAN: OceanProfile = OceanProfile {
     floor_m: -5_800.0,
 };
 
-const PROCEDURAL_OCEAN: OceanProfile = OceanProfile {
-    shelf_m: -180.0,
-    shelf_edge: 0.08,
-    slope_start: 0.0,
-    slope_end: 0.42,
-    abyss_m: -4_600.0,
-    detail_m: 320.0,
-    floor_m: -6_000.0,
-};
-
 const ARCHIPELAGO_OCEAN: OceanProfile = OceanProfile {
     shelf_m: -160.0,
     shelf_edge: 0.05,
@@ -576,25 +552,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn procedural_world_is_deterministic_finite_and_has_land_and_ocean() {
-        let cfg = ProceduralTerrainConfig {
-            width: 180,
-            height: 90,
-            ..ProceduralTerrainConfig::default()
-        };
-        let a = generate_procedural_world(&cfg).unwrap();
-        let b = generate_procedural_world(&cfg).unwrap();
-        assert_eq!(a, b);
-        assert!(a.sculpted_grid().is_all_finite());
-
-        let land_frac = a.land_fraction_area_weighted(0.0);
-        assert!(
-            (0.10..=0.70).contains(&land_frac),
-            "unexpected procedural land fraction: {land_frac}"
-        );
-    }
-
-    #[test]
     fn all_synthetic_worlds_meet_structural_invariants() {
         for kind in SyntheticWorldKind::ALL {
             let world = generate_synthetic_world(kind, 256, 128, kind.default_seed()).unwrap();
@@ -620,14 +577,14 @@ mod tests {
     }
 
     #[test]
-    fn custom_world_honors_ocean_fraction_and_is_deterministic() {
+    fn procedural_world_honors_ocean_fraction_and_is_deterministic() {
         for target_ocean in [0.30_f32, 0.50, 0.70, 0.88] {
             let params = CustomTerrainParams {
                 ocean_fraction: target_ocean,
                 ..CustomTerrainParams::default()
             };
-            let a = generate_custom_world(180, 90, 42_001, &params).unwrap();
-            let b = generate_custom_world(180, 90, 42_001, &params).unwrap();
+            let a = generate_procedural_world(180, 90, 42_001, &params).unwrap();
+            let b = generate_procedural_world(180, 90, 42_001, &params).unwrap();
             assert_eq!(a, b);
             assert!(a.sculpted_grid().is_all_finite());
 
@@ -640,9 +597,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_world_parameters_shift_terrain_monotonically() {
+    fn procedural_world_parameters_shift_terrain_monotonically() {
         // Peak height & coverage
-        let low = generate_custom_world(
+        let low = generate_procedural_world(
             180,
             90,
             7,
@@ -653,7 +610,7 @@ mod tests {
             },
         )
         .unwrap();
-        let high = generate_custom_world(
+        let high = generate_procedural_world(
             180,
             90,
             7,
@@ -678,7 +635,7 @@ mod tests {
         assert!(high_land_mean(&high) > high_land_mean(&low) + 400.0);
 
         // Latitude bias: equatorial belt concentrates land near equator vs polar continents
-        let polar = generate_custom_world(
+        let polar = generate_procedural_world(
             180,
             90,
             99,
@@ -688,7 +645,7 @@ mod tests {
             },
         )
         .unwrap();
-        let equatorial = generate_custom_world(
+        let equatorial = generate_procedural_world(
             180,
             90,
             99,
@@ -708,7 +665,7 @@ mod tests {
         assert!(equatorial_land_count(&equatorial) > equatorial_land_count(&polar));
 
         // Continental shelf width increases shallow ocean cell count
-        let narrow = generate_custom_world(
+        let narrow = generate_procedural_world(
             180,
             90,
             13,
@@ -718,7 +675,7 @@ mod tests {
             },
         )
         .unwrap();
-        let wide = generate_custom_world(
+        let wide = generate_procedural_world(
             180,
             90,
             13,
@@ -738,7 +695,7 @@ mod tests {
         assert!(shallow_count(&wide) > shallow_count(&narrow));
 
         // Fragmentation increases land/ocean coastline transitions
-        let pangea = generate_custom_world(
+        let pangea = generate_procedural_world(
             180,
             90,
             21,
@@ -749,7 +706,7 @@ mod tests {
             },
         )
         .unwrap();
-        let islands = generate_custom_world(
+        let islands = generate_procedural_world(
             180,
             90,
             21,
