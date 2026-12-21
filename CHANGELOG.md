@@ -34,6 +34,7 @@ Phase 2 (interactive desktop & web editor) is merged on `main`; Phase 3 (4K prof
   - `README.md` and `CHANGELOG.md`, plus expanded Phase 3 plan in `docs/ROADMAP.md`.
 
 ### Changed
+- Removed the sharp, stepped air-temperature edge along the sea-ice boundary: sea-ice cover is now gradual, and near-surface air mixes over the ocean instead of being pinned to the surface below it. Re-simulated worlds shift slightly near cold coasts.
 - Eliminated high-res `±26°` / `±38°` precipitation banding using smooth transitions.
 - Optimized WebGL2 rendering (uniform caching, `OES_texture_float_linear`, binary PNG IPC, zero-reflow reticle) and engine export/render parallelization.
 - Reused streamed monthly downscales for layer caches and exports while bounding monthly LRU caches above `1024×512` to avoid 2K/4K memory explosions.

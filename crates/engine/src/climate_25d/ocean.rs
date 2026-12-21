@@ -46,6 +46,20 @@ pub(crate) fn is_sea_ice(sst_c: f32) -> bool {
     sst_c <= SEA_ICE_THRESHOLD_C
 }
 
+/// Smooth sea-ice cover fraction (`[0, 1]`) from the unclamped Stage 1.1 SST solution.
+///
+/// How far the solution falls below freezing measures the heat deficit that grows ice, so cover
+/// rises from `0` at the freezing point to `1` once the deficit reaches `full_cover_deficit_c`.
+/// Unlike the categorical [`is_sea_ice`] mask, this has no jump at the ice edge and is what the
+/// downstream temperature and moisture stages must use.
+#[inline]
+#[must_use]
+fn sea_ice_fraction(unclamped_sst_c: f32, full_cover_deficit_c: f64) -> f64 {
+    let deficit_c = f64::from(SEAWATER_FREEZING_C) - f64::from(unclamped_sst_c);
+    let t = (deficit_c / full_cover_deficit_c.max(1.0e-3)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Internal physical tuning parameters for Stage 1.1 (kept separate from [`PlanetParams`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ocean25dConfig {
@@ -75,6 +89,8 @@ pub struct Ocean25dConfig {
     pub coastal_upwelling_max_c: f64,
     /// E-folding offshore reach of eastern-boundary coastal upwelling (`m`).
     pub coastal_upwelling_reach_m: f64,
+    /// Unclamped SST deficit below freezing at which sea-ice cover becomes complete (`°C`).
+    pub sea_ice_full_cover_deficit_c: f64,
 }
 
 impl Default for Ocean25dConfig {
@@ -93,6 +109,7 @@ impl Default for Ocean25dConfig {
             sst_tilt_migration_factor: 0.36,
             coastal_upwelling_max_c: 4.0,
             coastal_upwelling_reach_m: 700_000.0,
+            sea_ice_full_cover_deficit_c: 2.0,
         }
     }
 }
@@ -215,9 +232,9 @@ pub(crate) fn solve_ocean_stage(
     )?;
 
     let mask_s = ocean_mask.as_slice();
-    let sst_months: Vec<Grid<f32>> = (0..MONTHS_PER_YEAR)
+    let monthly_results: Vec<(Grid<f32>, Grid<f32>)> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
-        .map(|month| -> Result<Grid<f32>, EngineError> {
+        .map(|month| -> Result<(Grid<f32>, Grid<f32>), EngineError> {
             // Ocean heating lags the solstice by `sst_seasonal_lag_days`.
             let dec_ocean_rad =
                 solar_declination_rad(month, params.axial_tilt_deg, cfg.sst_seasonal_lag_days);
@@ -248,26 +265,39 @@ pub(crate) fn solve_ocean_stage(
                 .solve_rhs_sequential(&source, Some(&guess), solver_cfg)?
                 .into_converged_field("ocean.sst")?;
 
-            // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`); keep land cells `0.0`.
+            // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`), keeping the
+            // lost deficit as a sea-ice fraction; land cells stay `0.0` in both.
             let mut clamped = Vec::with_capacity(n);
+            let mut ice_fraction = Vec::with_capacity(n);
             for (&raw, &is_ocean) in sol.as_slice().iter().zip(mask_s.iter()) {
                 if is_ocean != 0 {
                     clamped.push(raw.max(SEAWATER_FREEZING_C));
+                    ice_fraction.push(to_f32(sea_ice_fraction(
+                        raw,
+                        cfg.sea_ice_full_cover_deficit_c,
+                    )));
                 } else {
                     clamped.push(0.0);
+                    ice_fraction.push(0.0);
                 }
             }
-            Grid::from_vec(w, h, clamped)
+            Ok((
+                Grid::from_vec(w, h, clamped)?,
+                Grid::from_vec(w, h, ice_fraction)?,
+            ))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let (sst_months, ice_months): (Vec<_>, Vec<_>) = monthly_results.into_iter().unzip();
 
     let sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(sst_months)?;
+    let sea_ice_fraction_monthly: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(ice_months)?;
 
     Ok(OceanClimate {
         streamfunction_m2ps: Some(psi),
         current_u_mps,
         current_v_mps,
         sst_monthly_c,
+        sea_ice_fraction_monthly,
     })
 }
 
@@ -682,5 +712,61 @@ mod tests {
         )
         .unwrap();
         assert!(sim.is_valid());
+    }
+
+    #[test]
+    fn sea_ice_fraction_grows_smoothly_below_freezing_and_only_on_frozen_ocean() {
+        let full_c = Ocean25dConfig::default().sea_ice_full_cover_deficit_c;
+        let at_deficit =
+            |d: f64| sea_ice_fraction(to_f32(f64::from(SEAWATER_FREEZING_C) - d), full_c);
+        assert_eq!(at_deficit(-5.0), 0.0);
+        assert_eq!(at_deficit(0.0), 0.0);
+        assert!((at_deficit(full_c) - 1.0).abs() < 1.0e-6);
+        assert_eq!(at_deficit(full_c + 5.0), 1.0);
+        let samples: Vec<f64> = (0..=100)
+            .map(|i| at_deficit(full_c * f64::from(i) / 100.0))
+            .collect();
+        assert!(
+            samples
+                .windows(2)
+                .all(|p| p[1] >= p[0] && p[1] - p[0] < 0.02),
+            "sea-ice fraction must rise monotonically without a jump"
+        );
+
+        let world = generate_synthetic_world(
+            SyntheticWorldKind::Supercontinent,
+            128,
+            64,
+            SyntheticWorldKind::Supercontinent.default_seed(),
+        )
+        .unwrap();
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(72, 36),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        let mut max_ice = 0.0_f32;
+        for (ice, sst) in sim
+            .ocean
+            .sea_ice_fraction_monthly
+            .iter()
+            .zip(&sim.ocean.sst_monthly_c)
+        {
+            for ((&f, &t), &is_ocean) in ice
+                .as_slice()
+                .iter()
+                .zip(sst.as_slice())
+                .zip(sim.ocean_mask.as_slice())
+            {
+                assert!((0.0..=1.0).contains(&f));
+                if f > 0.0 {
+                    assert!(is_ocean != 0 && t <= SEAWATER_FREEZING_C);
+                }
+                max_ice = max_ice.max(f);
+            }
+        }
+        assert!(max_ice > 0.5, "expected winter sea ice, max {max_ice}");
     }
 }

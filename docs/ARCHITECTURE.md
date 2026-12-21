@@ -111,7 +111,8 @@ Ocean currents are the single biggest driver of realistic coastal climates (warm
 3. **Surface velocity** $\mathbf{u}_o = (-\frac{\partial \psi}{\partial y}, \frac{\partial \psi}{\partial x})$ (with `1/(R cos φ)` spherical metric, scaled to realistic m/s surface drift).
 4. **Monthly SST (`12 × sim_width × sim_height`)**: Steady-state (or periodic annual harmonic) 2D advection-diffusion-restoring equation on ocean cells:
    $$\mathbf{u}_o \cdot \nabla T_s - K_o \nabla^2 T_s + \frac{T_s - T_{\text{eq}}(\phi, m)}{\tau_o} = 0$$
-   where $T_{\text{eq}}(\phi, m)$ is radiative-equilibrium ocean temperature shifted by `global_temp_offset_c` and lagged ~1.5 months behind solar declination, optionally augmented with a simple eastern-boundary coastal upwelling cooling term if pure gyre advection under-cools Humboldt/Benguela contrasts. Clamped below at freezing (`-1.8°C`, marking sea-ice cover).
+   where $T_{\text{eq}}(\phi, m)$ is radiative-equilibrium ocean temperature shifted by `global_temp_offset_c` and lagged ~1.5 months behind solar declination, optionally augmented with a simple eastern-boundary coastal upwelling cooling term if pure gyre advection under-cools Humboldt/Benguela contrasts. Clamped below at freezing (`-1.8°C`).
+5. **Sea-ice fraction (`12 × sim_width × sim_height`)**: The part of the solution lost to the freezing clamp measures the heat deficit that grows ice, so cover rises smoothly from `0` at freezing to `1` at `2 °C` below it. Stages 3 and 4 use this continuous fraction; the categorical ice mask (SST tint, `sea_ice_mask` export) is for display only, because an on/off ice switch in the physics produces a visible one-cell temperature cliff at the ice edge.
 
 ### Stage 2 — Seasonal Surface Pressure & Winds
 For each month $m \in \{0..11\}$:
@@ -124,16 +125,19 @@ For each month $m \in \{0..11\}$:
 ### Stage 3 — Seasonal Surface Temperature
 For each month $m \in \{0..11\}$ on the sim grid:
 1. **Radiative land equilibrium temperature** $T_{\text{rad}}(\phi, m)$ from solar insolation (including `axial_tilt_deg` and `global_temp_offset_c`) with strong seasonal amplitude over land.
-2. **Maritime advection-diffusion solve** on land cells (with ocean SST fixed as boundary condition):
-   $$\mathbf{u} \cdot \nabla T - K_T \nabla^2 T + \frac{T - T_{\text{rad}}}{\tau_{\text{land}}} = 0$$
+2. **Near-surface air advection-diffusion solve** over land and ocean:
+   $$\mathbf{u} \cdot \nabla T - K_T \nabla^2 T + \frac{T - T_{\text{target}}}{\tau} = 0$$
+   - Land air relaxes toward $T_{\text{rad}}$ over $\tau_{\text{land}} = 1.2$ days.
+   - Marine air relaxes toward the ocean surface over $\tau_{\text{marine}} = 0.5$ days: SST over open water, blended by sea-ice fraction toward a cold insulated ice skin temperature. Air therefore adjusts over a finite distance across coastlines and the ice edge instead of being pinned to the cell below it.
    - Windward west coasts inherit maritime SST moderation (warm Europe, mild Pacific NW).
+   - Winter continental air spills offshore and cools the sea air downwind of east coasts.
    - Deep continental interiors and leeward east coasts revert toward $T_{\text{rad}}$ (harsh Siberia, wide continental seasonal range).
 3. **High-res downscaling (on demand for edit grid)**: Bilinear/bicubic interpolation of sea-level-equivalent sim temperature minus environmental lapse rate ($\Gamma \approx 6.5\text{ °C/km}$) applied to the exact edit-grid elevation.
 
 ### Stage 4 — Synoptic Moisture, Precipitation & High-Res Orography
 Solves the structural flaw of naive local advection (dry continental interiors) by explicitly modeling **baroclinic storm-track eddy transport** alongside mean-wind advection:
 1. **Sim-grid steady-state moisture balance** per month $m$:
-   - Ocean cells inject evaporation scaled by Clausius-Clapeyron saturation at SST (warm ocean currents evaporate heavily; cold eastern-boundary currents evaporate weakly and stabilize the boundary layer → Atacama/Namib coastal deserts!).
+   - Ocean cells inject evaporation scaled by Clausius-Clapeyron saturation at SST (warm ocean currents evaporate heavily; cold eastern-boundary currents evaporate weakly and stabilize the boundary layer → Atacama/Namib coastal deserts!), reduced in proportion to sea-ice fraction.
    - Atmospheric moisture $q$ obeys a spherical **advection-diffusion-condensation** equation:
      $$\mathbf{u} \cdot \nabla q - \nabla \cdot (K_{\text{eddy}}(\phi) \nabla q) = E_{\text{ocean}} + E_{\text{recycle}} - P_{\text{synoptic}}$$
      where:
