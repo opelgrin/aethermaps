@@ -106,7 +106,7 @@ just ui-visual
 just validate
 ```
 
-After editing any color ramp in `crates/engine/src/palette.rs`, class display names, or custom-terrain defaults/bounds, regenerate the TypeScript modules with `just palette-ts`.
+After editing any color ramp in `crates/engine/src/palette.rs`, class display names, or planet or custom-terrain parameter defaults/bounds, regenerate the TypeScript modules with `just palette-ts`.
 
 ## Documentation
 

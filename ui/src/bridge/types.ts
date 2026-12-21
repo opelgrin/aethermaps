@@ -1,6 +1,8 @@
 import {
-  CUSTOM_TERRAIN_LIMITS as LIMITS,
+  CUSTOM_TERRAIN_LIMITS,
   DEFAULT_CUSTOM_TERRAIN_PARAMS as ENGINE_TERRAIN_DEFAULTS,
+  DEFAULT_PLANET_PARAMS as ENGINE_PLANET_DEFAULTS,
+  PLANET_PARAM_LIMITS,
 } from "../lib/engine.generated";
 
 export type LayerId =
@@ -209,19 +211,14 @@ export interface PlanetParams {
   moisture_factor: number;
 }
 
-export const DEFAULT_PLANET_PARAMS: PlanetParams = {
-  global_temp_offset_c: 0.0,
-  axial_tilt_deg: 23.44,
-  sea_level_offset_m: 0.0,
-  moisture_factor: 1.0,
-};
+export const DEFAULT_PLANET_PARAMS: PlanetParams = ENGINE_PLANET_DEFAULTS;
 
-/** Physical parameter bounds matching `crates/engine/src/params.rs`. */
+/** Engine-enforced limits plus the slider step each control uses. */
 export const PLANET_PARAM_BOUNDS = {
-  global_temp_offset_c: { min: -8.0, max: 8.0, step: 0.5 },
-  axial_tilt_deg: { min: 10.0, max: 35.0, step: 0.5 },
-  sea_level_offset_m: { min: -500.0, max: 500.0, step: 10.0 },
-  moisture_factor: { min: 0.5, max: 1.5, step: 0.05 },
+  global_temp_offset_c: { ...PLANET_PARAM_LIMITS.global_temp_offset_c, step: 0.5 },
+  axial_tilt_deg: { ...PLANET_PARAM_LIMITS.axial_tilt_deg, step: 0.5 },
+  sea_level_offset_m: { ...PLANET_PARAM_LIMITS.sea_level_offset_m, step: 10 },
+  moisture_factor: { ...PLANET_PARAM_LIMITS.moisture_factor, step: 0.05 },
 } as const;
 
 export function slugifyFilename(name: string, fallback = "world"): string {
@@ -369,13 +366,13 @@ export const DEFAULT_CUSTOM_TERRAIN_PARAMS: CustomTerrainParams = ENGINE_TERRAIN
 
 /** Engine-enforced limits plus the slider step each control uses. */
 export const CUSTOM_TERRAIN_BOUNDS = {
-  ocean_fraction: { ...LIMITS.ocean_fraction, step: 0.01 },
-  fragmentation: { ...LIMITS.fragmentation, step: 0.01 },
-  coastline_ruggedness: { ...LIMITS.coastline_ruggedness, step: 0.01 },
-  mountain_height_m: { ...LIMITS.mountain_height_m, step: 100 },
-  mountain_coverage: { ...LIMITS.mountain_coverage, step: 0.01 },
-  latitude_bias: { ...LIMITS.latitude_bias, step: 0.05 },
-  shelf_width: { ...LIMITS.shelf_width, step: 0.01 },
+  ocean_fraction: { ...CUSTOM_TERRAIN_LIMITS.ocean_fraction, step: 0.01 },
+  fragmentation: { ...CUSTOM_TERRAIN_LIMITS.fragmentation, step: 0.01 },
+  coastline_ruggedness: { ...CUSTOM_TERRAIN_LIMITS.coastline_ruggedness, step: 0.01 },
+  mountain_height_m: { ...CUSTOM_TERRAIN_LIMITS.mountain_height_m, step: 100 },
+  mountain_coverage: { ...CUSTOM_TERRAIN_LIMITS.mountain_coverage, step: 0.01 },
+  latitude_bias: { ...CUSTOM_TERRAIN_LIMITS.latitude_bias, step: 0.05 },
+  shelf_width: { ...CUSTOM_TERRAIN_LIMITS.shelf_width, step: 0.01 },
 } as const;
 
 export type NewWorldTerrain =

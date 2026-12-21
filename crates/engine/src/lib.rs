@@ -58,7 +58,7 @@ pub use hydrology::{
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use noise::SphericalNoise;
-pub use params::PlanetParams;
+pub use params::{BoundedParam, PlanetParams};
 pub use project::{
     AETHER_PROJECT_SCHEMA_VERSION, CropPixels, GeoCropBounds, ProjectManifest, ViewportBookmark,
     decode_project_archive, encode_project_archive, load_project_file, save_project_file,
@@ -73,8 +73,7 @@ pub use spherical_pde::{
     SphericalPdeSpec, solve_spherical_pde,
 };
 pub use terrain::{
-    BoundedParam, CustomTerrainParams, SyntheticWorldKind, generate_procedural_world,
-    generate_synthetic_world,
+    CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
 pub use world_state::{
     CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,

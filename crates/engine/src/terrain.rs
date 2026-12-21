@@ -6,19 +6,7 @@ use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col};
 use crate::noise::SphericalNoise;
-
-/// One [`CustomTerrainParams`] field with its supported inclusive range.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BoundedParam {
-    /// Field name, identical to the serialized key.
-    pub name: &'static str,
-    /// Current value of the field.
-    pub value: f32,
-    /// Minimum allowed value.
-    pub min: f32,
-    /// Maximum allowed value.
-    pub max: f32,
-}
+use crate::params::BoundedParam;
 
 /// User-facing, intuitive parameters for customizable procedural world generation.
 ///
@@ -110,23 +98,9 @@ impl CustomTerrainParams {
 
     /// Validates that all parameters are finite and within supported physical bounds.
     pub fn validate(&self) -> Result<(), EngineError> {
-        for BoundedParam {
-            name,
-            value,
-            min,
-            max,
-        } in self.bounded_fields()
-        {
-            if !value.is_finite() || value < min || value > max {
-                return Err(EngineError::InvalidParameter {
-                    name,
-                    value,
-                    min,
-                    max,
-                });
-            }
-        }
-        Ok(())
+        self.bounded_fields()
+            .into_iter()
+            .try_for_each(BoundedParam::check)
     }
 }
 
