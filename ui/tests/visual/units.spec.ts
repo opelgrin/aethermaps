@@ -26,6 +26,15 @@ test.describe("Metric & Imperial Display Units", () => {
     await page.getByTestId("welcome-sample-cordillera").click();
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
 
+    // Verify initial Zen/Panels state matches closed panels, then open on first click
+    await expect(page.getByTestId("zen-mode-btn")).toHaveText("Panels");
+    await page.getByTestId("zen-mode-btn").click();
+    await expect(page.getByTestId("right-panel")).toBeVisible();
+    await expect(page.getByTestId("zen-mode-btn")).toHaveText("Zen");
+    await page.getByTestId("zen-mode-btn").click();
+    await expect(page.getByTestId("right-panel")).toBeHidden();
+    await expect(page.getByTestId("zen-mode-btn")).toHaveText("Panels");
+
     // Switch to temperature layer & click land interior for climograph
     await page.getByTestId("map-legend").click();
     await page.getByTestId("layer-btn-temperature").click();
