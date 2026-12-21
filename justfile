@@ -38,6 +38,14 @@ desktop-dev:
 desktop-build:
     ./ui/node_modules/.bin/tauri build --no-bundle
 
+# Build cross-platform desktop installers for the current OS (bundles enabled in tauri.conf.json)
+desktop-bundle:
+    ./ui/node_modules/.bin/tauri build
+
+# Prepare a release on main: bump versions, update Cargo.lock, roll CHANGELOG, commit, and tag v<version>
+release version:
+    python3 scripts/release.py prepare {{version}}
+
 # Regenerate ui/src/lib/palette.generated.ts from crates/engine/src/palette.rs (run after editing a colour)
 palette-ts:
     cargo run -p aether-cli -- palette-ts

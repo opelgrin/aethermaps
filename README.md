@@ -2,47 +2,60 @@
 
 An interactive, physically grounded worldbuilding map editor for RPG campaigns, video games, and fiction.
 
-Sculpt elevation and mountain chains directly on a seamless-wrap world map, tweak four bounded planetary knobs, and let a fast pure-Rust 2.5D physics engine derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, endorheic lakes, biomes, and Köppen-Geiger climates** in seconds.
+Sculpt continents and mountain chains directly on a seamless-wrap world map, tweak four planetary knobs, and let a fast pure-Rust 2.5D physics engine derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, endorheic lakes, biomes, and Köppen-Geiger climates** in seconds.
 
-## Status
+![AetherMaps 2D editor showing simulated biomes, rivers, wind and ocean current streamlines, and a pinned annual climograph](docs/images/hero-biomes.png)
 
-- **Phase 0 & Phase 1 (complete, frozen at `phase-1-climate-frozen`):** Pure-Rust 2.5D climate, hydrology, lake equilibrium, and biome/Köppen engine with Earth fixture validation and synthetic fantasy world atlases.
-- **Phase 2 (complete on `main`):** Tauri v2 + React + WebGL2 interactive editor with 2D seamless-wrap canvas, 3D globe preview, 6 sculpting brushes, async simulation, `.aether` save/load, Creator & Game-Dev Export Pack, and native menus.
-- **Phase 3 (next):** `4096×2048` profiling & scale hardening, semantic design tokens with custom dark/light themes, unsaved-changes guards & CSP, and GitHub-downloadable cross-platform installers (macOS `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`/`.deb`/`.rpm`).
+| 3D Globe Preview | Seasonal Temperature, Winds & Planetary Knobs |
+|---|---|
+| ![AetherMaps 3D globe preview with biomes, rivers, and streamlines](docs/images/3d-globe.png) | ![AetherMaps July temperature layer with wind and current overlays and planetary knob sliders](docs/images/temperature-winds.png) |
 
-See [`docs/ROADMAP.md`](docs/ROADMAP.md) for full milestones and post-MVP plans.
+## Download
 
-## Key Features
+AetherMaps is an actively developed **pre-1.0** desktop app for macOS, Windows, and Linux.
 
-- **Fast 5-stage 2.5D climate & hydrology engine (`crates/engine`):**
-  1. Wind-driven ocean gyres & monthly SST (Stommel barotropic vorticity + advection-diffusion-restoring)
-  2. Seasonal surface pressure & Ekman-balanced winds
-  3. Seasonal surface temperature & `-6.5 °C/km` lapse-rate downscaling
-  4. Synoptic moisture transport (storm-track eddy diffusion) + high-res Smith–Barstad orographic precipitation
-  5. Soil moisture bucket, Priority-Flood depression filling, emergent endorheic lakes, D8 river discharge, 30-class Köppen-Geiger, 14 simplified zones, and 14 biomes
-- **Interactive sculpting & inspection (`ui/` + `src-tauri/`):**
-  - Seamless-wrap 2D WebGL2 canvas with GPU hillshading, bathymetry, coastlines, and vector/streamline overlays, plus a read-only 3D globe preview sharing the same textures
-  - Blank Ocean, procedural FBM/ridged world generator, or 8/16-bit PNG heightmap import
-  - 6 sculpting brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`) with land/ocean lock and Undo/Redo
-  - 12-month timeline scrubber, variable switcher, hover telemetry, click-to-pin annual climograph, viewport bookmarks, and keyboard shortcuts (`?`)
-  - Bounded planetary parameters: global temp offset, axial tilt, sea-level offset, and moisture factor
-- **Single-source palettes & binary IPC:** All color ramps live in `crates/engine/src/palette.rs` (generated to `ui/src/lib/palette.generated.ts`); map rasters always transfer as raw `f32`/`u8` bytes.
-- **Project files & exports:** Compact `.aether` archives (heightfield + params + bookmarks) and a shared export pack (visual PNG renders, 16-bit heightmaps, categorical masks, and self-describing static + 12-month Game Data Bundles).
+Download the latest installer from [GitHub Releases](https://github.com/opelgrin/aethermaps-next/releases):
 
-## Repository Layout
+| Platform | Installer Formats |
+|---|---|
+| **macOS** | `.dmg` |
+| **Windows** | `.msi`, `.exe` (NSIS) |
+| **Linux** | `.AppImage`, `.deb`, `.rpm` |
 
-```text
-aethermaps-next/
-├── crates/
-│   ├── engine/     # Pure Rust: grid math, terrain, 2.5D climate, hydrology, biomes, .aether & exports
-│   └── cli/        # Headless CLI: validate, diff, export, serve-dev, palette-ts, PNG atlases
-├── src-tauri/      # Thin Tauri v2 desktop shell (WorldSession, binary IPC, native menus)
-├── ui/             # Vite + React + TypeScript + WebGL2 frontend + Playwright visual tests
-├── fixtures/       # Compact Earth elevation, Köppen/zone references, and landmark definitions
-└── docs/           # ARCHITECTURE.md, ROADMAP.md, TESTING.md
-```
+> **Note:** Pre-1.0 installers are **unsigned**.
+> - **macOS:** Gatekeeper may warn on first launch; right-click the app and choose **Open** (or allow it in *System Settings → Privacy & Security*).
+> - **Windows:** SmartScreen may warn on first run; click **More info → Run anyway**.
 
-## Getting Started
+If no release is posted yet for your platform, see [Building from Source](#building-from-source) below.
+
+## What You Can Do
+
+- **Sculpt & generate worlds**
+  - Start from a blank ocean, a procedural FBM/ridged world generator (`1024×512`, `2048×1024`, or `4096×2048`), or import an 8/16-bit PNG heightmap with sea-level calibration.
+  - Shape terrain with 6 brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`), land/ocean lock, seamless horizontal wrapping, and Undo/Redo.
+- **Simulate a living climate**
+  - Adjust four bounded planetary knobs — global temperature offset, axial tilt, sea-level offset, and moisture factor — and re-simulate on a fast background worker thread with selectable simulation resolution.
+  - Scrub through all 12 months to watch seasonal winds, temperatures, precipitation, soil moisture, runoff, and sea ice shift across your map.
+- **Inspect & explore**
+  - Switch between the seamless-wrap 2D canvas (with hillshading, bathymetry, coastlines, rivers, wind/current streamlines, and isolines) and a read-only 3D globe preview sharing the same textures.
+  - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport bookmarks, toggle dark/light themes, and press `?` for keyboard shortcuts.
+- **Save & export anywhere**
+  - Save compact `.aether` project files (heightfield, parameters, and bookmarks).
+  - Export visual PNG renders (with optional 12-month sequences), 16-bit heightmaps, categorical masks (biome, Köppen, land/sea/lake, rivers), or self-describing static + 12-month **Game Data Bundles** for engines and GIS tools.
+
+## How the Simulation Works
+
+When you click **Simulate**, the Rust engine (`crates/engine`) runs a deterministic 5-stage 2.5D pipeline:
+
+1. **Ocean circulation & SST:** Wind-driven gyres, surface currents, and monthly sea-surface temperatures with sea-ice bounds.
+2. **Pressure & winds:** Seasonal zonal pressure belts and land–sea thermal contrasts producing trade winds, westerlies, and monsoons.
+3. **Temperature:** Radiative equilibrium and maritime heat transport, downscaled onto your terrain elevation using a `-6.5 °C/km` lapse rate.
+4. **Moisture & precipitation:** Evaporation from warm currents, storm-track moisture transport, and high-resolution orographic rain shadows across mountain ranges.
+5. **Hydrology & biomes:** Monthly soil-moisture bucket, depression filling, emergent endorheic lakes, river discharge, 30-class Köppen-Geiger climates, 14 simplified zones, and 14 biomes.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the mathematical details, coordinate invariants, and performance targets.
+
+## Building from Source
 
 ### Prerequisites
 
@@ -73,7 +86,22 @@ just ui-dev             # or: pnpm --dir ui dev
 
 ```sh
 just desktop-dev        # dev with Vite hot-reload
-just desktop-build      # release binary (bundles disabled until Phase 3)
+just desktop-build      # release binary (--no-bundle)
+```
+
+## Development
+
+### Repository Layout
+
+```text
+aethermaps-next/
+├── crates/
+│   ├── engine/     # Pure Rust: grid math, terrain, 2.5D climate, hydrology, biomes, .aether & exports
+│   └── cli/        # Headless CLI: validate, diff, bench, export, serve-dev, palette-ts, PNG atlases
+├── src-tauri/      # Thin Tauri v2 desktop shell (WorldSession, binary IPC, native menus)
+├── ui/             # Vite + React + TypeScript + WebGL2 frontend + Playwright visual tests
+├── fixtures/       # Compact Earth elevation, Köppen/zone references, and landmark definitions
+└── docs/           # ARCHITECTURE.md, ROADMAP.md, TESTING.md
 ```
 
 ### CLI Commands (`aether-cli`)
@@ -83,11 +111,12 @@ just desktop-build      # release binary (bundles disabled until Phase 3)
 | `info` | Print default sim and edit grid dimensions |
 | `validate --out <dir>` | Run Earth + 3 synthetic fantasy worlds; emit `report.json` and PNG atlases |
 | `diff <dir_a> <dir_b>` | Compare two validation runs with timing deltas and side-by-side diff PNGs |
+| `bench` | Run repeatable 2K/4K timing and peak-RSS benchmarks |
 | `export` | Run headless Creator & Game-Dev Export Pack generation |
 | `serve-dev` | Serve `WorldState` over localhost binary HTTP for browser dev & Playwright |
-| `palette-ts` | Regenerate `ui/src/lib/palette.generated.ts` from `crates/engine/src/palette.rs` |
+| `palette-ts` | Regenerate TypeScript palette, class name, and parameter modules from `crates/engine` |
 
-## Verification
+### Verification
 
 ```sh
 # Rust formatting, clippy, and tests
@@ -108,10 +137,10 @@ just validate
 
 After editing any color ramp in `crates/engine/src/palette.rs`, class display names, or planet or custom-terrain parameter defaults/bounds, regenerate the TypeScript modules with `just palette-ts`.
 
-## Documentation
+## Documentation & Roadmap
 
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Current milestones and post-MVP plans
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Design charter, coordinate invariants, 5-stage physics, performance targets, and IPC
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phased milestones, freeze gates, and post-MVP horizon
 - [`docs/TESTING.md`](docs/TESTING.md) — Testing philosophy, high-value invariants, and verification tiers
 - [`CHANGELOG.md`](CHANGELOG.md) — Project history and notable changes
 - [`AGENTS.md`](AGENTS.md) — Engineering rules and verification workflow for contributors and AI agents
