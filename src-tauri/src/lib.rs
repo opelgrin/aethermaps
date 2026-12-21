@@ -8,7 +8,8 @@ use std::sync::Arc;
 use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErrorPayload,
     ExportReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams,
-    RiverNetwork, SimConfig, SimSummary, ViewportBookmark, WorldMeta, WorldSession, WorldState,
+    RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest, ViewportBookmark, WorldMeta,
+    WorldSession, WorldState, generate_terrain_preview_wire,
 };
 #[cfg(not(target_os = "macos"))]
 use tauri::Manager;
@@ -170,6 +171,14 @@ async fn undo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
 #[tauri::command]
 async fn redo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
     undo_redo(state, true).await
+}
+
+#[tauri::command]
+async fn preview_terrain(req: TerrainPreviewRequest) -> CommandResult<Response> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || generate_terrain_preview_wire(&req))
+        .await
+        .map_err(|err| CommandError::internal(format!("terrain preview worker failed: {err}")))??;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -431,6 +440,7 @@ pub fn run() {
             apply_brush,
             undo_terrain,
             redo_terrain,
+            preview_terrain,
             create_world,
             import_heightmap,
             rename_world,

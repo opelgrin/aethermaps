@@ -16,6 +16,7 @@ import type {
   SaveProjectOutcome,
   SimProgress,
   SimSummary,
+  TerrainPreviewRequest,
   ViewportBookmark,
   WorldMeta,
 } from "./types";
@@ -101,6 +102,11 @@ export class HttpDevBridge implements EngineBridge {
 
   redoTerrain(): Promise<DirtyPatch | null> {
     return this.postOptionalDirtyPatch("/api/world/redo");
+  }
+
+  async previewTerrain(req: TerrainPreviewRequest): Promise<LayerRaster> {
+    const resp = await this.postJsonRaw("/api/world/preview", req);
+    return decodeLayerWire(await resp.arrayBuffer());
   }
 
   createWorld(spec: NewWorldSpec): Promise<WorldMeta> {

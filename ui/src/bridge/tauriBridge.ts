@@ -28,6 +28,7 @@ import type {
   SaveProjectOutcome,
   SimProgress,
   SimSummary,
+  TerrainPreviewRequest,
   ViewportBookmark,
   WorldMeta,
 } from "./types";
@@ -86,6 +87,11 @@ export class TauriBridge implements EngineBridge {
     const raw = await invoke<BinaryIpcResult>(command);
     const buf = toArrayBuffer(raw);
     return buf.byteLength === 0 ? null : decodeDirtyPatchWire(buf);
+  }
+
+  async previewTerrain(req: TerrainPreviewRequest): Promise<LayerRaster> {
+    const raw = await invoke<BinaryIpcResult>("preview_terrain", { req });
+    return decodeLayerWire(toArrayBuffer(raw));
   }
 
   createWorld(spec: NewWorldSpec): Promise<WorldMeta> {

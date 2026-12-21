@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 
 interface ModalDialogProps {
   open: boolean;
@@ -24,13 +24,25 @@ export function ModalDialog({
   panelClassName = "rounded-xl bg-slate-900",
   children,
 }: ModalDialogProps) {
+  const backdropPointerDownRef = useRef(false);
+
   if (!open) return null;
 
   return (
     <div
       data-testid={testId}
       className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${backdropClassName}`}
-      onClick={onClose}
+      onMouseDown={(e) => {
+        // Guard against closing when a mousedown starts inside the dialog (e.g. tab switch that
+        // resizes the modal or slider drag) and the mouseup lands on the backdrop.
+        backdropPointerDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropPointerDownRef.current = false;
+      }}
     >
       <div
         role="dialog"

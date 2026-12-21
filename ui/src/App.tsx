@@ -629,6 +629,7 @@ export function App() {
           initialTab={newWorldInitialTab}
           onClose={() => setNewWorldOpen(false)}
           onOpenProject={handleOpenProject}
+          onPreviewTerrain={(req) => bridge.previewTerrain(req)}
           onCreateWorld={session.handleCreateWorld}
           onImportHeightmap={session.handleImportHeightmap}
         />

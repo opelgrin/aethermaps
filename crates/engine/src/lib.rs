@@ -73,13 +73,14 @@ pub use spherical_pde::{
     SphericalPdeSpec, solve_spherical_pde,
 };
 pub use terrain::{
-    ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
-    generate_synthetic_world,
+    CustomTerrainParams, ProceduralTerrainConfig, SyntheticWorldKind, generate_custom_world,
+    generate_procedural_world, generate_synthetic_world,
 };
 pub use world_state::{
     CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
-    NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, WorldMeta,
-    WorldState, execute_simulation,
+    NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot,
+    TerrainPreviewRequest, WorldMeta, WorldState, execute_simulation,
+    generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

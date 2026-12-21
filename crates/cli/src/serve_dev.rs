@@ -13,8 +13,8 @@ use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
     ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
-    SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, ViewportBookmark, WorldSession,
-    WorldState, sanitize_filename,
+    SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, TerrainPreviewRequest,
+    ViewportBookmark, WorldSession, WorldState, generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -308,6 +308,11 @@ fn route(
                 || Response::empty(StatusCode(204)).boxed(),
                 binary_octet_response,
             ))
+        }
+        (Method::Post, "/api/world/preview") => {
+            let req: TerrainPreviewRequest = read_json_body(request)?;
+            let wire = generate_terrain_preview_wire(&req)?;
+            Ok(binary_octet_response(wire))
         }
         (Method::Post, "/api/world/new") => {
             let spec: NewWorldSpec = read_json_body(request)?;

@@ -1,9 +1,37 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { Dices, FolderOpen, ImageUp, Mountain, Sparkles, Waves, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Dices,
+  FolderOpen,
+  ImageUp,
+  Mountain,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Waves,
+  X,
+} from "lucide-react";
 
-import { DEFAULT_PLANET_PARAMS, errorText, PLANET_PARAM_BOUNDS, SIM_GRID_PRESETS } from "../bridge";
-import type { HeightmapImportConfig, NewWorldSpec, PlanetParams } from "../bridge";
+import {
+  CUSTOM_TERRAIN_BOUNDS,
+  DEFAULT_CUSTOM_TERRAIN_PARAMS,
+  DEFAULT_PLANET_PARAMS,
+  errorText,
+  PLANET_PARAM_BOUNDS,
+  rasterAsFloat32,
+  SIM_GRID_PRESETS,
+} from "../bridge";
+import type {
+  CustomTerrainParams,
+  HeightmapImportConfig,
+  LayerRaster,
+  NewWorldSpec,
+  PlanetParams,
+  TerrainPreviewRequest,
+} from "../bridge";
+import { colorForValue } from "../lib/colorscales";
 import { ModalDialog } from "./ui/ModalDialog";
 import { StudioSlider } from "./ui/StudioSlider";
 
@@ -31,6 +59,7 @@ interface NewWorldModalProps {
   initialTab?: NewWorldTab;
   onClose: () => void;
   onOpenProject: () => void;
+  onPreviewTerrain?: (req: TerrainPreviewRequest) => Promise<LayerRaster>;
   onCreateWorld: (spec: NewWorldSpec, options: NewProjectOptions) => Promise<void>;
   onImportHeightmap: (
     pngBytes: ArrayBuffer,
@@ -45,14 +74,193 @@ const RESOLUTIONS: readonly { width: number; height: number; label: string; hint
   { width: 4096, height: 2048, label: "4096 × 2048", hint: "Ultra (~33 MB)" },
 ];
 
-type ProceduralArchetype = "procedural" | "cordillera" | "supercontinent" | "archipelago";
+type ProceduralArchetype = "procedural" | "cordillera" | "supercontinent" | "archipelago" | "custom";
 
-const ARCHETYPES: readonly { id: ProceduralArchetype; label: string; desc: string }[] = [
+const ARCHETYPES: readonly { id: Exclude<ProceduralArchetype, "custom">; label: string; desc: string }[] = [
   { id: "procedural", label: "Procedural Seed", desc: "FBM continents + ridged mountain chains" },
   { id: "cordillera", label: "N–S Cordillera", desc: "Continuous alpine spine & rain shadows" },
   { id: "supercontinent", label: "Supercontinent", desc: "Pangea-like landmass & monsoons" },
   { id: "archipelago", label: "Archipelago", desc: "Equatorial volcanic island chains" },
 ];
+
+interface CustomTerrainPreset {
+  id: string;
+  label: string;
+  params: CustomTerrainParams;
+}
+
+const CUSTOM_TERRAIN_PRESETS: readonly CustomTerrainPreset[] = [
+  { id: "earth", label: "Earth-like", params: DEFAULT_CUSTOM_TERRAIN_PARAMS },
+  {
+    id: "pangaea",
+    label: "Pangaea",
+    params: {
+      ocean_fraction: 0.64,
+      fragmentation: 0.05,
+      coastline_ruggedness: 0.35,
+      mountain_height_m: 5800,
+      mountain_coverage: 0.4,
+      latitude_bias: 0.0,
+      shelf_width: 0.35,
+    },
+  },
+  {
+    id: "water_world",
+    label: "Water World",
+    params: {
+      ocean_fraction: 0.87,
+      fragmentation: 0.88,
+      coastline_ruggedness: 0.65,
+      mountain_height_m: 4400,
+      mountain_coverage: 0.55,
+      latitude_bias: 0.35,
+      shelf_width: 0.7,
+    },
+  },
+  {
+    id: "alpine",
+    label: "Alpine",
+    params: {
+      ocean_fraction: 0.55,
+      fragmentation: 0.25,
+      coastline_ruggedness: 0.7,
+      mountain_height_m: 7600,
+      mountain_coverage: 0.85,
+      latitude_bias: 0.0,
+      shelf_width: 0.2,
+    },
+  },
+  {
+    id: "polar_ring",
+    label: "Polar Ring",
+    params: {
+      ocean_fraction: 0.68,
+      fragmentation: 0.3,
+      coastline_ruggedness: 0.5,
+      mountain_height_m: 5000,
+      mountain_coverage: 0.45,
+      latitude_bias: -0.85,
+      shelf_width: 0.55,
+    },
+  },
+];
+
+function labelFragmentation(v: number): string {
+  if (v < 0.18) return "Supercontinent";
+  if (v < 0.42) return "Continents";
+  if (v < 0.65) return "Broken";
+  if (v < 0.84) return "Islands";
+  return "Archipelago";
+}
+
+function labelRuggedness(v: number): string {
+  if (v < 0.2) return "Smooth";
+  if (v < 0.4) return "Gentle";
+  if (v < 0.6) return "Organic";
+  if (v < 0.8) return "Rugged";
+  return "Jagged";
+}
+
+function labelMountainCoverage(v: number): string {
+  if (v < 0.2) return "Rare ranges";
+  if (v < 0.4) return "Sparse";
+  if (v < 0.6) return "Balanced";
+  if (v < 0.8) return "Mountainous";
+  return "Alpine world";
+}
+
+function labelLatitudeBias(v: number): string {
+  if (v <= -0.6) return "Polar continents";
+  if (v <= -0.2) return "High-latitude";
+  if (v < 0.2) return "Uniform";
+  if (v < 0.6) return "Tropical";
+  return "Equatorial belt";
+}
+
+function labelShelfWidth(v: number): string {
+  if (v < 0.2) return "Drop-off";
+  if (v < 0.4) return "Narrow";
+  if (v < 0.6) return "Earth-like";
+  if (v < 0.8) return "Broad";
+  return "Shallow seas";
+}
+
+interface PreviewStats {
+  oceanPct: number;
+  minM: number;
+  maxM: number;
+}
+
+function renderElevationPreview(
+  canvas: HTMLCanvasElement,
+  elev: Float32Array,
+  width: number,
+  height: number,
+  seaLevelOffsetM: number,
+): PreviewStats {
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { oceanPct: 0, minM: 0, maxM: 0 };
+
+  const out = ctx.createImageData(width, height);
+  const dst = out.data;
+
+  let oceanWeight = 0;
+  let totalWeight = 0;
+  let minM = Number.POSITIVE_INFINITY;
+  let maxM = Number.NEGATIVE_INFINITY;
+
+  for (let y = 0; y < height; y++) {
+    const latRad = ((90 - ((y + 0.5) * 180) / height) * Math.PI) / 180;
+    const rowWeight = Math.max(0, Math.cos(latRad));
+    const yUp = Math.max(0, y - 1);
+    const yDn = Math.min(height - 1, y + 1);
+    const rowOff = y * width;
+
+    for (let x = 0; x < width; x++) {
+      const idx = rowOff + x;
+      const eff = (elev[idx] ?? 0) - seaLevelOffsetM;
+      if (eff < minM) minM = eff;
+      if (eff > maxM) maxM = eff;
+      if (eff < 0) oceanWeight += rowWeight;
+      totalWeight += rowWeight;
+
+      const rgb = colorForValue("elevation", eff, false);
+
+      // Subtle directional hillshade on land so mountain ridges read cleanly in the mini-preview
+      let shade = 1.0;
+      if (eff >= 0) {
+        const xL = (x + width - 1) % width;
+        const xR = (x + 1) % width;
+        const hL = (elev[rowOff + xL] ?? eff) - seaLevelOffsetM;
+        const hR = (elev[rowOff + xR] ?? eff) - seaLevelOffsetM;
+        const hU = (elev[yUp * width + x] ?? eff) - seaLevelOffsetM;
+        const hD = (elev[yDn * width + x] ?? eff) - seaLevelOffsetM;
+        const dx = (hR - hL) / 1800;
+        const dy = (hD - hU) / 1800;
+        const nz = 1.0;
+        const len = Math.hypot(dx, dy, nz);
+        const dot = (-dx * 0.55 - dy * 0.55 + nz * 0.63) / len;
+        shade = Math.max(0.65, Math.min(1.22, 0.45 + 0.9 * dot));
+      }
+
+      const px = idx * 4;
+      dst[px] = Math.min(255, Math.max(0, Math.round(rgb[0] * shade)));
+      dst[px + 1] = Math.min(255, Math.max(0, Math.round(rgb[1] * shade)));
+      dst[px + 2] = Math.min(255, Math.max(0, Math.round(rgb[2] * shade)));
+      dst[px + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(out, 0, 0);
+  const oceanPct = totalWeight > 0 ? (oceanWeight / totalWeight) * 100 : 0;
+  return {
+    oceanPct,
+    minM: Number.isFinite(minM) ? minM : 0,
+    maxM: Number.isFinite(maxM) ? maxM : 0,
+  };
+}
 
 interface ClimatePreset {
   id: string;
@@ -109,6 +317,7 @@ export function NewWorldModal({
   initialTab = "procedural",
   onClose,
   onOpenProject,
+  onPreviewTerrain,
   onCreateWorld,
   onImportHeightmap,
 }: NewWorldModalProps) {
@@ -123,6 +332,18 @@ export function NewWorldModal({
   const [nameTouched, setNameTouched] = useState(false);
   const [archetype, setArchetype] = useState<ProceduralArchetype>("procedural");
   const [seedText, setSeedText] = useState("42001");
+  const [customParams, setCustomParams] = useState<CustomTerrainParams>(
+    DEFAULT_CUSTOM_TERRAIN_PARAMS,
+  );
+  const [showMoreCustom, setShowMoreCustom] = useState(false);
+
+  // Procedural live preview state
+  const [previewRaster, setPreviewRaster] = useState<LayerRaster | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewStats, setPreviewStats] = useState<PreviewStats | null>(null);
+  const terrainPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewReqIdRef = useRef(0);
 
   // Blank ocean state
   const [blankDepthText, setBlankDepthText] = useState("-2500");
@@ -171,6 +392,82 @@ export function NewWorldModal({
     ctx.putImageData(out, 0, 0);
   }, [previewBitmap, seaLevelNorm]);
 
+  const selectedClimate = useMemo(
+    () => CLIMATE_PRESETS.find((p) => p.id === climatePresetId) ?? CLIMATE_PRESETS[0],
+    [climatePresetId],
+  );
+  const initialParams = selectedClimate?.params ?? DEFAULT_PLANET_PARAMS;
+
+  // Fetch debounced low-res preview from Rust whenever procedural parameters or seed change
+  useEffect(() => {
+    if (!open || tab !== "procedural" || !onPreviewTerrain) return;
+    const parsedSeed = Number.parseInt(seedText, 10);
+    if (!Number.isFinite(parsedSeed) || parsedSeed < 0) return;
+
+    const reqId = ++previewReqIdRef.current;
+    const req: TerrainPreviewRequest =
+      archetype === "custom"
+        ? {
+            mode: "procedural",
+            name: "Preview",
+            seed: parsedSeed,
+            custom: customParams,
+            width: 256,
+            height: 128,
+          }
+        : archetype === "procedural"
+          ? {
+              mode: "procedural",
+              name: "Preview",
+              seed: parsedSeed,
+              width: 256,
+              height: 128,
+            }
+          : {
+              mode: "synthetic",
+              preset: archetype,
+              seed: parsedSeed,
+              width: 256,
+              height: 128,
+            };
+
+    const timer = window.setTimeout(() => {
+      setPreviewLoading(true);
+      setPreviewError(null);
+      void onPreviewTerrain(req)
+        .then((raster) => {
+          if (previewReqIdRef.current === reqId) {
+            setPreviewRaster(raster);
+            setPreviewLoading(false);
+          }
+        })
+        .catch((err) => {
+          if (previewReqIdRef.current === reqId) {
+            setPreviewError(errorText(err));
+            setPreviewLoading(false);
+          }
+        });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, tab, archetype, seedText, customParams, onPreviewTerrain]);
+
+  // Paint the live preview canvas (and reflect the selected climate preset's sea-level offset live)
+  useEffect(() => {
+    const canvas = terrainPreviewCanvasRef.current;
+    if (!open || tab !== "procedural" || !canvas || !previewRaster) return;
+    const stats = renderElevationPreview(
+      canvas,
+      rasterAsFloat32(previewRaster.bytes),
+      previewRaster.width,
+      previewRaster.height,
+      initialParams.sea_level_offset_m,
+    );
+    setPreviewStats(stats);
+  }, [open, tab, previewRaster, initialParams.sea_level_offset_m]);
+
   if (!open) return null;
 
   const selectedRes = RESOLUTIONS[resIdx] ?? RESOLUTIONS[0];
@@ -183,9 +480,12 @@ export function NewWorldModal({
     height: selectedSim?.height ?? 90,
   };
 
-  const selectedClimate =
-    CLIMATE_PRESETS.find((p) => p.id === climatePresetId) ?? CLIMATE_PRESETS[0];
-  const initialParams = selectedClimate?.params ?? DEFAULT_PLANET_PARAMS;
+  const updateCustomParam = <K extends keyof CustomTerrainParams>(
+    key: K,
+    value: CustomTerrainParams[K],
+  ) => {
+    setCustomParams((prev) => ({ ...prev, [key]: value }));
+  };
 
   const handleTabChange = (next: NewWorldTab) => {
     setTab(next);
@@ -262,9 +562,11 @@ export function NewWorldModal({
           return;
         }
         await onCreateWorld(
-          archetype === "procedural"
-            ? { ...common, mode: "procedural", seed: parsedSeed }
-            : { ...common, mode: "synthetic", preset: archetype, seed: parsedSeed },
+          archetype === "custom"
+            ? { ...common, mode: "procedural", seed: parsedSeed, custom: customParams }
+            : archetype === "procedural"
+              ? { ...common, mode: "procedural", seed: parsedSeed }
+              : { ...common, mode: "synthetic", preset: archetype, seed: parsedSeed },
           options,
         );
       } else {
@@ -312,10 +614,10 @@ export function NewWorldModal({
       onClose={onClose}
       testId="new-world-modal"
       ariaLabel="New Project"
-      maxWidthClass="max-w-3xl"
+      maxWidthClass="max-w-5xl"
     >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-2.5">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">New Project</h2>
             <p className="text-[11px] text-slate-400">
@@ -333,7 +635,7 @@ export function NewWorldModal({
         </div>
 
         {/* Two-Column Studio Dialog Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[1.25fr_0.95fr]">
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[1.2fr_1fr]">
           {/* Left Column: Terrain Source */}
           <div className="flex flex-col border-b border-slate-800 md:border-r md:border-b-0">
             <Tabs.Root
@@ -343,7 +645,7 @@ export function NewWorldModal({
               }
               className="flex flex-1 flex-col"
             >
-              <Tabs.List className="grid grid-cols-3 gap-1 border-b border-slate-800 bg-slate-950/60 px-4 py-2 text-xs">
+              <Tabs.List className="grid grid-cols-3 gap-1 border-b border-slate-800 bg-slate-950/60 px-3.5 py-1.5 text-xs">
                 <Tabs.Trigger
                   value="procedural"
                   data-testid="new-world-tab-procedural"
@@ -370,19 +672,20 @@ export function NewWorldModal({
                 </Tabs.Trigger>
               </Tabs.List>
 
-              <div className="flex flex-1 flex-col gap-3.5 p-4 text-xs">
-                <Tabs.Content value="procedural" className="flex flex-col gap-3.5">
+              <div className="flex flex-1 flex-col gap-2 p-3 text-xs">
+                <Tabs.Content value="procedural" className="flex flex-col gap-2">
                   <div>
                     <div className="mb-1.5 text-[11px] font-medium text-slate-400">
                       Landform Archetype
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-2 gap-1.5">
                       {ARCHETYPES.map((a) => (
                         <button
                           key={a.id}
                           type="button"
+                          data-testid={`archetype-${a.id}`}
                           onClick={() => setArchetype(a.id)}
-                          className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition ${
+                          className={`flex flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition ${
                             archetype === a.id
                               ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
                               : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
@@ -392,6 +695,29 @@ export function NewWorldModal({
                           <span className="text-[10px] text-slate-400">{a.desc}</span>
                         </button>
                       ))}
+                      <button
+                        type="button"
+                        data-testid="archetype-custom"
+                        onClick={() => setArchetype("custom")}
+                        className={`col-span-2 flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                          archetype === "custom"
+                            ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                            : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+                          <div>
+                            <div className="font-medium">Custom Generator</div>
+                            <div className="text-[10px] text-slate-400">
+                              Tune ocean coverage, continent layout, coastlines &amp; mountains
+                            </div>
+                          </div>
+                        </div>
+                        <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
+                          7 controls
+                        </span>
+                      </button>
                     </div>
                   </div>
 
@@ -416,6 +742,140 @@ export function NewWorldModal({
                       </button>
                     </div>
                   </div>
+
+                  {archetype === "custom" && (
+                    <div
+                      data-testid="custom-terrain-panel"
+                      className="flex flex-col gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap gap-1">
+                          {CUSTOM_TERRAIN_PRESETS.map((preset) => {
+                            const active =
+                              Math.abs(preset.params.ocean_fraction - customParams.ocean_fraction) < 1e-4 &&
+                              Math.abs(preset.params.fragmentation - customParams.fragmentation) < 1e-4 &&
+                              Math.abs(preset.params.coastline_ruggedness - customParams.coastline_ruggedness) < 1e-4 &&
+                              Math.abs(preset.params.mountain_height_m - customParams.mountain_height_m) < 1e-2 &&
+                              Math.abs(preset.params.mountain_coverage - customParams.mountain_coverage) < 1e-4 &&
+                              Math.abs(preset.params.latitude_bias - customParams.latitude_bias) < 1e-4 &&
+                              Math.abs(preset.params.shelf_width - customParams.shelf_width) < 1e-4;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                data-testid={`custom-preset-${preset.id}`}
+                                onClick={() => setCustomParams(preset.params)}
+                                className={`rounded border px-2 py-0.5 text-[10px] font-medium transition ${
+                                  active
+                                    ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
+                                    : "border-slate-700/80 bg-slate-900 text-slate-300 hover:border-sky-500/50 hover:text-sky-200"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          title="Reset custom parameters to Earth-like defaults"
+                          onClick={() => setCustomParams(DEFAULT_CUSTOM_TERRAIN_PARAMS)}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          <span>Reset</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+                        <div className="sm:col-span-2">
+                          <StudioSlider
+                            label="Ocean Coverage"
+                            value={customParams.ocean_fraction}
+                            min={CUSTOM_TERRAIN_BOUNDS.ocean_fraction.min}
+                            max={CUSTOM_TERRAIN_BOUNDS.ocean_fraction.max}
+                            step={CUSTOM_TERRAIN_BOUNDS.ocean_fraction.step}
+                            valueText={`${Math.round(customParams.ocean_fraction * 100)}% ocean`}
+                            onChange={(v) => updateCustomParam("ocean_fraction", v)}
+                          />
+                        </div>
+                        <StudioSlider
+                          label="Landmass Layout"
+                          value={customParams.fragmentation}
+                          min={CUSTOM_TERRAIN_BOUNDS.fragmentation.min}
+                          max={CUSTOM_TERRAIN_BOUNDS.fragmentation.max}
+                          step={CUSTOM_TERRAIN_BOUNDS.fragmentation.step}
+                          valueText={labelFragmentation(customParams.fragmentation)}
+                          onChange={(v) => updateCustomParam("fragmentation", v)}
+                        />
+                        <StudioSlider
+                          label="Coastline Ruggedness"
+                          value={customParams.coastline_ruggedness}
+                          min={CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness.min}
+                          max={CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness.max}
+                          step={CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness.step}
+                          valueText={labelRuggedness(customParams.coastline_ruggedness)}
+                          onChange={(v) => updateCustomParam("coastline_ruggedness", v)}
+                        />
+                        <StudioSlider
+                          label="Peak Relief"
+                          value={customParams.mountain_height_m}
+                          min={CUSTOM_TERRAIN_BOUNDS.mountain_height_m.min}
+                          max={CUSTOM_TERRAIN_BOUNDS.mountain_height_m.max}
+                          step={CUSTOM_TERRAIN_BOUNDS.mountain_height_m.step}
+                          valueText={`${Math.round(customParams.mountain_height_m).toLocaleString()} m`}
+                          onChange={(v) => updateCustomParam("mountain_height_m", v)}
+                        />
+                        <StudioSlider
+                          label="Mountain Coverage"
+                          value={customParams.mountain_coverage}
+                          min={CUSTOM_TERRAIN_BOUNDS.mountain_coverage.min}
+                          max={CUSTOM_TERRAIN_BOUNDS.mountain_coverage.max}
+                          step={CUSTOM_TERRAIN_BOUNDS.mountain_coverage.step}
+                          valueText={labelMountainCoverage(customParams.mountain_coverage)}
+                          onChange={(v) => updateCustomParam("mountain_coverage", v)}
+                        />
+                      </div>
+
+                      <div className="border-t border-slate-800/80 pt-2">
+                        <button
+                          type="button"
+                          data-testid="custom-more-options-toggle"
+                          onClick={() => setShowMoreCustom((prev) => !prev)}
+                          className="flex w-full items-center justify-between text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                        >
+                          <span>More Options (Latitude &amp; Continental Shelves)</span>
+                          {showMoreCustom ? (
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        {showMoreCustom && (
+                          <div className="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+                            <StudioSlider
+                              label="Latitude Bias"
+                              value={customParams.latitude_bias}
+                              min={CUSTOM_TERRAIN_BOUNDS.latitude_bias.min}
+                              max={CUSTOM_TERRAIN_BOUNDS.latitude_bias.max}
+                              step={CUSTOM_TERRAIN_BOUNDS.latitude_bias.step}
+                              valueText={labelLatitudeBias(customParams.latitude_bias)}
+                              onChange={(v) => updateCustomParam("latitude_bias", v)}
+                            />
+                            <StudioSlider
+                              label="Continental Shelf"
+                              value={customParams.shelf_width}
+                              min={CUSTOM_TERRAIN_BOUNDS.shelf_width.min}
+                              max={CUSTOM_TERRAIN_BOUNDS.shelf_width.max}
+                              step={CUSTOM_TERRAIN_BOUNDS.shelf_width.step}
+                              valueText={labelShelfWidth(customParams.shelf_width)}
+                              onChange={(v) => updateCustomParam("shelf_width", v)}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </Tabs.Content>
 
                 <Tabs.Content value="import" className="flex flex-col gap-3">
@@ -526,8 +986,37 @@ export function NewWorldModal({
             </Tabs.Root>
           </div>
 
-          {/* Right Column: Project, Grid & Planetary Settings */}
-          <div className="flex flex-col gap-3.5 bg-slate-950/40 p-4 text-xs">
+          {/* Right Column: Live Preview, Project, Grid & Planetary Settings */}
+          <div className="flex flex-col gap-2 bg-slate-950/40 p-3 text-xs">
+            {/* Live Rust-backed Equirectangular Preview (stays pinned while adjusting sliders) */}
+            {tab === "procedural" && onPreviewTerrain && (
+              <div className="relative overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
+                <canvas
+                  ref={terrainPreviewCanvasRef}
+                  data-testid="terrain-preview-canvas"
+                  className="block aspect-2/1 max-h-[188px] w-full object-cover"
+                />
+                <div
+                  data-testid="terrain-preview-stats"
+                  className="flex items-center justify-between border-t border-slate-800/80 bg-slate-950/90 px-2.5 py-1 font-mono text-[10px] text-slate-400"
+                >
+                  {previewError ? (
+                    <span className="truncate text-rose-300">{previewError}</span>
+                  ) : previewStats ? (
+                    <span>
+                      {Math.round(previewStats.oceanPct)}% ocean · {Math.round(previewStats.minM)} m
+                      to +{Math.round(previewStats.maxM)} m
+                    </span>
+                  ) : (
+                    <span>Generating preview…</span>
+                  )}
+                  <span className="text-slate-500">
+                    {previewLoading ? "Updating…" : "256×128 live preview"}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div>
               <label className="mb-1 block text-[11px] font-medium text-slate-400">
                 Project Name
@@ -548,38 +1037,38 @@ export function NewWorldModal({
               <div className="mb-1.5 text-[11px] font-medium text-slate-400">
                 Edit Grid Resolution
               </div>
-              <div className="grid grid-cols-1 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 {RESOLUTIONS.map((r, idx) => (
                   <button
                     key={r.label}
                     type="button"
                     data-testid={`res-btn-${r.width}`}
                     onClick={() => setResIdx(idx)}
-                    className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                    className={`flex flex-col items-start rounded-lg border px-2 py-1.5 text-left transition ${
                       resIdx === idx
                         ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
                         : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
                     }`}
                   >
-                    <span className="font-mono text-[11px] font-semibold">{r.label}</span>
-                    <span className="text-[10px] text-slate-400">{r.hint}</span>
+                    <span className="font-mono text-[10px] font-semibold">{r.label}</span>
+                    <span className="text-[9px] text-slate-400">{r.hint}</span>
                   </button>
                 ))}
               </div>
             </div>
 
             <div>
-              <div className="mb-1.5 text-[11px] font-medium text-slate-400">
+              <div className="mb-1 text-[11px] font-medium text-slate-400">
                 Simulation Grid Resolution
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-4 gap-1.5">
                 {SIM_GRID_PRESETS.map((s, idx) => (
                   <button
                     key={s.id}
                     type="button"
                     data-testid={`new-sim-res-${s.width}`}
                     onClick={() => setSimIdx(idx)}
-                    className={`flex flex-col items-start rounded-lg border px-2 py-1.5 text-left transition ${
+                    className={`flex flex-col items-start rounded-lg border px-1.5 py-1 text-left transition ${
                       simIdx === idx
                         ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
                         : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
@@ -588,14 +1077,16 @@ export function NewWorldModal({
                     <span className="font-mono text-[10px] font-semibold">
                       {s.width}×{s.height}
                     </span>
-                    <span className="text-[9px] text-slate-400">{s.hint}</span>
+                    <span className="truncate text-[9px] text-slate-400">
+                      {s.hint.split(" · ")[0]}
+                    </span>
                   </button>
                 ))}
               </div>
             </div>
 
             <div>
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-slate-400">
+              <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-slate-400">
                 <Sparkles className="h-3 w-3 text-sky-400" />
                 <span>Planetary Climate Preset</span>
               </div>
@@ -606,7 +1097,7 @@ export function NewWorldModal({
                     type="button"
                     data-testid={`climate-preset-${preset.id}`}
                     onClick={() => setClimatePresetId(preset.id)}
-                    className={`flex flex-col items-start rounded-lg border px-2 py-1.5 text-left transition ${
+                    className={`flex flex-col items-start rounded-lg border px-2 py-1 text-left transition ${
                       climatePresetId === preset.id
                         ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
                         : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
@@ -619,18 +1110,6 @@ export function NewWorldModal({
               </div>
             </div>
 
-            {tab !== "blank" && (
-              <label className="mt-auto flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[11px] text-slate-300">
-                <input
-                  type="checkbox"
-                  data-testid="auto-simulate-checkbox"
-                  checked={autoSimulate}
-                  onChange={(e) => setAutoSimulate(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded accent-sky-500"
-                />
-                <span>Run climate simulation right after creation</span>
-              </label>
-            )}
           </div>
         </div>
 
@@ -641,7 +1120,7 @@ export function NewWorldModal({
         )}
 
         {/* Footer */}
-        <div className="flex items-center justify-between gap-2 border-t border-slate-800 bg-slate-950/60 px-5 py-3">
+        <div className="flex items-center justify-between gap-2 border-t border-slate-800 bg-slate-950/60 px-5 py-2.5">
           <button
             type="button"
             data-testid="open-project-from-modal-btn"
@@ -655,7 +1134,19 @@ export function NewWorldModal({
             <span>Open .aether…</span>
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
+            {tab !== "blank" && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                <input
+                  type="checkbox"
+                  data-testid="auto-simulate-checkbox"
+                  checked={autoSimulate}
+                  onChange={(e) => setAutoSimulate(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-sky-500"
+                />
+                <span>Auto-simulate climate</span>
+              </label>
+            )}
             <button
               type="button"
               onClick={onClose}

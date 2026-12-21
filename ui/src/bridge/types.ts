@@ -341,6 +341,61 @@ export interface DirtyPatch {
   canRedo: boolean;
 }
 
+export interface CustomTerrainParams {
+  ocean_fraction: number;
+  fragmentation: number;
+  coastline_ruggedness: number;
+  mountain_height_m: number;
+  mountain_coverage: number;
+  latitude_bias: number;
+  shelf_width: number;
+}
+
+export const DEFAULT_CUSTOM_TERRAIN_PARAMS: CustomTerrainParams = {
+  ocean_fraction: 0.7,
+  fragmentation: 0.35,
+  coastline_ruggedness: 0.45,
+  mountain_height_m: 5200,
+  mountain_coverage: 0.45,
+  latitude_bias: 0.0,
+  shelf_width: 0.4,
+};
+
+/** Physical bounds matching `CustomTerrainParams` in `crates/engine/src/terrain.rs`. */
+export const CUSTOM_TERRAIN_BOUNDS = {
+  ocean_fraction: { min: 0.25, max: 0.92, step: 0.01 },
+  fragmentation: { min: 0, max: 1, step: 0.01 },
+  coastline_ruggedness: { min: 0, max: 1, step: 0.01 },
+  mountain_height_m: { min: 1500, max: 8000, step: 100 },
+  mountain_coverage: { min: 0, max: 1, step: 0.01 },
+  latitude_bias: { min: -1, max: 1, step: 0.05 },
+  shelf_width: { min: 0, max: 1, step: 0.01 },
+} as const;
+
+export type NewWorldTerrain =
+  | {
+      mode: "blank_ocean";
+      name: string;
+      depth_m?: number;
+    }
+  | {
+      mode: "procedural";
+      name: string;
+      seed: number;
+      custom?: CustomTerrainParams;
+    }
+  | {
+      mode: "synthetic";
+      preset: "cordillera" | "supercontinent" | "archipelago";
+      name?: string;
+      seed?: number;
+    };
+
+export type TerrainPreviewRequest = NewWorldTerrain & {
+  width?: number;
+  height?: number;
+};
+
 export type NewWorldSpec =
   | {
       mode: "blank_ocean";
@@ -358,6 +413,7 @@ export type NewWorldSpec =
       width: number;
       height: number;
       seed: number;
+      custom?: CustomTerrainParams;
       sim_width?: number;
       sim_height?: number;
       params?: PlanetParams;
@@ -555,6 +611,7 @@ export interface EngineBridge {
   applyBrush(stroke: BrushStroke): Promise<DirtyPatch>;
   undoTerrain(): Promise<DirtyPatch | null>;
   redoTerrain(): Promise<DirtyPatch | null>;
+  previewTerrain(req: TerrainPreviewRequest): Promise<LayerRaster>;
   createWorld(spec: NewWorldSpec): Promise<WorldMeta>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   renameWorld(name: string): Promise<WorldMeta>;
