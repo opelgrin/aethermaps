@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createEngineBridge, getRuntimeMode } from "./bridge";
-import type { BrushKind, LayerId, ViewportBookmark } from "./bridge";
+import type { BrushKind, LayerId, TerrainPreviewRequest, ViewportBookmark } from "./bridge";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { CellInspectorPanel } from "./components/CellInspectorPanel";
 import { ExportModal } from "./components/ExportModal";
@@ -18,6 +18,8 @@ import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { usePanelLayout } from "./hooks/usePanelLayout";
+import { useTheme } from "./hooks/useTheme";
+import { useUnsavedChangesWarning } from "./hooks/useUnsavedChangesWarning";
 import { useWorldSession } from "./hooks/useWorldSession";
 import {
   DEFAULT_BRUSH_SETTINGS,
@@ -26,13 +28,7 @@ import {
   isEditableEventTarget,
 } from "./lib/hotkeys";
 import type { ActiveTool, BrushSettings } from "./lib/hotkeys";
-import {
-  applyThemePreference,
-  persistThemePreference,
-  readStoredThemePreference,
-  resolveTheme,
-} from "./lib/theme";
-import type { ResolvedTheme, ThemePreference } from "./lib/theme";
+import { listenUntilCleanup } from "./lib/listenUntilCleanup";
 import type { ViewMode } from "./webgl/types";
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
@@ -92,28 +88,7 @@ export function App() {
   const [brushSettings, setBrushSettings] = useState<BrushSettings>(DEFAULT_BRUSH_SETTINGS);
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [themePref, setThemePref] = useState<ThemePreference>(() => readStoredThemePreference());
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    resolveTheme(readStoredThemePreference()),
-  );
-
-  useEffect(() => {
-    applyThemePreference(themePref);
-    if (themePref !== "system" || typeof window.matchMedia !== "function") {
-      return;
-    }
-    const mq = window.matchMedia("(prefers-color-scheme: light)");
-    const onChange = () => setResolvedTheme(applyThemePreference("system"));
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, [themePref]);
-
-  const toggleTheme = useCallback(() => {
-    const next: ResolvedTheme = resolvedTheme === "dark" ? "light" : "dark";
-    persistThemePreference(next);
-    setThemePref(next);
-    setResolvedTheme(applyThemePreference(next));
-  }, [resolvedTheme]);
+  const { theme, toggleTheme } = useTheme();
 
   const showToast = useCallback((msg: string) => setToastMessage(msg), []);
   useEffect(() => {
@@ -211,6 +186,10 @@ export function App() {
     setNewWorldInitialTab("procedural");
     setNewWorldOpen(true);
   }, []);
+  const previewTerrain = useCallback(
+    (req: TerrainPreviewRequest) => bridge.previewTerrain(req),
+    [bridge],
+  );
   const openExport = useCallback(() => setExportOpen(true), []);
   const openWelcome = useCallback(() => setWelcomeOpen(true), []);
   const openShortcuts = useCallback(() => setShortcutsOpen(true), []);
@@ -407,93 +386,42 @@ export function App() {
     };
   }, [handleOpenProject, handleRedo, handleSaveProject, handleUndo, simulate, toggleZenMode]);
 
-  useEffect(() => {
-    if (!bridge.onNativeMenuAction) return;
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void bridge
-      .onNativeMenuAction((actionId) => {
-        if (active) {
-          menuActionHandlerRef.current(actionId);
-        }
-      })
-      .then((fn) => {
-        if (!active) {
-          fn();
-          return;
-        }
-        unlisten = fn;
-      });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [bridge]);
+  useEffect(
+    () =>
+      listenUntilCleanup((isActive) =>
+        bridge.onNativeMenuAction?.((actionId) => {
+          if (isActive()) menuActionHandlerRef.current(actionId);
+        }),
+      ),
+    [bridge],
+  );
 
-  // Warn before closing tab/window with unsaved project changes (browser dev + Tauri desktop).
-  useEffect(() => {
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!session.projectDirty) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [session.projectDirty]);
+  useUnsavedChangesWarning(session.projectDirty);
 
-  useEffect(() => {
-    if (!bridge.onCloseRequested) return;
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void bridge
-      .onCloseRequested(() => confirmDiscardIfDirty("close AetherMaps"))
-      .then((fn) => {
-        if (!active) {
-          fn();
-          return;
-        }
-        unlisten = fn;
-      });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [bridge, confirmDiscardIfDirty]);
+  useEffect(
+    () =>
+      listenUntilCleanup(() =>
+        bridge.onCloseRequested?.(() => confirmDiscardIfDirty("close AetherMaps")),
+      ),
+    [bridge, confirmDiscardIfDirty],
+  );
 
   // Handle `.aether` OS file-association opens (cold-launch CLI arg + warm macOS open-with).
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | null = null;
-
-    const openOsPath = (path: string) => {
-      if (!active) return;
-      setWelcomeOpen(false);
-      void openProjectPathInSession(path);
-    };
-
-    if (bridge.takeLaunchOpenPath) {
-      void bridge.takeLaunchOpenPath().then((launchPath) => {
-        if (launchPath) {
-          openOsPath(launchPath);
-        }
-      });
-    }
-
-    if (bridge.onOpenFileRequest) {
-      void bridge.onOpenFileRequest(openOsPath).then((fn) => {
-        if (!active) {
-          fn();
-          return;
-        }
-        unlisten = fn;
-      });
-    }
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [bridge, openProjectPathInSession]);
+  useEffect(
+    () =>
+      listenUntilCleanup((isActive) => {
+        const openOsPath = (path: string) => {
+          if (!isActive()) return;
+          setWelcomeOpen(false);
+          void openProjectPathInSession(path);
+        };
+        void bridge.takeLaunchOpenPath?.().then((launchPath) => {
+          if (launchPath) openOsPath(launchPath);
+        });
+        return bridge.onOpenFileRequest?.(openOsPath);
+      }),
+    [bridge, openProjectPathInSession],
+  );
 
   const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;
   const showBrushBar = activeTool !== "inspect" && viewMode === "2d";
@@ -558,7 +486,7 @@ export function App() {
         simRunning={session.simRunning}
         simStale={session.simStale}
         isZen={layout.isZen}
-        theme={resolvedTheme}
+        theme={theme}
         appMenuOpen={appMenuOpen}
         bookmarksMenuOpen={bookmarksMenuOpen}
         onSetAppMenuOpen={setAppMenuOpen}
@@ -616,7 +544,7 @@ export function App() {
           pinnedPoint={session.pinnedPoint}
           hudInsetLeftPx={layout.hudInsetLeftPx}
           hudInsetRightPx={layout.hudInsetRightPx}
-          hudTransitionDisabled={layout.resizingPanel !== null}
+          hudTransitionDisabled={layout.resizing}
           layerPopoverOpen={layersPopoverOpen}
           layerPopoverContent={layerPopoverElement}
           onToggleLayerPopover={toggleLayersPopover}
@@ -642,37 +570,27 @@ export function App() {
             />
           </div>
 
-          {showBrushBar && (
-            <div
-              style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
-              className={`pointer-events-none absolute top-3 flex justify-center ${
-                layout.resizingPanel !== null ? "" : "transition-[left,right] duration-150"
-              }`}
-            >
+          <div
+            style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
+            className={`pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
+              layout.resizing ? "" : "transition-[left,right] duration-150"
+            }`}
+          >
+            {showBrushBar && (
               <BrushOptionsBar
                 brushKind={activeTool}
                 settings={brushSettings}
                 onChange={setBrushSettings}
                 onExitBrush={() => setActiveTool("inspect")}
               />
-            </div>
-          )}
-
-          {session.simRunning && (
-            <div
-              style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
-              className={`pointer-events-none absolute flex justify-center ${
-                showBrushBar ? "top-16" : "top-3"
-              } ${layout.resizingPanel !== null ? "" : "transition-[left,right] duration-150"}`}
-            >
-              <SimProgressCard progress={session.simProgress} />
-            </div>
-          )}
+            )}
+            {session.simRunning && <SimProgressCard progress={session.simProgress} />}
+          </div>
 
           {layout.rightPanelOpen && (
             <CellInspectorPanel
               widthPx={layout.rightPanelWidth}
-              resizing={layout.resizingPanel === "right"}
+              resizing={layout.resizing}
               tab={layout.rightTab}
               inspection={session.inspection}
               selectedMonth={selectedMonth}
@@ -738,7 +656,7 @@ export function App() {
           initialTab={newWorldInitialTab}
           onClose={() => setNewWorldOpen(false)}
           onOpenProject={handleOpenProject}
-          onPreviewTerrain={(req) => bridge.previewTerrain(req)}
+          onPreviewTerrain={previewTerrain}
           onCreateWorld={session.handleCreateWorld}
           onImportHeightmap={session.handleImportHeightmap}
         />

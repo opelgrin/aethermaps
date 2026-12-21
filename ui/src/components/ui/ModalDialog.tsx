@@ -49,7 +49,6 @@ export function ModalDialog({
         aria-modal="true"
         aria-label={ariaLabel}
         className={`flex max-h-[90vh] w-full flex-col overflow-hidden border border-line-strong shadow-atlas ${maxWidthClass} ${panelClassName}`}
-        onClick={(e) => e.stopPropagation()}
       >
         {children}
       </div>

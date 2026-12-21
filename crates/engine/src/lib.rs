@@ -46,7 +46,7 @@ pub use error::{CODE_BAD_REQUEST, CODE_INTERNAL, CODE_NOT_FOUND, EngineError, Er
 pub use export::{
     BundleEncoding, BundleResolution, CachedEditClimate, ExportBytesResult, ExportFormat,
     ExportMonthlyLayer, ExportOverlayConfig, ExportReport, ExportRequest, ExportSource,
-    export_download_to_file, export_to_bytes, export_to_path, sanitize_filename,
+    export_download_to_file, export_to_bytes, export_to_path, has_extension, sanitize_filename,
 };
 pub use grid::{
     EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,

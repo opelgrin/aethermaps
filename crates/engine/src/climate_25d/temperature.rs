@@ -150,13 +150,14 @@ pub(crate) fn solve_temperature_stage(
     let k_air = Grid::new(w, h, to_f32(cfg.air_diffusivity_m2ps))?;
     let inv_tau_land = 1.0 / cfg.land_restoring_time_s;
     let inv_tau_marine = 1.0 / cfg.marine_restoring_time_s;
-    let restoring_inv_s = ocean_mask.map(|&is_ocean| {
-        to_f32(if is_ocean == 0 {
+    let inv_tau_for = |is_ocean: u8| {
+        if is_ocean == 0 {
             inv_tau_land
         } else {
             inv_tau_marine
-        })
-    });
+        }
+    };
+    let restoring_inv_s = ocean_mask.map(|&is_ocean| to_f32(inv_tau_for(is_ocean)));
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
         absolute_tolerance: 1.0e-10,
@@ -208,18 +209,17 @@ pub(crate) fn solve_temperature_stage(
                 let row_off = y * w;
                 for x in 0..w {
                     let idx = row_off + x;
-                    let (target_c, inv_tau) = if mask_s[idx] == 0 {
-                        (t_rad, inv_tau_land)
+                    let target_c = if mask_s[idx] == 0 {
+                        t_rad
                     } else {
-                        let target_c = ocean_surface_target_c(
+                        ocean_surface_target_c(
                             f64::from(sst_s[idx]),
                             f64::from(ice_s[idx]),
                             t_rad,
                             cfg,
-                        );
-                        (target_c, inv_tau_marine)
+                        )
                     };
-                    source_data.push(to_f32(target_c * inv_tau));
+                    source_data.push(to_f32(target_c * inv_tau_for(mask_s[idx])));
                     guess_data.push(to_f32(target_c));
                 }
             }

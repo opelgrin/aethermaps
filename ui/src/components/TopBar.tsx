@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useState, type ComponentType } from "react";
 import {
   Bookmark,
   ChevronDown,
@@ -61,7 +61,7 @@ interface TopBarProps {
 }
 
 interface MenuItemProps {
-  icon: typeof Globe2;
+  icon: ComponentType<{ className?: string }>;
   iconClassName: string;
   label: string;
   shortcut?: string;
@@ -69,6 +69,10 @@ interface MenuItemProps {
   /** Secondary items use a dimmer label color. */
   muted?: boolean;
   onSelect: () => void;
+}
+
+function WelcomeMenuIcon({ className }: { className?: string }) {
+  return <AetherMark compact className={className} />;
 }
 
 function MenuItem({
@@ -236,16 +240,13 @@ export const TopBar = memo(function TopBar({
                   label={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
                   onSelect={closeMenuThen(onToggleTheme)}
                 />
-                <button
-                  type="button"
-                  onClick={closeMenuThen(onOpenWelcome)}
-                  className="flex w-full items-center justify-between rounded-sm px-2.5 py-1.5 text-left text-ink-muted transition hover:bg-hover"
-                >
-                  <span className="flex items-center gap-2">
-                    <AetherMark compact className="h-3.5 w-3.5 shrink-0" />
-                    Welcome Screen
-                  </span>
-                </button>
+                <MenuItem
+                  muted
+                  icon={WelcomeMenuIcon}
+                  iconClassName="shrink-0"
+                  label="Welcome Screen"
+                  onSelect={closeMenuThen(onOpenWelcome)}
+                />
                 <MenuItem
                   muted
                   icon={Keyboard}

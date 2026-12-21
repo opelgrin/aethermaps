@@ -231,43 +231,26 @@ pub fn generate_custom_world(
     let elev_detail_m = 100.0 + 320.0 * rugged;
 
     // Pass 1: raw plate field (stored compactly as f32).
-    let plates = Grid::from_par_rows(width, height, 0.0_f32, |y, row| {
-        let lat_rad = lat_deg_for_row(y, height).to_radians();
-        let sin_lat = lat_rad.sin();
+    let plates = grid_from_sphere_fn(width, height, |_, _, lat_deg, _, xyz| {
+        let sin_lat = lat_deg.to_radians().sin();
         // Zero-mean spherical Legendre polynomial P2: -0.5 at equator, +1.0 at poles.
         // Positive `latitude_bias` favors equatorial land; negative favors polar continents.
         let p2 = 0.5 * (3.0 * sin_lat * sin_lat - 1.0);
         let lat_offset = -lat_bias * 0.52 * p2;
 
-        for (x, dst) in row.iter_mut().enumerate() {
-            let lon_rad = lon_deg_for_col(x, width).to_radians();
-            let xyz = SphericalNoise::unit_sphere(lat_rad, lon_rad);
-            let macro_plate =
-                continent_noise.warped_fbm_sphere(xyz, continent_freq, warp_strength, 6);
-            let island_term = if island_mix > 0.0 {
-                island_mix * island_noise.fbm_sphere(xyz, 7.5 + 3.0 * frag, 4, 2.05, 0.5)
-            } else {
-                0.0
-            };
-            let coast_detail =
-                coast_detail_amp * detail_noise.fbm_sphere(xyz, continent_freq * 4.2, 4, 2.1, 0.48);
+        let macro_plate = continent_noise.warped_fbm_sphere(xyz, continent_freq, warp_strength, 6);
+        let island_term = if island_mix > 0.0 {
+            island_mix * island_noise.fbm_sphere(xyz, 7.5 + 3.0 * frag, 4, 2.05, 0.5)
+        } else {
+            0.0
+        };
+        let coast_detail =
+            coast_detail_amp * detail_noise.fbm_sphere(xyz, continent_freq * 4.2, 4, 2.1, 0.48);
 
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "plate signal stored compactly as f32 before quantile threshold"
-            )]
-            {
-                *dst = (macro_plate + island_term + coast_detail + lat_offset) as f32;
-            }
-        }
+        macro_plate + island_term + coast_detail + lat_offset
     })?;
 
-    let sea_cutoff = area_weighted_quantile(
-        plates.as_slice(),
-        width,
-        height,
-        f64::from(params.ocean_fraction),
-    );
+    let sea_cutoff = area_weighted_quantile(&plates, f64::from(params.ocean_fraction));
 
     let ridge_edge0 = 0.60 + (0.05 - 0.60) * coverage;
     let ridge_edge1 = (ridge_edge0 + 0.34).min(0.98);
@@ -286,35 +269,20 @@ pub fn generate_custom_world(
     };
 
     // Pass 2: convert shifted plate field into physical elevation (m).
-    let plate_slice = plates.as_slice();
-    let grid = Grid::from_par_rows(width, height, 0.0_f32, |y, row| {
-        let lat_rad = lat_deg_for_row(y, height).to_radians();
-        let row_offset = y * width;
-        for (x, dst) in row.iter_mut().enumerate() {
-            let lon_rad = lon_deg_for_col(x, width).to_radians();
-            let xyz = SphericalNoise::unit_sphere(lat_rad, lon_rad);
-            let mask = f64::from(plate_slice[row_offset + x]) - sea_cutoff;
-            let detail = detail_noise.fbm_sphere(xyz, continent_freq * 4.5, 4, 2.1, 0.48);
+    let grid = grid_from_sphere_fn(width, height, |x, y, _, _, xyz| {
+        let mask = f64::from(*plates.get(x, y)) - sea_cutoff;
+        let detail = detail_noise.fbm_sphere(xyz, continent_freq * 4.5, 4, 2.1, 0.48);
 
-            let elev_m = if mask >= 0.0 {
-                let inland = smoothstep(0.0, 0.42, mask);
-                let ridge_band = ridge_noise.ridged_sphere(xyz, continent_freq * 2.2, 5, 2.1, 0.5);
-                let belt_mask = smoothstep(ridge_edge0, ridge_edge1, ridge_band);
-                let base_land =
-                    (65.0 + 1_350.0 * mask.powf(0.85)) * plateau_scale + elev_detail_m * detail;
-                let mountains = mountain_scale * inland * belt_mask * ridge_band.powf(1.25);
-                (base_land + mountains).clamp(1.0, 8_600.0)
-            } else {
-                ocean_profile.depth_m(-mask, detail)
-            };
-
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "elevation stored in f32 meters"
-            )]
-            {
-                *dst = elev_m as f32;
-            }
+        if mask >= 0.0 {
+            let inland = smoothstep(0.0, 0.42, mask);
+            let ridge_band = ridge_noise.ridged_sphere(xyz, continent_freq * 2.2, 5, 2.1, 0.5);
+            let belt_mask = smoothstep(ridge_edge0, ridge_edge1, ridge_band);
+            let base_land =
+                (65.0 + 1_350.0 * mask.powf(0.85)) * plateau_scale + elev_detail_m * detail;
+            let mountains = mountain_scale * inland * belt_mask * ridge_band.powf(1.25);
+            (base_land + mountains).clamp(1.0, 8_600.0)
+        } else {
+            ocean_profile.depth_m(-mask, detail)
         }
     })?;
 
@@ -323,20 +291,13 @@ pub fn generate_custom_world(
 
 /// Computes the approximate area-weighted (`cos(lat)`) quantile of a row-major field in `O(N)` time
 /// using a fixed-bin deterministic histogram.
-fn area_weighted_quantile(values: &[f32], width: usize, height: usize, quantile: f64) -> f64 {
+fn area_weighted_quantile(field: &Grid<f32>, quantile: f64) -> f64 {
     const BINS: usize = 4096;
 
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    for &v in values {
-        let vf = f64::from(v);
-        if vf < min_v {
-            min_v = vf;
-        }
-        if vf > max_v {
-            max_v = vf;
-        }
-    }
+    let (width, height) = (field.width(), field.height());
+    let values = field.as_slice();
+    let (min_v, max_v) = field.min_max();
+    let (min_v, max_v) = (f64::from(min_v), f64::from(max_v));
 
     let span = max_v - min_v;
     if !span.is_finite() || span <= 1e-6 {
@@ -419,7 +380,18 @@ fn world_from_sphere_fn<F>(
 where
     F: Fn(f64, f64, [f64; 3]) -> f64 + Sync,
 {
-    let grid = Grid::from_par_rows(width, height, 0.0_f32, |y, row| {
+    let grid = grid_from_sphere_fn(width, height, |_, _, lat_deg, lon_deg, xyz| {
+        elev_m(lat_deg, lon_deg, xyz)
+    })?;
+    WorldElevation::new(grid)
+}
+
+/// Samples `f(x, y, lat_deg, lon_deg, unit_xyz)` at every cell center, rows in parallel.
+fn grid_from_sphere_fn<F>(width: usize, height: usize, f: F) -> Result<Grid<f32>, EngineError>
+where
+    F: Fn(usize, usize, f64, f64, [f64; 3]) -> f64 + Sync,
+{
+    Grid::from_par_rows(width, height, 0.0_f32, |y, row| {
         let lat_deg = lat_deg_for_row(y, height);
         let lat_rad = lat_deg.to_radians();
         for (x, dst) in row.iter_mut().enumerate() {
@@ -427,13 +399,12 @@ where
             let xyz = SphericalNoise::unit_sphere(lat_rad, lon_deg.to_radians());
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "elevation stored in f32 meters"
+                reason = "noise-derived fields are stored compactly as f32"
             )]
-            let val = elev_m(lat_deg, lon_deg, xyz) as f32;
+            let val = f(x, y, lat_deg, lon_deg, xyz) as f32;
             *dst = val;
         }
-    })?;
-    WorldElevation::new(grid)
+    })
 }
 
 fn eval_supercontinent(lat_deg: f64, lon_deg: f64, xyz: [f64; 3], noise: &TerrainNoise) -> f64 {
@@ -595,7 +566,7 @@ impl OceanProfile {
 }
 
 #[inline]
-fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+pub(crate) fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

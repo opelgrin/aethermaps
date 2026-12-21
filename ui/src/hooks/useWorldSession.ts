@@ -827,15 +827,16 @@ export function useWorldSession({
     async (openFilePicker: () => void) => {
       try {
         setErrorMessage(null);
-        if (!(await confirmDiscardIfDirty("open another project"))) {
-          return;
-        }
         if (runtimeMode === "tauri") {
+          if (!(await confirmDiscardIfDirty("open another project"))) {
+            return;
+          }
           const res = await bridge.openProjectDialog();
           if (res) {
             await adoptLoadedProject(res.meta, res.path);
           }
         } else {
+          // `handleProjectFilePicked` asks before discarding, once a file has been chosen.
           openFilePicker();
         }
       } catch (err) {

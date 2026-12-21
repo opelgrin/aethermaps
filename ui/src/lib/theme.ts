@@ -3,11 +3,22 @@ export type ThemePreference = "system" | ResolvedTheme;
 
 export const THEME_STORAGE_KEY = "aethermaps.theme";
 
-function getSystemTheme(): ResolvedTheme {
+const LIGHT_QUERY = "(prefers-color-scheme: light)";
+
+export function getSystemTheme(): ResolvedTheme {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
     return "dark";
   }
-  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  return window.matchMedia(LIGHT_QUERY).matches ? "light" : "dark";
+}
+
+export function subscribeSystemTheme(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mq = window.matchMedia(LIGHT_QUERY);
+  mq.addEventListener("change", onChange);
+  return () => mq.removeEventListener("change", onChange);
 }
 
 export function readStoredThemePreference(): ThemePreference {
@@ -40,13 +51,9 @@ export function applyThemePreference(preference: ThemePreference): ResolvedTheme
   return resolved;
 }
 
-export function persistThemePreference(preference: ThemePreference): void {
+export function persistThemePreference(theme: ResolvedTheme): void {
   try {
-    if (preference === "system") {
-      window.localStorage.removeItem(THEME_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(THEME_STORAGE_KEY, preference);
-    }
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
   } catch {
     // Ignore storage access errors.
   }

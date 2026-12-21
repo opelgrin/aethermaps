@@ -245,7 +245,11 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
     } else {
         route(&mut request, &method, path, query, session)
     };
-    let mut resp = result.unwrap_or_else(|err| error_response(&err));
+    let resp = result.unwrap_or_else(|err| error_response(&err));
+    respond(request, resp);
+}
+
+fn respond(request: Request, mut resp: ResponseBox) {
     add_cors_headers(&mut resp);
     let _ = request.respond(resp);
 }
@@ -391,9 +395,7 @@ fn handle_simulate(mut request: Request, session: &WorldSession) {
     let (params, sim_config) = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
-            let mut resp = error_response(&err);
-            add_cors_headers(&mut resp);
-            let _ = request.respond(resp);
+            respond(request, error_response(&err));
             return;
         }
     };
@@ -681,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn query_parsing_and_channel_reader_behave_as_expected() {
+    fn query_and_config_parsing_behave_as_expected() {
         assert_eq!(split_url("/api/world/meta"), ("/api/world/meta", None));
         assert_eq!(
             split_url("/api/world/layer/temperature?month=6"),

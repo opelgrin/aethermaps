@@ -1,36 +1,9 @@
 import { memo } from "react";
 import { Eye, Layers, X } from "lucide-react";
 
-import { LAYER_SPECS } from "../bridge";
-import type { LayerId, LayerSpec } from "../bridge";
+import { LAYER_GROUPS } from "../bridge";
+import type { LayerId } from "../bridge";
 import type { OverlayOptions } from "../webgl/types";
-
-const LAYER_GROUPS: readonly {
-  label: string;
-  layers: readonly LayerSpec[];
-}[] = [
-  {
-    label: "Terrain",
-    layers: [LAYER_SPECS.elevation],
-  },
-  {
-    label: "Climate",
-    layers: [
-      LAYER_SPECS.biome,
-      LAYER_SPECS.koppen,
-      LAYER_SPECS.temperature,
-      LAYER_SPECS.precipitation,
-    ],
-  },
-  {
-    label: "Hydrology",
-    layers: [LAYER_SPECS.soil_moisture, LAYER_SPECS.runoff, LAYER_SPECS.discharge],
-  },
-  {
-    label: "Ocean",
-    layers: [LAYER_SPECS.sst],
-  },
-];
 
 const OVERLAY_TOGGLES: readonly {
   key: keyof OverlayOptions;

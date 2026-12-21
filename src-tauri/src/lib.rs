@@ -9,7 +9,7 @@ use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErrorPayload,
     ExportReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams,
     RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest, ViewportBookmark, WorldMeta,
-    WorldSession, WorldState, generate_terrain_preview_wire,
+    WorldSession, WorldState, generate_terrain_preview_wire, has_extension,
 };
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -33,9 +33,7 @@ const IMPORT_CONFIG_HEADER: &str = "x-aether-config";
 struct PendingOpenFile(Mutex<Option<PathBuf>>);
 
 fn is_aether_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("aether"))
+    has_extension(path, "aether")
 }
 
 /// Extracts the first `.aether` project path passed on the command line (skipping `argv[0]` and
@@ -96,7 +94,16 @@ where
     F: FnOnce(&WorldSession) -> Result<T, EngineError> + Send + 'static,
 {
     let shared = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || f(&shared).map_err(CommandError::from))
+    run_blocking(move || f(&shared)).await
+}
+
+/// Runs blocking engine work that needs no session state on the blocking thread pool.
+async fn run_blocking<T, F>(f: F) -> CommandResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, EngineError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || f().map_err(CommandError::from))
         .await
         .map_err(|err| CommandError::internal(format!("worker task failed: {err}")))?
 }
@@ -212,9 +219,7 @@ async fn redo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
 
 #[tauri::command]
 async fn preview_terrain(req: TerrainPreviewRequest) -> CommandResult<Response> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || generate_terrain_preview_wire(&req))
-        .await
-        .map_err(|err| CommandError::internal(format!("terrain preview worker failed: {err}")))??;
+    let bytes = run_blocking(move || generate_terrain_preview_wire(&req)).await?;
     Ok(Response::new(bytes))
 }
 

@@ -121,7 +121,7 @@ function LauncherButton({
       }`}
     >
       <span className="flex items-center gap-2.5 font-medium">
-        <Icon className={`h-4 w-4 ${primary ? "text-brass" : iconClassName}`} />
+        <Icon className={`h-4 w-4 ${iconClassName}`} />
         {label}
       </span>
       <HintTag
@@ -175,7 +175,6 @@ export function WelcomeModal({
       ariaLabel="Welcome to AetherMaps"
       maxWidthClass="max-w-2xl"
       backdropClassName="bg-backdrop/55 backdrop-blur-[2px]"
-      panelClassName="rounded-md bg-panel-raised"
     >
       {/* Atlas Plate Header */}
       <div className="relative flex items-center justify-between border-b border-line bg-panel px-6 py-4">

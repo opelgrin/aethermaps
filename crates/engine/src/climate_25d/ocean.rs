@@ -26,6 +26,7 @@ use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
     SphericalPdeSpec, solve_spherical_pde,
 };
+use crate::terrain::smoothstep;
 
 /// Reference seawater density (`kg/m³`).
 const SEAWATER_DENSITY_KG_M3: f64 = 1_025.0;
@@ -56,8 +57,7 @@ pub(crate) fn is_sea_ice(sst_c: f32) -> bool {
 #[must_use]
 fn sea_ice_fraction(unclamped_sst_c: f32, full_cover_deficit_c: f64) -> f64 {
     let deficit_c = f64::from(SEAWATER_FREEZING_C) - f64::from(unclamped_sst_c);
-    let t = (deficit_c / full_cover_deficit_c.max(1.0e-3)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    smoothstep(0.0, full_cover_deficit_c.max(1.0e-3), deficit_c)
 }
 
 /// Internal physical tuning parameters for Stage 1.1 (kept separate from [`PlanetParams`]).

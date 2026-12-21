@@ -40,7 +40,7 @@ export function usePanelLayout() {
       RIGHT_PANEL_MAX_PX,
     ),
   );
-  const [resizingPanel, setResizingPanel] = useState<"right" | null>(null);
+  const [resizing, setResizing] = useState(false);
   const [isZen, setIsZen] = useState(false);
   const resizeSessionRef = useRef<{
     startX: number;
@@ -77,21 +77,19 @@ export function usePanelLayout() {
   }, []);
 
   const toggleZenMode = useCallback(() => {
-    if (!isZen && (rightPanelOpen || layersPopoverOpen)) {
-      savedPanelsRef.current = { layers: layersPopoverOpen, right: rightPanelOpen };
+    if (isZen) {
+      setLayersPopoverOpen(savedPanelsRef.current.layers);
+      setRightPanelOpen(savedPanelsRef.current.right);
+    } else {
+      // With nothing open there is nothing to restore, so leaving Zen reveals the right panel.
+      savedPanelsRef.current =
+        rightPanelOpen || layersPopoverOpen
+          ? { layers: layersPopoverOpen, right: rightPanelOpen }
+          : { layers: false, right: true };
       setLayersPopoverOpen(false);
       setRightPanelOpen(false);
-      setIsZen(true);
-    } else if (isZen) {
-      const prev = savedPanelsRef.current;
-      setLayersPopoverOpen(prev.layers);
-      setRightPanelOpen(prev.right || !prev.layers);
-      setIsZen(false);
-    } else {
-      // Panels are already closed and not in Zen; toggle into Zen to mark focus mode clearly.
-      savedPanelsRef.current = { layers: false, right: true };
-      setIsZen(true);
     }
+    setIsZen(!isZen);
   }, [isZen, layersPopoverOpen, rightPanelOpen]);
 
   const startRightResize = useCallback(
@@ -105,7 +103,7 @@ export function usePanelLayout() {
         startWidth: rightPanelWidth,
         pointerId: event.pointerId,
       };
-      setResizingPanel("right");
+      setResizing(true);
     },
     [rightPanelWidth],
   );
@@ -133,7 +131,7 @@ export function usePanelLayout() {
       }
       writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, rightPanelWidth);
       resizeSessionRef.current = null;
-      setResizingPanel(null);
+      setResizing(false);
     },
     [rightPanelWidth],
   );
@@ -148,18 +146,16 @@ export function usePanelLayout() {
 
   return {
     layersPopoverOpen,
-    setLayersPopoverOpen,
     toggleLayersPopover,
     closeLayersPopover,
     rightPanelOpen,
-    setRightPanelOpen,
     toggleRightPanel,
     openInspectorPanel,
     closeRightPanel,
     rightTab,
     setRightTab,
     rightPanelWidth,
-    resizingPanel,
+    resizing,
     isZen,
     hudInsetLeftPx,
     hudInsetRightPx,

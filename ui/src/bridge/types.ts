@@ -176,17 +176,26 @@ export const LAYER_SPECS: Record<LayerId, LayerSpec> = {
   },
 };
 
-export const DISPLAY_LAYERS: readonly LayerSpec[] = [
-  LAYER_SPECS.elevation,
-  LAYER_SPECS.biome,
-  LAYER_SPECS.koppen,
-  LAYER_SPECS.temperature,
-  LAYER_SPECS.precipitation,
-  LAYER_SPECS.soil_moisture,
-  LAYER_SPECS.runoff,
-  LAYER_SPECS.discharge,
-  LAYER_SPECS.sst,
-] as const;
+/** User-selectable map layers, grouped as the layer switcher shows them. */
+export const LAYER_GROUPS: readonly { label: string; layers: readonly LayerSpec[] }[] = [
+  { label: "Terrain", layers: [LAYER_SPECS.elevation] },
+  {
+    label: "Climate",
+    layers: [
+      LAYER_SPECS.biome,
+      LAYER_SPECS.koppen,
+      LAYER_SPECS.temperature,
+      LAYER_SPECS.precipitation,
+    ],
+  },
+  {
+    label: "Hydrology",
+    layers: [LAYER_SPECS.soil_moisture, LAYER_SPECS.runoff, LAYER_SPECS.discharge],
+  },
+  { label: "Ocean", layers: [LAYER_SPECS.sst] },
+];
+
+export const DISPLAY_LAYERS: readonly LayerSpec[] = LAYER_GROUPS.flatMap((group) => group.layers);
 
 export interface PlanetParams {
   global_temp_offset_c: number;
@@ -396,39 +405,13 @@ export type TerrainPreviewRequest = NewWorldTerrain & {
   height?: number;
 };
 
-export type NewWorldSpec =
-  | {
-      mode: "blank_ocean";
-      name: string;
-      width: number;
-      height: number;
-      depth_m?: number;
-      sim_width?: number;
-      sim_height?: number;
-      params?: PlanetParams;
-    }
-  | {
-      mode: "procedural";
-      name: string;
-      width: number;
-      height: number;
-      seed: number;
-      custom?: CustomTerrainParams;
-      sim_width?: number;
-      sim_height?: number;
-      params?: PlanetParams;
-    }
-  | {
-      mode: "synthetic";
-      preset: "cordillera" | "supercontinent" | "archipelago";
-      name?: string;
-      width: number;
-      height: number;
-      seed?: number;
-      sim_width?: number;
-      sim_height?: number;
-      params?: PlanetParams;
-    };
+export type NewWorldSpec = NewWorldTerrain & {
+  width: number;
+  height: number;
+  sim_width?: number;
+  sim_height?: number;
+  params?: PlanetParams;
+};
 
 export interface HeightmapImportConfig {
   name: string;

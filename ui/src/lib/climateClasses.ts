@@ -9,7 +9,6 @@ export interface KoppenInfo {
 }
 
 export interface KoppenGroup {
-  letter: "A" | "B" | "C" | "D" | "E";
   label: string;
   classes: readonly KoppenInfo[];
 }
@@ -54,7 +53,7 @@ export const KOPPEN_CLASSES: readonly KoppenInfo[] = KOPPEN_TABLE.map(([code, na
   name,
 }));
 
-const GROUP_LABELS: readonly (readonly [KoppenGroup["letter"], string])[] = [
+const GROUP_LABELS: readonly (readonly [letter: string, label: string])[] = [
   ["A", "Tropical"],
   ["B", "Arid"],
   ["C", "Temperate"],
@@ -63,7 +62,6 @@ const GROUP_LABELS: readonly (readonly [KoppenGroup["letter"], string])[] = [
 ];
 
 export const KOPPEN_GROUPS: readonly KoppenGroup[] = GROUP_LABELS.map(([letter, label]) => ({
-  letter,
   label,
   classes: KOPPEN_CLASSES.filter((c) => c.code.startsWith(letter)),
 }));

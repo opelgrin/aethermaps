@@ -28,6 +28,7 @@ import type {
   HeightmapImportConfig,
   LayerRaster,
   NewWorldSpec,
+  NewWorldTerrain,
   PlanetParams,
   TerrainPreviewRequest,
 } from "../bridge";
@@ -144,6 +145,18 @@ const CUSTOM_TERRAIN_PRESETS: readonly CustomTerrainPreset[] = [
     },
   },
 ];
+
+/** Terrain source for a procedural-tab selection; shared so the preview matches the created world. */
+function terrainForArchetype(
+  archetype: ProceduralArchetype,
+  seed: number,
+  custom: CustomTerrainParams,
+  name: string,
+): NewWorldTerrain {
+  if (archetype === "custom") return { mode: "procedural", name, seed, custom };
+  if (archetype === "procedural") return { mode: "procedural", name, seed };
+  return { mode: "synthetic", preset: archetype, name, seed };
+}
 
 function labelFragmentation(v: number): string {
   if (v < 0.18) return "Supercontinent";
@@ -405,31 +418,11 @@ export function NewWorldModal({
     if (!Number.isFinite(parsedSeed) || parsedSeed < 0) return;
 
     const reqId = ++previewReqIdRef.current;
-    const req: TerrainPreviewRequest =
-      archetype === "custom"
-        ? {
-            mode: "procedural",
-            name: "Preview",
-            seed: parsedSeed,
-            custom: customParams,
-            width: 256,
-            height: 128,
-          }
-        : archetype === "procedural"
-          ? {
-              mode: "procedural",
-              name: "Preview",
-              seed: parsedSeed,
-              width: 256,
-              height: 128,
-            }
-          : {
-              mode: "synthetic",
-              preset: archetype,
-              seed: parsedSeed,
-              width: 256,
-              height: 128,
-            };
+    const req: TerrainPreviewRequest = {
+      ...terrainForArchetype(archetype, parsedSeed, customParams, "Preview"),
+      width: 256,
+      height: 128,
+    };
 
     const timer = window.setTimeout(() => {
       setPreviewLoading(true);
@@ -562,11 +555,7 @@ export function NewWorldModal({
           return;
         }
         await onCreateWorld(
-          archetype === "custom"
-            ? { ...common, mode: "procedural", seed: parsedSeed, custom: customParams }
-            : archetype === "procedural"
-              ? { ...common, mode: "procedural", seed: parsedSeed }
-              : { ...common, mode: "synthetic", preset: archetype, seed: parsedSeed },
+          { ...common, ...terrainForArchetype(archetype, parsedSeed, customParams, resolvedName) },
           options,
         );
       } else {
@@ -751,14 +740,11 @@ export function NewWorldModal({
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
                         <div className="flex flex-wrap gap-1">
                           {CUSTOM_TERRAIN_PRESETS.map((preset) => {
-                            const active =
-                              Math.abs(preset.params.ocean_fraction - customParams.ocean_fraction) < 1e-4 &&
-                              Math.abs(preset.params.fragmentation - customParams.fragmentation) < 1e-4 &&
-                              Math.abs(preset.params.coastline_ruggedness - customParams.coastline_ruggedness) < 1e-4 &&
-                              Math.abs(preset.params.mountain_height_m - customParams.mountain_height_m) < 1e-2 &&
-                              Math.abs(preset.params.mountain_coverage - customParams.mountain_coverage) < 1e-4 &&
-                              Math.abs(preset.params.latitude_bias - customParams.latitude_bias) < 1e-4 &&
-                              Math.abs(preset.params.shelf_width - customParams.shelf_width) < 1e-4;
+                            const active = Object.entries(preset.params).every(
+                              ([key, value]) =>
+                                Math.abs(value - customParams[key as keyof CustomTerrainParams]) <
+                                1e-4,
+                            );
                             return (
                               <button
                                 key={preset.id}
@@ -792,9 +778,7 @@ export function NewWorldModal({
                           <StudioSlider
                             label="Ocean Coverage"
                             value={customParams.ocean_fraction}
-                            min={CUSTOM_TERRAIN_BOUNDS.ocean_fraction.min}
-                            max={CUSTOM_TERRAIN_BOUNDS.ocean_fraction.max}
-                            step={CUSTOM_TERRAIN_BOUNDS.ocean_fraction.step}
+                            {...CUSTOM_TERRAIN_BOUNDS.ocean_fraction}
                             valueText={`${Math.round(customParams.ocean_fraction * 100)}% ocean`}
                             onChange={(v) => updateCustomParam("ocean_fraction", v)}
                           />
@@ -802,36 +786,28 @@ export function NewWorldModal({
                         <StudioSlider
                           label="Landmass Layout"
                           value={customParams.fragmentation}
-                          min={CUSTOM_TERRAIN_BOUNDS.fragmentation.min}
-                          max={CUSTOM_TERRAIN_BOUNDS.fragmentation.max}
-                          step={CUSTOM_TERRAIN_BOUNDS.fragmentation.step}
+                          {...CUSTOM_TERRAIN_BOUNDS.fragmentation}
                           valueText={labelFragmentation(customParams.fragmentation)}
                           onChange={(v) => updateCustomParam("fragmentation", v)}
                         />
                         <StudioSlider
                           label="Coastline Ruggedness"
                           value={customParams.coastline_ruggedness}
-                          min={CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness.min}
-                          max={CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness.max}
-                          step={CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness.step}
+                          {...CUSTOM_TERRAIN_BOUNDS.coastline_ruggedness}
                           valueText={labelRuggedness(customParams.coastline_ruggedness)}
                           onChange={(v) => updateCustomParam("coastline_ruggedness", v)}
                         />
                         <StudioSlider
                           label="Peak Relief"
                           value={customParams.mountain_height_m}
-                          min={CUSTOM_TERRAIN_BOUNDS.mountain_height_m.min}
-                          max={CUSTOM_TERRAIN_BOUNDS.mountain_height_m.max}
-                          step={CUSTOM_TERRAIN_BOUNDS.mountain_height_m.step}
+                          {...CUSTOM_TERRAIN_BOUNDS.mountain_height_m}
                           valueText={`${Math.round(customParams.mountain_height_m).toLocaleString()} m`}
                           onChange={(v) => updateCustomParam("mountain_height_m", v)}
                         />
                         <StudioSlider
                           label="Mountain Coverage"
                           value={customParams.mountain_coverage}
-                          min={CUSTOM_TERRAIN_BOUNDS.mountain_coverage.min}
-                          max={CUSTOM_TERRAIN_BOUNDS.mountain_coverage.max}
-                          step={CUSTOM_TERRAIN_BOUNDS.mountain_coverage.step}
+                          {...CUSTOM_TERRAIN_BOUNDS.mountain_coverage}
                           valueText={labelMountainCoverage(customParams.mountain_coverage)}
                           onChange={(v) => updateCustomParam("mountain_coverage", v)}
                         />
@@ -856,18 +832,14 @@ export function NewWorldModal({
                             <StudioSlider
                               label="Latitude Bias"
                               value={customParams.latitude_bias}
-                              min={CUSTOM_TERRAIN_BOUNDS.latitude_bias.min}
-                              max={CUSTOM_TERRAIN_BOUNDS.latitude_bias.max}
-                              step={CUSTOM_TERRAIN_BOUNDS.latitude_bias.step}
+                              {...CUSTOM_TERRAIN_BOUNDS.latitude_bias}
                               valueText={labelLatitudeBias(customParams.latitude_bias)}
                               onChange={(v) => updateCustomParam("latitude_bias", v)}
                             />
                             <StudioSlider
                               label="Continental Shelf"
                               value={customParams.shelf_width}
-                              min={CUSTOM_TERRAIN_BOUNDS.shelf_width.min}
-                              max={CUSTOM_TERRAIN_BOUNDS.shelf_width.max}
-                              step={CUSTOM_TERRAIN_BOUNDS.shelf_width.step}
+                              {...CUSTOM_TERRAIN_BOUNDS.shelf_width}
                               valueText={labelShelfWidth(customParams.shelf_width)}
                               onChange={(v) => updateCustomParam("shelf_width", v)}
                             />
