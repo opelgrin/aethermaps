@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <radialGradient id="plateGrad" cx="32%" cy="22%" r="86%" fx="32%" fy="22%">
+      <stop offset="0%" stop-color="#272923" />
+      <stop offset="58%" stop-color="#151614" />
+      <stop offset="100%" stop-color="#0d0e0d" />
+    </radialGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#e8e4da" stop-opacity="0.22" />
+      <stop offset="45%" stop-color="#e8e4da" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.45" />
+    </linearGradient>
+    <radialGradient id="subtleGlow" cx="50%" cy="28%" r="55%">
+      <stop offset="0%" stop-color="#c49c57" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="#c49c57" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Rounded-square Obsidian Slate plate (standard macOS/desktop inset margin) -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#plateGrad)" />
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#subtleGlow)" />
+  <rect x="68" y="68" width="888" height="888" rx="196" stroke="url(#rimGrad)" stroke-width="8" />
+
+  <!-- Subtle engraved compass corner hairline ring inside plate -->
+  <g transform="translate(512 512) scale(10.8) translate(-32 -32)">
+    <!-- Meridian ring -->
+    <circle cx="32" cy="32" r="24" stroke="#8b8579" stroke-width="1.85" stroke-opacity="0.88" />
+    <!-- Cardinal micro ticks -->
+    <line x1="32" y1="4.8" x2="32" y2="9.8" stroke="#c49c57" stroke-width="2" stroke-linecap="round" />
+    <line x1="32" y1="54.2" x2="32" y2="57.2" stroke="#8b8579" stroke-width="1.4" stroke-linecap="round" stroke-opacity="0.6" />
+    <!-- Verdigris latitude line (tucked cleanly inside meridian ring) -->
+    <line x1="9.2" y1="38.5" x2="54.8" y2="38.5" stroke="#6aa0a4" stroke-width="1.65" stroke-opacity="0.78" />
+    <!-- Compass divider 'A' legs -->
+    <path d="M32 14.5 L19.5 47.5 M32 14.5 L44.5 47.5" stroke="#e8e4da" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+    <!-- Divider measurement arc (echoes A crossbar) -->
+    <path d="M24 38.5 A11 11 0 0 0 40 38.5" stroke="#e8e4da" stroke-width="2.1" stroke-linecap="round" />
+    <!-- Burnished brass apex pivot -->
+    <circle cx="32" cy="14.5" r="2.9" fill="#c49c57" stroke="#151614" stroke-width="1.15" />
+  </g>
+</svg>

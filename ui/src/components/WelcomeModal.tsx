@@ -3,7 +3,6 @@ import {
   Compass,
   FilePlus2,
   FolderOpen,
-  Globe2,
   ImageUp,
   Mountain,
   Sparkles,
@@ -12,6 +11,7 @@ import {
 } from "lucide-react";
 
 import type { NewWorldSpec } from "../bridge";
+import { AetherMark } from "./ui/AetherMark";
 import { ModalDialog } from "./ui/ModalDialog";
 
 export interface RecentProjectEntry {
@@ -180,8 +180,8 @@ export function WelcomeModal({
       {/* Atlas Plate Header */}
       <div className="relative flex items-center justify-between border-b border-line bg-panel px-6 py-4">
         <div className="flex items-center gap-3.5">
-          <div className="flex h-10 w-10 items-center justify-center rounded-sm border border-brass-line bg-brass-soft">
-            <Globe2 className="h-5 w-5 text-brass" />
+          <div className="flex h-11 w-11 items-center justify-center rounded-sm border border-brass-line bg-brass-soft">
+            <AetherMark className="h-7 w-7" />
           </div>
           <div>
             <div className="flex items-baseline gap-2.5">

@@ -24,6 +24,7 @@ import { SIM_GRID_PRESETS } from "../bridge";
 import type { RuntimeMode, SimProgress, ViewportBookmark, WorldMeta } from "../bridge";
 import type { ResolvedTheme } from "../lib/theme";
 import type { ViewMode } from "../webgl/types";
+import { AetherMark } from "./ui/AetherMark";
 
 interface TopBarProps {
   meta: WorldMeta | null;
@@ -172,7 +173,7 @@ export const TopBar = memo(function TopBar({
               appMenuOpen ? "bg-hover text-ink" : "text-ink hover:bg-hover/80"
             }`}
           >
-            <Globe2 className="h-4 w-4 text-brass" />
+            <AetherMark compact className="h-[18px] w-[18px] shrink-0" />
             <span className="font-display text-[15px] font-semibold tracking-tight">
               AetherMaps
             </span>
@@ -238,13 +239,16 @@ export const TopBar = memo(function TopBar({
                   label={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
                   onSelect={closeMenuThen(onToggleTheme)}
                 />
-                <MenuItem
-                  muted
-                  icon={Globe2}
-                  iconClassName="text-ink-muted"
-                  label="Welcome Screen"
-                  onSelect={closeMenuThen(onOpenWelcome)}
-                />
+                <button
+                  type="button"
+                  onClick={closeMenuThen(onOpenWelcome)}
+                  className="flex w-full items-center justify-between rounded-sm px-2.5 py-1.5 text-left text-ink-muted transition hover:bg-hover"
+                >
+                  <span className="flex items-center gap-2">
+                    <AetherMark compact className="h-3.5 w-3.5 shrink-0" />
+                    Welcome Screen
+                  </span>
+                </button>
                 <MenuItem
                   muted
                   icon={Keyboard}
