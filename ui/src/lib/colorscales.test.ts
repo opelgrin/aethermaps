@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildLayerLut } from "../webgl/luts";
+import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
 import { colorForValue } from "./colorscales";
 import { GOLDEN_SAMPLES, type Rgb } from "./palette.generated";
 
@@ -21,7 +21,7 @@ describe("cartographic colorscales and GPU LUT generation", () => {
   it("builds valid 256-entry GPU LUTs for continuous and categorical layers including zone", () => {
     const zoneLut = buildLayerLut("zone", false);
     expect(zoneLut.mode).toBe(2);
-    expect(zoneLut.legendMinLabel).toBe("14 Climate Zones");
+    expect(getLayerLegendLabels("zone", false, "metric").minLabel).toBe("14 Climate Zones");
     expect(zoneLut.lutRgba.slice(1 * 4, 1 * 4 + 4)).toEqual(new Uint8Array([12, 108, 62, 255]));
 
     const elevLut = buildLayerLut("elevation", false);

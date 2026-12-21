@@ -41,7 +41,7 @@ export function usePanelLayout() {
     ),
   );
   const [resizing, setResizing] = useState(false);
-  const [isZen, setIsZen] = useState(false);
+  const isZen = !rightPanelOpen && !layersPopoverOpen;
   const resizeSessionRef = useRef<{
     startX: number;
     startWidth: number;
@@ -53,7 +53,6 @@ export function usePanelLayout() {
   });
 
   const toggleLayersPopover = useCallback(() => {
-    setIsZen(false);
     setLayersPopoverOpen((o) => !o);
   }, []);
 
@@ -62,12 +61,10 @@ export function usePanelLayout() {
   }, []);
 
   const toggleRightPanel = useCallback(() => {
-    setIsZen(false);
     setRightPanelOpen((o) => !o);
   }, []);
 
   const openInspectorPanel = useCallback(() => {
-    setIsZen(false);
     setRightTab("inspector");
     setRightPanelOpen(true);
   }, []);
@@ -81,15 +78,10 @@ export function usePanelLayout() {
       setLayersPopoverOpen(savedPanelsRef.current.layers);
       setRightPanelOpen(savedPanelsRef.current.right);
     } else {
-      // With nothing open there is nothing to restore, so leaving Zen reveals the right panel.
-      savedPanelsRef.current =
-        rightPanelOpen || layersPopoverOpen
-          ? { layers: layersPopoverOpen, right: rightPanelOpen }
-          : { layers: false, right: true };
+      savedPanelsRef.current = { layers: layersPopoverOpen, right: rightPanelOpen };
       setLayersPopoverOpen(false);
       setRightPanelOpen(false);
     }
-    setIsZen(!isZen);
   }, [isZen, layersPopoverOpen, rightPanelOpen]);
 
   const startRightResize = useCallback(

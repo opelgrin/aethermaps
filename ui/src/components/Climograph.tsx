@@ -1,6 +1,15 @@
 import { memo, useMemo, useState } from "react";
 
 import { MONTH_LABELS } from "../lib/colorscales";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import {
+  formatPrecip,
+  formatTemp,
+  precipToDisplay,
+  precipUnit,
+  tempToDisplay,
+  tempUnit,
+} from "../lib/units";
 
 interface ClimographProps {
   monthlyTempC: readonly number[];
@@ -12,12 +21,18 @@ interface ClimographProps {
 
 const CHART_W = 236;
 const CHART_H = 118;
-const PAD_LEFT = 26;
+const PAD_LEFT = 28;
 const PAD_RIGHT = 28;
 const PAD_TOP = 10;
 const PAD_BOTTOM = 18;
 const PLOT_W = CHART_W - PAD_LEFT - PAD_RIGHT;
 const PLOT_H = CHART_H - PAD_TOP - PAD_BOTTOM;
+
+/** Axis bounds & rounding steps in display units; the temperature bounds always bracket freezing. */
+const AXES = {
+  metric: { tFloor: -10, tCeil: 30, tStep: 10, tPad: 4, pStep: 50 },
+  imperial: { tFloor: 10, tCeil: 90, tStep: 20, tPad: 5, pStep: 2 },
+} as const;
 
 /**
  * Compact Walter-Lieth style annual climograph rendered strictly with theme CSS tokens:
@@ -33,34 +48,43 @@ export const Climograph = memo(function Climograph({
   onSelectMonth,
 }: ClimographProps) {
   const [hoveredMonth, setHoveredMonth] = useState<number | null>(null);
+  const unitSystem = useUnitSystem();
 
   const layout = useMemo(() => {
     if (monthlyTempC.length !== 12 || monthlyPrecipMm.length !== 12) {
       return null;
     }
-    const minT = Math.min(...monthlyTempC);
-    const maxT = Math.max(...monthlyTempC);
-    const tMinBound = Math.min(-10, Math.floor((minT - 4) / 10) * 10);
-    const tMaxBound = Math.max(30, Math.ceil((maxT + 4) / 10) * 10);
-    const tSpan = Math.max(tMaxBound - tMinBound, 10);
+    const displayTemps = monthlyTempC.map((t) => tempToDisplay(t, unitSystem));
+    const displayPrecips = monthlyPrecipMm.map((p) => precipToDisplay(p, unitSystem));
 
-    const maxP = Math.max(...monthlyPrecipMm, 50);
-    const pMaxBound = Math.ceil(maxP / 50) * 50;
+    const { tFloor, tCeil, tStep, tPad, pStep } = AXES[unitSystem];
+    const minT = Math.min(...displayTemps);
+    const maxT = Math.max(...displayTemps);
+    const tMinBound = Math.min(tFloor, Math.floor((minT - tPad) / tStep) * tStep);
+    const tMaxBound = Math.max(tCeil, Math.ceil((maxT + tPad) / tStep) * tStep);
+    const tSpan = tMaxBound - tMinBound;
+
+    const maxP = Math.max(...displayPrecips, pStep);
+    const pMaxBound = Math.ceil(maxP / pStep) * pStep;
 
     const colW = PLOT_W / 12;
     const xForMonth = (m: number) => PAD_LEFT + (m + 0.5) * colW;
     const yForTemp = (t: number) => PAD_TOP + (1 - (t - tMinBound) / tSpan) * PLOT_H;
     const yForPrecip = (p: number) => PAD_TOP + (1 - Math.max(0, p) / pMaxBound) * PLOT_H;
 
-    const linePoints = monthlyTempC
+    const linePoints = displayTemps
       .map((t, m) => `${xForMonth(m).toFixed(1)},${yForTemp(t).toFixed(1)}`)
       .join(" ");
 
-    const zeroY = tMinBound <= 0 && tMaxBound >= 0 ? yForTemp(0) : null;
+    const freezingVal = tempToDisplay(0, unitSystem);
+    const zeroY = yForTemp(freezingVal);
     return {
+      displayTemps,
+      displayPrecips,
       tMinBound,
       tMaxBound,
       pMaxBound,
+      freezingVal,
       colW,
       xForMonth,
       yForTemp,
@@ -68,17 +92,29 @@ export const Climograph = memo(function Climograph({
       linePoints,
       zeroY,
     };
-  }, [monthlyTempC, monthlyPrecipMm]);
+  }, [monthlyTempC, monthlyPrecipMm, unitSystem]);
 
   if (!layout) {
     return null;
   }
 
-  const { tMinBound, tMaxBound, pMaxBound, colW, xForMonth, yForTemp, yForPrecip, linePoints, zeroY } =
-    layout;
+  const {
+    displayTemps,
+    displayPrecips,
+    tMinBound,
+    tMaxBound,
+    pMaxBound,
+    freezingVal,
+    colW,
+    xForMonth,
+    yForTemp,
+    yForPrecip,
+    linePoints,
+    zeroY,
+  } = layout;
   const focusMonth = hoveredMonth ?? selectedMonth;
-  const focusTemp = focusMonth !== null ? (monthlyTempC[focusMonth] ?? null) : null;
-  const focusPrecip = focusMonth !== null ? (monthlyPrecipMm[focusMonth] ?? null) : null;
+  const focusTempC = focusMonth !== null ? (monthlyTempC[focusMonth] ?? null) : null;
+  const focusPrecipMm = focusMonth !== null ? (monthlyPrecipMm[focusMonth] ?? null) : null;
 
   return (
     <div
@@ -89,12 +125,14 @@ export const Climograph = memo(function Climograph({
         <span className="shrink-0 font-semibold tracking-[0.14em] text-ink-subtle uppercase">
           {isLand ? "Climograph" : "SST & Precip"}
         </span>
-        {focusMonth !== null && focusTemp !== null && focusPrecip !== null ? (
+        {focusMonth !== null && focusTempC !== null && focusPrecipMm !== null ? (
           <span
             data-testid="climograph-focus-readout"
             className="truncate font-mono text-[10px] text-brass tabular-nums"
           >
-            {MONTH_LABELS[focusMonth]}: {focusTemp.toFixed(1)}°C · {Math.round(focusPrecip)}mm
+            {MONTH_LABELS[focusMonth]}:{" "}
+            {formatTemp(focusTempC, unitSystem, { space: false })} ·{" "}
+            {formatPrecip(focusPrecipMm, unitSystem, { space: false })}
           </span>
         ) : (
           <span className="truncate font-mono text-[10px] text-ink-subtle">
@@ -129,18 +167,16 @@ export const Climograph = memo(function Climograph({
         />
 
         {/* 0 °C freezing reference line */}
-        {zeroY !== null && (
-          <line
-            x1={PAD_LEFT}
-            x2={PAD_LEFT + PLOT_W}
-            y1={zeroY}
-            y2={zeroY}
-            stroke="var(--aether-verdigris)"
-            strokeOpacity="0.55"
-            strokeWidth="0.75"
-            strokeDasharray="2.5 2.5"
-          />
-        )}
+        <line
+          x1={PAD_LEFT}
+          x2={PAD_LEFT + PLOT_W}
+          y1={zeroY}
+          y2={zeroY}
+          stroke="var(--aether-verdigris)"
+          strokeOpacity="0.55"
+          strokeWidth="0.75"
+          strokeDasharray="2.5 2.5"
+        />
 
         {/* Active / hovered month column highlight */}
         {focusMonth !== null && (
@@ -156,7 +192,7 @@ export const Climograph = memo(function Climograph({
         )}
 
         {/* Precipitation bars */}
-        {monthlyPrecipMm.map((p, m) => {
+        {displayPrecips.map((p, m) => {
           const barTop = yForPrecip(p);
           const barH = Math.max(0, PAD_TOP + PLOT_H - barTop);
           const isSelected = selectedMonth === m;
@@ -186,7 +222,7 @@ export const Climograph = memo(function Climograph({
         />
 
         {/* Temperature monthly vertices */}
-        {monthlyTempC.map((t, m) => {
+        {displayTemps.map((t, m) => {
           const isFocus = focusMonth === m;
           return (
             <circle
@@ -212,18 +248,16 @@ export const Climograph = memo(function Climograph({
         >
           {tMaxBound}°
         </text>
-        {zeroY !== null && (
-          <text
-            x={PAD_LEFT - 3}
-            y={zeroY + 2.5}
-            textAnchor="end"
-            fontSize="6.5"
-            fill="var(--aether-verdigris)"
-            fontFamily="var(--font-mono)"
-          >
-            0°
-          </text>
-        )}
+        <text
+          x={PAD_LEFT - 3}
+          y={zeroY + 2.5}
+          textAnchor="end"
+          fontSize="6.5"
+          fill="var(--aether-verdigris)"
+          fontFamily="var(--font-mono)"
+        >
+          {freezingVal}°
+        </text>
         <text
           x={PAD_LEFT - 3}
           y={PAD_TOP + PLOT_H}
@@ -254,7 +288,7 @@ export const Climograph = memo(function Climograph({
           fill="var(--aether-ink-subtle)"
           fontFamily="var(--font-mono)"
         >
-          mm
+          {precipUnit(unitSystem)}
         </text>
 
         {/* Month initials + interactive hit targets */}
@@ -293,11 +327,11 @@ export const Climograph = memo(function Climograph({
       <div className="flex items-center justify-between text-[10px] text-ink-subtle">
         <span className="flex items-center gap-1.5">
           <span className="inline-block h-1 w-3 rounded-full bg-terracotta" />
-          Temp (°C)
+          Temp ({tempUnit(unitSystem)})
         </span>
         <span className="flex items-center gap-1.5">
           <span className="inline-block h-2 w-2 rounded-xs bg-precip/80" />
-          Precip (mm/mo)
+          Precip ({precipUnit(unitSystem)}/mo)
         </span>
       </div>
     </div>

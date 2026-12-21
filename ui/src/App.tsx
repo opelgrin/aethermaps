@@ -19,6 +19,7 @@ import type { HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCan
 import { WelcomeModal } from "./components/WelcomeModal";
 import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useTheme } from "./hooks/useTheme";
+import { UnitSystemContext, useUnitSystemState } from "./hooks/useUnitSystem";
 import { useUnsavedChangesWarning } from "./hooks/useUnsavedChangesWarning";
 import { useWorldSession } from "./hooks/useWorldSession";
 import {
@@ -89,6 +90,7 @@ export function App() {
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const { theme, toggleTheme } = useTheme();
+  const { unitSystem, toggleUnitSystem } = useUnitSystemState();
 
   const showToast = useCallback((msg: string) => setToastMessage(msg), []);
   useEffect(() => {
@@ -454,11 +456,12 @@ export function App() {
   );
 
   return (
-    <div
-      data-testid="app-shell"
-      data-runtime={runtimeMode}
-      className="flex h-full w-full flex-col bg-canvas text-ink"
-    >
+    <UnitSystemContext value={unitSystem}>
+      <div
+        data-testid="app-shell"
+        data-runtime={runtimeMode}
+        className="flex h-full w-full flex-col bg-canvas text-ink"
+      >
       {/* Hidden file input for opening .aether archives in browser / Playwright dev mode */}
       <input
         ref={projectFileInputRef}
@@ -487,6 +490,7 @@ export function App() {
         simStale={session.simStale}
         isZen={layout.isZen}
         theme={theme}
+        unitSystem={unitSystem}
         appMenuOpen={appMenuOpen}
         bookmarksMenuOpen={bookmarksMenuOpen}
         onSetAppMenuOpen={setAppMenuOpen}
@@ -508,6 +512,7 @@ export function App() {
         onSimulate={simulate}
         onToggleZen={toggleZenMode}
         onToggleTheme={toggleTheme}
+        onToggleUnitSystem={toggleUnitSystem}
       />
 
       {session.errorMessage && (
@@ -674,7 +679,8 @@ export function App() {
           onRunExport={session.handleRunExport}
         />
       )}
-    </div>
+      </div>
+    </UnitSystemContext>
   );
 }
 

@@ -6,6 +6,14 @@ import { PLANET_PARAM_BOUNDS } from "../bridge";
 import type { CellClimateReport, PlanetParams, RiverNetwork, SimSummary } from "../bridge";
 import { koppenByCode } from "../lib/climateClasses";
 import { MONTH_LABELS } from "../lib/colorscales";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import {
+  formatDischarge,
+  formatElevation,
+  formatPrecip,
+  formatTemp,
+  formatTempDelta,
+} from "../lib/units";
 import { Climograph } from "./Climograph";
 import { SimSummaryCard } from "./ui/SimSummaryCard";
 import { StudioSlider } from "./ui/StudioSlider";
@@ -57,6 +65,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
   onEndResize,
   onResetWidth,
 }: CellInspectorPanelProps) {
+  const unitSystem = useUnitSystem();
   const seasonalMetrics = useMemo(() => {
     const temps = inspection?.monthly_temp_c;
     const precips = inspection?.monthly_precip_mm;
@@ -167,7 +176,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                     {inspection.is_land ? "Elevation" : "Bathymetry"}
                   </div>
                   <div className="mt-0.5 font-mono text-ink">
-                    {Math.round(inspection.elevation_m)} m
+                    {formatElevation(inspection.elevation_m, unitSystem)}
                   </div>
                 </div>
               </div>
@@ -291,14 +300,18 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                               {inspection.is_land ? "Surface Temp" : "SST"}
                             </div>
                             <div className="font-mono text-ink">
-                              {seasonalMetrics.monthTemp.toFixed(1)} °C
+                              {formatTemp(seasonalMetrics.monthTemp, unitSystem)}
                               {seasonalMetrics.monthTempDelta !== null && (
                                 <span
-                                  title={`Difference from annual mean (${(inspection.mean_temp_c ?? 0).toFixed(1)} °C)`}
+                                  title={`Difference from annual mean (${formatTemp(inspection.mean_temp_c ?? 0, unitSystem)})`}
                                   className="ml-1 cursor-help text-[10px] text-ink-muted underline decoration-line-strong decoration-dotted underline-offset-2"
                                 >
-                                  ({seasonalMetrics.monthTempDelta >= 0 ? "+" : ""}
-                                  {seasonalMetrics.monthTempDelta.toFixed(1)}°)
+                                  (
+                                  {formatTempDelta(seasonalMetrics.monthTempDelta, unitSystem, {
+                                    signed: true,
+                                    unit: false,
+                                  })}
+                                  °)
                                 </span>
                               )}
                             </div>
@@ -306,10 +319,10 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                           <div>
                             <div className="text-[10px] text-ink-muted">Precipitation</div>
                             <div className="font-mono text-ink">
-                              {Math.round(seasonalMetrics.monthPrecip)} mm
+                              {formatPrecip(seasonalMetrics.monthPrecip, unitSystem)}
                               {seasonalMetrics.monthPrecipSharePct !== null && (
                                 <span
-                                  title={`Share of annual precipitation (${Math.round(inspection.annual_precip_mm ?? 0)} mm/yr)`}
+                                  title={`Share of annual precipitation (${formatPrecip(inspection.annual_precip_mm ?? 0, unitSystem, { suffix: "/yr" })})`}
                                   className="ml-1 cursor-help text-[10px] text-ink-muted underline decoration-line-strong decoration-dotted underline-offset-2"
                                 >
                                   ({seasonalMetrics.monthPrecipSharePct}%)
@@ -326,7 +339,9 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                     <div>
                       <div className="text-[10px] text-ink-subtle">Mean Temp</div>
                       <div className="font-mono text-ink">
-                        {inspection.mean_temp_c?.toFixed(1) ?? "—"} °C
+                        {inspection.mean_temp_c !== null
+                          ? formatTemp(inspection.mean_temp_c, unitSystem)
+                          : "—"}
                       </div>
                     </div>
                     <div>
@@ -335,20 +350,26 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                         title="Warmest month minus coldest month temperature"
                         className="cursor-help font-mono text-ink underline decoration-line-strong decoration-dotted underline-offset-2"
                       >
-                        {seasonalMetrics ? `Δ${seasonalMetrics.rangeT.toFixed(1)} °C` : "—"}
+                        {seasonalMetrics
+                          ? `Δ${formatTempDelta(seasonalMetrics.rangeT, unitSystem)}`
+                          : "—"}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] text-ink-subtle">Annual Precip</div>
                       <div className="font-mono text-ink">
-                        {Math.round(inspection.annual_precip_mm ?? 0)} mm/yr
+                        {formatPrecip(inspection.annual_precip_mm ?? 0, unitSystem, {
+                          suffix: "/yr",
+                        })}
                       </div>
                     </div>
                     <div>
                       <div className="text-[10px] text-ink-subtle">Annual Runoff</div>
                       <div className="font-mono text-ink">
                         {inspection.is_land
-                          ? `${Math.round(inspection.annual_runoff_mm ?? 0)} mm/yr`
+                          ? formatPrecip(inspection.annual_runoff_mm ?? 0, unitSystem, {
+                              suffix: "/yr",
+                            })
                           : "—"}
                       </div>
                     </div>
@@ -357,7 +378,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                         <div>
                           <div className="text-[10px] text-ink-subtle">River Discharge</div>
                           <div className="font-mono text-ink">
-                            {Math.round(inspection.discharge_m3ps ?? 0)} m³/s
+                            {formatDischarge(inspection.discharge_m3ps ?? 0, unitSystem)}
                           </div>
                         </div>
                         <div>
@@ -427,7 +448,10 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
               min={PLANET_PARAM_BOUNDS.global_temp_offset_c.min}
               max={PLANET_PARAM_BOUNDS.global_temp_offset_c.max}
               step={PLANET_PARAM_BOUNDS.global_temp_offset_c.step}
-              unit="°C"
+              valueText={formatTempDelta(params.global_temp_offset_c, unitSystem, {
+                decimals: 1,
+                space: false,
+              })}
               onChange={(v) => onUpdateParam("global_temp_offset_c", v)}
             />
             <StudioSlider
@@ -445,7 +469,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
               min={PLANET_PARAM_BOUNDS.sea_level_offset_m.min}
               max={PLANET_PARAM_BOUNDS.sea_level_offset_m.max}
               step={PLANET_PARAM_BOUNDS.sea_level_offset_m.step}
-              unit="m"
+              valueText={formatElevation(params.sea_level_offset_m, unitSystem)}
               onChange={(v) => onUpdateParam("sea_level_offset_m", v)}
             />
             <StudioSlider

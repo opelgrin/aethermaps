@@ -10,6 +10,9 @@ interface MapHudOverlayProps {
   viewMode: ViewMode;
   zoom2d: number;
   lutPreview: LayerShaderParams;
+  /** Legend endpoint labels in the active display unit. */
+  legendMinLabel: string;
+  legendMaxLabel: string;
   /** Colour key contents; `null` unless a layer with a class key is showing. */
   classKey?: ClassKeyData | null;
   hudInsetLeftPx: number;
@@ -30,6 +33,8 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   viewMode,
   zoom2d,
   lutPreview,
+  legendMinLabel,
+  legendMaxLabel,
   classKey = null,
   hudInsetLeftPx,
   hudInsetRightPx,
@@ -129,13 +134,13 @@ export const MapHudOverlay = memo(function MapHudOverlay({
                 <span className="h-1 w-px bg-ink-subtle/70" />
               </div>
               <div className="flex justify-between font-mono text-[9px] text-ink-muted">
-                <span>{lutPreview.legendMinLabel}</span>
-                <span>{lutPreview.legendMaxLabel}</span>
+                <span>{legendMinLabel}</span>
+                <span>{legendMaxLabel}</span>
               </div>
             </div>
           ) : (
             <div className="font-mono text-[10px] text-ink-muted">
-              {lutPreview.legendMinLabel}
+              {legendMinLabel}
             </div>
           )}
         </button>

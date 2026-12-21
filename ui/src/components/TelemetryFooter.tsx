@@ -4,6 +4,15 @@ import { Compass } from "lucide-react";
 import { LAYER_SPECS } from "../bridge";
 import type { LayerId, RuntimeMode, WorldMeta } from "../bridge";
 import { biomeNameById, koppenById } from "../lib/climateClasses";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import {
+  formatDischarge,
+  formatElevation,
+  formatPrecip,
+  formatTemp,
+  formatWindSpeed,
+  type UnitSystem,
+} from "../lib/units";
 import type { HoverSample } from "./WebGLMapCanvas";
 
 export interface TelemetryFooterHandle {
@@ -18,7 +27,7 @@ interface TelemetryFooterProps {
   runtimeMode: RuntimeMode;
 }
 
-function formatSampleValue(layer: LayerId, value: number): string {
+function formatSampleValue(layer: LayerId, value: number, unitSystem: UnitSystem): string {
   const spec = LAYER_SPECS[layer];
   if (layer === "koppen") {
     const info = koppenById(value);
@@ -30,7 +39,22 @@ function formatSampleValue(layer: LayerId, value: number): string {
   if (spec.dtype === "u8") {
     return `#${value}`;
   }
-  return `${value.toFixed(1)} ${spec.unit}`;
+  switch (spec.unit) {
+    case "m":
+      return formatElevation(value, unitSystem, { decimals: 1 });
+    case "°C":
+      return formatTemp(value, unitSystem, { decimals: 1 });
+    case "mm":
+      return formatPrecip(value, unitSystem);
+    case "mm/yr":
+      return formatPrecip(value, unitSystem, { suffix: "/yr" });
+    case "m³/s":
+      return formatDischarge(value, unitSystem, { decimals: 1 });
+    case "m/s":
+      return formatWindSpeed(value, unitSystem);
+    default:
+      return `${value.toFixed(1)} ${spec.unit}`;
+  }
 }
 
 /**
@@ -45,6 +69,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   runtimeMode,
 }: TelemetryFooterProps) {
   const [hoverSample, setHoverSample] = useState<HoverSample | null>(null);
+  const unitSystem = useUnitSystem();
 
   useImperativeHandle(ref, () => ({ setHoverSample }), []);
 
@@ -59,10 +84,13 @@ export const TelemetryFooter = memo(function TelemetryFooter({
           <span className="text-ink">
             {hoverSample.lat.toFixed(1)}°, {hoverSample.lon.toFixed(1)}°
             {hoverSample.elevationM !== null && (
-              <span className="text-ink-muted"> · elev {Math.round(hoverSample.elevationM)} m</span>
+              <span className="text-ink-muted">
+                {" "}
+                · elev {formatElevation(hoverSample.elevationM, unitSystem)}
+              </span>
             )}
             <span className="text-ink-muted">
-              {` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value)}`}
+              {` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value, unitSystem)}`}
             </span>
           </span>
         ) : (

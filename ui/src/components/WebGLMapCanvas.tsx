@@ -24,7 +24,8 @@ import {
   zoomFromDistance3D,
 } from "../webgl/camera";
 import { presentClassIds } from "../lib/climateClasses";
-import { buildLayerLut } from "../webgl/luts";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
 import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
 import { clampTextureDims } from "../webgl/textureScale";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
@@ -176,8 +177,13 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const [isPanning, setIsPanning] = useState(false);
 
   const isBrushMode = viewMode === "2d" && activeTool !== "inspect" && !spacePanActive;
+  const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
   const lutPreview = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+  const legendLabels = useMemo(
+    () => getLayerLegendLabels(layer, month !== null, unitSystem),
+    [layer, month, unitSystem],
+  );
 
   // Memoize typed-array views per buffer identity (zero allocations on 120 Hz pointermove)
   const elevView = useMemo(
@@ -876,6 +882,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         viewMode={viewMode}
         zoom2d={cam2d.zoom}
         lutPreview={lutPreview}
+        legendMinLabel={legendLabels.minLabel}
+        legendMaxLabel={legendLabels.maxLabel}
         classKey={classKey}
         hudInsetLeftPx={hudInsetLeftPx}
         hudInsetRightPx={hudInsetRightPx}
