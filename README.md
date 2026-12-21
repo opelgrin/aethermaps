@@ -4,9 +4,11 @@ An interactive, physically grounded worldbuilding map editor for RPG campaigns, 
 
 Sculpt continents and mountain chains directly on a seamless-wrap world map, tweak four planetary knobs, and let a fast pure-Rust 2.5D physics engine derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, endorheic lakes, biomes, and Köppen-Geiger climates** in seconds.
 
-<!-- TODO (Phase 3.4): Add hero screenshot / short preview GIF here once captured, e.g.:
-![AetherMaps editor showing a simulated world map and 3D globe preview](docs/images/hero.png)
--->
+![AetherMaps 2D editor showing simulated biomes, rivers, wind and ocean current streamlines, and a pinned annual climograph](docs/images/hero-biomes.png)
+
+| 3D Globe Preview | Seasonal Temperature, Winds & Planetary Knobs |
+|---|---|
+| ![AetherMaps 3D globe preview with biomes, rivers, and streamlines](docs/images/3d-globe.png) | ![AetherMaps July temperature layer with wind and current overlays and planetary knob sliders](docs/images/temperature-winds.png) |
 
 ## Download
 
