@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-22
+
 Phase 2 (interactive desktop & web editor) is merged on `main`; Phase 3 (4K profiling, design tokens & light/dark themes, hardening, and cross-platform packaging) is next.
 
 ### Added
