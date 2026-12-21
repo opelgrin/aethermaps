@@ -33,8 +33,20 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": "all",
+    "category": "Graphics and Design",
+    "shortDescription": "Interactive physically grounded worldbuilding map editor",
+    "longDescription": "Sculpt continents and mountain chains on a seamless-wrap world map, tweak four planetary knobs, and let a fast pure-Rust 2.5D physics engine derive ocean currents, seasonal winds, temperatures, precipitation, rivers, endorheic lakes, biomes, and Köppen-Geiger climates.",
+    "license": "MIT",
+    "copyright": "Copyright © 2026 AetherMaps contributors",
     "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
     ],
     "fileAssociations": [
