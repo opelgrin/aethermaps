@@ -474,6 +474,12 @@ pub fn run() {
         .setup(|app| {
             let menu = build_native_menu(app.handle())?;
             app.set_menu(menu)?;
+            if let Some(window) = app.get_webview_window("main")
+                && matches!(window.theme(), Ok(tauri::Theme::Light))
+            {
+                // Match Atlas Plate (`--aether-canvas: #dcd7cd`) before the WebView paints.
+                let _ = window.set_background_color(Some(tauri::window::Color(220, 215, 205, 255)));
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {

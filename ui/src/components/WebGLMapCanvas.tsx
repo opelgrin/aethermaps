@@ -9,6 +9,7 @@ import type {
 } from "../bridge";
 import { LAYER_SPECS, rasterAsFloat32 } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
+import type { ResolvedTheme } from "../lib/theme";
 import {
   clampDistance3D,
   clampLatDeg,
@@ -69,6 +70,7 @@ export interface WebGLMapCanvasHandle {
 interface WebGLMapCanvasProps {
   ref?: React.Ref<WebGLMapCanvasHandle>;
   viewMode: ViewMode;
+  theme?: ResolvedTheme;
   activeTool: ActiveTool;
   brushRadiusKm: number;
   spacePanActive: boolean;
@@ -122,6 +124,7 @@ const RAD_TO_DEG = 180 / Math.PI;
 export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   ref,
   viewMode,
+  theme = "dark",
   activeTool,
   brushRadiusKm,
   spacePanActive,
@@ -559,9 +562,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       canvas.height = pixelH;
     }
 
-    renderer.render(viewMode, pixelW, pixelH, cam2d, cam3d, overlays);
+    renderer.render(viewMode, pixelW, pixelH, cam2d, cam3d, overlays, theme);
   }, [
     viewMode,
+    theme,
     viewport,
     cam2d,
     cam3d,

@@ -525,6 +525,7 @@ export function App() {
         <WebGLMapCanvas
           ref={canvasHandleRef}
           viewMode={viewMode}
+          theme={theme}
           activeTool={activeTool}
           brushRadiusKm={brushSettings.radiusKm}
           spacePanActive={spacePanActive}

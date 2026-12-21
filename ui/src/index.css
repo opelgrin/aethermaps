@@ -9,7 +9,7 @@
  *   - Light ("Atlas Plate"):    neutral warm-stone rag paper + charcoal India ink
  * Accents: burnished brass (focus, pins, compass marks) & muted verdigris (data/hydro).
  *
- * Theme switching stays 100% CSP-safe (no inline script in index.html):
+ * Theme switching stays 100% CSP-safe (critical inline `<style>` + external `/theme-init.js`):
  * `:root` defaults to Dark, `@media (prefers-color-scheme: light)` switches when no
  * explicit `data-theme` override is set, and `[data-theme="dark" | "light"]` overrides.
  */

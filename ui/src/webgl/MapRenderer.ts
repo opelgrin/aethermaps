@@ -24,6 +24,7 @@ import {
   downsampleFloat32SubRect,
   downsampleUint8Raster,
 } from "./textureScale";
+import type { ResolvedTheme } from "../lib/theme";
 import type { Camera2D, Camera3D, OverlayOptions, ViewMode } from "./types";
 
 export interface GpuCapabilities {
@@ -61,8 +62,35 @@ const SHARED_SURFACE_UNIFORMS = [
   "u_showGraticule",
   "u_floatLinear",
 ] as const;
-const SURFACE_2D_UNIFORMS = [...SHARED_SURFACE_UNIFORMS, "u_centerDeg", "u_halfSpanDeg"] as const;
-const GLOBE_3D_UNIFORMS = [...SHARED_SURFACE_UNIFORMS, "u_viewProj", "u_cameraPos"] as const;
+const SURFACE_2D_UNIFORMS = [
+  ...SHARED_SURFACE_UNIFORMS,
+  "u_centerDeg",
+  "u_halfSpanDeg",
+  "u_backdropColor",
+  "u_frameBorderColor",
+] as const;
+const GLOBE_3D_UNIFORMS = [
+  ...SHARED_SURFACE_UNIFORMS,
+  "u_viewProj",
+  "u_cameraPos",
+  "u_isLightTheme",
+] as const;
+
+const THEME_PALETTES: Record<
+  ResolvedTheme,
+  { clear: readonly [number, number, number]; frameBorder: readonly [number, number, number] }
+> = {
+  // Obsidian Slate (`--aether-canvas: #0d0e0f`)
+  dark: {
+    clear: [0.051, 0.055, 0.059],
+    frameBorder: [0.22, 0.34, 0.48],
+  },
+  // Atlas Plate (`--aether-canvas: #dcd7cd`, `--aether-ink-subtle: #6d685d`)
+  light: {
+    clear: [220 / 255, 215 / 255, 205 / 255],
+    frameBorder: [109 / 255, 104 / 255, 93 / 255],
+  },
+};
 const OVERLAY_2D_UNIFORMS = ["u_centerDeg", "u_halfSpanDeg", "u_lonShift", "u_widthScale"] as const;
 const OVERLAY_3D_UNIFORMS = ["u_viewProj", "u_radius", "u_widthScale"] as const;
 
@@ -439,14 +467,16 @@ export class MapRenderer {
     cam2d: Camera2D,
     cam3d: Camera3D,
     overlays: OverlayOptions,
+    theme: ResolvedTheme = "dark",
   ): void {
     const gl = this.gl;
     if (viewportWidth <= 0 || viewportHeight <= 0 || gl.isContextLost()) {
       return;
     }
 
+    const palette = THEME_PALETTES[theme];
     gl.viewport(0, 0, viewportWidth, viewportHeight);
-    gl.clearColor(0.051, 0.055, 0.059, 1.0);
+    gl.clearColor(palette.clear[0], palette.clear[1], palette.clear[2], 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     if (!this.hasElevation) {
@@ -457,9 +487,9 @@ export class MapRenderer {
     this.bindSharedTextures();
 
     if (mode === "2d") {
-      this.render2D(aspect, cam2d, overlays);
+      this.render2D(aspect, cam2d, overlays, theme);
     } else {
-      this.render3D(aspect, cam3d, overlays);
+      this.render3D(aspect, cam3d, overlays, theme);
     }
   }
 
@@ -487,9 +517,15 @@ export class MapRenderer {
     deleteOverlayBuffer(gl, this.oceanBuf);
   }
 
-  private render2D(aspect: number, cam: Camera2D, overlays: OverlayOptions): void {
+  private render2D(
+    aspect: number,
+    cam: Camera2D,
+    overlays: OverlayOptions,
+    theme: ResolvedTheme,
+  ): void {
     const gl = this.gl;
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam.zoom);
+    const palette = THEME_PALETTES[theme];
 
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -499,6 +535,18 @@ export class MapRenderer {
     this.bindSharedSurfaceUniforms(this.surface2DLocs, overlays);
     gl.uniform2f(this.surface2DLocs.u_centerDeg, cam.centerLon, cam.centerLat);
     gl.uniform2f(this.surface2DLocs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
+    gl.uniform3f(
+      this.surface2DLocs.u_backdropColor,
+      palette.clear[0],
+      palette.clear[1],
+      palette.clear[2],
+    );
+    gl.uniform3f(
+      this.surface2DLocs.u_frameBorderColor,
+      palette.frameBorder[0],
+      palette.frameBorder[1],
+      palette.frameBorder[2],
+    );
 
     gl.bindVertexArray(this.quadVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -530,7 +578,12 @@ export class MapRenderer {
     gl.disable(gl.BLEND);
   }
 
-  private render3D(aspect: number, cam: Camera3D, overlays: OverlayOptions): void {
+  private render3D(
+    aspect: number,
+    cam: Camera3D,
+    overlays: OverlayOptions,
+    theme: ResolvedTheme,
+  ): void {
     const gl = this.gl;
     const viewProj = buildViewProjMatrix3D(aspect, cam);
     const eye = cameraPosition3D(cam);
@@ -546,6 +599,7 @@ export class MapRenderer {
     this.bindSharedSurfaceUniforms(this.globe3DLocs, overlays);
     gl.uniformMatrix4fv(this.globe3DLocs.u_viewProj, false, viewProj);
     gl.uniform3f(this.globe3DLocs.u_cameraPos, eye[0], eye[1], eye[2]);
+    gl.uniform1f(this.globe3DLocs.u_isLightTheme, theme === "light" ? 1.0 : 0.0);
 
     gl.bindVertexArray(this.globeVao);
     gl.drawElements(gl.TRIANGLES, this.globeIndexCount, gl.UNSIGNED_INT, 0);

@@ -5,6 +5,27 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>AetherMaps</title>
+    <style>
+      html {
+        background-color: #0d0e0f;
+        color-scheme: dark;
+      }
+      @media (prefers-color-scheme: light) {
+        html:not([data-theme="dark"]) {
+          background-color: #dcd7cd;
+          color-scheme: light;
+        }
+      }
+      html[data-theme="light"] {
+        background-color: #dcd7cd;
+        color-scheme: light;
+      }
+      html[data-theme="dark"] {
+        background-color: #0d0e0f;
+        color-scheme: dark;
+      }
+    </style>
+    <script src="/theme-init.js"></script>
   </head>
   <body class="bg-canvas text-ink antialiased selection:bg-brass/25 selection:text-ink">
     <div id="root"></div>
