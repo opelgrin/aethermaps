@@ -22,6 +22,7 @@ import {
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
+import { presentClassIds } from "../lib/climateClasses";
 import { buildLayerLut } from "../webgl/luts";
 import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
 import { clampTextureDims } from "../webgl/textureScale";
@@ -196,6 +197,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       ? rasterAsFloat32(dataBuffer)
       : null;
   }, [dataBuffer, dataWidth, dataHeight, spec.dtype]);
+
+  const classKey = useMemo(
+    () =>
+      (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
+        ? { layer, presentIds: presentClassIds(dataView) }
+        : null,
+    [layer, dataView],
+  );
 
   // Keep latest render parameters accessible to rAF-batched elevation patches & wheel handler
   const renderParamsRef = useRef({ viewMode, viewport, cam2d, cam3d, overlays });
@@ -863,6 +872,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         viewMode={viewMode}
         zoom2d={cam2d.zoom}
         lutPreview={lutPreview}
+        classKey={classKey}
         hudInsetLeftPx={hudInsetLeftPx}
         hudInsetRightPx={hudInsetRightPx}
         hudTransitionDisabled={hudTransitionDisabled}

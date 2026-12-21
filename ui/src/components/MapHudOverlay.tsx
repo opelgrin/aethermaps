@@ -1,14 +1,17 @@
-import { memo, useMemo } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { ChevronUp, Layers, Maximize2, Minus, Plus } from "lucide-react";
 
 import type { LayerShaderParams } from "../webgl/luts";
 import type { ViewMode } from "../webgl/types";
+import { ClassKey, type ClassKeyData } from "./ClassKey";
 
 interface MapHudOverlayProps {
   layerLabel: string;
   viewMode: ViewMode;
   zoom2d: number;
   lutPreview: LayerShaderParams;
+  /** Colour key contents; `null` unless a layer with a class key is showing. */
+  classKey?: ClassKeyData | null;
   hudInsetLeftPx: number;
   hudInsetRightPx: number;
   hudTransitionDisabled: boolean;
@@ -27,6 +30,7 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   viewMode,
   zoom2d,
   lutPreview,
+  classKey = null,
   hudInsetLeftPx,
   hudInsetRightPx,
   hudTransitionDisabled,
@@ -39,6 +43,9 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   onZoomOut,
   onResetCamera,
 }: MapHudOverlayProps) {
+  const [keyOpen, setKeyOpen] = useState(true);
+  const toggleKey = useCallback(() => setKeyOpen((open) => !open), []);
+
   const legendGradientCss = useMemo(() => {
     if (lutPreview.mode === 2) return null;
     const stops: string[] = [];
@@ -63,6 +70,12 @@ export const MapHudOverlay = memo(function MapHudOverlay({
     >
       {/* Engraved Map-Collar Active Layer Legend + Upward Layers Popover */}
       <div className="pointer-events-auto relative shrink-0">
+        {classKey && classKey.presentIds.size > 0 && (
+          <div className="absolute bottom-full left-0 mb-2">
+            <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
+          </div>
+        )}
+
         {layerPopoverOpen && layerPopoverContent && (
           <>
             <div

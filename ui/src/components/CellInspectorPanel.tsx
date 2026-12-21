@@ -4,6 +4,7 @@ import { Calendar, ChevronLeft, ChevronRight, MapPin, SlidersHorizontal, X } fro
 
 import { PLANET_PARAM_BOUNDS } from "../bridge";
 import type { CellClimateReport, PlanetParams, RiverNetwork, SimSummary } from "../bridge";
+import { koppenByCode } from "../lib/climateClasses";
 import { MONTH_LABELS } from "../lib/colorscales";
 import { Climograph } from "./Climograph";
 import { SimSummaryCard } from "./ui/SimSummaryCard";
@@ -80,6 +81,8 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
         monthPrecip !== null && totalP > 1 ? Math.round((monthPrecip / totalP) * 100) : null,
     };
   }, [inspection, selectedMonth]);
+
+  const koppen = inspection?.koppen_code ? koppenByCode(inspection.koppen_code) : null;
 
   return (
     <aside
@@ -172,23 +175,38 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
               {inspection.has_simulation ? (
                 <>
                   {/* Classification & Water Badges */}
-                  <div className="flex flex-wrap gap-1.5">
-                    {inspection.koppen_code && (
-                      <span className="rounded-xs border border-brass-line bg-brass-soft px-2 py-0.5 font-mono text-[10px] font-medium text-brass">
-                        Köppen: {inspection.koppen_code}
-                      </span>
+                  <dl className="grid grid-cols-[auto_1fr] items-center gap-x-2.5 gap-y-1.5">
+                    {koppen && (
+                      <>
+                        <dt className="text-[10px] text-ink-subtle">Climate</dt>
+                        <dd data-testid="inspector-climate" title="Köppen-Geiger class">
+                          <span className="inline-block rounded-xs border border-brass-line bg-brass-soft px-2 py-0.5 text-[10px] font-medium text-brass">
+                            <span className="font-mono">{koppen.code}</span> · {koppen.name}
+                          </span>
+                        </dd>
+                      </>
                     )}
                     {inspection.biome_code && (
-                      <span className="rounded-xs border border-verdigris-line bg-verdigris-soft px-2 py-0.5 text-[10px] font-medium text-verdigris">
-                        {formatCodeLabel(inspection.biome_code)}
-                      </span>
+                      <>
+                        <dt className="text-[10px] text-ink-subtle">Biome</dt>
+                        <dd data-testid="inspector-biome">
+                          <span className="inline-block rounded-xs border border-verdigris-line bg-verdigris-soft px-2 py-0.5 text-[10px] font-medium text-verdigris">
+                            {formatCodeLabel(inspection.biome_code)}
+                          </span>
+                        </dd>
+                      </>
                     )}
                     {inspection.lake_kind && inspection.lake_kind !== "none" && (
-                      <span className="rounded-xs border border-line-strong bg-panel-raised px-2 py-0.5 text-[10px] font-medium text-ink capitalize">
-                        {inspection.lake_kind} Lake
-                      </span>
+                      <>
+                        <dt className="text-[10px] text-ink-subtle">Water</dt>
+                        <dd>
+                          <span className="inline-block rounded-xs border border-line-strong bg-panel-raised px-2 py-0.5 text-[10px] font-medium text-ink capitalize">
+                            {inspection.lake_kind} Lake
+                          </span>
+                        </dd>
+                      </>
                     )}
-                  </div>
+                  </dl>
 
                   {/* Persistent Annual / Month Period Switcher */}
                   <div
