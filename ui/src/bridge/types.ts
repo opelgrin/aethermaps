@@ -217,7 +217,7 @@ export const DEFAULT_PLANET_PARAMS: PlanetParams = ENGINE_PLANET_DEFAULTS;
 export const PLANET_PARAM_BOUNDS = {
   global_temp_offset_c: { ...PLANET_PARAM_LIMITS.global_temp_offset_c, step: 0.5 },
   axial_tilt_deg: { ...PLANET_PARAM_LIMITS.axial_tilt_deg, step: 0.5 },
-  sea_level_offset_m: { ...PLANET_PARAM_LIMITS.sea_level_offset_m, step: 10 },
+  sea_level_offset_m: { ...PLANET_PARAM_LIMITS.sea_level_offset_m, step: 25 },
   moisture_factor: { ...PLANET_PARAM_LIMITS.moisture_factor, step: 0.05 },
 } as const;
 
