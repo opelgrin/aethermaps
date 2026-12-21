@@ -1,3 +1,8 @@
+import {
+  CUSTOM_TERRAIN_LIMITS as LIMITS,
+  DEFAULT_CUSTOM_TERRAIN_PARAMS as ENGINE_TERRAIN_DEFAULTS,
+} from "../lib/engine.generated";
+
 export type LayerId =
   | "elevation"
   | "biome"
@@ -360,25 +365,17 @@ export interface CustomTerrainParams {
   shelf_width: number;
 }
 
-export const DEFAULT_CUSTOM_TERRAIN_PARAMS: CustomTerrainParams = {
-  ocean_fraction: 0.7,
-  fragmentation: 0.35,
-  coastline_ruggedness: 0.45,
-  mountain_height_m: 5200,
-  mountain_coverage: 0.45,
-  latitude_bias: 0.0,
-  shelf_width: 0.4,
-};
+export const DEFAULT_CUSTOM_TERRAIN_PARAMS: CustomTerrainParams = ENGINE_TERRAIN_DEFAULTS;
 
-/** Physical bounds matching `CustomTerrainParams` in `crates/engine/src/terrain.rs`. */
+/** Engine-enforced limits plus the slider step each control uses. */
 export const CUSTOM_TERRAIN_BOUNDS = {
-  ocean_fraction: { min: 0.25, max: 0.92, step: 0.01 },
-  fragmentation: { min: 0, max: 1, step: 0.01 },
-  coastline_ruggedness: { min: 0, max: 1, step: 0.01 },
-  mountain_height_m: { min: 1500, max: 8000, step: 100 },
-  mountain_coverage: { min: 0, max: 1, step: 0.01 },
-  latitude_bias: { min: -1, max: 1, step: 0.05 },
-  shelf_width: { min: 0, max: 1, step: 0.01 },
+  ocean_fraction: { ...LIMITS.ocean_fraction, step: 0.01 },
+  fragmentation: { ...LIMITS.fragmentation, step: 0.01 },
+  coastline_ruggedness: { ...LIMITS.coastline_ruggedness, step: 0.01 },
+  mountain_height_m: { ...LIMITS.mountain_height_m, step: 100 },
+  mountain_coverage: { ...LIMITS.mountain_coverage, step: 0.01 },
+  latitude_bias: { ...LIMITS.latitude_bias, step: 0.05 },
+  shelf_width: { ...LIMITS.shelf_width, step: 0.01 },
 } as const;
 
 export type NewWorldTerrain =

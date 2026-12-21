@@ -191,9 +191,9 @@ enum Command {
     },
     /// Serve the real Rust `WorldState` over localhost binary HTTP endpoints for UI dev & Playwright.
     ServeDev(ServeDevConfig),
-    /// Generate `ui/src/lib/palette.generated.ts` from the engine palette (`--check` verifies it).
+    /// Generate the UI's `palette.generated.ts` and `engine.generated.ts` (`--check` verifies them).
     PaletteTs {
-        /// Output path of the generated TypeScript module.
+        /// Output path of the palette module; `engine.generated.ts` is written beside it.
         #[arg(long, default_value = palette_ts::DEFAULT_OUT)]
         out: PathBuf,
         /// Fail instead of writing when the file on disk is stale.

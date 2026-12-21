@@ -73,8 +73,8 @@ pub use spherical_pde::{
     SphericalPdeSpec, solve_spherical_pde,
 };
 pub use terrain::{
-    CustomTerrainParams, ProceduralTerrainConfig, SyntheticWorldKind, generate_custom_world,
-    generate_procedural_world, generate_synthetic_world,
+    BoundedParam, CustomTerrainParams, ProceduralTerrainConfig, SyntheticWorldKind,
+    generate_custom_world, generate_procedural_world, generate_synthetic_world,
 };
 pub use world_state::{
     CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,

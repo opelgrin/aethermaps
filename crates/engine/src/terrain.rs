@@ -37,6 +37,19 @@ impl Default for ProceduralTerrainConfig {
     }
 }
 
+/// One [`CustomTerrainParams`] field with its supported inclusive range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundedParam {
+    /// Field name, identical to the serialized key.
+    pub name: &'static str,
+    /// Current value of the field.
+    pub value: f32,
+    /// Minimum allowed value.
+    pub min: f32,
+    /// Maximum allowed value.
+    pub max: f32,
+}
+
 /// User-facing, intuitive parameters for customizable procedural world generation.
 ///
 /// Uses geographic descriptors rather than raw noise settings. `ocean_fraction` is honored
@@ -85,28 +98,55 @@ impl CustomTerrainParams {
     /// Maximum allowed `mountain_height_m`.
     pub const MAX_MOUNTAIN_HEIGHT_M: f32 = 8_000.0;
 
-    /// Validates that all parameters are finite and within supported physical bounds.
-    pub fn validate(&self) -> Result<(), EngineError> {
-        let checks = [
-            (
+    /// Every field with its supported range, in declaration order.
+    #[must_use]
+    pub fn bounded_fields(&self) -> [BoundedParam; 7] {
+        // Destructured so that adding a field without bounds fails to compile.
+        let Self {
+            ocean_fraction,
+            fragmentation,
+            coastline_ruggedness,
+            mountain_height_m,
+            mountain_coverage,
+            latitude_bias,
+            shelf_width,
+        } = *self;
+        let param = |name, value, min, max| BoundedParam {
+            name,
+            value,
+            min,
+            max,
+        };
+        [
+            param(
                 "ocean_fraction",
-                self.ocean_fraction,
+                ocean_fraction,
                 Self::MIN_OCEAN_FRACTION,
                 Self::MAX_OCEAN_FRACTION,
             ),
-            ("fragmentation", self.fragmentation, 0.0, 1.0),
-            ("coastline_ruggedness", self.coastline_ruggedness, 0.0, 1.0),
-            (
+            param("fragmentation", fragmentation, 0.0, 1.0),
+            param("coastline_ruggedness", coastline_ruggedness, 0.0, 1.0),
+            param(
                 "mountain_height_m",
-                self.mountain_height_m,
+                mountain_height_m,
                 Self::MIN_MOUNTAIN_HEIGHT_M,
                 Self::MAX_MOUNTAIN_HEIGHT_M,
             ),
-            ("mountain_coverage", self.mountain_coverage, 0.0, 1.0),
-            ("latitude_bias", self.latitude_bias, -1.0, 1.0),
-            ("shelf_width", self.shelf_width, 0.0, 1.0),
-        ];
-        for (name, value, min, max) in checks {
+            param("mountain_coverage", mountain_coverage, 0.0, 1.0),
+            param("latitude_bias", latitude_bias, -1.0, 1.0),
+            param("shelf_width", shelf_width, 0.0, 1.0),
+        ]
+    }
+
+    /// Validates that all parameters are finite and within supported physical bounds.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        for BoundedParam {
+            name,
+            value,
+            min,
+            max,
+        } in self.bounded_fields()
+        {
             if !value.is_finite() || value < min || value > max {
                 return Err(EngineError::InvalidParameter {
                     name,
