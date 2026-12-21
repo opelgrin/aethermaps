@@ -1,5 +1,5 @@
 import { memo, useMemo } from "react";
-import { Maximize2, Minus, Plus } from "lucide-react";
+import { ChevronUp, Layers, Maximize2, Minus, Plus } from "lucide-react";
 
 import type { LayerShaderParams } from "../webgl/luts";
 import type { ViewMode } from "../webgl/types";
@@ -12,6 +12,10 @@ interface MapHudOverlayProps {
   hudInsetLeftPx: number;
   hudInsetRightPx: number;
   hudTransitionDisabled: boolean;
+  layerPopoverOpen?: boolean;
+  layerPopoverContent?: React.ReactNode;
+  onToggleLayerPopover?: () => void;
+  onCloseLayerPopover?: () => void;
   bottomCenterSlot?: React.ReactNode;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -26,6 +30,10 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   hudInsetLeftPx,
   hudInsetRightPx,
   hudTransitionDisabled,
+  layerPopoverOpen = false,
+  layerPopoverContent,
+  onToggleLayerPopover,
+  onCloseLayerPopover,
   bottomCenterSlot,
   onZoomIn,
   onZoomOut,
@@ -53,31 +61,61 @@ export const MapHudOverlay = memo(function MapHudOverlay({
         hudTransitionDisabled ? "" : "transition-[left,right] duration-150"
       }`}
     >
-      {/* Active Layer Colorscale Legend */}
-      <div
-        data-testid="map-legend"
-        className="flex shrink-0 flex-col gap-1 rounded-lg border border-slate-700/70 bg-slate-950/82 px-2.5 py-1.5 text-[11px] text-slate-200 shadow-xl backdrop-blur-md"
-      >
-        <div className="flex items-center justify-between gap-3 font-medium">
-          <span>{layerLabel}</span>
-          <span className="font-mono text-[10px] text-slate-400 uppercase">
-            {viewMode === "2d" ? `${zoom2d.toFixed(1)}×` : "3D"}
-          </span>
-        </div>
-        {legendGradientCss ? (
+      {/* Clickable Active Layer Colorscale Legend + Upward Popover */}
+      <div className="pointer-events-auto relative shrink-0">
+        {layerPopoverOpen && layerPopoverContent && (
           <>
             <div
-              className="h-1.5 w-32 rounded-xs border border-slate-700/80"
-              style={{ background: legendGradientCss }}
+              aria-hidden="true"
+              className="fixed inset-0 z-30"
+              onClick={onCloseLayerPopover}
             />
-            <div className="flex justify-between font-mono text-[9px] text-slate-400">
-              <span>{lutPreview.legendMinLabel}</span>
-              <span>{lutPreview.legendMaxLabel}</span>
-            </div>
+            <div className="absolute bottom-full left-0 z-40 mb-2">{layerPopoverContent}</div>
           </>
-        ) : (
-          <div className="text-[10px] text-slate-400">{lutPreview.legendMinLabel}</div>
         )}
+
+        <button
+          type="button"
+          data-testid="map-legend"
+          aria-haspopup="dialog"
+          aria-expanded={layerPopoverOpen}
+          title="Switch data layer & overlays (L)"
+          onClick={onToggleLayerPopover}
+          className={`relative z-40 flex flex-col gap-1 rounded-lg border bg-slate-950/88 px-2.5 py-1.5 text-left text-[11px] text-slate-200 shadow-xl backdrop-blur-md transition ${
+            layerPopoverOpen
+              ? "border-sky-500/60 ring-1 ring-sky-500/35"
+              : "border-slate-700/70 hover:border-slate-600 hover:bg-slate-900/92"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2.5 font-medium">
+            <span className="flex items-center gap-1.5">
+              <Layers className="h-3 w-3 text-sky-400" />
+              <span>{layerLabel}</span>
+            </span>
+            <span className="flex items-center gap-1 font-mono text-[10px] text-slate-400 uppercase">
+              <span>{viewMode === "2d" ? `${zoom2d.toFixed(1)}×` : "3D"}</span>
+              <ChevronUp
+                className={`h-3 w-3 transition-transform duration-150 ${
+                  layerPopoverOpen ? "rotate-180 text-sky-400" : "text-slate-400"
+                }`}
+              />
+            </span>
+          </div>
+          {legendGradientCss ? (
+            <>
+              <div
+                className="h-1.5 w-36 rounded-xs border border-slate-700/80"
+                style={{ background: legendGradientCss }}
+              />
+              <div className="flex justify-between font-mono text-[9px] text-slate-400">
+                <span>{lutPreview.legendMinLabel}</span>
+                <span>{lutPreview.legendMaxLabel}</span>
+              </div>
+            </>
+          ) : (
+            <div className="text-[10px] text-slate-400">{lutPreview.legendMinLabel}</div>
+          )}
+        </button>
       </div>
 
       {/* Center Slot (e.g. TimelineBar) */}

@@ -1,14 +1,11 @@
 import { useCallback, useRef, useState } from "react";
 
-const LEFT_PANEL_DEFAULT_PX = 240;
-const LEFT_PANEL_MIN_PX = 216;
-const LEFT_PANEL_MAX_PX = 380;
 const RIGHT_PANEL_DEFAULT_PX = 288;
 const RIGHT_PANEL_MIN_PX = 256;
 const RIGHT_PANEL_MAX_PX = 480;
 const MIN_CENTER_CANVAS_PX = 320;
+const TOOL_RAIL_CLEARANCE_PX = 68;
 
-const LEFT_PANEL_STORAGE_KEY = "aethermaps.leftPanelWidthPx";
 const RIGHT_PANEL_STORAGE_KEY = "aethermaps.rightPanelWidthPx";
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
@@ -32,17 +29,9 @@ function writeStoredWidth(key: string, widthPx: number): void {
 }
 
 export function usePanelLayout() {
-  const [leftPanelOpen, setLeftPanelOpen] = useState(true);
+  const [layersPopoverOpen, setLayersPopoverOpen] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
-  const [leftTab, setLeftTab] = useState<"layers" | "planet">("layers");
-  const [leftPanelWidth, setLeftPanelWidth] = useState<number>(() =>
-    readStoredWidth(
-      LEFT_PANEL_STORAGE_KEY,
-      LEFT_PANEL_DEFAULT_PX,
-      LEFT_PANEL_MIN_PX,
-      LEFT_PANEL_MAX_PX,
-    ),
-  );
+  const [rightTab, setRightTab] = useState<"inspector" | "planet">("inspector");
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() =>
     readStoredWidth(
       RIGHT_PANEL_STORAGE_KEY,
@@ -51,72 +40,89 @@ export function usePanelLayout() {
       RIGHT_PANEL_MAX_PX,
     ),
   );
-  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | null>(null);
+  const [resizingPanel, setResizingPanel] = useState<"right" | null>(null);
+  const [isZen, setIsZen] = useState(false);
   const resizeSessionRef = useRef<{
-    side: "left" | "right";
     startX: number;
     startWidth: number;
     pointerId: number;
   } | null>(null);
-  const savedPanelsRef = useRef<{ left: boolean; right: boolean }>({ left: true, right: false });
+  const savedPanelsRef = useRef<{ layers: boolean; right: boolean }>({
+    layers: false,
+    right: true,
+  });
+
+  const toggleLayersPopover = useCallback(() => {
+    setIsZen(false);
+    setLayersPopoverOpen((o) => !o);
+  }, []);
+
+  const closeLayersPopover = useCallback(() => {
+    setLayersPopoverOpen(false);
+  }, []);
+
+  const toggleRightPanel = useCallback(() => {
+    setIsZen(false);
+    setRightPanelOpen((o) => !o);
+  }, []);
+
+  const openInspectorPanel = useCallback(() => {
+    setIsZen(false);
+    setRightTab("inspector");
+    setRightPanelOpen(true);
+  }, []);
+
+  const closeRightPanel = useCallback(() => {
+    setRightPanelOpen(false);
+  }, []);
 
   const toggleZenMode = useCallback(() => {
-    if (leftPanelOpen || rightPanelOpen) {
-      savedPanelsRef.current = { left: leftPanelOpen, right: rightPanelOpen };
-      setLeftPanelOpen(false);
+    if (!isZen && (rightPanelOpen || layersPopoverOpen)) {
+      savedPanelsRef.current = { layers: layersPopoverOpen, right: rightPanelOpen };
+      setLayersPopoverOpen(false);
       setRightPanelOpen(false);
-    } else {
+      setIsZen(true);
+    } else if (isZen) {
       const prev = savedPanelsRef.current;
-      setLeftPanelOpen(prev.left || !prev.right);
-      setRightPanelOpen(prev.right);
+      setLayersPopoverOpen(prev.layers);
+      setRightPanelOpen(prev.right || !prev.layers);
+      setIsZen(false);
+    } else {
+      // Panels are already closed and not in Zen; toggle into Zen to mark focus mode clearly.
+      savedPanelsRef.current = { layers: false, right: true };
+      setIsZen(true);
     }
-  }, [leftPanelOpen, rightPanelOpen]);
+  }, [isZen, layersPopoverOpen, rightPanelOpen]);
 
-  const startPanelResize = useCallback(
-    (side: "left" | "right", event: React.PointerEvent<HTMLDivElement>) => {
+  const startRightResize = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return;
       event.preventDefault();
       event.stopPropagation();
       event.currentTarget.setPointerCapture(event.pointerId);
       resizeSessionRef.current = {
-        side,
         startX: event.clientX,
-        startWidth: side === "left" ? leftPanelWidth : rightPanelWidth,
+        startWidth: rightPanelWidth,
         pointerId: event.pointerId,
       };
-      setResizingPanel(side);
+      setResizingPanel("right");
     },
-    [leftPanelWidth, rightPanelWidth],
+    [rightPanelWidth],
   );
 
-  const movePanelResize = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      const session = resizeSessionRef.current;
-      if (!session || session.pointerId !== event.pointerId) return;
-      const dx = event.clientX - session.startX;
-      const viewportW = window.innerWidth;
-      if (session.side === "left") {
-        const rightOccupied = rightPanelOpen ? rightPanelWidth + 24 : 12;
-        const maxAvailable = Math.max(
-          LEFT_PANEL_MIN_PX,
-          Math.min(LEFT_PANEL_MAX_PX, viewportW - 64 - rightOccupied - MIN_CENTER_CANVAS_PX),
-        );
-        setLeftPanelWidth(
-          Math.round(Math.max(LEFT_PANEL_MIN_PX, Math.min(maxAvailable, session.startWidth + dx))),
-        );
-      } else {
-        const leftOccupied = leftPanelOpen ? 64 + leftPanelWidth + 12 : 68;
-        const maxAvailable = Math.max(
-          RIGHT_PANEL_MIN_PX,
-          Math.min(RIGHT_PANEL_MAX_PX, viewportW - leftOccupied - 12 - MIN_CENTER_CANVAS_PX),
-        );
-        setRightPanelWidth(
-          Math.round(Math.max(RIGHT_PANEL_MIN_PX, Math.min(maxAvailable, session.startWidth - dx))),
-        );
-      }
-    },
-    [leftPanelOpen, leftPanelWidth, rightPanelOpen, rightPanelWidth],
-  );
+  const movePanelResize = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const session = resizeSessionRef.current;
+    if (!session || session.pointerId !== event.pointerId) return;
+    const dx = event.clientX - session.startX;
+    const viewportW = window.innerWidth;
+    const maxAvailable = Math.max(
+      RIGHT_PANEL_MIN_PX,
+      Math.min(RIGHT_PANEL_MAX_PX, viewportW - TOOL_RAIL_CLEARANCE_PX - 12 - MIN_CENTER_CANVAS_PX),
+    );
+    setRightPanelWidth(
+      Math.round(Math.max(RIGHT_PANEL_MIN_PX, Math.min(maxAvailable, session.startWidth - dx))),
+    );
+  }, []);
 
   const endPanelResize = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
@@ -125,48 +131,42 @@ export function usePanelLayout() {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
-      if (session.side === "left") {
-        writeStoredWidth(LEFT_PANEL_STORAGE_KEY, leftPanelWidth);
-      } else {
-        writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, rightPanelWidth);
-      }
+      writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, rightPanelWidth);
       resizeSessionRef.current = null;
       setResizingPanel(null);
     },
-    [leftPanelWidth, rightPanelWidth],
+    [rightPanelWidth],
   );
 
-  const resetPanelWidth = useCallback((side: "left" | "right") => {
-    if (side === "left") {
-      setLeftPanelWidth(LEFT_PANEL_DEFAULT_PX);
-      writeStoredWidth(LEFT_PANEL_STORAGE_KEY, LEFT_PANEL_DEFAULT_PX);
-    } else {
-      setRightPanelWidth(RIGHT_PANEL_DEFAULT_PX);
-      writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, RIGHT_PANEL_DEFAULT_PX);
-    }
+  const resetRightWidth = useCallback(() => {
+    setRightPanelWidth(RIGHT_PANEL_DEFAULT_PX);
+    writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, RIGHT_PANEL_DEFAULT_PX);
   }, []);
 
-  const isZen = !leftPanelOpen && !rightPanelOpen;
-  const hudInsetLeftPx = leftPanelOpen ? 64 + leftPanelWidth + 12 : 68;
+  const hudInsetLeftPx = TOOL_RAIL_CLEARANCE_PX;
   const hudInsetRightPx = rightPanelOpen ? 12 + rightPanelWidth + 12 : 12;
 
   return {
-    leftPanelOpen,
-    setLeftPanelOpen,
+    layersPopoverOpen,
+    setLayersPopoverOpen,
+    toggleLayersPopover,
+    closeLayersPopover,
     rightPanelOpen,
     setRightPanelOpen,
-    leftTab,
-    setLeftTab,
-    leftPanelWidth,
+    toggleRightPanel,
+    openInspectorPanel,
+    closeRightPanel,
+    rightTab,
+    setRightTab,
     rightPanelWidth,
     resizingPanel,
     isZen,
     hudInsetLeftPx,
     hudInsetRightPx,
     toggleZenMode,
-    startPanelResize,
+    startRightResize,
     movePanelResize,
     endPanelResize,
-    resetPanelWidth,
+    resetRightWidth,
   };
 }

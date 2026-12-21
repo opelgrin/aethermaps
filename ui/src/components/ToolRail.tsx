@@ -7,9 +7,9 @@ import {
   Equal,
   Hand,
   HelpCircle,
+  Layers,
   Minus,
   Mountain,
-  PanelLeft,
   PanelRight,
   Waves,
 } from "lucide-react";
@@ -22,10 +22,10 @@ import type { ViewMode } from "../webgl/types";
 interface ToolRailProps {
   viewMode: ViewMode;
   activeTool: ActiveTool;
-  leftPanelOpen: boolean;
+  layersPopoverOpen: boolean;
   rightPanelOpen: boolean;
   onSelectTool: (tool: ActiveTool) => void;
-  onToggleLeftPanel: () => void;
+  onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
   onOpenShortcuts: () => void;
 }
@@ -42,10 +42,10 @@ const BRUSH_ICONS: Record<BrushKind, ReactNode> = {
 export const ToolRail = memo(function ToolRail({
   viewMode,
   activeTool,
-  leftPanelOpen,
+  layersPopoverOpen,
   rightPanelOpen,
   onSelectTool,
-  onToggleLeftPanel,
+  onToggleLayersPopover,
   onToggleRightPanel,
   onOpenShortcuts,
 }: ToolRailProps) {
@@ -89,24 +89,24 @@ export const ToolRail = memo(function ToolRail({
         <div className="my-1 h-px w-6 bg-slate-800" />
 
         <RailButton
-          testId="toggle-left-panel-btn"
-          active={leftPanelOpen}
+          testId="toggle-layers-btn"
+          active={layersPopoverOpen}
           subtleActive
-          label="Layers & Planet Panel"
+          label="Layers & Overlays"
           hotkey="L"
-          description="Show or hide map layers and planetary controls"
-          onClick={onToggleLeftPanel}
+          description="Switch data layer and map overlays"
+          onClick={onToggleLayersPopover}
         >
-          <PanelLeft className="h-4 w-4" />
+          <Layers className="h-4 w-4" />
         </RailButton>
 
         <RailButton
           testId="toggle-right-panel-btn"
           active={rightPanelOpen}
           subtleActive
-          label="Cell Inspector Panel"
+          label="Inspector & Planet"
           hotkey="I"
-          description="Show or hide cell telemetry and climograph"
+          description="Show or hide cell inspector and planetary knobs"
           onClick={onToggleRightPanel}
         >
           <PanelRight className="h-4 w-4" />

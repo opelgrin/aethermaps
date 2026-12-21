@@ -32,7 +32,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
   { keys: "Space + Drag", label: "Temporary pan while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
-  { keys: "L / I", label: "Toggle Left (Layers) / Right (Inspector) panel", category: "Navigation & Panels" },
+  { keys: "L / I", label: "Toggle Layers popover / Inspector & Planet panel", category: "Navigation & Panels" },
   { keys: "G", label: "Toggle 2D Map / 3D Globe", category: "Navigation & Panels" },
   { keys: "+ / - / 0", label: "Zoom in, zoom out, reset camera", category: "Navigation & Panels" },
   { keys: "⌘↵ / Ctrl+↵", label: "Simulate climate & hydrology", category: "Simulation & Timeline" },
@@ -99,7 +99,7 @@ export interface HotkeyHandlers {
   toggleLastBrush: () => void;
   adjustBrushRadius: (deltaScale: number) => void;
   toggleZenMode: () => void;
-  toggleLeftPanel: () => void;
+  toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
   zoomIn: () => void;
@@ -261,7 +261,7 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
       handlers.adjustBrushRadius(event.shiftKey ? 1.09 : 1.25);
       return true;
     case "l":
-      handlers.toggleLeftPanel();
+      handlers.toggleLayersPopover();
       return true;
     case "i":
       handlers.toggleRightPanel();

@@ -89,6 +89,10 @@ interface WebGLMapCanvasProps {
   hudInsetLeftPx?: number;
   hudInsetRightPx?: number;
   hudTransitionDisabled?: boolean;
+  layerPopoverOpen?: boolean;
+  layerPopoverContent?: React.ReactNode;
+  onToggleLayerPopover?: () => void;
+  onCloseLayerPopover?: () => void;
   /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
   bottomCenterSlot?: React.ReactNode;
   onHover: (sample: HoverSample | null) => void;
@@ -137,6 +141,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   hudInsetLeftPx = 12,
   hudInsetRightPx = 12,
   hudTransitionDisabled = false,
+  layerPopoverOpen = false,
+  layerPopoverContent,
+  onToggleLayerPopover,
+  onCloseLayerPopover,
   bottomCenterSlot,
   onHover,
   onSelectPoint,
@@ -858,6 +866,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         hudInsetLeftPx={hudInsetLeftPx}
         hudInsetRightPx={hudInsetRightPx}
         hudTransitionDisabled={hudTransitionDisabled}
+        layerPopoverOpen={layerPopoverOpen}
+        layerPopoverContent={layerPopoverContent}
+        onToggleLayerPopover={onToggleLayerPopover}
+        onCloseLayerPopover={onCloseLayerPopover}
         bottomCenterSlot={bottomCenterSlot}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}

@@ -124,6 +124,20 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
     await page.getByTestId("inspector-period-month").click();
     await expect(page.getByTestId("inspector-month-label")).toHaveText("Jul");
 
+    // 3b. Verify Planet tab in right panel and merged bottom-left Legend / Layers popover
+    await page.getByTestId("tab-planet").click();
+    await expect(page.getByText("Planetary Knobs")).toBeVisible();
+    await page.getByTestId("map-legend").click();
+    await expect(page.getByTestId("layers-popover")).toBeVisible();
+    await expect(page.getByTestId("layer-btn-biome")).toBeVisible();
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "phase24_02a_layers_popover_and_planet_tab.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("layers-popover")).toHaveCount(0);
+    await page.getByTestId("tab-inspector").click();
+
     // 4. Save a Viewport Bookmark for regional jump & cropped export
     await page.getByTestId("zoom-in-btn").click();
     await page.getByTestId("bookmarks-menu-btn").click();
