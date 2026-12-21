@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { confirm as confirmDialog, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 import {
   BridgeError,
@@ -35,6 +36,7 @@ import type {
 
 const SIM_PROGRESS_EVENT = "sim-progress";
 const MENU_ACTION_EVENT = "menu-action";
+const OPEN_FILE_EVENT = "open-file-requested";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
 
 type BinaryIpcResult = ArrayBuffer | Uint8Array | number[];
@@ -235,6 +237,35 @@ export class TauriBridge implements EngineBridge {
       fileCount: report.files_written.length,
       bytes: report.total_bytes,
     };
+  }
+
+  async confirmDiscardChanges(message: string): Promise<boolean> {
+    return confirmDialog(message, {
+      title: "Unsaved Changes",
+      kind: "warning",
+      okLabel: "Discard Changes",
+      cancelLabel: "Cancel",
+    });
+  }
+
+  takeLaunchOpenPath(): Promise<string | null> {
+    return invoke<string | null>("take_launch_open_path");
+  }
+
+  async onOpenFileRequest(cb: (path: string) => void): Promise<() => void> {
+    return listen<string>(OPEN_FILE_EVENT, (event) => {
+      cb(event.payload);
+    });
+  }
+
+  async onCloseRequested(cb: () => Promise<boolean>): Promise<() => void> {
+    const appWindow = getCurrentWindow();
+    return appWindow.onCloseRequested(async (event) => {
+      event.preventDefault();
+      if (await cb()) {
+        await appWindow.destroy();
+      }
+    });
   }
 
   async onNativeMenuAction(cb: (actionId: string) => void): Promise<() => void> {

@@ -631,6 +631,10 @@ export interface EngineBridge {
   ): Promise<WorldMeta>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
   exportInteractive(req: ExportRequest): Promise<ExportOutcome | null>;
+  confirmDiscardChanges?(message: string): Promise<boolean>;
+  takeLaunchOpenPath?(): Promise<string | null>;
+  onOpenFileRequest?(cb: (path: string) => void): Promise<() => void>;
+  onCloseRequested?(cb: () => Promise<boolean>): Promise<() => void>;
   onNativeMenuAction?(cb: (actionId: string) => void): Promise<() => void>;
 }
 

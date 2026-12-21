@@ -135,7 +135,9 @@ export function App() {
   // memoized panels, the timeline and the global key listeners don't churn on every App render.
   const {
     handleOpenProject: openProjectInSession,
+    handleOpenProjectPath: openProjectPathInSession,
     handleSaveProject: saveProjectInSession,
+    confirmDiscardIfDirty,
     handleSelectMonth,
     handleInspectPoint,
     handleSimulate,
@@ -426,6 +428,71 @@ export function App() {
       unlisten?.();
     };
   }, [bridge]);
+
+  // Warn before closing tab/window with unsaved project changes (browser dev + Tauri desktop).
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!session.projectDirty) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [session.projectDirty]);
+
+  useEffect(() => {
+    if (!bridge.onCloseRequested) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void bridge
+      .onCloseRequested(() => confirmDiscardIfDirty("close AetherMaps"))
+      .then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge, confirmDiscardIfDirty]);
+
+  // Handle `.aether` OS file-association opens (cold-launch CLI arg + warm macOS open-with).
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const openOsPath = (path: string) => {
+      if (!active) return;
+      setWelcomeOpen(false);
+      void openProjectPathInSession(path);
+    };
+
+    if (bridge.takeLaunchOpenPath) {
+      void bridge.takeLaunchOpenPath().then((launchPath) => {
+        if (launchPath) {
+          openOsPath(launchPath);
+        }
+      });
+    }
+
+    if (bridge.onOpenFileRequest) {
+      void bridge.onOpenFileRequest(openOsPath).then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      });
+    }
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge, openProjectPathInSession]);
 
   const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;
   const showBrushBar = activeTool !== "inspect" && viewMode === "2d";
