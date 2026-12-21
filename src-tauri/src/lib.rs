@@ -1,16 +1,16 @@
 //! Thin Tauri v2 desktop shell exposing the engine's [`WorldSession`] over binary IPC with a
 //! lock-free background simulation worker.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErrorPayload,
     ExportReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams,
-    RiverNetwork, SimConfig, SimSummary, ViewportBookmark, WorldMeta, WorldSession, WorldState,
+    RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest, ViewportBookmark, WorldMeta,
+    WorldSession, WorldState, generate_terrain_preview_wire, has_extension,
 };
-#[cfg(not(target_os = "macos"))]
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
 #[cfg(not(target_os = "macos"))]
@@ -22,8 +22,44 @@ use tauri::{AppHandle, Emitter, State};
 pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
 /// Event name emitted to the frontend when a native OS menu bar item is triggered.
 pub const MENU_ACTION_EVENT: &str = "menu-action";
+/// Event name emitted when the OS asks an already-running app to open a `.aether` file.
+pub const OPEN_FILE_EVENT: &str = "open-file-requested";
 /// Header carrying JSON-encoded [`HeightmapImportConfig`] alongside raw PNG bytes.
 const IMPORT_CONFIG_HEADER: &str = "x-aether-config";
+
+/// Holds a `.aether` path supplied via CLI argument or macOS cold-launch open-with event until
+/// the frontend calls `take_launch_open_path`.
+#[derive(Default)]
+struct PendingOpenFile(Mutex<Option<PathBuf>>);
+
+fn is_aether_file(path: &Path) -> bool {
+    has_extension(path, "aether")
+}
+
+/// Extracts the first `.aether` project path passed on the command line (skipping `argv[0]` and
+/// flags such as `-...`). Used for Windows/Linux double-click and "Open with" launches.
+fn extract_aether_path_from_args(args: impl IntoIterator<Item = String>) -> Option<PathBuf> {
+    args.into_iter().skip(1).find_map(|arg| {
+        if arg.starts_with('-') {
+            return None;
+        }
+        let path = PathBuf::from(arg);
+        is_aether_file(&path).then_some(path)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn queue_or_emit_open_file(app: &AppHandle, path: &Path) {
+    if !is_aether_file(path) {
+        return;
+    }
+    if let Some(pending) = app.try_state::<PendingOpenFile>()
+        && let Ok(mut slot) = pending.0.lock()
+    {
+        *slot = Some(path.to_path_buf());
+    }
+    let _ = app.emit(OPEN_FILE_EVENT, path.to_string_lossy().into_owned());
+}
 
 type SessionState<'a> = State<'a, Arc<WorldSession>>;
 
@@ -58,7 +94,16 @@ where
     F: FnOnce(&WorldSession) -> Result<T, EngineError> + Send + 'static,
 {
     let shared = Arc::clone(state.inner());
-    tauri::async_runtime::spawn_blocking(move || f(&shared).map_err(CommandError::from))
+    run_blocking(move || f(&shared)).await
+}
+
+/// Runs blocking engine work that needs no session state on the blocking thread pool.
+async fn run_blocking<T, F>(f: F) -> CommandResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, EngineError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || f().map_err(CommandError::from))
         .await
         .map_err(|err| CommandError::internal(format!("worker task failed: {err}")))?
 }
@@ -173,6 +218,12 @@ async fn redo_terrain(state: SessionState<'_>) -> CommandResult<Response> {
 }
 
 #[tauri::command]
+async fn preview_terrain(req: TerrainPreviewRequest) -> CommandResult<Response> {
+    let bytes = run_blocking(move || generate_terrain_preview_wire(&req)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
 async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> CommandResult<WorldMeta> {
     terrain_cmd(&state, move |w| w.create_world(&spec)).await
 }
@@ -231,6 +282,20 @@ async fn save_project_path(state: SessionState<'_>, path: String) -> CommandResu
 #[tauri::command]
 async fn load_project_path(state: SessionState<'_>, path: String) -> CommandResult<WorldMeta> {
     terrain_cmd(&state, move |w| w.load_project_path(&PathBuf::from(&path))).await
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri extracts `State<'_, T>` by value for commands"
+)]
+fn take_launch_open_path(pending: State<'_, PendingOpenFile>) -> Option<String> {
+    pending
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -400,10 +465,12 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
 pub fn run() {
     let world = WorldState::new_default_demo().expect("default demo world should initialize");
     let app_state = Arc::new(WorldSession::new(world));
+    let pending_open = PendingOpenFile(Mutex::new(extract_aether_path_from_args(std::env::args())));
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
+        .manage(pending_open)
         .setup(|app| {
             let menu = build_native_menu(app.handle())?;
             app.set_menu(menu)?;
@@ -431,16 +498,29 @@ pub fn run() {
             apply_brush,
             undo_terrain,
             redo_terrain,
+            preview_terrain,
             create_world,
             import_heightmap,
             rename_world,
             set_bookmarks,
             save_project_path,
             load_project_path,
+            take_launch_open_path,
             export_file,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AetherMaps desktop shell");
+        .build(tauri::generate_context!())
+        .expect("error while building AetherMaps desktop shell");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = event
+            && let Some(path) = urls.into_iter().find_map(|url| url.to_file_path().ok())
+        {
+            queue_or_emit_open_file(app_handle, &path);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
 }
 
 #[cfg(test)]
@@ -468,5 +548,24 @@ mod tests {
         let err = CommandError::from(LayerId::from_str("bogus").expect_err("unknown layer"));
         let value = serde_json::to_value(err).expect("serializes");
         assert_eq!(value["code"], "unknown_layer");
+    }
+
+    #[test]
+    fn extract_aether_path_ignores_argv0_flags_and_other_extensions() {
+        let args = vec![
+            "aether-desktop".to_string(),
+            "--some-flag".to_string(),
+            "/tmp/notes.txt".to_string(),
+            "/tmp/world.AETHER".to_string(),
+            "/tmp/second.aether".to_string(),
+        ];
+        assert_eq!(
+            extract_aether_path_from_args(args),
+            Some(PathBuf::from("/tmp/world.AETHER"))
+        );
+        assert_eq!(
+            extract_aether_path_from_args(["aether-desktop".to_string()]),
+            None
+        );
     }
 }

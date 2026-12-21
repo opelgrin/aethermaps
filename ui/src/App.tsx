@@ -1,22 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createEngineBridge, getRuntimeMode } from "./bridge";
-import type { BrushKind, LayerId, ViewportBookmark } from "./bridge";
+import type { BrushKind, LayerId, TerrainPreviewRequest, ViewportBookmark } from "./bridge";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { CellInspectorPanel } from "./components/CellInspectorPanel";
 import { ExportModal } from "./components/ExportModal";
-import { LayersPlanetPanel } from "./components/LayersPlanetPanel";
+import { LayerSwitcherPopover } from "./components/LayerSwitcherPopover";
 import { NewWorldModal } from "./components/NewWorldModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TelemetryFooter } from "./components/TelemetryFooter";
 import type { TelemetryFooterHandle } from "./components/TelemetryFooter";
 import { TimelineBar } from "./components/TimelineBar";
 import { ToolRail } from "./components/ToolRail";
+import { SimProgressCard } from "./components/SimProgressCard";
 import { TopBar } from "./components/TopBar";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { usePanelLayout } from "./hooks/usePanelLayout";
+import { useTheme } from "./hooks/useTheme";
+import { useUnsavedChangesWarning } from "./hooks/useUnsavedChangesWarning";
 import { useWorldSession } from "./hooks/useWorldSession";
 import {
   DEFAULT_BRUSH_SETTINGS,
@@ -25,6 +28,7 @@ import {
   isEditableEventTarget,
 } from "./lib/hotkeys";
 import type { ActiveTool, BrushSettings } from "./lib/hotkeys";
+import { listenUntilCleanup } from "./lib/listenUntilCleanup";
 import type { ViewMode } from "./webgl/types";
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
@@ -49,11 +53,15 @@ export function App() {
 
   const layout = usePanelLayout();
   const {
-    setLeftPanelOpen,
-    setRightPanelOpen,
+    layersPopoverOpen,
+    toggleLayersPopover,
+    closeLayersPopover,
+    toggleRightPanel,
+    openInspectorPanel,
+    closeRightPanel,
     toggleZenMode,
-    startPanelResize,
-    resetPanelWidth,
+    startRightResize,
+    resetRightWidth,
   } = layout;
 
   // Modals, menus & tool state
@@ -80,6 +88,7 @@ export function App() {
   const [brushSettings, setBrushSettings] = useState<BrushSettings>(DEFAULT_BRUSH_SETTINGS);
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const { theme, toggleTheme } = useTheme();
 
   const showToast = useCallback((msg: string) => setToastMessage(msg), []);
   useEffect(() => {
@@ -88,24 +97,23 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
-  const openInspector = useCallback(() => setRightPanelOpen(true), [setRightPanelOpen]);
-  const closeInspector = useCallback(() => setRightPanelOpen(false), [setRightPanelOpen]);
-
   const session = useWorldSession({
     bridge,
     runtimeMode,
     canvasHandleRef,
     activeTool,
     brushSettings,
-    onOpenInspector: openInspector,
-    onCloseInspector: closeInspector,
+    onOpenInspector: openInspectorPanel,
+    onCloseInspector: closeRightPanel,
     onShowToast: showToast,
   });
   // `session` is a fresh object every render; depend on its stable callbacks/values instead so
   // memoized panels, the timeline and the global key listeners don't churn on every App render.
   const {
     handleOpenProject: openProjectInSession,
+    handleOpenProjectPath: openProjectPathInSession,
     handleSaveProject: saveProjectInSession,
+    confirmDiscardIfDirty,
     handleSelectMonth,
     handleInspectPoint,
     handleSimulate,
@@ -178,6 +186,10 @@ export function App() {
     setNewWorldInitialTab("procedural");
     setNewWorldOpen(true);
   }, []);
+  const previewTerrain = useCallback(
+    (req: TerrainPreviewRequest) => bridge.previewTerrain(req),
+    [bridge],
+  );
   const openExport = useCallback(() => setExportOpen(true), []);
   const openWelcome = useCallback(() => setWelcomeOpen(true), []);
   const openShortcuts = useCallback(() => setShortcutsOpen(true), []);
@@ -190,23 +202,10 @@ export function App() {
     [handleDeleteBookmark],
   );
   const simulate = useCallback(() => void handleSimulate(), [handleSimulate]);
-  const toggleLeftPanel = useCallback(() => setLeftPanelOpen((o) => !o), [setLeftPanelOpen]);
-  const toggleRightPanel = useCallback(() => setRightPanelOpen((o) => !o), [setRightPanelOpen]);
-  const closeLeftPanel = useCallback(() => setLeftPanelOpen(false), [setLeftPanelOpen]);
   const selectLayer = useCallback(
     (layer: LayerId) => void handleSelectLayer(layer),
     [handleSelectLayer],
   );
-  const startLeftResize = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => startPanelResize("left", e),
-    [startPanelResize],
-  );
-  const startRightResize = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => startPanelResize("right", e),
-    [startPanelResize],
-  );
-  const resetLeftWidth = useCallback(() => resetPanelWidth("left"), [resetPanelWidth]);
-  const resetRightWidth = useCallback(() => resetPanelWidth("right"), [resetPanelWidth]);
 
   const handleJumpToBookmark = useCallback((bm: ViewportBookmark) => {
     setViewMode("2d");
@@ -243,7 +242,7 @@ export function App() {
           }));
         },
         toggleZenMode,
-        toggleLeftPanel,
+        toggleLayersPopover,
         toggleRightPanel,
         toggleViewMode: () => setViewMode((m) => (m === "2d" ? "3d" : "2d")),
         zoomIn: () => canvasHandleRef.current?.zoomIn(),
@@ -283,6 +282,8 @@ export function App() {
             setAppMenuOpen(false);
           } else if (bookmarksMenuOpen) {
             setBookmarksMenuOpen(false);
+          } else if (layersPopoverOpen) {
+            closeLayersPopover();
           } else if (activeTool !== "inspect") {
             setActiveTool("inspect");
           }
@@ -321,6 +322,7 @@ export function App() {
     handleUndo,
     hasSimulation,
     lastBrush,
+    layersPopoverOpen,
     newWorldOpen,
     runtimeMode,
     selectTool,
@@ -328,7 +330,8 @@ export function App() {
     setTimelinePlaying,
     shortcutsOpen,
     simulate,
-    toggleLeftPanel,
+    closeLayersPopover,
+    toggleLayersPopover,
     toggleRightPanel,
     toggleTimelinePlaying,
     toggleZenMode,
@@ -383,28 +386,42 @@ export function App() {
     };
   }, [handleOpenProject, handleRedo, handleSaveProject, handleUndo, simulate, toggleZenMode]);
 
-  useEffect(() => {
-    if (!bridge.onNativeMenuAction) return;
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void bridge
-      .onNativeMenuAction((actionId) => {
-        if (active) {
-          menuActionHandlerRef.current(actionId);
-        }
-      })
-      .then((fn) => {
-        if (!active) {
-          fn();
-          return;
-        }
-        unlisten = fn;
-      });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [bridge]);
+  useEffect(
+    () =>
+      listenUntilCleanup((isActive) =>
+        bridge.onNativeMenuAction?.((actionId) => {
+          if (isActive()) menuActionHandlerRef.current(actionId);
+        }),
+      ),
+    [bridge],
+  );
+
+  useUnsavedChangesWarning(session.projectDirty);
+
+  useEffect(
+    () =>
+      listenUntilCleanup(() =>
+        bridge.onCloseRequested?.(() => confirmDiscardIfDirty("close AetherMaps")),
+      ),
+    [bridge, confirmDiscardIfDirty],
+  );
+
+  // Handle `.aether` OS file-association opens (cold-launch CLI arg + warm macOS open-with).
+  useEffect(
+    () =>
+      listenUntilCleanup((isActive) => {
+        const openOsPath = (path: string) => {
+          if (!isActive()) return;
+          setWelcomeOpen(false);
+          void openProjectPathInSession(path);
+        };
+        void bridge.takeLaunchOpenPath?.().then((launchPath) => {
+          if (launchPath) openOsPath(launchPath);
+        });
+        return bridge.onOpenFileRequest?.(openOsPath);
+      }),
+    [bridge, openProjectPathInSession],
+  );
 
   const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;
   const showBrushBar = activeTool !== "inspect" && viewMode === "2d";
@@ -422,11 +439,25 @@ export function App() {
     [handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying],
   );
 
+  const layerPopoverElement = useMemo(
+    () => (
+      <LayerSwitcherPopover
+        hasSimulation={hasSimulation}
+        activeLayer={session.activeLayer}
+        overlays={session.overlays}
+        onSelectLayer={selectLayer}
+        onToggleOverlay={session.toggleOverlay}
+        onClose={closeLayersPopover}
+      />
+    ),
+    [closeLayersPopover, hasSimulation, selectLayer, session.activeLayer, session.overlays, session.toggleOverlay],
+  );
+
   return (
     <div
       data-testid="app-shell"
       data-runtime={runtimeMode}
-      className="flex h-full w-full flex-col bg-slate-950 text-slate-100"
+      className="flex h-full w-full flex-col bg-canvas text-ink"
     >
       {/* Hidden file input for opening .aether archives in browser / Playwright dev mode */}
       <input
@@ -453,9 +484,9 @@ export function App() {
         viewMode={viewMode}
         simGrid={session.simGrid}
         simRunning={session.simRunning}
-        simProgress={session.simProgress}
         simStale={session.simStale}
         isZen={layout.isZen}
+        theme={theme}
         appMenuOpen={appMenuOpen}
         bookmarksMenuOpen={bookmarksMenuOpen}
         onSetAppMenuOpen={setAppMenuOpen}
@@ -476,13 +507,14 @@ export function App() {
         onChangeSimGrid={session.updateSimGrid}
         onSimulate={simulate}
         onToggleZen={toggleZenMode}
+        onToggleTheme={toggleTheme}
       />
 
       {session.errorMessage && (
         <div
           role="alert"
           data-testid="error-banner"
-          className="border-b border-rose-800 bg-rose-950/90 px-4 py-1.5 text-xs text-rose-200"
+          className="border-b border-danger-line bg-danger-soft px-4 py-1.5 text-xs text-danger"
         >
           {session.errorMessage}
         </div>
@@ -512,7 +544,11 @@ export function App() {
           pinnedPoint={session.pinnedPoint}
           hudInsetLeftPx={layout.hudInsetLeftPx}
           hudInsetRightPx={layout.hudInsetRightPx}
-          hudTransitionDisabled={layout.resizingPanel !== null}
+          hudTransitionDisabled={layout.resizing}
+          layerPopoverOpen={layersPopoverOpen}
+          layerPopoverContent={layerPopoverElement}
+          onToggleLayerPopover={toggleLayersPopover}
+          onCloseLayerPopover={closeLayersPopover}
           bottomCenterSlot={timelineElement}
           onHover={handleHover}
           onSelectPoint={handleSelectPoint}
@@ -525,65 +561,47 @@ export function App() {
             <ToolRail
               viewMode={viewMode}
               activeTool={activeTool}
-              leftPanelOpen={layout.leftPanelOpen}
+              layersPopoverOpen={layersPopoverOpen}
               rightPanelOpen={layout.rightPanelOpen}
               onSelectTool={selectTool}
-              onToggleLeftPanel={toggleLeftPanel}
+              onToggleLayersPopover={toggleLayersPopover}
               onToggleRightPanel={toggleRightPanel}
               onOpenShortcuts={openShortcuts}
             />
           </div>
 
-          {layout.leftPanelOpen && (
-            <LayersPlanetPanel
-              widthPx={layout.leftPanelWidth}
-              resizing={layout.resizingPanel === "left"}
-              tab={layout.leftTab}
-              hasSimulation={hasSimulation}
-              activeLayer={session.activeLayer}
-              overlays={session.overlays}
-              params={session.params}
-              simSummary={session.simSummary}
-              rivers={session.rivers}
-              onTabChange={layout.setLeftTab}
-              onClose={closeLeftPanel}
-              onSelectLayer={selectLayer}
-              onToggleOverlay={session.toggleOverlay}
-              onUpdateParam={session.updateParam}
-              onStartResize={startLeftResize}
-              onMoveResize={layout.movePanelResize}
-              onEndResize={layout.endPanelResize}
-              onResetWidth={resetLeftWidth}
-            />
-          )}
-
-          {showBrushBar && (
-            <div
-              style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
-              className={`pointer-events-none absolute top-3 flex justify-center ${
-                layout.resizingPanel !== null ? "" : "transition-[left,right] duration-150"
-              }`}
-            >
+          <div
+            style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
+            className={`pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
+              layout.resizing ? "" : "transition-[left,right] duration-150"
+            }`}
+          >
+            {showBrushBar && (
               <BrushOptionsBar
                 brushKind={activeTool}
                 settings={brushSettings}
                 onChange={setBrushSettings}
                 onExitBrush={() => setActiveTool("inspect")}
               />
-            </div>
-          )}
+            )}
+            {session.simRunning && <SimProgressCard progress={session.simProgress} />}
+          </div>
 
           {layout.rightPanelOpen && (
             <CellInspectorPanel
               widthPx={layout.rightPanelWidth}
-              resizing={layout.resizingPanel === "right"}
+              resizing={layout.resizing}
+              tab={layout.rightTab}
               inspection={session.inspection}
               selectedMonth={selectedMonth}
               lastSelectedMonth={session.lastSelectedMonth}
+              params={session.params}
               simSummary={session.simSummary}
               rivers={session.rivers}
-              onClose={closeInspector}
+              onTabChange={layout.setRightTab}
+              onClose={closeRightPanel}
               onSelectMonth={handleSelectMonthStopped}
+              onUpdateParam={session.updateParam}
               onStartResize={startRightResize}
               onMoveResize={layout.movePanelResize}
               onEndResize={layout.endPanelResize}
@@ -594,7 +612,7 @@ export function App() {
       </div>
 
       {toastMessage && (
-        <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900/95 px-3 py-1.5 text-xs text-slate-200 shadow-xl backdrop-blur-md">
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-sm border border-line-strong bg-panel-raised/96 px-3 py-1.5 text-xs text-ink shadow-atlas backdrop-blur-md">
           {toastMessage}
         </div>
       )}
@@ -638,6 +656,7 @@ export function App() {
           initialTab={newWorldInitialTab}
           onClose={() => setNewWorldOpen(false)}
           onOpenProject={handleOpenProject}
+          onPreviewTerrain={previewTerrain}
           onCreateWorld={session.handleCreateWorld}
           onImportHeightmap={session.handleImportHeightmap}
         />

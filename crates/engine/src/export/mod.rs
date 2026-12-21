@@ -380,7 +380,9 @@ fn file_name_or(path: &Path, fallback: &str) -> String {
         .to_string()
 }
 
-fn has_extension(path: &Path, ext: &str) -> bool {
+/// Case-insensitive file-extension test (`ext` without the leading dot).
+#[must_use]
+pub fn has_extension(path: &Path, ext: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))

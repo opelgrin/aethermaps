@@ -3,6 +3,7 @@ import { Compass } from "lucide-react";
 
 import { LAYER_SPECS } from "../bridge";
 import type { LayerId, RuntimeMode, WorldMeta } from "../bridge";
+import { biomeNameById, koppenById } from "../lib/climateClasses";
 import type { HoverSample } from "./WebGLMapCanvas";
 
 export interface TelemetryFooterHandle {
@@ -19,6 +20,13 @@ interface TelemetryFooterProps {
 
 function formatSampleValue(layer: LayerId, value: number): string {
   const spec = LAYER_SPECS[layer];
+  if (layer === "koppen") {
+    const info = koppenById(value);
+    return info ? `${info.code} · ${info.name}` : "Ocean";
+  }
+  if (layer === "biome") {
+    return biomeNameById(value) ?? `#${value}`;
+  }
   if (spec.dtype === "u8") {
     return `#${value}`;
   }
@@ -43,27 +51,34 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   const renderedSpec = LAYER_SPECS[renderedLayer];
 
   return (
-    <footer className="flex h-7 shrink-0 items-center justify-between border-t border-slate-800 bg-slate-900/95 px-3.5 text-[11px] text-slate-400">
-      <div className="flex items-center gap-2.5 font-mono">
-        <Compass className="h-3.5 w-3.5 text-slate-500" />
+    <footer className="flex h-7 shrink-0 items-center justify-between border-t border-line bg-panel px-3.5 text-[11px] text-ink-muted">
+      {/* The readout keeps its width; the hotkey hints truncate first when space runs out. */}
+      <div className="flex shrink-0 items-center gap-2 font-mono whitespace-nowrap">
+        <Compass className="h-3.5 w-3.5 text-brass" />
         {hoverSample ? (
-          <span>
+          <span className="text-ink">
             {hoverSample.lat.toFixed(1)}°, {hoverSample.lon.toFixed(1)}°
-            {hoverSample.elevationM !== null && ` · elev ${Math.round(hoverSample.elevationM)} m`}
-            {` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value)}`}
+            {hoverSample.elevationM !== null && (
+              <span className="text-ink-muted"> · elev {Math.round(hoverSample.elevationM)} m</span>
+            )}
+            <span className="text-ink-muted">
+              {` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value)}`}
+            </span>
           </span>
         ) : (
-          <span>Hover map to inspect coordinates</span>
+          <span className="text-ink-subtle">Hover map to inspect coordinates</span>
         )}
       </div>
-      <div className="hidden items-center gap-3 text-[11px] text-slate-500 md:flex">
+      <div className="hidden min-w-0 items-center gap-3 pl-3 text-[11px] text-ink-subtle md:flex">
         {showBrushBar ? (
-          <span>Space+drag pan · [ ] radius · V inspect · Tab zen</span>
+          <span className="truncate">Space+drag pan · [ ] radius · V inspect · Tab zen</span>
         ) : (
-          <span>Drag pan/orbit · Click inspect · 1–6 brushes · Tab zen · ? hotkeys</span>
+          <span className="truncate">
+            Drag pan/orbit · Click inspect · 1–6 brushes · Tab zen · ? hotkeys
+          </span>
         )}
         {meta && (
-          <span className="border-l border-slate-800 pl-3 font-mono">
+          <span className="shrink-0 border-l border-line pl-3 font-mono text-[10px]">
             {meta.engine_id} v{meta.engine_version}
             {runtimeMode === "http-dev" ? " · dev" : ""}
           </span>

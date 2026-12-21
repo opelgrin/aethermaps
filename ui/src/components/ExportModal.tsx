@@ -197,325 +197,327 @@ export function ExportModal({
       ariaLabel="Creator and Game-Dev Export Pack"
       maxWidthClass="max-w-2xl"
     >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-100">Creator & Game-Dev Export Pack</h2>
-            <p className="text-[11px] text-slate-400">
-              Powered by the shared Rust export pipeline (also headless via{" "}
-              <code className="font-mono text-slate-300">aether-cli export</code>).
-            </p>
-          </div>
-          <button
-            type="button"
-            aria-label="Close export modal"
-            onClick={onClose}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-line bg-panel px-5 py-3.5">
+        <div>
+          <h2 className="text-sm font-semibold text-ink">Creator &amp; Game-Dev Export Pack</h2>
+          <p className="text-[11px] text-ink-muted">
+            Powered by the shared Rust export pipeline (also headless via{" "}
+            <code className="font-mono text-ink">aether-cli export</code>).
+          </p>
+        </div>
+        <button
+          type="button"
+          aria-label="Close export modal"
+          onClick={onClose}
+          className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5 text-xs">
+        {/* Format Selector Grid */}
+        <div className="grid grid-cols-2 gap-2">
+          {FORMAT_CARDS.map((card) => {
+            const Icon = card.icon;
+            const disabled = card.requiresSim && !hasSimulation;
+            const active = format === card.id;
+            return (
+              <button
+                key={card.id}
+                type="button"
+                data-testid={`export-format-${card.id}`}
+                disabled={disabled}
+                onClick={() => handleSelectFormat(card.id)}
+                className={`flex items-start gap-2.5 rounded-sm border p-2.5 text-left transition ${
+                  active
+                    ? "border-brass-line bg-brass-soft/65 text-ink"
+                    : "border-line bg-sunken/60 text-ink-muted hover:border-line-strong hover:text-ink"
+                } disabled:cursor-not-allowed disabled:opacity-40`}
+              >
+                <Icon
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${active ? "text-brass" : "text-ink-subtle"}`}
+                />
+                <div className="min-w-0">
+                  <div className="font-semibold text-ink">{card.label}</div>
+                  <div className="text-[10px] text-ink-muted">{card.desc}</div>
+                </div>
+              </button>
+            );
+          })}
         </div>
 
-        {/* Body */}
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5 text-xs">
-          {/* Format Selector Grid */}
-          <div className="grid grid-cols-2 gap-2">
-            {FORMAT_CARDS.map((card) => {
-              const Icon = card.icon;
-              const disabled = card.requiresSim && !hasSimulation;
-              const active = format === card.id;
-              return (
-                <button
-                  key={card.id}
-                  type="button"
-                  data-testid={`export-format-${card.id}`}
-                  disabled={disabled}
-                  onClick={() => handleSelectFormat(card.id)}
-                  className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition ${
-                    active
-                      ? "border-sky-500/60 bg-sky-500/15 text-sky-200"
-                      : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
-                  } disabled:cursor-not-allowed disabled:opacity-40`}
-                >
-                  <Icon className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
-                  <div className="min-w-0">
-                    <div className="font-semibold">{card.label}</div>
-                    <div className="text-[10px] text-slate-400">{card.desc}</div>
-                  </div>
-                </button>
-              );
-            })}
+        {/* Regional Crop Selector (Full Globe or Saved Viewport Bookmark) */}
+        <div className="flex items-center justify-between gap-3 rounded-sm border border-line bg-sunken/60 px-3 py-2">
+          <div>
+            <div className="font-medium text-ink">Geographic Extent</div>
+            <div className="text-[10px] text-ink-muted">
+              Export the full globe or crop to any saved Viewport Bookmark.
+            </div>
           </div>
+          <select
+            data-testid="export-crop-select"
+            value={bookmarkCropId}
+            onChange={(e) => setBookmarkCropId(e.target.value)}
+            className="rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-xs text-ink focus:border-brass focus:outline-none"
+          >
+            <option value="__full__">Full Globe (−90°..90°)</option>
+            {cropBookmarks.map((bm) => (
+              <option key={bm.id} value={bm.id}>
+                Bookmark: {bm.name}
+              </option>
+            ))}
+          </select>
+        </div>
 
-          {/* Regional Crop Selector (Full Globe or Saved Viewport Bookmark) */}
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
-            <div>
-              <div className="font-medium text-slate-200">Geographic Extent</div>
-              <div className="text-[10px] text-slate-400">
-                Export the full globe or crop to any saved Viewport Bookmark.
-              </div>
-            </div>
-            <select
-              data-testid="export-crop-select"
-              value={bookmarkCropId}
-              onChange={(e) => setBookmarkCropId(e.target.value)}
-              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
-            >
-              <option value="__full__">Full Globe (−90°..90°)</option>
-              {cropBookmarks.map((bm) => (
-                <option key={bm.id} value={bm.id}>
-                  Bookmark: {bm.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Format-Specific Controls */}
-          {format === "png_render" && (
-            <div className="flex flex-col gap-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3.5">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-[11px] text-slate-400">Rendered Layer</label>
-                  <select
-                    data-testid="export-layer-select"
-                    value={layer}
-                    onChange={(e) => setLayer(e.target.value as LayerId)}
-                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
-                  >
-                    {DISPLAY_LAYERS.map((spec) => (
-                      <option
-                        key={spec.id}
-                        value={spec.id}
-                        disabled={spec.requiresSimulation && !hasSimulation}
-                      >
-                        {spec.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="flex flex-col justify-end">
-                  <label className="flex cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-300">
-                    <input
-                      type="checkbox"
-                      disabled={!hasSimulation}
-                      checked={monthlySequence}
-                      onChange={(e) => setMonthlySequence(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-sky-500"
-                    />
-                    <span>
-                      12-month PNG sequence{" "}
-                      {!monthlySequence && selectedMonth !== null
-                        ? `(${MONTH_LABELS[selectedMonth]})`
-                        : "(01–12 .zip)"}
-                    </span>
-                  </label>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
-                {OVERLAY_TOGGLES.map((opt) => (
-                  <label key={opt.key} className="flex cursor-pointer items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={overlays[opt.key]}
-                      onChange={(e) =>
-                        setOverlays((prev) => ({ ...prev, [opt.key]: e.target.checked }))
-                      }
-                      className="h-3.5 w-3.5 accent-sky-500"
-                    />
-                    <span>{opt.label}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {format === "heightmap16_bit" && (
-            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3.5 text-[11px] text-slate-300">
-              Exports a lossless 16-bit grayscale PNG (`0..65535`) linearly mapped across your
-              world&apos;s exact elevation range plus a sidecar{" "}
-              <code className="font-mono text-sky-300">heightmap.json</code> recording{" "}
-              <code className="font-mono">min_elevation_m</code>,{" "}
-              <code className="font-mono">max_elevation_m</code>, and{" "}
-              <code className="font-mono">sea_level_offset_m</code> for Unreal, Unity, Godot, or
-              Blender.
-            </div>
-          )}
-
-          {format === "categorical_masks" && (
-            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3.5 text-[11px] text-slate-300">
-              Exports raw class-ID 8-bit PNG masks (
-              <code className="font-mono text-sky-300">biome_mask.png</code>,{" "}
-              <code className="font-mono text-sky-300">koppen_mask.png</code>,{" "}
-              <code className="font-mono text-sky-300">land_sea_lake_mask.png</code>,{" "}
-              <code className="font-mono text-sky-300">river_network_mask.png</code>) with{" "}
-              <code className="font-mono text-sky-300">masks_manifest.json</code> ID-to-RGB lookup
-              tables.
-            </div>
-          )}
-
-          {format === "game_data_bundle" && (
-            <div className="flex flex-col gap-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3.5">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <div className="mb-1 text-[11px] text-slate-400">Raster Encoding</div>
-                  <div className="grid grid-cols-2 gap-1 rounded-md bg-slate-900 p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setEncoding("raw_binary")}
-                      className={`rounded py-1 font-medium ${
-                        encoding === "raw_binary"
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Raw f32 / u8
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEncoding("png16_bit")}
-                      className={`rounded py-1 font-medium ${
-                        encoding === "png16_bit"
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      16-bit PNGs
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <div className="mb-1 text-[11px] text-slate-400">Monthly Layer Resolution</div>
-                  <div className="grid grid-cols-2 gap-1 rounded-md bg-slate-900 p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setBundleResolution("sim_grid")}
-                      className={`rounded py-1 font-medium ${
-                        bundleResolution === "sim_grid"
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Sim Grid
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBundleResolution("edit_grid")}
-                      className={`rounded py-1 font-medium ${
-                        bundleResolution === "edit_grid"
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Edit Grid
-                    </button>
-                  </div>
-                </div>
-              </div>
-
+        {/* Format-Specific Controls */}
+        {format === "png_render" && (
+          <div className="flex flex-col gap-3 rounded-sm border border-line bg-sunken/50 p-3.5">
+            <div className="grid grid-cols-2 gap-3">
               <div>
-                <div className="mb-1.5 text-[11px] text-slate-400">
-                  Streamed 12-Month Layers (<code className="font-mono">monthly/01..12/</code>)
-                </div>
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                  {MONTHLY_LAYER_OPTIONS.map((opt) => {
-                    const checked = monthlyLayers.includes(opt.id);
-                    return (
-                      <label
-                        key={opt.id}
-                        className={`flex cursor-pointer items-center justify-between rounded-md border px-2 py-1 text-[11px] transition ${
-                          checked
-                            ? "border-sky-500/50 bg-sky-500/12 text-sky-200"
-                            : "border-slate-800 bg-slate-900/60 text-slate-400"
-                        }`}
-                      >
-                        <span className="flex items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleMonthlyLayer(opt.id)}
-                            className="h-3 w-3 accent-sky-500"
-                          />
-                          <span>{opt.label}</span>
-                        </span>
-                        <span className="font-mono text-[9px] text-slate-500">{opt.unit}</span>
-                      </label>
-                    );
-                  })}
-                </div>
+                <label className="mb-1 block text-[11px] text-ink-muted">Rendered Layer</label>
+                <select
+                  data-testid="export-layer-select"
+                  value={layer}
+                  onChange={(e) => setLayer(e.target.value as LayerId)}
+                  className="w-full rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-xs text-ink focus:border-brass focus:outline-none"
+                >
+                  {DISPLAY_LAYERS.map((spec) => (
+                    <option
+                      key={spec.id}
+                      value={spec.id}
+                      disabled={spec.requiresSimulation && !hasSimulation}
+                    >
+                      {spec.label}
+                    </option>
+                  ))}
+                </select>
               </div>
-
-              <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
-                <label className="flex cursor-pointer items-center gap-1.5">
+              <div className="flex flex-col justify-end">
+                <label className="flex cursor-pointer items-center gap-2 rounded-sm border border-line bg-panel-raised px-2.5 py-1.5 text-[11px] text-ink-muted hover:text-ink">
                   <input
                     type="checkbox"
-                    checked={includeRiversJson}
-                    onChange={(e) => setIncludeRiversJson(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-sky-500"
+                    disabled={!hasSimulation}
+                    checked={monthlySequence}
+                    onChange={(e) => setMonthlySequence(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-brass"
                   />
-                  <span>Include vector rivers.json</span>
+                  <span>
+                    12-month PNG sequence{" "}
+                    {!monthlySequence && selectedMonth !== null
+                      ? `(${MONTH_LABELS[selectedMonth]})`
+                      : "(01–12 .zip)"}
+                  </span>
                 </label>
               </div>
             </div>
-          )}
 
-          {isTauri && isMultiFile && (
-            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-[11px] text-slate-300">
-              <input
-                type="checkbox"
-                data-testid="export-as-zip-checkbox"
-                checked={asZip}
-                onChange={(e) => setAsZip(e.target.checked)}
-                className="h-3.5 w-3.5 accent-sky-500"
-              />
-              <span>
-                {format === "heightmap16_bit"
-                  ? "Package as single .zip archive (unchecked = direct 16-bit PNG + JSON sidecar)"
-                  : "Package as single .zip archive (unchecked = output folder)"}
-              </span>
-            </label>
-          )}
-
-          {error && (
-            <div className="rounded-md border border-rose-800 bg-rose-950/80 px-3 py-2 text-[11px] text-rose-200">
-              {error}
+            <div className="flex flex-wrap gap-3 text-[11px] text-ink-muted">
+              {OVERLAY_TOGGLES.map((opt) => (
+                <label key={opt.key} className="flex cursor-pointer items-center gap-1.5 hover:text-ink">
+                  <input
+                    type="checkbox"
+                    checked={overlays[opt.key]}
+                    onChange={(e) =>
+                      setOverlays((prev) => ({ ...prev, [opt.key]: e.target.checked }))
+                    }
+                    className="h-3.5 w-3.5 accent-verdigris"
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              ))}
             </div>
-          )}
+          </div>
+        )}
 
-          {lastOutcome && (
-            <div
-              data-testid="export-success-banner"
-              className="flex items-center gap-2 rounded-md border border-emerald-700/70 bg-emerald-950/70 px-3 py-2 text-[11px] text-emerald-200"
-            >
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-              <span className="truncate">
-                Exported <strong className="font-mono">{lastOutcome.label}</strong> (
-                {(lastOutcome.bytes / 1024).toFixed(1)} KB)
-              </span>
+        {format === "heightmap16_bit" && (
+          <div className="rounded-sm border border-line bg-sunken/50 p-3.5 text-[11px] leading-relaxed text-ink-muted">
+            Exports a lossless 16-bit grayscale PNG (<code>0..65535</code>) linearly mapped across
+            your world&apos;s exact elevation range plus a sidecar{" "}
+            <code className="font-mono text-verdigris">heightmap.json</code> recording{" "}
+            <code className="font-mono text-ink">min_elevation_m</code>,{" "}
+            <code className="font-mono text-ink">max_elevation_m</code>, and{" "}
+            <code className="font-mono text-ink">sea_level_offset_m</code> for Unreal, Unity, Godot,
+            or Blender.
+          </div>
+        )}
+
+        {format === "categorical_masks" && (
+          <div className="rounded-sm border border-line bg-sunken/50 p-3.5 text-[11px] leading-relaxed text-ink-muted">
+            Exports raw class-ID 8-bit PNG masks (
+            <code className="font-mono text-verdigris">biome_mask.png</code>,{" "}
+            <code className="font-mono text-verdigris">koppen_mask.png</code>,{" "}
+            <code className="font-mono text-verdigris">land_sea_lake_mask.png</code>,{" "}
+            <code className="font-mono text-verdigris">river_network_mask.png</code>) with{" "}
+            <code className="font-mono text-verdigris">masks_manifest.json</code> ID-to-RGB lookup
+            tables.
+          </div>
+        )}
+
+        {format === "game_data_bundle" && (
+          <div className="flex flex-col gap-3 rounded-sm border border-line bg-sunken/50 p-3.5">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="mb-1 text-[11px] text-ink-muted">Raster Encoding</div>
+                <div className="grid grid-cols-2 gap-0.5 rounded-sm border border-line bg-panel p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setEncoding("raw_binary")}
+                    className={`rounded-xs py-1 font-medium transition ${
+                      encoding === "raw_binary"
+                        ? "bg-brass-soft text-brass"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    Raw f32 / u8
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEncoding("png16_bit")}
+                    className={`rounded-xs py-1 font-medium transition ${
+                      encoding === "png16_bit"
+                        ? "bg-brass-soft text-brass"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    16-bit PNGs
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] text-ink-muted">Monthly Layer Resolution</div>
+                <div className="grid grid-cols-2 gap-0.5 rounded-sm border border-line bg-panel p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setBundleResolution("sim_grid")}
+                    className={`rounded-xs py-1 font-medium transition ${
+                      bundleResolution === "sim_grid"
+                        ? "bg-brass-soft text-brass"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    Sim Grid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBundleResolution("edit_grid")}
+                    className={`rounded-xs py-1 font-medium transition ${
+                      bundleResolution === "edit_grid"
+                        ? "bg-brass-soft text-brass"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    Edit Grid
+                  </button>
+                </div>
+              </div>
             </div>
-          )}
-        </div>
 
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-slate-800 bg-slate-950/60 px-5 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            <div>
+              <div className="mb-1.5 text-[11px] text-ink-muted">
+                Streamed 12-Month Layers (<code className="font-mono">monthly/01..12/</code>)
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                {MONTHLY_LAYER_OPTIONS.map((opt) => {
+                  const checked = monthlyLayers.includes(opt.id);
+                  return (
+                    <label
+                      key={opt.id}
+                      className={`flex cursor-pointer items-center justify-between rounded-sm border px-2 py-1 text-[11px] transition ${
+                        checked
+                          ? "border-verdigris-line bg-verdigris-soft text-ink"
+                          : "border-line bg-panel-raised/70 text-ink-muted hover:border-line-strong"
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleMonthlyLayer(opt.id)}
+                          className="h-3 w-3 accent-verdigris"
+                        />
+                        <span>{opt.label}</span>
+                      </span>
+                      <span className="font-mono text-[9px] text-ink-subtle">{opt.unit}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-ink-muted">
+              <label className="flex cursor-pointer items-center gap-1.5 hover:text-ink">
+                <input
+                  type="checkbox"
+                  checked={includeRiversJson}
+                  onChange={(e) => setIncludeRiversJson(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-verdigris"
+                />
+                <span>Include vector rivers.json</span>
+              </label>
+            </div>
+          </div>
+        )}
+
+        {isTauri && isMultiFile && (
+          <label className="flex cursor-pointer items-center gap-2 rounded-sm border border-line bg-sunken/60 px-3 py-2 text-[11px] text-ink-muted hover:text-ink">
+            <input
+              type="checkbox"
+              data-testid="export-as-zip-checkbox"
+              checked={asZip}
+              onChange={(e) => setAsZip(e.target.checked)}
+              className="h-3.5 w-3.5 accent-brass"
+            />
+            <span>
+              {format === "heightmap16_bit"
+                ? "Package as single .zip archive (unchecked = direct 16-bit PNG + JSON sidecar)"
+                : "Package as single .zip archive (unchecked = output folder)"}
+            </span>
+          </label>
+        )}
+
+        {error && (
+          <div className="rounded-sm border border-danger-line bg-danger-soft px-3 py-2 text-[11px] text-danger">
+            {error}
+          </div>
+        )}
+
+        {lastOutcome && (
+          <div
+            data-testid="export-success-banner"
+            className="flex items-center gap-2 rounded-sm border border-success-line bg-success-soft px-3 py-2 text-[11px] text-success"
           >
-            Close
-          </button>
-          <button
-            type="button"
-            data-testid="export-submit-btn"
-            disabled={busy || simBlocked}
-            onClick={() => void handleExport()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>{busy ? "Exporting..." : isTauri ? "Export…" : "Export & Download"}</span>
-          </button>
-        </div>
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              Exported <strong className="font-mono">{lastOutcome.label}</strong> (
+              {(lastOutcome.bytes / 1024).toFixed(1)} KB)
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Footer */}
+      <div className="flex items-center justify-end gap-2 border-t border-line bg-panel px-5 py-3">
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-sm border border-line-strong px-3 py-1.5 text-xs font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
+        >
+          Close
+        </button>
+        <button
+          type="button"
+          data-testid="export-submit-btn"
+          disabled={busy || simBlocked}
+          onClick={() => void handleExport()}
+          className="inline-flex items-center gap-1.5 rounded-sm bg-ink px-4 py-1.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <Download className="h-3.5 w-3.5 text-brass" />
+          <span>{busy ? "Exporting..." : isTauri ? "Export…" : "Export & Download"}</span>
+        </button>
+      </div>
     </ModalDialog>
   );
 }

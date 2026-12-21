@@ -71,6 +71,46 @@ describe("HttpDevBridge", () => {
     expect(Array.from(rasterAsFloat32(raster.bytes))).toEqual(Array.from(rawElev));
   });
 
+  it("posts terrain preview requests to /api/world/preview and decodes the binary frame", async () => {
+    const rawElev = new Float32Array([-3200, -100, 120, 2400, -800, 0, 50, 900]);
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      expect(String(input)).toContain("/api/world/preview");
+      expect(init?.method).toBe("POST");
+      const body = JSON.parse(String(init?.body)) as { mode: string; custom?: { ocean_fraction: number } };
+      expect(body.mode).toBe("procedural");
+      expect(body.custom?.ocean_fraction).toBe(0.8);
+      const frame = new Uint8Array(8 + rawElev.byteLength);
+      const header = new DataView(frame.buffer);
+      header.setUint32(0, 4, true);
+      header.setUint32(4, 2, true);
+      frame.set(new Uint8Array(rawElev.buffer), 8);
+      return new Response(frame.buffer, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+    });
+
+    const bridge = new HttpDevBridge("http://127.0.0.1:41731/", fetchMock);
+    const raster = await bridge.previewTerrain({
+      mode: "procedural",
+      name: "Preview",
+      seed: 42,
+      width: 4,
+      height: 2,
+      custom: {
+        ocean_fraction: 0.8,
+        fragmentation: 0.7,
+        coastline_ruggedness: 0.5,
+        mountain_height_m: 4500,
+        mountain_coverage: 0.4,
+        latitude_bias: 0.2,
+        shelf_width: 0.6,
+      },
+    });
+    expect([raster.width, raster.height]).toEqual([4, 2]);
+    expect(Array.from(rasterAsFloat32(raster.bytes))).toEqual(Array.from(rawElev));
+  });
+
   it("streams NDJSON simulation progress events and resolves SimSummary", async () => {
     const summary: SimSummary = {
       sim_width: 180,

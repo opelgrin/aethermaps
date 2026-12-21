@@ -220,6 +220,8 @@ pub struct OceanClimate {
     pub current_v_mps: Grid<f32>,
     /// Monthly sea surface temperature (`°C`) for months `0..12` (`Jan..Dec`).
     pub sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly sea-ice cover fraction (`[0, 1]`, `0` on land) for months `0..12` (`Jan..Dec`).
+    pub sea_ice_fraction_monthly: [Grid<f32>; MONTHS_PER_YEAR],
 }
 
 impl OceanClimate {
@@ -233,6 +235,7 @@ impl OceanClimate {
             && shape_ok(&self.current_u_mps)
             && shape_ok(&self.current_v_mps)
             && self.sst_monthly_c.iter().all(shape_ok)
+            && self.sea_ice_fraction_monthly.iter().all(shape_ok)
     }
 
     /// Computes the annual mean SST (`°C`) across all 12 months on the simulation grid.
@@ -620,6 +623,7 @@ mod tests {
             current_u_mps: u,
             current_v_mps: v,
             sst_monthly_c,
+            sea_ice_fraction_monthly: std::array::from_fn(|_| Grid::new(8, 4, 0.0_f32).unwrap()),
         };
 
         assert!(ocean.is_valid_for(8, 4));

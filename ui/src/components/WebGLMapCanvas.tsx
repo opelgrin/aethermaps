@@ -22,6 +22,7 @@ import {
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
+import { presentClassIds } from "../lib/climateClasses";
 import { buildLayerLut } from "../webgl/luts";
 import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
 import { clampTextureDims } from "../webgl/textureScale";
@@ -89,6 +90,10 @@ interface WebGLMapCanvasProps {
   hudInsetLeftPx?: number;
   hudInsetRightPx?: number;
   hudTransitionDisabled?: boolean;
+  layerPopoverOpen?: boolean;
+  layerPopoverContent?: React.ReactNode;
+  onToggleLayerPopover?: () => void;
+  onCloseLayerPopover?: () => void;
   /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
   bottomCenterSlot?: React.ReactNode;
   onHover: (sample: HoverSample | null) => void;
@@ -137,6 +142,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   hudInsetLeftPx = 12,
   hudInsetRightPx = 12,
   hudTransitionDisabled = false,
+  layerPopoverOpen = false,
+  layerPopoverContent,
+  onToggleLayerPopover,
+  onCloseLayerPopover,
   bottomCenterSlot,
   onHover,
   onSelectPoint,
@@ -188,6 +197,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       ? rasterAsFloat32(dataBuffer)
       : null;
   }, [dataBuffer, dataWidth, dataHeight, spec.dtype]);
+
+  const classKey = useMemo(
+    () =>
+      (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
+        ? { layer, presentIds: presentClassIds(dataView) }
+        : null,
+    [layer, dataView],
+  );
 
   // Keep latest render parameters accessible to rAF-batched elevation patches & wheel handler
   const renderParamsRef = useRef({ viewMode, viewport, cam2d, cam3d, overlays });
@@ -779,7 +796,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   return (
     <div
       ref={containerRef}
-      className="relative h-full w-full overflow-hidden bg-slate-950 select-none"
+      className="relative h-full w-full overflow-hidden bg-canvas select-none"
     >
       <canvas
         ref={canvasRef}
@@ -806,7 +823,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         <div
           role="status"
           data-testid="gpu-downscale-notice"
-          className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-md border border-amber-500/40 bg-slate-950/85 px-2.5 py-1 text-[11px] text-amber-200 shadow-lg backdrop-blur"
+          className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-sm border border-brass-line bg-panel/92 px-2.5 py-1 text-[11px] text-brass shadow-atlas backdrop-blur"
         >
           GPU preview clamped to {gpuDisplayScale.texWidth}×{gpuDisplayScale.texHeight} (GPU
           MAX_TEXTURE_SIZE={gpuCaps?.maxTextureSize}) — simulation & exports stay full{" "}
@@ -817,7 +834,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       {glError && (
         <div
           role="alert"
-          className="absolute inset-4 flex items-center justify-center rounded-lg border border-rose-800 bg-rose-950/90 p-6 text-sm text-rose-200"
+          className="absolute inset-4 flex items-center justify-center rounded-md border border-danger-line bg-danger-soft/95 p-6 text-sm text-danger"
         >
           WebGL2 initialization failed: {glError}
         </div>
@@ -827,14 +844,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       <div
         ref={reticleRef}
         data-testid="brush-reticle"
-        className="pointer-events-none absolute top-0 left-0 rounded-full border border-sky-300/90 bg-sky-400/10 shadow-[0_0_0_1px_rgba(2,6,23,0.7)] will-change-transform"
+        className="pointer-events-none absolute top-0 left-0 rounded-full border border-brass bg-brass/10 shadow-[0_0_0_1px_rgba(13,14,15,0.65)] will-change-transform"
         style={{
           display: "none",
           width: `${brushRadiusPx * 2}px`,
           height: `${brushRadiusPx * 2}px`,
         }}
       >
-        <div className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
+        <div className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-pin-ring" />
       </div>
 
       {markerScreen?.visible && (
@@ -846,7 +863,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
             top: `${markerScreen.ny * 100}%`,
           }}
         >
-          <div className="h-3.5 w-3.5 rounded-full border-2 border-white bg-amber-400 shadow-[0_0_8px_rgba(0,0,0,0.85)]" />
+          <div className="h-3.5 w-3.5 rounded-full border-2 border-pin-ring bg-brass shadow-[0_0_8px_rgba(0,0,0,0.75)]" />
         </div>
       )}
 
@@ -855,9 +872,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         viewMode={viewMode}
         zoom2d={cam2d.zoom}
         lutPreview={lutPreview}
+        classKey={classKey}
         hudInsetLeftPx={hudInsetLeftPx}
         hudInsetRightPx={hudInsetRightPx}
         hudTransitionDisabled={hudTransitionDisabled}
+        layerPopoverOpen={layerPopoverOpen}
+        layerPopoverContent={layerPopoverContent}
+        onToggleLayerPopover={onToggleLayerPopover}
+        onCloseLayerPopover={onCloseLayerPopover}
         bottomCenterSlot={bottomCenterSlot}
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}

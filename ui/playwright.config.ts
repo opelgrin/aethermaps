@@ -4,6 +4,7 @@ export default defineConfig({
   testDir: "./tests/visual",
   outputDir: "../target/agent-reports/playwright-results",
   fullyParallel: false,
+  workers: 1,
   retries: 0,
   reporter: [["list"]],
   use: {

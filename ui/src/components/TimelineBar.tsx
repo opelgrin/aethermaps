@@ -19,36 +19,40 @@ export const TimelineBar = memo(function TimelineBar({
   return (
     <div
       data-testid="timeline-bar"
-      className="pointer-events-auto mx-auto flex w-max items-center gap-1 rounded-xl border border-slate-700/70 bg-slate-950/84 px-2 py-1 shadow-2xl backdrop-blur-md"
+      className="pointer-events-auto mx-auto flex w-max items-center gap-1 rounded-md border border-line-strong/80 bg-panel/92 px-2 py-1 shadow-atlas backdrop-blur-md"
     >
       <button
         type="button"
         title="Play / Pause seasonal cycle (P)"
         data-testid="timeline-play-btn"
         onClick={onTogglePlay}
-        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-sm transition ${
           playing
-            ? "bg-sky-500 text-slate-950"
-            : "bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white"
+            ? "bg-ink text-ink-on-solid"
+            : "border border-line bg-sunken/80 text-ink-muted hover:bg-hover hover:text-ink"
         }`}
       >
-        {playing ? <Pause className="h-3 w-3 fill-current" /> : <Play className="h-3 w-3 fill-current" />}
+        {playing ? (
+          <Pause className="h-3 w-3 fill-current" />
+        ) : (
+          <Play className="h-3 w-3 fill-current" />
+        )}
       </button>
 
       <button
         type="button"
         data-testid="month-btn-annual"
         onClick={() => onSelectMonth(null)}
-        className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition ${
+        className={`shrink-0 rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
           selectedMonth === null
-            ? "bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40"
-            : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            ? "bg-brass-soft text-brass ring-1 ring-brass-line"
+            : "text-ink-muted hover:bg-hover hover:text-ink"
         }`}
       >
         Yr
       </button>
 
-      <div className="h-3.5 w-px bg-slate-800" />
+      <div className="mx-0.5 h-3.5 w-px bg-line" />
 
       <div className="flex items-center gap-0.5">
         {MONTH_LABELS.map((label, idx) => (
@@ -58,10 +62,10 @@ export const TimelineBar = memo(function TimelineBar({
             title={label}
             data-testid={`month-btn-${idx}`}
             onClick={() => onSelectMonth(idx)}
-            className={`rounded px-1 py-0.5 text-[10px] font-medium transition ${
+            className={`rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
               selectedMonth === idx
-                ? "bg-sky-500/25 text-sky-300 ring-1 ring-sky-500/50"
-                : "text-slate-400 hover:bg-slate-800/80 hover:text-slate-200"
+                ? "bg-brass-soft text-brass ring-1 ring-brass-line"
+                : "text-ink-muted hover:bg-hover hover:text-ink"
             }`}
           >
             {label}

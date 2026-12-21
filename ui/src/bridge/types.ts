@@ -176,17 +176,26 @@ export const LAYER_SPECS: Record<LayerId, LayerSpec> = {
   },
 };
 
-export const DISPLAY_LAYERS: readonly LayerSpec[] = [
-  LAYER_SPECS.elevation,
-  LAYER_SPECS.biome,
-  LAYER_SPECS.koppen,
-  LAYER_SPECS.temperature,
-  LAYER_SPECS.precipitation,
-  LAYER_SPECS.soil_moisture,
-  LAYER_SPECS.runoff,
-  LAYER_SPECS.discharge,
-  LAYER_SPECS.sst,
-] as const;
+/** User-selectable map layers, grouped as the layer switcher shows them. */
+export const LAYER_GROUPS: readonly { label: string; layers: readonly LayerSpec[] }[] = [
+  { label: "Terrain", layers: [LAYER_SPECS.elevation] },
+  {
+    label: "Climate",
+    layers: [
+      LAYER_SPECS.biome,
+      LAYER_SPECS.koppen,
+      LAYER_SPECS.temperature,
+      LAYER_SPECS.precipitation,
+    ],
+  },
+  {
+    label: "Hydrology",
+    layers: [LAYER_SPECS.soil_moisture, LAYER_SPECS.runoff, LAYER_SPECS.discharge],
+  },
+  { label: "Ocean", layers: [LAYER_SPECS.sst] },
+];
+
+export const DISPLAY_LAYERS: readonly LayerSpec[] = LAYER_GROUPS.flatMap((group) => group.layers);
 
 export interface PlanetParams {
   global_temp_offset_c: number;
@@ -341,38 +350,68 @@ export interface DirtyPatch {
   canRedo: boolean;
 }
 
-export type NewWorldSpec =
+export interface CustomTerrainParams {
+  ocean_fraction: number;
+  fragmentation: number;
+  coastline_ruggedness: number;
+  mountain_height_m: number;
+  mountain_coverage: number;
+  latitude_bias: number;
+  shelf_width: number;
+}
+
+export const DEFAULT_CUSTOM_TERRAIN_PARAMS: CustomTerrainParams = {
+  ocean_fraction: 0.7,
+  fragmentation: 0.35,
+  coastline_ruggedness: 0.45,
+  mountain_height_m: 5200,
+  mountain_coverage: 0.45,
+  latitude_bias: 0.0,
+  shelf_width: 0.4,
+};
+
+/** Physical bounds matching `CustomTerrainParams` in `crates/engine/src/terrain.rs`. */
+export const CUSTOM_TERRAIN_BOUNDS = {
+  ocean_fraction: { min: 0.25, max: 0.92, step: 0.01 },
+  fragmentation: { min: 0, max: 1, step: 0.01 },
+  coastline_ruggedness: { min: 0, max: 1, step: 0.01 },
+  mountain_height_m: { min: 1500, max: 8000, step: 100 },
+  mountain_coverage: { min: 0, max: 1, step: 0.01 },
+  latitude_bias: { min: -1, max: 1, step: 0.05 },
+  shelf_width: { min: 0, max: 1, step: 0.01 },
+} as const;
+
+export type NewWorldTerrain =
   | {
       mode: "blank_ocean";
       name: string;
-      width: number;
-      height: number;
       depth_m?: number;
-      sim_width?: number;
-      sim_height?: number;
-      params?: PlanetParams;
     }
   | {
       mode: "procedural";
       name: string;
-      width: number;
-      height: number;
       seed: number;
-      sim_width?: number;
-      sim_height?: number;
-      params?: PlanetParams;
+      custom?: CustomTerrainParams;
     }
   | {
       mode: "synthetic";
       preset: "cordillera" | "supercontinent" | "archipelago";
       name?: string;
-      width: number;
-      height: number;
       seed?: number;
-      sim_width?: number;
-      sim_height?: number;
-      params?: PlanetParams;
     };
+
+export type TerrainPreviewRequest = NewWorldTerrain & {
+  width?: number;
+  height?: number;
+};
+
+export type NewWorldSpec = NewWorldTerrain & {
+  width: number;
+  height: number;
+  sim_width?: number;
+  sim_height?: number;
+  params?: PlanetParams;
+};
 
 export interface HeightmapImportConfig {
   name: string;
@@ -555,6 +594,7 @@ export interface EngineBridge {
   applyBrush(stroke: BrushStroke): Promise<DirtyPatch>;
   undoTerrain(): Promise<DirtyPatch | null>;
   redoTerrain(): Promise<DirtyPatch | null>;
+  previewTerrain(req: TerrainPreviewRequest): Promise<LayerRaster>;
   createWorld(spec: NewWorldSpec): Promise<WorldMeta>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   renameWorld(name: string): Promise<WorldMeta>;
@@ -574,6 +614,10 @@ export interface EngineBridge {
   ): Promise<WorldMeta>;
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport>;
   exportInteractive(req: ExportRequest): Promise<ExportOutcome | null>;
+  confirmDiscardChanges?(message: string): Promise<boolean>;
+  takeLaunchOpenPath?(): Promise<string | null>;
+  onOpenFileRequest?(cb: (path: string) => void): Promise<() => void>;
+  onCloseRequested?(cb: () => Promise<boolean>): Promise<() => void>;
   onNativeMenuAction?(cb: (actionId: string) => void): Promise<() => void>;
 }
 

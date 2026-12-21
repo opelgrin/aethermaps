@@ -26,7 +26,6 @@ use crate::climate::{
 use crate::climate_25d::atmosphere::{
     Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA, solve_ekman_winds, zonal_pressure_pa,
 };
-use crate::climate_25d::ocean::is_sea_ice;
 use crate::climate_25d::zonal_ocean_mean;
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
@@ -62,6 +61,8 @@ pub struct Moisture25dConfig {
     pub ocean_evap_time_s: f64,
     /// Sensitivity of ocean evaporation to local SST anomaly relative to zonal mean (`°C⁻¹`).
     pub cold_current_evap_sensitivity: f64,
+    /// Fraction (`[0, 1]`) of ocean evaporation shut off by complete sea-ice cover.
+    pub sea_ice_evap_suppression: f64,
     /// Base tropical eddy moisture diffusivity (`m²/s`).
     pub eddy_diff_base_m2ps: f64,
     /// Peak mid-latitude baroclinic storm-track eddy diffusivity (`m²/s`).
@@ -91,6 +92,7 @@ impl Default for Moisture25dConfig {
             q_sat_mm_per_hpa: 1.45,
             ocean_evap_time_s: 8.5 * 86_400.0,
             cold_current_evap_sensitivity: 0.13,
+            sea_ice_evap_suppression: 0.88,
             eddy_diff_base_m2ps: 7.5e5,
             eddy_diff_storm_peak_m2ps: 9.8e6,
             barrier_scale_height_m: 2_100.0,
@@ -207,6 +209,7 @@ pub(crate) fn solve_moisture_stage(
             let dec_deg = dec_rad.to_degrees();
             let nh_summer = (dec_deg / 23.44).clamp(-1.3, 1.3);
             let sst_s = ocean.sst_monthly_c[month].as_slice();
+            let ice_s = ocean.sea_ice_fraction_monthly[month].as_slice();
             let p_s = atmosphere.pressure_monthly_pa[month].as_slice();
             let t_surf_s = temperature.surface_temp_monthly_c[month].as_slice();
 
@@ -314,7 +317,7 @@ pub(crate) fn solve_moisture_stage(
                             cfg.cold_current_evap_sensitivity
                         };
                         let current_stab = (sens * sst_anom).exp();
-                        let ice_factor = if is_sea_ice(sst_val) { 0.12 } else { 1.0 };
+                        let ice_factor = 1.0 - cfg.sea_ice_evap_suppression * f64::from(ice_s[idx]);
                         q_sat
                             * inv_evap_tau
                             * wind_boost

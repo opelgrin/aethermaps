@@ -159,6 +159,7 @@ export function useWorldSession({
   const oceanLoadedSessionRef = useRef<number>(-1);
 
   const metaRef = useRef(meta);
+  const projectDirtyRef = useRef(projectDirty);
   const paramsRef = useRef(params);
   const simGridRef = useRef(simGrid);
   const activeLayerRef = useRef(activeLayer);
@@ -168,13 +169,14 @@ export function useWorldSession({
 
   useEffect(() => {
     metaRef.current = meta;
+    projectDirtyRef.current = projectDirty;
     paramsRef.current = params;
     simGridRef.current = simGrid;
     activeLayerRef.current = activeLayer;
     selectedMonthRef.current = selectedMonth;
     overlaysRef.current = overlays;
     pinnedPointRef.current = pinnedPoint;
-  }, [meta, params, simGrid, activeLayer, selectedMonth, overlays, pinnedPoint]);
+  }, [meta, projectDirty, params, simGrid, activeLayer, selectedMonth, overlays, pinnedPoint]);
 
   const pendingParamsRef = useRef<{
     params: PlanetParams;
@@ -524,6 +526,7 @@ export function useWorldSession({
 
       simRunningRef.current = true;
       setSimRunning(true);
+      setSimProgress(null);
       setErrorMessage(null);
       try {
         const summary = await bridge.runSimulation(
@@ -713,9 +716,25 @@ export function useWorldSession({
     [applyMeta, canvasHandleRef, onCloseInspector, reloadElevation],
   );
 
-  /** Shared create/import flow: replace the world, reset the session, optionally auto-simulate. */
+  const confirmDiscardIfDirty = useCallback(
+    async (actionDescription: string): Promise<boolean> => {
+      if (!projectDirtyRef.current) return true;
+      const worldName = metaRef.current?.name ?? "the current world";
+      const message = `You have unsaved changes to "${worldName}". Discard them and ${actionDescription}?`;
+      if (bridge.confirmDiscardChanges) {
+        return bridge.confirmDiscardChanges(message);
+      }
+      return window.confirm(message);
+    },
+    [bridge],
+  );
+
+  /** Shared create/import flow: guard dirty state, replace the world, reset the session. */
   const replaceWorld = useCallback(
     async (create: () => Promise<WorldMeta>, verb: string, autoSimulate: boolean) => {
+      if (!(await confirmDiscardIfDirty("replace the current world"))) {
+        return;
+      }
       setCreatingWorld(true);
       try {
         setErrorMessage(null);
@@ -737,7 +756,7 @@ export function useWorldSession({
         setCreatingWorld(false);
       }
     },
-    [handleSimulate, onShowToast, resetWorldSession],
+    [confirmDiscardIfDirty, handleSimulate, onShowToast, resetWorldSession],
   );
 
   const handleCreateWorld = useCallback(
@@ -809,31 +828,46 @@ export function useWorldSession({
       try {
         setErrorMessage(null);
         if (runtimeMode === "tauri") {
+          if (!(await confirmDiscardIfDirty("open another project"))) {
+            return;
+          }
           const res = await bridge.openProjectDialog();
           if (res) {
             await adoptLoadedProject(res.meta, res.path);
           }
         } else {
+          // `handleProjectFilePicked` asks before discarding, once a file has been chosen.
           openFilePicker();
         }
       } catch (err) {
         reportError(err);
       }
     },
-    [adoptLoadedProject, bridge, reportError, runtimeMode],
+    [adoptLoadedProject, bridge, confirmDiscardIfDirty, reportError, runtimeMode],
   );
 
-  const handleOpenRecentPath = useCallback(
-    async (entry: RecentProjectEntry) => {
-      if (!entry.path || !bridge.loadProjectFromPath) return;
+  const handleOpenProjectPath = useCallback(
+    async (path: string) => {
+      if (!bridge.loadProjectFromPath) return;
       try {
         setErrorMessage(null);
-        await adoptLoadedProject(await bridge.loadProjectFromPath(entry.path), entry.path);
+        if (!(await confirmDiscardIfDirty("open another project"))) {
+          return;
+        }
+        await adoptLoadedProject(await bridge.loadProjectFromPath(path), path);
       } catch (err) {
         reportError(err);
       }
     },
-    [adoptLoadedProject, bridge, reportError],
+    [adoptLoadedProject, bridge, confirmDiscardIfDirty, reportError],
+  );
+
+  const handleOpenRecentPath = useCallback(
+    async (entry: RecentProjectEntry) => {
+      if (!entry.path) return;
+      await handleOpenProjectPath(entry.path);
+    },
+    [handleOpenProjectPath],
   );
 
   const handleProjectFilePicked = useCallback(
@@ -841,6 +875,9 @@ export function useWorldSession({
       if (!file) return;
       try {
         setErrorMessage(null);
+        if (!(await confirmDiscardIfDirty("open another project"))) {
+          return;
+        }
         const loadedMeta = await bridge.loadProjectFromBytes(await file.arrayBuffer());
         await adoptLoadedProject(loadedMeta, null);
       } catch (err) {
@@ -849,7 +886,7 @@ export function useWorldSession({
         clearInput();
       }
     },
-    [adoptLoadedProject, bridge, reportError],
+    [adoptLoadedProject, bridge, confirmDiscardIfDirty, reportError],
   );
 
   const handleRenameWorld = useCallback(
@@ -988,8 +1025,10 @@ export function useWorldSession({
     handleImportHeightmap,
     handleSaveProject,
     handleOpenProject,
+    handleOpenProjectPath,
     handleOpenRecentPath,
     handleProjectFilePicked,
+    confirmDiscardIfDirty,
     handleRenameWorld,
     handleSaveCurrentBookmark,
     handleDeleteBookmark,

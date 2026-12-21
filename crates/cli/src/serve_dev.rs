@@ -2,19 +2,19 @@
 //! for browser development and headless Playwright visual verification.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
 use std::thread;
 
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
     ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
-    SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, ViewportBookmark, WorldSession,
-    WorldState, sanitize_filename,
+    SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, TerrainPreviewRequest,
+    ViewportBookmark, WorldSession, WorldState, generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -234,12 +234,22 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
     let url = request.url().to_string();
     let (path, query) = split_url(&url);
 
+    // The simulation stream writes to the socket itself, so that each progress line is flushed.
+    if method == Method::Post && path == "/api/world/simulate" {
+        handle_simulate(request, session);
+        return;
+    }
+
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
     } else {
         route(&mut request, &method, path, query, session)
     };
-    let mut resp = result.unwrap_or_else(|err| error_response(&err));
+    let resp = result.unwrap_or_else(|err| error_response(&err));
+    respond(request, resp);
+}
+
+fn respond(request: Request, mut resp: ResponseBox) {
     add_cors_headers(&mut resp);
     let _ = request.respond(resp);
 }
@@ -281,7 +291,6 @@ fn route(
         (Method::Get, p) if p.starts_with("/api/world/layer/") => {
             handle_layer(&p["/api/world/layer/".len()..], query, session)
         }
-        (Method::Post, "/api/world/simulate") => handle_simulate(request, session),
         (Method::Post, "/api/world/params") => {
             let req: ParamsRequest = read_json_body(request)?;
             let sim_config = SimConfig::from_optional(req.sim_width, req.sim_height)?;
@@ -308,6 +317,11 @@ fn route(
                 || Response::empty(StatusCode(204)).boxed(),
                 binary_octet_response,
             ))
+        }
+        (Method::Post, "/api/world/preview") => {
+            let req: TerrainPreviewRequest = read_json_body(request)?;
+            let wire = generate_terrain_preview_wire(&req)?;
+            Ok(binary_octet_response(wire))
         }
         (Method::Post, "/api/world/new") => {
             let spec: NewWorldSpec = read_json_body(request)?;
@@ -373,37 +387,67 @@ fn handle_layer(layer_name: &str, query: Option<&str>, session: &WorldSession) -
     Ok(binary_octet_response(wire))
 }
 
-fn handle_simulate(request: &mut Request, session: &Arc<WorldSession>) -> HandlerResult {
-    let req: ParamsRequest = read_json_body(request)?;
-    let sim_config = SimConfig::from_optional(req.sim_width, req.sim_height)?;
-
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let worker_session = Arc::clone(session);
-    thread::spawn(move || {
-        let result = worker_session.run_simulation(req.params, sim_config, |progress| {
-            let _ = send_ndjson(&tx, &SimStreamLine::Progress { progress });
-        });
-        let last = match result {
-            Ok(summary) => SimStreamLine::Complete { summary },
-            Err(err) => SimStreamLine::Error {
-                code: err.code(),
-                error: err.to_string(),
-            },
-        };
-        let _ = send_ndjson(&tx, &last);
+fn handle_simulate(mut request: Request, session: &WorldSession) {
+    let parsed = read_json_body::<ParamsRequest>(&mut request).and_then(|req| {
+        let sim_config = SimConfig::from_optional(req.sim_width, req.sim_height)?;
+        Ok((req.params, sim_config))
     });
+    let (params, sim_config) = match parsed {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            respond(request, error_response(&err));
+            return;
+        }
+    };
 
-    let mut resp = Response::new(
-        StatusCode(200),
-        Vec::new(),
-        ChannelReader::new(rx),
-        None,
-        None,
-    )
-    .boxed();
-    push_header(&mut resp, "Content-Type", "application/x-ndjson");
-    push_header(&mut resp, "Cache-Control", "no-store");
-    Ok(resp)
+    // Write errors mean the client went away; the run still completes and updates the session.
+    let mut writer = request.into_writer();
+    let _ = write_stream_head(&mut writer);
+    let result = session.run_simulation(params, sim_config, |progress| {
+        let _ = write_stream_line(&mut writer, &SimStreamLine::Progress { progress });
+    });
+    let last = match result {
+        Ok(summary) => SimStreamLine::Complete { summary },
+        Err(err) => SimStreamLine::Error {
+            code: err.code(),
+            error: err.to_string(),
+        },
+    };
+    let _ = write_stream_line(&mut writer, &last);
+    let _ = write_stream_end(&mut writer);
+}
+
+/// Writes the status line and headers of a chunked NDJSON response.
+///
+/// `tiny_http` buffers chunked bodies until `8 KiB` have accumulated, which would deliver every
+/// progress line at once when the run ends.
+fn write_stream_head(writer: &mut impl Write) -> io::Result<()> {
+    write!(writer, "HTTP/1.1 200 OK\r\n")?;
+    write!(writer, "Content-Type: application/x-ndjson\r\n")?;
+    write!(writer, "Cache-Control: no-store\r\n")?;
+    write!(writer, "Transfer-Encoding: chunked\r\n")?;
+    for (name, value) in CORS_HEADERS {
+        write!(writer, "{name}: {value}\r\n")?;
+    }
+    write!(writer, "\r\n")?;
+    writer.flush()
+}
+
+/// Writes one NDJSON line as its own HTTP chunk and flushes it.
+fn write_stream_line(writer: &mut impl Write, line: &SimStreamLine) -> Result<()> {
+    let mut bytes = serde_json::to_vec(line).context("serializing simulation stream line")?;
+    bytes.push(b'\n');
+    write!(writer, "{:x}\r\n", bytes.len())?;
+    writer.write_all(&bytes)?;
+    writer.write_all(b"\r\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Writes the terminating zero-length chunk.
+fn write_stream_end(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(b"0\r\n\r\n")?;
+    writer.flush()
 }
 
 fn binary_octet_response(bytes: Vec<u8>) -> ResponseBox {
@@ -446,48 +490,6 @@ fn handle_export_download(request: &mut Request, session: &WorldSession) -> Hand
     push_header(&mut resp, "X-Aether-Filename", &filename);
     push_header(&mut resp, "Cache-Control", "no-store");
     Ok(resp)
-}
-
-struct ChannelReader {
-    rx: mpsc::Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl ChannelReader {
-    const fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self {
-            rx,
-            buf: Vec::new(),
-            pos: 0,
-        }
-    }
-}
-
-impl Read for ChannelReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.pos >= self.buf.len() {
-            match self.rx.recv() {
-                Ok(chunk) => {
-                    self.buf = chunk;
-                    self.pos = 0;
-                }
-                Err(_) => return Ok(0),
-            }
-        }
-        let remaining = &self.buf[self.pos..];
-        let n = remaining.len().min(out.len());
-        out[..n].copy_from_slice(&remaining[..n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-fn send_ndjson(tx: &mpsc::Sender<Vec<u8>>, line: &SimStreamLine) -> Result<()> {
-    let mut bytes = serde_json::to_vec(line).context("failed to serialize stream event")?;
-    bytes.push(b'\n');
-    tx.send(bytes)
-        .map_err(|_| anyhow!("client disconnected from simulation stream"))
 }
 
 fn bad_request(msg: impl Into<String>) -> HttpError {
@@ -626,11 +628,17 @@ fn error_response(err: &HttpError) -> ResponseBox {
     json_response(status, &ErrorBody { error, code })
 }
 
+const CORS_HEADERS: [(&str, &str); 4] = [
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+    ("Access-Control-Allow-Headers", "Content-Type"),
+    ("Access-Control-Expose-Headers", "X-Aether-Filename"),
+];
+
 fn add_cors_headers(resp: &mut ResponseBox) {
-    push_header(resp, "Access-Control-Allow-Origin", "*");
-    push_header(resp, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    push_header(resp, "Access-Control-Allow-Headers", "Content-Type");
-    push_header(resp, "Access-Control-Expose-Headers", "X-Aether-Filename");
+    for (name, value) in CORS_HEADERS {
+        push_header(resp, name, value);
+    }
 }
 
 fn push_header(resp: &mut ResponseBox, name: &str, value: &str) {
@@ -643,8 +651,39 @@ fn push_header(resp: &mut ResponseBox, name: &str, value: &str) {
 mod tests {
     use super::*;
 
+    /// Records the bytes delivered by each `flush`.
+    #[derive(Default)]
+    struct FlushRecorder {
+        pending: Vec<u8>,
+        flushed: Vec<Vec<u8>>,
+    }
+
+    impl Write for FlushRecorder {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.pending.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed.push(std::mem::take(&mut self.pending));
+            Ok(())
+        }
+    }
+
+    /// Strips the HTTP chunk framing, checking the declared length.
+    fn chunk_body(chunk: &[u8]) -> String {
+        let text = std::str::from_utf8(chunk).expect("utf-8 chunk");
+        let (size, rest) = text.split_once("\r\n").expect("chunk size line");
+        let body = rest.strip_suffix("\r\n").expect("chunk terminator");
+        assert_eq!(
+            usize::from_str_radix(size, 16).expect("hex size"),
+            body.len()
+        );
+        body.to_string()
+    }
+
     #[test]
-    fn query_parsing_and_channel_reader_behave_as_expected() {
+    fn query_and_config_parsing_behave_as_expected() {
         assert_eq!(split_url("/api/world/meta"), ("/api/world/meta", None));
         assert_eq!(
             split_url("/api/world/layer/temperature?month=6"),
@@ -680,16 +719,6 @@ mod tests {
             serde_json::from_str(&percent_decode_simple(cfg_json)).expect("import config");
         assert_eq!(cfg.name, "Terre Médiane");
         assert_eq!(cfg.target_width, 64);
-
-        let (tx, rx) = mpsc::channel();
-        tx.send(b"hello ".to_vec()).expect("send chunk 1");
-        tx.send(b"world\n".to_vec()).expect("send chunk 2");
-        drop(tx);
-
-        let mut reader = ChannelReader::new(rx);
-        let mut out = String::new();
-        reader.read_to_string(&mut out).expect("read stream");
-        assert_eq!(out, "hello world\n");
     }
 
     #[test]
@@ -718,22 +747,23 @@ mod tests {
             Err(EngineError::SimulationRequired)
         ));
 
-        let (tx, rx) = mpsc::channel();
+        let mut wire = FlushRecorder::default();
         let summary = session
             .run_simulation(
                 PlanetParams::default(),
                 Some(SimConfig::new(36, 18)),
                 |progress| {
-                    send_ndjson(&tx, &SimStreamLine::Progress { progress }).expect("progress");
+                    write_stream_line(&mut wire, &SimStreamLine::Progress { progress })
+                        .expect("progress");
                 },
             )
             .expect("simulation succeeds");
-        send_ndjson(&tx, &SimStreamLine::Complete { summary }).expect("send complete line");
-        drop(tx);
+        write_stream_line(&mut wire, &SimStreamLine::Complete { summary })
+            .expect("write complete line");
 
-        let mut reader = ChannelReader::new(rx);
-        let mut ndjson = String::new();
-        reader.read_to_string(&mut ndjson).expect("read ndjson");
+        // Every line leaves as its own flushed chunk, so progress arrives while the run is live.
+        let ndjson: String = wire.flushed.iter().map(|chunk| chunk_body(chunk)).collect();
+        assert_eq!(wire.flushed.len(), ndjson.lines().count());
         let lines: Vec<serde_json::Value> = ndjson
             .lines()
             .map(|line| serde_json::from_str(line).expect("valid ndjson line"))
@@ -781,21 +811,17 @@ mod tests {
 
     #[test]
     fn stream_error_line_carries_code() {
-        let (tx, rx) = mpsc::channel();
+        let mut wire = FlushRecorder::default();
         let err = EngineError::Cancelled;
-        send_ndjson(
-            &tx,
+        write_stream_line(
+            &mut wire,
             &SimStreamLine::Error {
                 code: err.code(),
                 error: err.to_string(),
             },
         )
-        .expect("send");
-        drop(tx);
-        let mut raw = String::new();
-        ChannelReader::new(rx)
-            .read_to_string(&mut raw)
-            .expect("read");
+        .expect("write");
+        let raw = chunk_body(&wire.flushed[0]);
         let line: serde_json::Value = serde_json::from_str(raw.trim()).expect("json");
         assert_eq!(line["type"], "error");
         assert_eq!(line["code"], "cancelled");

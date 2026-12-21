@@ -60,8 +60,21 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
     await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
     await expect(page.getByTestId("new-world-modal")).toBeVisible();
 
+    await expect(page.getByTestId("terrain-preview-canvas")).toBeVisible();
+    await expect(page.getByTestId("terrain-preview-stats")).toContainText("% ocean");
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, "phase24_01_new_project_dialog.png"),
+      animations: "disabled",
+    });
+
+    // Switch to Custom Generator, apply Water World preset, expand More Options, capture preview
+    await page.getByTestId("archetype-custom").click();
+    await expect(page.getByTestId("custom-terrain-panel")).toBeVisible();
+    await page.getByTestId("custom-preset-water_world").click();
+    await page.getByTestId("custom-more-options-toggle").click();
+    await expect(page.getByTestId("terrain-preview-stats")).toContainText(/8[4-9]% ocean|9\d% ocean/);
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "phase24_01b_new_project_custom.png"),
       animations: "disabled",
     });
 
@@ -123,6 +136,20 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
     await expect(page.getByTestId("inspector-selected-month")).toHaveCount(0);
     await page.getByTestId("inspector-period-month").click();
     await expect(page.getByTestId("inspector-month-label")).toHaveText("Jul");
+
+    // 3b. Verify Planet tab in right panel and merged bottom-left Legend / Layers popover
+    await page.getByTestId("tab-planet").click();
+    await expect(page.getByText("Planetary Knobs")).toBeVisible();
+    await page.getByTestId("map-legend").click();
+    await expect(page.getByTestId("layers-popover")).toBeVisible();
+    await expect(page.getByTestId("layer-btn-biome")).toBeVisible();
+    await page.screenshot({
+      path: path.join(SCREENSHOT_DIR, "phase24_02a_layers_popover_and_planet_tab.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("layers-popover")).toHaveCount(0);
+    await page.getByTestId("tab-inspector").click();
 
     // 4. Save a Viewport Bookmark for regional jump & cropped export
     await page.getByTestId("zoom-in-btn").click();

@@ -9,7 +9,7 @@ function makeHandlers(): HotkeyHandlers {
     toggleLastBrush: vi.fn(),
     adjustBrushRadius: vi.fn(),
     toggleZenMode: vi.fn(),
-    toggleLeftPanel: vi.fn(),
+    toggleLayersPopover: vi.fn(),
     toggleRightPanel: vi.fn(),
     toggleViewMode: vi.fn(),
     zoomIn: vi.fn(),

@@ -3,10 +3,11 @@
 //! For each month `m in 0..12` on the simulation grid:
 //! 1. Computes orbital radiative-equilibrium sea-level land temperature `T_rad(φ, m)` from exact
 //!    daily-mean insolation (`axial_tilt_deg` + `global_temp_offset_c`).
-//! 2. Solves the steady-state maritime advection–diffusion–restoring PDE on land cells
-//!    (`u · ∇T - K_T ∇²T + (T - T_rad) / τ_land = 0`), with ocean cells pinned as Dirichlet
-//!    boundaries (open ocean = Stage 1.1 SST; sea-ice-covered ocean blended toward cold polar
-//!    radiative skin temperature so Arctic coastlines freeze realistically in winter).
+//! 2. Solves the steady-state advection–diffusion–restoring PDE for near-surface air everywhere
+//!    (`u · ∇T - K_T ∇²T + (T - T_target) / τ = 0`). Land air relaxes toward `T_rad` over
+//!    `τ_land`; marine air relaxes faster (`τ_marine`) toward the ocean surface temperature: SST
+//!    over open water, blended by sea-ice fraction toward cold polar radiative skin temperature
+//!    so Arctic coastlines freeze realistically in winter.
 //! 3. Applies the environmental lapse rate (`-6.5 °C/km`) over land for sim-grid surface
 //!    temperature; edit-grid downscaling is evaluated on demand via
 //!    [`TemperatureClimate::downscale_month_c`].
@@ -17,7 +18,7 @@ use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
     SimProgress, SimStage, TemperatureClimate, apply_lapse_rate_c, into_monthly,
 };
-use crate::climate_25d::ocean::{SEAWATER_FREEZING_C, is_sea_ice};
+use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
@@ -41,12 +42,17 @@ pub struct Temperature25dConfig {
     /// Fraction `[0, 1]` of annual-mean insolation blended into monthly land radiative equilibrium
     /// (models soil thermal capacitance and tropospheric meridional heat-transport buffering).
     pub seasonal_insol_buffering: f64,
-    /// Horizontal synoptic eddy thermal diffusivity over land (`m²/s`).
-    pub land_diffusivity_m2ps: f64,
+    /// Horizontal synoptic eddy thermal diffusivity of near-surface air (`m²/s`).
+    pub air_diffusivity_m2ps: f64,
     /// Radiative restoring timescale of continental boundary-layer air (`s`).
     pub land_restoring_time_s: f64,
-    /// Fraction `[0, 1]` by which air over sea-ice-covered ocean (`SST <= -1.75 °C`) decouples
-    /// from `-1.8 °C` seawater toward cold polar radiative equilibrium.
+    /// Bulk air–sea flux adjustment timescale of marine boundary-layer air (`s`).
+    ///
+    /// Shorter than [`Self::land_restoring_time_s`] because wind-stirred marine air equilibrates
+    /// quickly with the surface; longer values carry more continental air offshore.
+    pub marine_restoring_time_s: f64,
+    /// Fraction `[0, 1]` by which the surface of fully ice-covered ocean decouples from `-1.8 °C`
+    /// seawater toward cold polar radiative equilibrium (scaled by the local sea-ice fraction).
     pub sea_ice_insulation_factor: f64,
     /// Environmental elevation lapse rate (`°C / m`, default `0.0065` = `6.5 °C / km`).
     pub lapse_rate_c_per_m: f32,
@@ -60,8 +66,9 @@ impl Default for Temperature25dConfig {
             t_rad_polar_night_c: -44.0,
             t_rad_insol_power: 0.50,
             seasonal_insol_buffering: 0.28,
-            land_diffusivity_m2ps: 4.0e5,
+            air_diffusivity_m2ps: 4.0e5,
             land_restoring_time_s: 1.2 * 86_400.0,
+            marine_restoring_time_s: 0.5 * 86_400.0,
             sea_ice_insulation_factor: 0.72,
             lapse_rate_c_per_m: STANDARD_LAPSE_RATE_C_PER_M,
         }
@@ -101,6 +108,21 @@ fn radiative_land_equilibrium_c(
     cfg.t_rad_polar_night_c + span * norm.powf(cfg.t_rad_insol_power) + global_temp_offset_c
 }
 
+/// Evaluates the surface temperature (`°C`) that marine air relaxes toward: SST over open water,
+/// blended by `ice_fraction` toward the insulated sea-ice skin temperature.
+#[must_use]
+fn ocean_surface_target_c(
+    sst_c: f64,
+    ice_fraction: f64,
+    t_rad_c: f64,
+    cfg: &Temperature25dConfig,
+) -> f64 {
+    // Sea ice insulates winter polar air from liquid seawater, but never warms it above freezing.
+    let freeze_c = f64::from(SEAWATER_FREEZING_C);
+    let ice_skin_c = freeze_c + cfg.sea_ice_insulation_factor * (t_rad_c - freeze_c).min(0.0);
+    sst_c + ice_fraction * (ice_skin_c - sst_c)
+}
+
 /// Runs Stage 1.3: computes 12 monthly sea-level and surface air temperature grids on `geom`.
 #[expect(
     clippy::too_many_arguments,
@@ -124,9 +146,18 @@ pub(crate) fn solve_temperature_stage(
     let h = geom.height();
     let n = w * h;
 
-    let k_land = Grid::new(w, h, to_f32(cfg.land_diffusivity_m2ps))?;
-    let inv_tau = 1.0 / cfg.land_restoring_time_s;
-    let r_land = Grid::new(w, h, to_f32(inv_tau))?;
+    let cells = Grid::new(w, h, CellKind::Active)?;
+    let k_air = Grid::new(w, h, to_f32(cfg.air_diffusivity_m2ps))?;
+    let inv_tau_land = 1.0 / cfg.land_restoring_time_s;
+    let inv_tau_marine = 1.0 / cfg.marine_restoring_time_s;
+    let inv_tau_for = |is_ocean: u8| {
+        if is_ocean == 0 {
+            inv_tau_land
+        } else {
+            inv_tau_marine
+        }
+    };
+    let restoring_inv_s = ocean_mask.map(|&is_ocean| to_f32(inv_tau_for(is_ocean)));
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
         absolute_tolerance: 1.0e-10,
@@ -166,8 +197,8 @@ pub(crate) fn solve_temperature_stage(
         .map(|month| -> Result<(Grid<f32>, Grid<f32>), EngineError> {
             let dec_rad = dec_months[month];
             let sst_s = ocean.sst_monthly_c[month].as_slice();
+            let ice_s = ocean.sea_ice_fraction_monthly[month].as_slice();
 
-            let mut cell_kinds = Vec::with_capacity(n);
             let mut source_data = Vec::with_capacity(n);
             let mut guess_data = Vec::with_capacity(n);
 
@@ -178,28 +209,21 @@ pub(crate) fn solve_temperature_stage(
                 let row_off = y * w;
                 for x in 0..w {
                     let idx = row_off + x;
-                    if mask_s[idx] == 0 {
-                        cell_kinds.push(CellKind::Active);
-                        source_data.push(to_f32(t_rad * inv_tau));
-                        guess_data.push(to_f32(t_rad));
+                    let target_c = if mask_s[idx] == 0 {
+                        t_rad
                     } else {
-                        let sst_val = sst_s[idx];
-                        let ocean_air_c = if is_sea_ice(sst_val) {
-                            // Sea ice insulates winter polar air from liquid seawater.
-                            let freeze_f64 = f64::from(SEAWATER_FREEZING_C);
-                            let cold_delta = (t_rad - freeze_f64).min(0.0);
-                            freeze_f64 + cfg.sea_ice_insulation_factor * cold_delta
-                        } else {
-                            f64::from(sst_val)
-                        };
-                        cell_kinds.push(CellKind::Dirichlet(ocean_air_c));
-                        source_data.push(0.0);
-                        guess_data.push(to_f32(ocean_air_c));
-                    }
+                        ocean_surface_target_c(
+                            f64::from(sst_s[idx]),
+                            f64::from(ice_s[idx]),
+                            t_rad,
+                            cfg,
+                        )
+                    };
+                    source_data.push(to_f32(target_c * inv_tau_for(mask_s[idx])));
+                    guess_data.push(to_f32(target_c));
                 }
             }
 
-            let cells = Grid::from_vec(w, h, cell_kinds)?;
             let source = Grid::from_vec(w, h, source_data)?;
             let guess = Grid::from_vec(w, h, guess_data)?;
 
@@ -210,15 +234,15 @@ pub(crate) fn solve_temperature_stage(
                     cells: &cells,
                     u_mps: &atmosphere.wind_u_monthly_mps[month],
                     v_mps: &atmosphere.wind_v_monthly_mps[month],
-                    diffusivity_m2ps: &k_land,
-                    reaction_inv_s: &r_land,
+                    diffusivity_m2ps: &k_air,
+                    reaction_inv_s: &restoring_inv_s,
                     source_per_s: &source,
                     initial_guess: Some(&guess),
                 },
                 solver_cfg,
             )?;
 
-            let sealevel_grid = sol.into_converged_field("temperature.land_advection")?;
+            let sealevel_grid = sol.into_converged_field("temperature.air_advection")?;
             let surface_data: Vec<f32> = sealevel_grid
                 .as_slice()
                 .iter()
@@ -359,6 +383,76 @@ mod tests {
         assert!(
             m_warm > m_cold + 9.0,
             "expected monotonic global warming: cold={m_cold:.2}C, warm={m_warm:.2}C"
+        );
+    }
+
+    #[test]
+    fn sea_ice_edge_has_no_air_temperature_cliff_at_any_sim_resolution() {
+        let world = WorldElevation::new(Grid::new(64, 32, -4_000.0_f32).unwrap()).unwrap();
+        for (w, h) in [(180, 90), (360, 180)] {
+            let sim = simulate_climate(
+                &world,
+                &PlanetParams::default(),
+                &SimConfig::new(w, h),
+                &mut NoopObserver,
+            )
+            .unwrap();
+            for month in [0, 3, 6, 9] {
+                let ice = &sim.ocean.sea_ice_fraction_monthly[month];
+                let air = &sim.temperature.sealevel_temp_monthly_c[month];
+                assert!(ice.as_slice().iter().any(|&f| f > 0.9), "expected sea ice");
+
+                // Per-distance bound: a hard ice switch steepens without limit as cells shrink.
+                let row_spacing_100km = air.dy_m() / 1.0e5;
+                let max_gradient_c = (0..h - 1)
+                    .map(|y| f64::from((air.get(0, y) - air.get(0, y + 1)).abs()))
+                    .fold(0.0, f64::max)
+                    / row_spacing_100km;
+                assert!(
+                    max_gradient_c < 4.0,
+                    "{w}x{h} month {month}: {max_gradient_c:.1} °C/100 km across the ice edge"
+                );
+            }
+            // Winter pack ice still decouples polar air from -1.8 °C seawater.
+            assert!(sim.temperature.sample_point_c(0, 85.0, 0.0, 0.0) < -12.0);
+        }
+    }
+
+    #[test]
+    fn winter_continental_air_cools_the_sea_downwind_of_an_east_coast() {
+        // Mid-latitude NH continent (`35°N..60°N`, `-60°..+60°`) under winter westerlies.
+        let edit = Grid::from_fn(144, 72, |x, y| {
+            let lat = crate::grid::lat_deg_for_row(y, 72);
+            let lon = crate::grid::lon_deg_for_col(x, 144);
+            if (35.0..=60.0).contains(&lat) && (-60.0..=60.0).contains(&lon) {
+                200.0_f32
+            } else {
+                -3_000.0_f32
+            }
+        })
+        .unwrap();
+        let sim = simulate_climate(
+            &WorldElevation::new(edit).unwrap(),
+            &PlanetParams::default(),
+            &SimConfig::new(72, 36),
+            &mut NoopObserver,
+        )
+        .unwrap();
+
+        // Air-minus-sea January temperature at 47.5°N, just offshore and far out to sea.
+        let air_minus_sea_c = |lon: f64| {
+            sim.temperature.sample_point_c(0, 47.5, lon, 0.0)
+                - sim.ocean.sst_monthly_c[0].sample_bilinear(47.5, lon)
+        };
+        let offshore = air_minus_sea_c(67.5);
+        let remote = air_minus_sea_c(150.0);
+        assert!(
+            offshore < -1.0 && offshore < remote - 1.0,
+            "expected cold offshore outflow: offshore={offshore:.2}C, remote={remote:.2}C"
+        );
+        assert!(
+            remote.abs() < 1.5,
+            "expected remote marine air near SST, got {remote:.2}C"
         );
     }
 }

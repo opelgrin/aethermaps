@@ -44,8 +44,8 @@ use crate::sculpt::{
     encode_dirty_patch_wire_bytes, encode_effective_rect_f32,
 };
 use crate::terrain::{
-    ProceduralTerrainConfig, SyntheticWorldKind, generate_procedural_world,
-    generate_synthetic_world,
+    CustomTerrainParams, ProceduralTerrainConfig, SyntheticWorldKind, generate_custom_world,
+    generate_procedural_world, generate_synthetic_world,
 };
 use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
@@ -359,6 +359,10 @@ pub enum NewWorldTerrain {
         name: String,
         /// Deterministic terrain seed.
         seed: u64,
+        /// Optional intuitive customization parameters. When `None`, uses the classic procedural
+        /// continent generator defaults.
+        #[serde(default)]
+        custom: Option<CustomTerrainParams>,
     },
     /// Named synthetic fantasy preset.
     Synthetic {
@@ -371,6 +375,82 @@ pub enum NewWorldTerrain {
         #[serde(default)]
         seed: Option<u64>,
     },
+}
+
+/// Request specification for a fast, non-mutating low-resolution terrain preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerrainPreviewRequest {
+    /// Terrain source to preview (`Procedural` or `Synthetic`; `BlankOcean` returns flat seabed).
+    #[serde(flatten)]
+    pub terrain: NewWorldTerrain,
+    /// Preview grid width (default `256`, bounded to `16..=512`).
+    #[serde(default = "default_preview_width")]
+    pub width: usize,
+    /// Preview grid height (default `128`, bounded to `8..=256`).
+    #[serde(default = "default_preview_height")]
+    pub height: usize,
+}
+
+const fn default_preview_width() -> usize {
+    256
+}
+
+const fn default_preview_height() -> usize {
+    128
+}
+
+/// Generates a low-resolution terrain preview encoded in the standard `[width:u32, height:u32,
+/// f32 LE...]` binary wire frame without mutating any active [`WorldState`].
+pub fn generate_terrain_preview_wire(req: &TerrainPreviewRequest) -> Result<Vec<u8>, EngineError> {
+    if !(16..=512).contains(&req.width) || !(8..=256).contains(&req.height) {
+        return Err(EngineError::InvalidParameter {
+            name: "preview_size",
+            value: req.width as f32,
+            min: 16.0,
+            max: 512.0,
+        });
+    }
+    let elev = build_terrain_elevation(&req.terrain, req.width, req.height)?;
+    Ok(encode_f32_wire(elev.sculpted_grid()))
+}
+
+fn build_terrain_elevation(
+    terrain: &NewWorldTerrain,
+    width: usize,
+    height: usize,
+) -> Result<WorldElevation, EngineError> {
+    match terrain {
+        NewWorldTerrain::BlankOcean { depth_m, .. } => {
+            let depth = depth_m.unwrap_or(-2_500.0);
+            if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
+                return Err(EngineError::InvalidParameter {
+                    name: "depth_m",
+                    value: depth,
+                    min: -9_500.0,
+                    max: -1.0,
+                });
+            }
+            let grid = Grid::new(width, height, depth)?;
+            WorldElevation::new(grid)
+        }
+        NewWorldTerrain::Procedural { seed, custom, .. } => {
+            if let Some(params) = custom {
+                generate_custom_world(width, height, *seed, params)
+            } else {
+                let cfg = ProceduralTerrainConfig {
+                    seed: *seed,
+                    width,
+                    height,
+                    ..ProceduralTerrainConfig::default()
+                };
+                generate_procedural_world(&cfg)
+            }
+        }
+        NewWorldTerrain::Synthetic { preset, seed, .. } => {
+            let actual_seed = seed.unwrap_or_else(|| preset.default_seed());
+            generate_synthetic_world(*preset, width, height, actual_seed)
+        }
+    }
 }
 
 /// Serializable progress event emitted during [`WorldState::run_simulation`].
@@ -913,41 +993,16 @@ impl WorldState {
         let next_sim =
             SimConfig::from_optional(spec.sim_width, spec.sim_height)?.unwrap_or_default();
 
-        let (name, elevation) = match &spec.terrain {
-            NewWorldTerrain::BlankOcean { name, depth_m } => {
-                let depth = depth_m.unwrap_or(-2_500.0);
-                if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
-                    return Err(EngineError::InvalidParameter {
-                        name: "depth_m",
-                        value: depth,
-                        min: -9_500.0,
-                        max: -1.0,
-                    });
-                }
-                let grid = Grid::new(spec.width, spec.height, depth)?;
-                (name.clone(), WorldElevation::new(grid)?)
+        let elevation = build_terrain_elevation(&spec.terrain, spec.width, spec.height)?;
+        let name = match &spec.terrain {
+            NewWorldTerrain::BlankOcean { name, .. } | NewWorldTerrain::Procedural { name, .. } => {
+                name.clone()
             }
-            NewWorldTerrain::Procedural { name, seed } => {
-                let cfg = ProceduralTerrainConfig {
-                    seed: *seed,
-                    width: spec.width,
-                    height: spec.height,
-                    ..ProceduralTerrainConfig::default()
-                };
-                (name.clone(), generate_procedural_world(&cfg)?)
-            }
-            NewWorldTerrain::Synthetic { preset, name, seed } => {
-                let actual_seed = seed.unwrap_or_else(|| preset.default_seed());
-                let title = name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| preset.display_name().to_string(), str::to_string);
-                (
-                    title,
-                    generate_synthetic_world(*preset, spec.width, spec.height, actual_seed)?,
-                )
-            }
+            NewWorldTerrain::Synthetic { preset, name, .. } => name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| preset.display_name().to_string(), str::to_string),
         };
 
         self.replace_elevation(name, elevation);
@@ -2050,6 +2105,25 @@ mod tests {
             )
             .is_err()
         );
+
+        let custom: NewWorldSpec = serde_json::from_str(
+            r#"{"mode":"procedural","name":"Custom","seed":123,"width":64,"height":32,"custom":{"ocean_fraction":0.82,"fragmentation":0.7}}"#,
+        )
+        .expect("custom procedural spec");
+        assert!(matches!(
+            custom.terrain,
+            NewWorldTerrain::Procedural {
+                custom: Some(p),
+                ..
+            } if (p.ocean_fraction - 0.82).abs() < 1e-6 && (p.fragmentation - 0.7).abs() < 1e-6
+        ));
+
+        let preview_req: TerrainPreviewRequest = serde_json::from_str(
+            r#"{"mode":"procedural","name":"Prev","seed":42,"custom":{"ocean_fraction":0.6}}"#,
+        )
+        .expect("preview request");
+        let wire = generate_terrain_preview_wire(&preview_req).expect("preview wire");
+        assert_eq!(wire.len(), 8 + 256 * 128 * 4);
     }
     use crate::climate::NoopObserver;
 
