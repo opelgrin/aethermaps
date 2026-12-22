@@ -13,6 +13,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - macOS builds are now ad-hoc signed. They are still not notarized, so macOS asks you to allow the app once in *System Settings → Privacy & Security*.
 - Clarified that macOS installers support Apple Silicon only. Intel Macs are not officially supported or tested, but can try building from source.
 
+### Fixed
+- Fixed sim-grid elevation downsampling so mostly-land coastal and island cells (`>= 50%` land area) are no longer drowned into sea by adjacent deep bathymetry.
+- Rebalanced high-latitude ocean SST equilibrium to sustain realistic seasonal sea-ice cover in both hemispheres.
+- Reworked moisture transport, slope-rain thresholds, Budyko land evapotranspiration recycling with seasonal soil-moisture carryover, relative-humidity condensation gating, and equatorial convective physics so continental interiors, coasts, deserts, and year-round tropical rainforests (`Af`) distribute rainfall more realistically across Earth and procedural/fantasy worlds.
+
 ## [0.1.0] - 2026-12-22
 
 Phase 2 (interactive desktop & web editor) is merged on `main`; Phase 3 (4K profiling, design tokens & light/dark themes, hardening, and cross-platform packaging) is next.
