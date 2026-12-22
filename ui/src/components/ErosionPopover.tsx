@@ -1,5 +1,5 @@
 import { memo, useState } from "react";
-import { ChevronDown, ChevronRight, CloudRain, Droplets, LoaderCircle, Play, RefreshCw, X } from "lucide-react";
+import { ChevronDown, ChevronRight, CloudRain, LoaderCircle, Play, RefreshCw, X } from "lucide-react";
 
 import { EROSION_PARAM_BOUNDS, EROSION_PRESETS } from "../bridge";
 import type {
@@ -10,6 +10,7 @@ import type {
 } from "../bridge";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import { formatElevation } from "../lib/units";
+import { GlobalErosionIcon } from "./ui/ErosionIcons";
 import { StudioSlider } from "./ui/StudioSlider";
 
 interface ErosionPopoverProps {
@@ -100,7 +101,7 @@ export const ErosionPopover = memo(function ErosionPopover({
     >
       <div className="flex items-center justify-between border-b border-line px-3 py-1.5">
         <div className="flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.14em] text-ink-muted uppercase">
-          <Droplets className="h-3.5 w-3.5 text-brass" />
+          <GlobalErosionIcon className="h-3.5 w-3.5 text-brass" />
           <span>Global Erosion</span>
         </div>
         <div className="flex items-center gap-1.5">
