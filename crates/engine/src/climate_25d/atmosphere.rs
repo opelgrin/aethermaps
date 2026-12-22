@@ -402,6 +402,19 @@ pub(crate) fn solve_ekman_winds(
     kappa_inv_s: &[f64],
     max_wind_speed_mps: f64,
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+    solve_ekman_winds_scaled(geom, pressure_pa, kappa_inv_s, 1.0, max_wind_speed_mps)
+}
+
+/// Like [`solve_ekman_winds`], but scales the cross-isobar frictional ageostrophic component by
+/// `cross_isobar_scale` (`1.0` for near-surface Ekman winds; `< 1.0` for column-moisture-weighted
+/// transport winds whose vapor scale height `H_q` exceeds the frictional Ekman layer depth `H_E`).
+pub(crate) fn solve_ekman_winds_scaled(
+    geom: &SphericalGeometry,
+    pressure_pa: &Grid<f32>,
+    kappa_inv_s: &[f64],
+    cross_isobar_scale: f64,
+    max_wind_speed_mps: f64,
+) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
     let w = geom.width();
     let h = geom.height();
     let n = w * h;
@@ -424,11 +437,13 @@ pub(crate) fn solve_ekman_winds(
             // grid rows increase southward, so `-∂P/∂y_north = +∂P/∂y_south`.
             let gy = geom.d_dy_south(p_s, x, y) / AIR_DENSITY_KG_M3;
 
-            // Exact 2×2 inverse of `[κ, -f; f, κ] [u; v] = [gx; gy]`.
+            // Exact 2×2 inverse of `[κ, -f; f, κ] [u; v] = [gx; gy]`, with optional scaling of the
+            // frictional down-gradient (cross-isobar) component for column-integrated transport.
             let kappa = kappa_inv_s[idx];
+            let kappa_ageo = kappa * cross_isobar_scale;
             let inv_det = 1.0 / (kappa * kappa + f * f);
-            let u_raw = (kappa * gx + f * gy) * inv_det;
-            let v_raw = (-f * gx + kappa * gy) * inv_det;
+            let u_raw = (kappa_ageo * gx + f * gy) * inv_det;
+            let v_raw = (-f * gx + kappa_ageo * gy) * inv_det;
 
             let (u_val, v_val) = saturate_speed(u_raw, v_raw, max_wind_speed_mps);
             u_out[idx] = to_f32(u_val);

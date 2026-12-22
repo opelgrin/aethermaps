@@ -162,11 +162,11 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - Add a tag-triggered (`v*`) GitHub Actions release workflow that verifies the tag is on `main` and matches `Cargo.toml`, runs the full CI suite, builds cross-platform installers, and publishes a GitHub Release with notes from `CHANGELOG.md` (with clear macOS Gatekeeper / Windows SmartScreen notes; Developer ID / Windows code signing, notarization, and auto-updater are deferred post-Phase 3). A manual run of the same workflow is a dry run that never publishes; see [`RELEASING.md`](RELEASING.md).
 
 ### Phase 3 Release Gate
-- [ ] `4096×2048` profile recorded with no OOM/hang and `MAX_TEXTURE_SIZE` guard verified.
-- [ ] Semantic tokens + dark/light themes visually verified in Playwright and desktop builds.
-- [ ] Unsaved-changes guard, `.aether` file association, and tightened CSP verified.
-- [ ] `just release <X.Y.Z>` and CI tag/version check verified; `v*` workflow publishes downloadable installers for macOS, Windows, and Linux (`.AppImage`, `.deb`, `.rpm`).
-- [ ] Manual smoke test passed on **macOS, Windows, and Fedora Linux** (install/launch, open `.aether`, sculpt, simulate, export, theme toggle).
+- [x] `4096×2048` profile recorded with no OOM/hang and `MAX_TEXTURE_SIZE` guard verified.
+- [x] Semantic tokens + dark/light themes visually verified in Playwright and desktop builds.
+- [x] Unsaved-changes guard, `.aether` file association, and tightened CSP verified.
+- [x] `just release <X.Y.Z>` and CI tag/version check verified; `v*` workflow publishes downloadable installers for macOS, Windows, and Linux (`.AppImage`, `.deb`, `.rpm`).
+- [x] Manual smoke test passed on **macOS, Windows, and Fedora Linux** (install/launch, open `.aether`, sculpt, simulate, export, theme toggle).
 
 ---
 
@@ -178,7 +178,8 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
 - **Hydraulic & Thermal Erosion:** Multi-threaded CPU or GPU erosion brushes and global passes to carve dendritic valleys, alluvial fans, river deltas, and glacial fjords into the edit heightfield.
 - **A/B Planetary Preset Comparison Split-View:** Side-by-side or wipe comparison between two climate parameter sets or simulation snapshots inside the editor canvas.
 - **Lake–Climate Feedback (Inland Seas & Lake-Effect Coupling):** Couple Stage 5 emergent lakes back into climate without runaway oscillation by (a) partial re-solve of Stages 3 & 4 only using area-weighted fractional sim-grid lake cover `f_lake` capped by actual hydrological evaporation (so giant elevated inland seas—and smaller lakes at high sim resolutions like `720×360`—resolve natively), and (b) a fast edit-grid upwind plume for sub-grid regional lake-effect precipitation and shore thermal moderation `(1 - f_lake)`.
-- **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), seasonal snowpack, and meltwater-driven spring flood pulses in hydrology.
+- **Glaciation & Paleoclimate Coupling:** Dynamic continental ice sheets (updating effective elevation and surface albedo), degree-day seasonal snowpack (feeding spring snowmelt carryover into Stage 4 evapotranspiration and winter snow-albedo cooling into Stage 3), and meltwater-driven spring flood pulses in hydrology.
+- **2.5D Climate Refinements (In-Engine Extensions):** Modular extensions that keep the current steady-state 2.5D PDE architecture and sub-second runtime intact: anisotropic storm-track diffusivity (`K_x` vs. `K_y` on the existing 5-point spherical stencil), continuous fractional coastal land/ocean blending (`f_land ∈ [0, 1]`) on the sim grid, and an optional geometry-driven ocean overturning heat-transport proxy in Stage 1 for stronger poleward basin warmth.
 - **GPU Compute (`wgpu`) Live Mode:** Accelerate the 2.5D PDEs and edit-grid downscaling on GPU for near-instant (`<300 ms`) live climate previews while sculpting or real-time `360×180` simulation grids.
 - **Regional Zoom-In Maps (Multi-Scale Worldbuilding):** Select a kingdom-sized crop on the globe and generate a high-resolution local map (`~100 m – 1 km/pixel`) inheriting boundary winds, climate, and incoming river discharge from the global simulation.
 - **Game Engine & GIS Export Presets:** Building on the Phase 2.4 engine-agnostic Game Data Bundle, add turnkey 3D terrain presets (tiled heightmaps, channel-packed biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**) plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
@@ -188,6 +189,7 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
   - *Interactive Plate Tectonics:* Sketch tectonic plates and velocity vectors to derive subduction trenches, orogenic mountain belts, volcanic island arcs, rift valleys, and continental shelves.
   - *Soil, Bedrock & Resource Hints:* Derive soil fertility, volcanic/sedimentary geology, and natural resource zones from elevation, tectonics, rivers, and climate.
 - **Exotic Worlds & Alternative Physics Backends:**
+  - *Next-Gen 2.5D+ Climate Backend:* Plug a deeper intermediate-complexity backend behind `SimClimate` (ideally paired with `wgpu` acceleration, still deterministic and far below full 3D GCM cost) addressing structural limits of the 1-level monthly solver: (a) a 2-level baroclinic atmosphere with stationary planetary waves to split subtropical highs into oceanic cells (feeding humid subtropical east coasts) and separate shallow desert summer heat lows from deep moist monsoons, (b) 2-layer QTCM-style moisture & saturation-threshold convection, and (c) coupled surface energy balance with cloud albedo and evaporative cooling.
   - *Exoplanet / Alien World Engine:* Plug an alternative backend behind the `SimClimate` contract supporting custom planetary radius, gravity, rotation rate, **retrograde spin**, high obliquity (`> 45°`), and **tidally locked ("eyeball") worlds**.
 - **Worldbuilding & Artistic Control:**
   - *Artistic Climate & Biome Override Layers:* Non-destructive paintable bias/override masks (e.g., magical deserts, eternal winter, custom rain belts) layered cleanly over the pure-physics baseline.

@@ -421,13 +421,13 @@ impl Default for OrographicDownscaleParams {
     fn default() -> Self {
         Self {
             fallout_time_s: 2_600.0,
-            upslope_scale_mps: 0.045,
-            windward_boost_gain: 1.55,
-            leeward_suppress_gain: 0.85,
-            shadow_height_scale_m: 1_500.0,
-            shadow_suppress_gain: 0.65,
-            min_factor: 0.22,
-            max_factor: 2.65,
+            upslope_scale_mps: 0.055,
+            windward_boost_gain: 1.35,
+            leeward_suppress_gain: 0.95,
+            shadow_height_scale_m: 1_400.0,
+            shadow_suppress_gain: 0.75,
+            min_factor: 0.20,
+            max_factor: 2.35,
         }
     }
 }

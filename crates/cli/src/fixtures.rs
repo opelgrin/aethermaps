@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageReader};
 use serde::{Deserialize, Serialize};
 
+use crate::era5::{Era5Climatology, Era5Encoding};
+
 /// Parsed contents of `fixtures/earth_reference.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EarthReference {
@@ -15,6 +17,7 @@ pub(crate) struct EarthReference {
     pub koppen_file: String,
     pub zone_file: String,
     pub koppen_encoding: KoppenEncoding,
+    pub era5_climatology: Era5Encoding,
     pub landmarks: Vec<LandmarkRef>,
     pub ocean_sst_contrasts: Vec<OceanSstContrast>,
 }
@@ -92,6 +95,7 @@ pub(crate) struct EarthFixtures {
         )
     )]
     pub zone: Grid<u8>,
+    pub era5: Era5Climatology,
 }
 
 impl EarthFixtures {
@@ -120,11 +124,14 @@ impl EarthFixtures {
             &enc.zone_ids,
         )?;
 
+        let era5 = Era5Climatology::load(fixtures_dir, &reference.era5_climatology)?;
+
         Ok(Self {
             reference,
             elevation,
             koppen,
             zone,
+            era5,
         })
     }
 }
@@ -180,7 +187,7 @@ fn load_categorical_png(
 }
 
 /// Opens and decodes a PNG, checking it has the expected dimensions.
-fn open_png(path: &Path, width: usize, height: usize) -> Result<DynamicImage> {
+pub(crate) fn open_png(path: &Path, width: usize, height: usize) -> Result<DynamicImage> {
     let img = ImageReader::open(path)
         .with_context(|| format!("failed to open {}", path.display()))?
         .decode()
@@ -195,18 +202,15 @@ fn open_png(path: &Path, width: usize, height: usize) -> Result<DynamicImage> {
     Ok(img)
 }
 
+/// Repository `fixtures/` directory, for tests.
+#[cfg(test)]
+pub(crate) fn workspace_fixtures_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    fn workspace_fixtures_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("fixtures")
-    }
 
     #[test]
     fn loads_real_earth_fixtures_and_respects_encoding_bounds() {

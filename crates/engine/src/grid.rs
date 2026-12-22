@@ -579,6 +579,72 @@ impl Grid<f32> {
         })
     }
 
+    /// Downsamples effective elevation (`sculpted_m - sea_level_offset_m`) onto
+    /// `(target_width, target_height)` using spherical area-weighted land/ocean majority
+    /// classification and conditional class means.
+    ///
+    /// A target cell is classified as land (`>= 0.0`) iff at least `50%` of its spherical area is
+    /// land (`effective >= 0.0`), preventing deep ocean bathymetry from drowning mostly-land
+    /// coastal and island cells. Land cells take the area-weighted mean of their land sub-cells;
+    /// ocean cells take the area-weighted mean of their ocean sub-cells.
+    pub fn downsample_elevation_for_sim(
+        &self,
+        target_width: usize,
+        target_height: usize,
+        sea_level_offset_m: f32,
+    ) -> Result<Self, EngineError> {
+        let _ = checked_len(target_width, target_height)?;
+        if self.width == target_width && self.height == target_height {
+            return Ok(self.map(|&v| v - sea_level_offset_m));
+        }
+
+        let src_w = self.width as f64;
+        let src_h = self.height as f64;
+        let dst_w = target_width as f64;
+        let dst_h = target_height as f64;
+        let offset = f64::from(sea_level_offset_m);
+
+        let row_areas: Vec<f64> = (0..self.height).map(|y| self.cell_area_m2(y)).collect();
+        let x_spans: Vec<Vec<(usize, f64)>> = (0..target_width)
+            .map(|tx| overlap_spans(tx, dst_w, src_w, self.width))
+            .collect();
+        let y_spans: Vec<Vec<(usize, f64)>> = (0..target_height)
+            .map(|ty| overlap_spans(ty, dst_h, src_h, self.height))
+            .collect();
+
+        Self::from_par_fn(target_width, target_height, |tx, ty| {
+            let mut land_sum = 0.0_f64;
+            let mut land_w = 0.0_f64;
+            let mut ocean_sum = 0.0_f64;
+            let mut ocean_w = 0.0_f64;
+            for &(sy, y_frac) in &y_spans[ty] {
+                let row_weight = y_frac * row_areas[sy];
+                let row_offset = sy * self.width;
+                for &(sx, x_frac) in &x_spans[tx] {
+                    let w = row_weight * x_frac;
+                    let eff = f64::from(self.data[row_offset + sx]) - offset;
+                    if eff >= 0.0 {
+                        land_sum += eff * w;
+                        land_w += w;
+                    } else {
+                        ocean_sum += eff * w;
+                        ocean_w += w;
+                    }
+                }
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "averaged elevation converts back to f32 grid precision"
+            )]
+            if land_w >= ocean_w {
+                ((land_sum / land_w).max(0.0)) as f32
+            } else {
+                let avg = (ocean_sum / ocean_w) as f32;
+                if avg < 0.0 { avg } else { -f32::MIN_POSITIVE }
+            }
+        })
+    }
+
     /// Returns `true` if every cell is finite (no `NaN` or `Inf`).
     #[must_use]
     pub fn is_all_finite(&self) -> bool {

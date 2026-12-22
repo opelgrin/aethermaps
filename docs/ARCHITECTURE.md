@@ -41,7 +41,7 @@ aethermaps-next/
 │   └── cli/                   # Headless agent/dev CLI: run, validate, diff, export, PNG atlases, dev server
 ├── src-tauri/                 # Thin Tauri shell: owns WorldState, binary IPC, worker threads
 ├── ui/                        # Vite + React + TypeScript + WebGL2 canvas + Playwright visual tests
-└── fixtures/                  # Compact (<200 KB) Earth elevation, Köppen/zone refs, and landmarks
+└── fixtures/                  # Compact Earth elevation, Köppen/zone refs, landmarks (<200 KB) + one ERA5 climatology (~410 KB)
 ```
 
 **Separation rule:** `crates/engine` has **zero** UI, Tauri, or browser dependencies. It compiles cleanly on its own (`cargo test`, `cargo bench`) and drives both `crates/cli` and `src-tauri`.
@@ -172,6 +172,7 @@ Earth reference validation stays anchored at the default `180×90` sim grid (`fi
    - **Ocean SST contrasts**: All 4 cross-ocean pairs have the right sign and realistic magnitude (warm Gulf Stream vs. Labrador, cold Humboldt vs. Coral Sea, cold Benguela vs. Brazil, warm Kuroshio vs. California).
    - **Landmarks**: Amazon wet rainforest (`>1500 mm/yr`), Sahara & Atacama & Gobi arid (`<250–300 mm/yr`), India summer monsoon (`Jul >> Jan`), Seville/Mediterranean summer-dry, Paris noticeably warmer in Jan than Labrador at similar latitude, Yakutsk extreme seasonal range (`>35°C`), Central US continental interior receives meaningful rain (`>400 mm/yr`), PNW wet windward coast.
    - **Coarse Köppen agreement**: **≥ 70% tolerant agreement** (same simplified zone or adjacent Köppen class; ~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
+   - **ERA5 regional comparison** (diagnostic, not a gate): `validate` reports modeled vs. ERA5 1991–2020 precipitation, evaporation, temperature, and precipitable water by region, plus SST and sea-ice error, against `fixtures/earth_era5_monthly_180x90.png` (`earth_era5_bias` in `report.json`). It shows rain falling in the wrong place, which Köppen agreement and the global mean cannot.
 4. **3 Synthetic Fantasy Test Worlds** (generated procedurally by `crates/cli`):
    - *Supercontinent (Pangea-like)*: coastal monsoon, dry subtropical interior, western-boundary warmth.
    - *Equatorial Archipelago*: lush tropical islands with local orographic windward/leeward contrast.

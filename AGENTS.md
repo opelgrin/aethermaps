@@ -9,7 +9,7 @@ Essential rules for agents working in this repo. Read the detailed docs before m
 - **Interactive editor, not a GCM lab.** Don't introduce multi-year primitive-equation solvers or spend iterations chasing marginal ERA5/Köppen gains. Earth fixtures (`fixtures/`) are a macro sanity check, not a fitting target.
 - **Keep default mode responsive.** Target interactive iteration at default resolution (`180×90` sim, `1024×512` edit) per [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#performance-targets); check relative regressions with `aether-cli diff` instead of enforcing brittle machine-specific cutoffs.
 - **Keep `crates/engine` pure & deterministic.** Zero Tauri, UI, or browser dependencies; explicit seeds for all noise/RNG. Parameterize physics in physical units (`m`, `km`, `m²/s`, `deg`), never hardcoded grid dimensions or cell counts.
-- **Don't commit generated artifacts.** Put CLI reports, PNG atlases, Playwright screenshots, and scratch dumps under `target/agent-reports/` (gitignored). Keep `fixtures/` compact (`< 200 KB` total).
+- **Don't commit generated artifacts.** Put CLI reports, PNG atlases, Playwright screenshots, and scratch dumps under `target/agent-reports/` (gitignored). Keep `fixtures/` compact (`< 200 KB` total, not counting the one-off `earth_era5_monthly_180x90.png`, ~410 KB). That exception covers this file only: don't add more large binaries, and don't regenerate it unless the reference itself must change, since every version stays in git history.
 
 ## Universal Grid & Data Invariants
 Every 2D raster across Rust, fixtures, IPC, WebGL2 shaders, and exports obeys:
