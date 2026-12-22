@@ -82,20 +82,15 @@ impl WorldElevation {
     }
 
     /// Downsamples effective elevation onto a configurable simulation grid `(sim_width, sim_height)`
-    /// using spherical area-weighted averaging.
+    /// using spherical area-weighted land/ocean majority classification and conditional class means.
     pub fn downsample_for_sim(
         &self,
         sim_width: usize,
         sim_height: usize,
         sea_level_offset_m: f32,
     ) -> Result<Grid<f32>, EngineError> {
-        let mut sim = self
-            .sculpted_m
-            .downsample_area_weighted(sim_width, sim_height)?;
-        for v in sim.as_mut_slice() {
-            *v -= sea_level_offset_m;
-        }
-        Ok(sim)
+        self.sculpted_m
+            .downsample_elevation_for_sim(sim_width, sim_height, sea_level_offset_m)
     }
 
     /// Downsamples effective elevation onto the default `180×90` climate simulation grid.
@@ -143,5 +138,32 @@ mod tests {
         let elev = WorldElevation::new(grid).unwrap();
         assert!(elev.is_land(0, 0, 0.0));
         assert!(!elev.is_land(1, 0, 0.0));
+    }
+
+    #[test]
+    fn downsample_for_sim_preserves_mostly_land_cells_next_to_deep_ocean() {
+        // 8×4 edit grid downsampled to 2×1 sim grid: left half is 75% low coastal land (+100 m)
+        // and 25% abyssal ocean (-4000 m); right half is 75% ocean (-2000 m) and 25% mountain (+3000 m).
+        // Raw elevation averaging would invert both cells; majority land/ocean classification must not.
+        let grid = Grid::from_fn(8, 4, |x, _| match x {
+            0..=2 => 100.0_f32,
+            3 => -4_000.0_f32,
+            4 => 3_000.0_f32,
+            _ => -2_000.0_f32,
+        })
+        .unwrap();
+        let elev = WorldElevation::new(grid).unwrap();
+        let sim = elev.downsample_for_sim(2, 1, 0.0).unwrap();
+
+        let left = *sim.get(0, 0);
+        let right = *sim.get(1, 0);
+        assert!(
+            (left - 100.0).abs() < 1.0e-3,
+            "mostly-land cell must stay land with mean land height 100 m, got {left}"
+        );
+        assert!(
+            (right - (-2_000.0)).abs() < 1.0e-3,
+            "mostly-ocean cell must stay ocean with mean ocean depth -2000 m, got {right}"
+        );
     }
 }

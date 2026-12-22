@@ -24,11 +24,13 @@ use crate::climate::{
     TemperatureClimate, into_monthly,
 };
 use crate::climate_25d::atmosphere::{
-    Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA, solve_ekman_winds, zonal_pressure_pa,
+    Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA, solve_ekman_winds_scaled,
+    zonal_pressure_pa,
 };
 use crate::climate_25d::zonal_ocean_mean;
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
+use crate::hydrology::{extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm};
 use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
@@ -40,8 +42,28 @@ use crate::spherical_pde::{
 const DEG_LAT_PER_M: f64 = 180.0 / (PI * EARTH_RADIUS_M);
 /// Uniform lower-tropospheric Ekman drag (`s⁻¹`) for the moisture transport wind.
 const FREE_TROP_DRAG_INV_S: f64 = 3.6e-5;
+/// Cross-isobar frictional fraction for column-moisture-weighted transport winds (`H_E / H_q`).
+///
+/// Water vapor extends over a deeper scale height (`~2.2 km`) than the frictional Ekman layer
+/// (`~0.9 km`), so column-integrated flow turns less strongly across isobars into the ITCZ than
+/// surface winds, preserving subtropical precipitable water for poleward eddy export.
+const COLUMN_CROSS_ISOBAR_SCALE: f64 = 0.45;
 /// Speed cap (`m/s`) for the ~850 hPa moisture transport wind.
 const FREE_TROP_MAX_WIND_MPS: f64 = 14.0;
+/// Number of Picard fixed-point passes for nonlinear Budyko recycling & relative-humidity gating.
+const MOISTURE_PICARD_PASSES: usize = 4;
+/// Relaxation factor for Picard updates (`new = alpha * target + (1 - alpha) * prev`).
+const PICARD_RELAXATION: f64 = 0.60;
+/// Turc–Pike / Budyko shape exponent controlling energy- vs. water-limited land evapotranspiration.
+const BUDYKO_SHAPE_OMEGA: f64 = 2.4;
+/// Gentle-plain vertical velocity deadzone (`m/s`) below which coarse sim-grid slopes do not
+/// trigger extra orographic rainout (prevents lowland hills and coastlines from draining vapor).
+const COARSE_OROG_UPSLOPE_THRESHOLD_MPS: f64 = 0.008;
+/// Gentle-plain vertical velocity deadzone (`m/s`) on the edit grid (symmetric for windward/leeward).
+const EDIT_OROG_SLOPE_DEADZONE_MPS: f64 = 0.008;
+/// Radiative-energy saturation scale (`mm`) tempering pure Clausius–Clapeyron ocean evaporation
+/// at warm tropical SSTs (surface Bowen-ratio / energy limit).
+const OCEAN_EVAP_ENERGY_CAP_MM: f64 = 110.0;
 
 /// Average seconds per calendar month (`365 / 12` days).
 const SECONDS_PER_MONTH: f64 = DAYS_PER_MONTH * SECONDS_PER_DAY;
@@ -77,7 +99,7 @@ pub struct Moisture25dConfig {
     pub pressure_subsidence_per_hpa: f64,
     /// Coarse sim-grid orographic upslope rainout scale height (`m`).
     pub coarse_orog_scale_height_m: f64,
-    /// Maximum warm-land evapotranspiration recycling fraction (`[0, 0.7]`).
+    /// Maximum Budyko land evapotranspiration recycling fraction (`[0, 0.8]`).
     pub max_evap_recycle_fraction: f64,
     /// High-res edit-grid Smith & Barstad (2004) downscaling parameters.
     pub orographic: OrographicDownscaleParams,
@@ -86,24 +108,52 @@ pub struct Moisture25dConfig {
 impl Default for Moisture25dConfig {
     fn default() -> Self {
         Self {
-            cold_high_aloft_damping: 0.78,
+            cold_high_aloft_damping: 0.80,
             warm_low_aloft_damping: 0.42,
             winter_westerly_trough_pa: 600.0,
             q_sat_mm_per_hpa: 1.45,
-            ocean_evap_time_s: 8.5 * 86_400.0,
-            cold_current_evap_sensitivity: 0.13,
+            ocean_evap_time_s: 5.8 * 86_400.0,
+            cold_current_evap_sensitivity: 0.09,
             sea_ice_evap_suppression: 0.88,
-            eddy_diff_base_m2ps: 7.5e5,
-            eddy_diff_storm_peak_m2ps: 9.8e6,
-            barrier_scale_height_m: 2_100.0,
-            base_condensation_time_s: 8.4 * 86_400.0,
-            convergence_rainout_gain: 1.12,
-            pressure_subsidence_per_hpa: 0.085,
-            coarse_orog_scale_height_m: 1_100.0,
-            max_evap_recycle_fraction: 0.60,
+            eddy_diff_base_m2ps: 4.0e5,
+            eddy_diff_storm_peak_m2ps: 1.30e7,
+            barrier_scale_height_m: 1_500.0,
+            base_condensation_time_s: 11.5 * 86_400.0,
+            convergence_rainout_gain: 1.07,
+            pressure_subsidence_per_hpa: 0.12,
+            coarse_orog_scale_height_m: 2_000.0,
+            max_evap_recycle_fraction: 0.72,
             orographic: OrographicDownscaleParams::default(),
         }
     }
+}
+
+/// Smooth relative-humidity condensation efficiency `f(q / q_sat(T))`.
+///
+/// Hot, subsaturated desert air (`q << q_sat(T)`) condenses far less efficiently than cool,
+/// near-saturated mid-latitude or moist tropical air, preventing realistic subtropical `PW`
+/// reservoirs from raining out over deserts like the Sahara, Atacama, or Gobi.
+#[inline]
+#[must_use]
+fn relative_humidity_condensation_factor(q_mm: f64, q_sat_mm: f64) -> f64 {
+    let rh = (q_mm / q_sat_mm.max(2.5)).clamp(0.0, 2.0);
+    (rh / 0.55).powf(1.35).clamp(0.12, 2.4)
+}
+
+/// Turc–Pike / Budyko evapotranspiration fraction `E / P`, bounded by energy (`PET`), water (`P`),
+/// and `max_recycle_fraction` (preventing hyper-arid deserts from becoming lossless moisture pipes).
+#[inline]
+#[must_use]
+fn budyko_recycle_fraction(precip_mm: f64, pet_mm: f64, max_recycle_fraction: f64) -> f64 {
+    if pet_mm <= 1.0e-6 {
+        return 0.0;
+    }
+    if precip_mm <= 1.0e-6 {
+        return max_recycle_fraction;
+    }
+    let ratio = (precip_mm / pet_mm).min(1.0e4);
+    let frac = (1.0 + ratio.powf(BUDYKO_SHAPE_OMEGA)).powf(-1.0 / BUDYKO_SHAPE_OMEGA);
+    frac.clamp(0.0, max_recycle_fraction)
 }
 
 /// Magnus–Tetens saturation vapor pressure `e_s(T)` in hPa.
@@ -212,19 +262,23 @@ pub(crate) fn solve_moisture_stage(
             let ice_s = ocean.sea_ice_fraction_monthly[month].as_slice();
             let p_s = atmosphere.pressure_monthly_pa[month].as_slice();
             let t_surf_s = temperature.surface_temp_monthly_c[month].as_slice();
+            let t_sl_s = temperature.sealevel_temp_monthly_c[month].as_slice();
+            let dec_insol_rad = solar_declination_rad(month, params.axial_tilt_deg, 0.0);
 
             // Smooth lower-tropospheric (~850 hPa) steering pressure `P_trop`:
             // Preserves tropical ITCZ, trade winds, and subtropical monsoons (`|lat| ≲ 26°`),
-            // while smoothly damping shallow mid-latitude cold-core continental winter highs and
-            // summer heat lows that decay with height via thermal wind, and deepening the winter
-            // baroclinic trough. Uses C∞ sigmoids so `∇·u_q ∝ ∇²P_trop` never develops grid-scale
-            // Dirac-delta convergence bands at high simulation resolutions (`360×180`..`720×360`).
+            // while smoothly damping shallow cold-core continental winter highs (which decay
+            // rapidly with height even in the subtropics) and mid-latitude summer heat lows,
+            // and deepening the winter baroclinic trough. Uses C∞ sigmoids so `∇·u_q ∝ ∇²P_trop`
+            // never develops grid-scale Dirac-delta convergence bands at high sim resolutions.
             let mut p_trop_data = Vec::with_capacity(n);
+            let mut p_trop_no_tw_data = Vec::with_capacity(n);
             for y in 0..h {
                 let lat_rad = geom.lat_rad(y);
                 let lat_deg = lat_rad.to_degrees();
                 let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, atm_cfg);
-                let mid_lat_w = f64::midpoint(1.0, ((lat_deg.abs() - 32.0) / 5.5).tanh());
+                let cold_high_lat_w = f64::midpoint(1.0, ((lat_deg.abs() - 28.0) / 5.5).tanh());
+                let warm_low_lat_w = f64::midpoint(1.0, ((lat_deg.abs() - 32.0) / 5.5).tanh());
                 // Winter-hemisphere baroclinic thermal-wind deepening of subpolar westerly trough
                 let nh_winter_trough = -cfg.winter_westerly_trough_pa
                     * (-nh_summer)
@@ -241,16 +295,22 @@ pub(crate) fn solve_moisture_stage(
                     // Smooth blend between high-pressure and low-pressure aloft damping so
                     // `dp_anom = 0` isobars have continuous derivatives under `∇·u_q`.
                     let pos_weight = f64::midpoint(1.0, (dp_anom / 140.0).tanh());
-                    let damp_coeff = cfg.warm_low_aloft_damping
-                        + (cfg.cold_high_aloft_damping - cfg.warm_low_aloft_damping) * pos_weight;
-                    let damped_anom = dp_anom * (1.0 - damp_coeff * mid_lat_w);
-                    p_trop_data.push(to_f32(p_zonal + damped_anom + thermal_wind_pa));
+                    let high_damp = cfg.cold_high_aloft_damping * cold_high_lat_w;
+                    let low_damp = cfg.warm_low_aloft_damping * warm_low_lat_w;
+                    let damp_frac = low_damp + (high_damp - low_damp) * pos_weight;
+                    let p_no_tw = p_zonal + dp_anom * (1.0 - damp_frac);
+                    p_trop_no_tw_data.push(p_no_tw);
+                    p_trop_data.push(to_f32(p_no_tw + thermal_wind_pa));
                 }
             }
             let p_trop_grid = Grid::from_vec(w, h, p_trop_data)?;
-            let p_trop_s = p_trop_grid.as_slice();
-            let (u_q_grid, v_q_grid) =
-                solve_ekman_winds(geom, &p_trop_grid, &free_trop_kappa, FREE_TROP_MAX_WIND_MPS)?;
+            let (u_q_grid, v_q_grid) = solve_ekman_winds_scaled(
+                geom,
+                &p_trop_grid,
+                &free_trop_kappa,
+                COLUMN_CROSS_ISOBAR_SCALE,
+                FREE_TROP_MAX_WIND_MPS,
+            )?;
             let u_s = u_q_grid.as_slice();
             let v_s = v_q_grid.as_slice();
 
@@ -263,34 +323,37 @@ pub(crate) fn solve_moisture_stage(
             // 2. Exact finite-volume spherical wind divergence `∇ · u` (`s⁻¹`).
             let wind_div = compute_spherical_divergence(geom, u_s, v_s);
 
-            // 3. Build monthly diffusivity `K_eddy(φ, h)`, net reaction `γ_net = (1 - r) γ_syn + γ_orog`,
-            //    gross condensation rate `γ_gross`, and ocean evaporation `E_ocean`.
+            // 3. Build monthly diffusivity `K_eddy(φ, |∂T/∂y|, h)`, base condensation rate
+            //    `γ_base`, saturation column capacity `q_sat(T)`, monthly Oudin PET over land,
+            //    and ocean evaporation `E_ocean`.
             let mut k_data = Vec::with_capacity(n);
-            let mut gamma_net_data = Vec::with_capacity(n);
-            let mut gamma_recycle_data = Vec::with_capacity(n);
+            let mut gamma_base = Vec::with_capacity(n);
+            let mut conv_rate = Vec::with_capacity(n);
+            let mut q_sat_air = Vec::with_capacity(n);
+            let mut pet_land_mm = Vec::with_capacity(n);
             let mut e_ocean = Vec::with_capacity(n);
-            let mut q_guess_data = Vec::with_capacity(n);
             let storm_shift = 0.22 * dec_deg;
 
             for (y, &row_sst_mean) in zonal_sst.iter().enumerate() {
-                let lat_deg = geom.lat_rad(y).to_degrees();
+                let lat_rad = geom.lat_rad(y);
+                let lat_deg = lat_rad.to_degrees();
+                let re_mj_m2_day = extraterrestrial_radiation_mj_m2_day(lat_rad, dec_insol_rad);
                 // Baroclinic storm tracks span ~30°–60° and intensify in the winter hemisphere
                 // where the meridional temperature gradient is steepest.
                 let nh_winter_boost = 1.0 - 0.30 * nh_summer;
                 let sh_winter_boost = 1.0 + 0.30 * nh_summer;
                 let nh_track =
-                    nh_winter_boost * (-((lat_deg - (41.0 + storm_shift)) / 17.5).powi(2)).exp();
+                    nh_winter_boost * (-((lat_deg - (42.0 + storm_shift)) / 16.5).powi(2)).exp();
                 let sh_track =
-                    sh_winter_boost * (-((lat_deg - (-41.0 + storm_shift)) / 17.5).powi(2)).exp();
-                let k_lat = cfg.eddy_diff_base_m2ps
-                    + cfg.eddy_diff_storm_peak_m2ps * nh_track.max(sh_track);
+                    sh_winter_boost * (-((lat_deg - (-42.0 + storm_shift)) / 16.5).powi(2)).exp();
+                let storm_env = nh_track.max(sh_track);
 
                 // Effective latitude relative to the seasonally migrating Hadley cell (`|lat - shift|`).
                 let abs_lat_eff = (lat_deg - storm_shift).abs();
-                // Subtropical Hadley subsidence is strongest around 16°–36° and tapers smoothly
+                // Subtropical Hadley subsidence is strongest around 16°–34° and tapers smoothly
                 // into mid-latitude baroclinic frontal belts.
                 let hadley_sub_weight =
-                    0.22 + 0.78 * f64::midpoint(1.0, -((abs_lat_eff - 41.0) / 5.5).tanh());
+                    0.18 + 0.82 * f64::midpoint(1.0, -((abs_lat_eff - 37.0) / 5.5).tanh());
                 // Smooth mid-latitude warm-land thermal-convection latitude gate (~26°).
                 let thermal_lat_gate = f64::midpoint(1.0, ((abs_lat_eff - 26.0) / 3.5).tanh());
 
@@ -298,27 +361,30 @@ pub(crate) fn solve_moisture_stage(
 
                 for x in 0..w {
                     let idx = row_off + x;
-                    k_data.push(to_f32(k_lat * barrier_atten[idx]));
+                    // Modulate storm-track eddy diffusivity by local baroclinicity (`|∂T/∂y|`) so
+                    // moisture transport focuses naturally along strong thermal fronts & east-coast
+                    // storm tracks while remaining resolution-independent.
+                    let dtdy = geom.d_dy_south(t_sl_s, x, y).abs();
+                    let baro_factor = (0.45 + 0.55 * (dtdy / 9.0e-6).clamp(0.0, 2.2)).min(1.8);
+                    let k_cell = cfg.eddy_diff_base_m2ps
+                        + cfg.eddy_diff_storm_peak_m2ps * storm_env * baro_factor;
+                    k_data.push(to_f32(k_cell * barrier_atten[idx]));
 
                     let u_val = f64::from(u_s[idx]);
                     let v_val = f64::from(v_s[idx]);
                     let speed = u_val.hypot(v_val);
 
-                    // Ocean evaporation (`mm/s`)
+                    // Ocean evaporation (`mm/s`), tempered by radiative-energy cap at warm SSTs
+                    // so tropical oceans don't over-evaporate relative to mid-latitude oceans.
                     let evap = if mask_s[idx] != 0 {
-                        let sst_val = sst_s[idx];
-                        let sst_f64 = f64::from(sst_val);
+                        let sst_f64 = f64::from(sst_s[idx]);
                         let q_sat = cfg.q_sat_mm_per_hpa * saturation_vapor_pressure_hpa(sst_f64);
+                        let q_evap = q_sat / (1.0 + q_sat / OCEAN_EVAP_ENERGY_CAP_MM);
                         let wind_boost = 0.55 + 0.45 * (speed / 6.0).min(2.2);
                         let sst_anom = (sst_f64 - row_sst_mean).clamp(-8.0, 6.0);
-                        let sens = if sst_anom >= 0.0 {
-                            cfg.cold_current_evap_sensitivity * 1.45
-                        } else {
-                            cfg.cold_current_evap_sensitivity
-                        };
-                        let current_stab = (sens * sst_anom).exp();
+                        let current_stab = (cfg.cold_current_evap_sensitivity * sst_anom).exp();
                         let ice_factor = 1.0 - cfg.sea_ice_evap_suppression * f64::from(ice_s[idx]);
-                        q_sat
+                        q_evap
                             * inv_evap_tau
                             * wind_boost
                             * current_stab
@@ -329,27 +395,31 @@ pub(crate) fn solve_moisture_stage(
                     };
                     e_ocean.push(evap);
 
-                    // Condensation / rainout rate `γ_cond` (`s⁻¹`)
+                    // Condensation / rainout rate `γ_base` (`s⁻¹`).
+                    // Rescale divergence suppression by `1 / COLUMN_CROSS_ISOBAR_SCALE` so
+                    // subtropical Hadley subsidence matches the scaled transport divergence.
                     let div = wind_div[idx];
                     let conv = (-div).max(0.0);
                     let div_pos = div.max(0.0);
 
                     let dp_sfc_hpa = (f64::from(p_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
                     let dp_trop_hpa =
-                        (f64::from(p_trop_s[idx]) - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
+                        (p_trop_no_tw_data[idx] - STANDARD_SEA_LEVEL_PRESSURE_PA) * 0.01;
                     let sfc_low_weight = f64::midpoint(1.0, -(dp_sfc_hpa / 1.5).tanh());
                     let low_dp = dp_sfc_hpa.min(dp_trop_hpa);
                     let high_dp = dp_trop_hpa * hadley_sub_weight;
                     let eff_dp = high_dp + (low_dp - high_dp) * sfc_low_weight;
                     let pressure_factor = (-cfg.pressure_subsidence_per_hpa * eff_dp)
                         .exp()
-                        .clamp(0.14, 2.3);
-                    let div_suppress = 1.0 / (1.0 + 3.2e5 * hadley_sub_weight * div_pos);
+                        .clamp(0.05, 1.75);
+                    let div_suppress = 1.0
+                        / (1.0 + (3.6e5 / COLUMN_CROSS_ISOBAR_SCALE) * hadley_sub_weight * div_pos);
 
                     let (orog_rainout, lee_factor) = if mask_s[idx] == 0 {
                         let w_orog = u_val * dh_dx[idx] + v_val * dh_dy_north[idx];
                         if w_orog >= 0.0 {
-                            (w_orog / cfg.coarse_orog_scale_height_m, 1.0)
+                            let steep_up = (w_orog - COARSE_OROG_UPSLOPE_THRESHOLD_MPS).max(0.0);
+                            (steep_up / cfg.coarse_orog_scale_height_m, 1.0)
                         } else {
                             let steep_desc = (-w_orog - 0.025).max(0.0);
                             (0.0, (-steep_desc / 0.06).exp().clamp(0.45, 1.0))
@@ -369,7 +439,7 @@ pub(crate) fn solve_moisture_stage(
                     let marine_stab = if mask_s[idx] != 0 {
                         let sst_anom = (f64::from(sst_s[idx]) - row_sst_mean).clamp(-8.0, 4.0);
                         if sst_anom < 0.0 {
-                            (0.08 * sst_anom).exp()
+                            (0.10 * sst_anom).exp()
                         } else {
                             1.0
                         }
@@ -377,63 +447,149 @@ pub(crate) fn solve_moisture_stage(
                         1.0
                     };
 
-                    let gamma_syn = base_cond_rate
+                    let gamma_nonconv = base_cond_rate
                         * pressure_factor
                         * div_suppress
                         * lee_factor
                         * marine_stab
                         * thermal_conv
-                        + cfg.convergence_rainout_gain * conv;
+                        + orog_rainout;
 
-                    let recycle_frac = if mask_s[idx] == 0 {
-                        let warm_frac = ((f64::from(t_surf_s[idx]) + 2.0) / 26.0).clamp(0.0, 1.0);
-                        cfg.max_evap_recycle_fraction * warm_frac * warm_frac
+                    gamma_base.push(gamma_nonconv);
+                    conv_rate.push(conv);
+                    let t_air = f64::from(t_surf_s[idx]);
+                    q_sat_air.push(
+                        (cfg.q_sat_mm_per_hpa * saturation_vapor_pressure_hpa(t_air)).max(2.5),
+                    );
+                    pet_land_mm.push(if mask_s[idx] == 0 {
+                        oudin_pet_month_mm(t_air, re_mj_m2_day)
                     } else {
                         0.0
-                    };
-                    let gamma_rec = recycle_frac * gamma_syn;
-                    let gamma_net =
-                        ((1.0 - recycle_frac) * gamma_syn + orog_rainout).max(conv * 1.08 + 1.0e-7);
-
-                    gamma_net_data.push(to_f32(gamma_net));
-                    gamma_recycle_data.push(gamma_rec);
-                    q_guess_data.push(to_f32((evap / gamma_net).min(80.0)));
+                    });
                 }
             }
 
             let k_grid = Grid::from_vec(w, h, k_data)?;
-            let gamma_net_grid = Grid::from_vec(w, h, gamma_net_data)?;
             let e_ocean_grid = Grid::from_vec(w, h, e_ocean.iter().map(|&v| to_f32(v)).collect())?;
-            let q_guess_grid = Grid::from_vec(w, h, q_guess_data)?;
 
-            // Single exact implicit solve with infinite-pass land evapotranspiration recycling:
-            // `∇ · (u_q q) - ∇ · (K ∇q) + γ_net q = E_ocean`
-            let sol = solve_spherical_pde_sequential(
-                geom,
-                &SphericalPdeSpec {
-                    advection_form: AdvectionForm::Conservative,
-                    cells: &all_active,
-                    u_mps: &u_q_grid,
-                    v_mps: &v_q_grid,
-                    diffusivity_m2ps: &k_grid,
-                    reaction_inv_s: &gamma_net_grid,
-                    source_per_s: &e_ocean_grid,
-                    initial_guess: Some(&q_guess_grid),
-                },
-                solver_cfg,
-            )?
-            .into_converged_field("moisture.transport")?;
+            // Picard fixed-point iteration coupling:
+            //  1. Relative-humidity condensation efficiency `f(q / q_sat(T))` (self-stabilizing
+            //     negative feedback that keeps hot subsaturated deserts arid while letting cool
+            //     mid-latitudes and moist tropics condense realistically).
+            //  2. Energy- & water-limited (Budyko) land evapotranspiration recycling `r(P, PET)`.
+            // Pass 0 initializes `rh_factor = 1.0` and a smooth PET recycling prior; passes
+            // `1..MOISTURE_PICARD_PASSES` update both with gentle relaxation and warm-start
+            // BiCGSTAB from the previous `q`.
+            let mut recycle_frac = vec![0.0_f64; n];
+            let mut rh_factor = vec![1.0_f64; n];
+            for i in 0..n {
+                if mask_s[i] == 0 && pet_land_mm[i] > 0.0 {
+                    let pet = pet_land_mm[i];
+                    recycle_frac[i] = (cfg.max_evap_recycle_fraction * (pet / (pet + 55.0)))
+                        .min(cfg.max_evap_recycle_fraction);
+                }
+            }
+
+            let mut q_sol: Option<Grid<f32>> = None;
+            let mut gamma_net_final = vec![0.0_f64; n];
+            let mut gamma_rec_final = vec![0.0_f64; n];
+
+            for pass in 0..MOISTURE_PICARD_PASSES {
+                let mut gamma_net_data = Vec::with_capacity(n);
+                let mut q_guess_init = if q_sol.is_none() {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                };
+
+                for i in 0..n {
+                    let r = recycle_frac[i];
+                    let conv = conv_rate[i];
+                    let floor = conv * 1.05 + 1.0e-7;
+                    let g_eff_base = gamma_base[i] * rh_factor[i];
+                    let g_net =
+                        ((1.0 - r) * g_eff_base + cfg.convergence_rainout_gain * conv).max(floor);
+                    let g_rec = if mask_s[i] == 0 && r > 0.0 {
+                        g_net * (r / (1.0 - r))
+                    } else {
+                        0.0
+                    };
+                    gamma_net_final[i] = g_net;
+                    gamma_rec_final[i] = g_rec;
+                    gamma_net_data.push(to_f32(g_net));
+                    if q_sol.is_none() {
+                        q_guess_init.push(to_f32((e_ocean[i] / g_net).min(80.0)));
+                    }
+                }
+
+                let gamma_net_grid = Grid::from_vec(w, h, gamma_net_data)?;
+                let init_grid = if q_sol.is_none() {
+                    Some(Grid::from_vec(w, h, q_guess_init)?)
+                } else {
+                    None
+                };
+                let guess_ref = q_sol.as_ref().or(init_grid.as_ref());
+
+                // Intermediate Picard passes only need coarse residual accuracy since `γ_net` is
+                // immediately updated; the final pass solves to full `solver_cfg` precision.
+                let pass_solver_cfg = if pass + 1 < MOISTURE_PICARD_PASSES {
+                    PdeSolverConfig {
+                        relative_tolerance: 2.0e-4,
+                        ..solver_cfg
+                    }
+                } else {
+                    solver_cfg
+                };
+
+                let sol = solve_spherical_pde_sequential(
+                    geom,
+                    &SphericalPdeSpec {
+                        advection_form: AdvectionForm::Conservative,
+                        cells: &all_active,
+                        u_mps: &u_q_grid,
+                        v_mps: &v_q_grid,
+                        diffusivity_m2ps: &k_grid,
+                        reaction_inv_s: &gamma_net_grid,
+                        source_per_s: &e_ocean_grid,
+                        initial_guess: guess_ref,
+                    },
+                    pass_solver_cfg,
+                )?
+                .into_converged_field("moisture.transport")?;
+
+                if pass + 1 < MOISTURE_PICARD_PASSES {
+                    let q_s = sol.as_slice();
+                    for i in 0..n {
+                        let q_mm = f64::from(q_s[i]).max(0.0);
+                        let target_rh = relative_humidity_condensation_factor(q_mm, q_sat_air[i]);
+                        rh_factor[i] += PICARD_RELAXATION * (target_rh - rh_factor[i]);
+                        if mask_s[i] == 0 {
+                            let p_mm = q_mm
+                                * (gamma_net_final[i] + gamma_rec_final[i])
+                                * SECONDS_PER_MONTH;
+                            let target_r = budyko_recycle_fraction(
+                                p_mm,
+                                pet_land_mm[i],
+                                cfg.max_evap_recycle_fraction,
+                            );
+                            recycle_frac[i] += PICARD_RELAXATION * (target_r - recycle_frac[i]);
+                        }
+                    }
+                }
+                q_sol = Some(sol);
+            }
+
+            let sol = q_sol.expect("MOISTURE_PICARD_PASSES >= 1");
 
             // Convert to strictly non-negative monthly `q (mm)`, `E (mm/month)`, `P (mm/month)`.
             let mut q_out = Vec::with_capacity(n);
             let mut evap_out = Vec::with_capacity(n);
             let mut precip_out = Vec::with_capacity(n);
             let q_s = sol.as_slice();
-            let gnet_s = gamma_net_grid.as_slice();
             for i in 0..n {
                 let q_mm = f64::from(q_s[i]).max(0.0);
-                let g_net = f64::from(gnet_s[i]);
-                let g_rec = gamma_recycle_data[i];
+                let g_net = gamma_net_final[i];
+                let g_rec = gamma_rec_final[i];
                 let p_mm = q_mm * (g_net + g_rec) * SECONDS_PER_MONTH;
                 let e_mm = (e_ocean[i] + q_mm * g_rec) * SECONDS_PER_MONTH;
                 q_out.push(to_f32(q_mm));
@@ -595,13 +751,15 @@ pub(crate) fn sample_orographic_precip_stencil_mm(
     }
     let barrier_excess_m = (max_upwind_excess_m - 300.0).max(0.0);
 
-    let lift = if w_eff > 0.0 {
-        1.0 + ctx.params.windward_boost_gain * (w_eff / ctx.params.upslope_scale_mps).tanh()
+    // Symmetric gentle-plain deadzone (`EDIT_OROG_SLOPE_DEADZONE_MPS`) so rolling lowlands and
+    // flat coastlines are neither artificially boosted nor rain-shadowed.
+    let up_excess = (w_eff - EDIT_OROG_SLOPE_DEADZONE_MPS).max(0.0);
+    let lift = if up_excess > 0.0 {
+        1.0 + ctx.params.windward_boost_gain * (up_excess / ctx.params.upslope_scale_mps).tanh()
     } else {
         1.0
     };
-    // Ignore tiny gentle-plain slopes (`< 0.012 m/s`) so flat plains don't get false rain shadows.
-    let lee_excess = (-w_eff - 0.012).max(0.0);
+    let lee_excess = (-w_eff - EDIT_OROG_SLOPE_DEADZONE_MPS).max(0.0);
     let lee =
         (-ctx.params.leeward_suppress_gain * (lee_excess / ctx.params.upslope_scale_mps)).exp();
     let shadow = (-ctx.params.shadow_suppress_gain
@@ -992,6 +1150,72 @@ mod tests {
             worst_info.2,
             worst_info.3,
             worst_info.4
+        );
+    }
+
+    #[test]
+    fn budyko_recycling_and_rh_gating_obey_physical_bounds() {
+        let r_max = 0.72;
+        assert_eq!(budyko_recycle_fraction(100.0, 0.0, r_max), 0.0);
+        // Water-limited (arid) recycles more fractionally than energy-limited (very wet),
+        // while staying capped at `r_max`.
+        let r_arid = budyko_recycle_fraction(15.0, 150.0, r_max);
+        let r_mid = budyko_recycle_fraction(150.0, 100.0, r_max);
+        let r_wet = budyko_recycle_fraction(300.0, 60.0, r_max);
+        assert!(r_arid <= r_max + 1.0e-12);
+        assert!(r_arid > r_mid && r_mid > r_wet && r_wet > 0.0);
+
+        // Condensation efficiency rises monotonically with relative humidity and stays bounded.
+        let rh_dry = relative_humidity_condensation_factor(8.0, 50.0);
+        let rh_mid = relative_humidity_condensation_factor(25.0, 50.0);
+        let rh_wet = relative_humidity_condensation_factor(45.0, 50.0);
+        assert!(rh_dry < rh_mid && rh_mid < rh_wet);
+        assert!(rh_dry >= 0.12 && rh_wet <= 2.4);
+    }
+
+    #[test]
+    fn gentle_coastal_slopes_do_not_inflate_edit_grid_precipitation() {
+        // Gentle ramp rising from 0 m to 200 m over 30° longitude (~3000 km) should fall inside
+        // the orographic deadzone so edit-grid downscaling matches synoptic precipitation closely.
+        let edit = Grid::from_fn(256, 128, |x, y| {
+            let lat = crate::grid::lat_deg_for_row(y, 128);
+            let lon = crate::grid::lon_deg_for_col(x, 256);
+            if (35.0..=60.0).contains(&lat) && (-30.0..=30.0).contains(&lon) {
+                let frac = to_f32((lon + 30.0) / 60.0);
+                20.0 + 180.0 * frac
+            } else {
+                -3_000.0_f32
+            }
+        })
+        .unwrap();
+        let world = crate::elevation::WorldElevation::new(edit).unwrap();
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(90, 45),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        let eff = world.effective_grid(0.0);
+        let p_syn = sim.moisture.annual_precip_synoptic_mm();
+        let p_edit = sim
+            .moisture
+            .downscale_annual_precip_mm(&eff)
+            .unwrap()
+            .downsample_area_weighted(90, 45)
+            .unwrap();
+
+        let (mut sum_syn, mut sum_edit) = (0.0_f64, 0.0_f64);
+        for (i, &is_ocean) in sim.ocean_mask.as_slice().iter().enumerate() {
+            if is_ocean == 0 {
+                sum_syn += f64::from(p_syn.as_slice()[i]);
+                sum_edit += f64::from(p_edit.as_slice()[i]);
+            }
+        }
+        let ratio = sum_edit / sum_syn;
+        assert!(
+            (0.95..=1.05).contains(&ratio),
+            "gentle coastal ramp should not distort land precip: P_edit/P_syn={ratio:.3}"
         );
     }
 }

@@ -1051,7 +1051,7 @@ fn summarize_world(
     let hydro_valid = hydrology.is_valid_for(edit_grid.width(), edit_grid.height());
 
     let all_finite = edit_grid.is_all_finite() && climate.is_valid();
-    let mean_conserved = (mean_elevation_m - sim_mean_elevation_m).abs() < 2.0;
+    let land_fraction_conserved = (land_fraction - sim_land_fraction).abs() < 0.03;
     let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
     let has_both = land_fraction > 0.01 && land_fraction < 0.99;
     let sst_bounded = sst_above_freeze && sst_max_c <= 45.0 && max_ocean_speed_mps < 5.0;
@@ -1063,7 +1063,7 @@ fn summarize_world(
     let invariants_passed = all_finite
         && classes_valid
         && hydro_valid
-        && mean_conserved
+        && land_fraction_conserved
         && bounded
         && has_both
         && sst_bounded

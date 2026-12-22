@@ -81,7 +81,7 @@ pub struct Ocean25dConfig {
     pub sst_equator_c: f64,
     /// Radiative-equilibrium SST floor at the winter pole before freezing clamp (`°C`).
     pub sst_pole_c: f64,
-    /// Cosine-latitude power controlling equator-to-pole SST gradient.
+    /// Sine-latitude power controlling equator-to-pole SST gradient (`1 - |sin φ|^p`).
     pub sst_lat_power: f64,
     /// Fraction of axial-tilt declination migrated by the ocean thermal equator.
     pub sst_tilt_migration_factor: f64,
@@ -103,10 +103,10 @@ impl Default for Ocean25dConfig {
             sst_diffusivity_m2ps: 2.0e4,
             sst_restoring_time_s: 220.0 * 86_400.0,
             sst_seasonal_lag_days: 45.0,
-            sst_equator_c: 28.0,
-            sst_pole_c: -6.5,
-            sst_lat_power: 1.60,
-            sst_tilt_migration_factor: 0.36,
+            sst_equator_c: 29.1,
+            sst_pole_c: -11.4,
+            sst_lat_power: 2.45,
+            sst_tilt_migration_factor: 0.28,
             coastal_upwelling_max_c: 4.0,
             coastal_upwelling_reach_m: 700_000.0,
             sea_ice_full_cover_deficit_c: 2.0,
@@ -506,6 +506,10 @@ fn compute_eastern_boundary_upwelling(
 }
 
 /// Radiative-equilibrium ocean temperature `T_eq(φ, m)` (`°C`) before advection & freezing clamp.
+///
+/// Uses a smooth tropical-plateau profile `1 - |sin φ_eff|^p` (`p >= 2` is C² at the thermal
+/// equator) so the tropical warm pool stays broad while mid-to-polar latitudes cool steeply enough
+/// to sustain realistic seasonal sea ice in both hemispheres.
 #[must_use]
 fn radiative_equilibrium_sst_c(
     lat_rad: f64,
@@ -515,9 +519,10 @@ fn radiative_equilibrium_sst_c(
 ) -> f64 {
     let eff_lat =
         (lat_rad - cfg.sst_tilt_migration_factor * dec_ocean_rad).clamp(-0.5 * PI, 0.5 * PI);
-    let cos_eff = eff_lat.cos().max(0.0);
+    let sin_eff = eff_lat.sin().abs().min(1.0);
+    let warmth = 1.0 - sin_eff.powf(cfg.sst_lat_power);
     let span = cfg.sst_equator_c - cfg.sst_pole_c;
-    cfg.sst_pole_c + span * cos_eff.powf(cfg.sst_lat_power) + global_temp_offset_c
+    cfg.sst_pole_c + span * warmth + global_temp_offset_c
 }
 
 #[cfg(test)]
@@ -768,5 +773,47 @@ mod tests {
             }
         }
         assert!(max_ice > 0.5, "expected winter sea ice, max {max_ice}");
+    }
+
+    #[test]
+    fn both_hemispheres_develop_winter_sea_ice_at_high_latitudes() {
+        let edit = Grid::new(64, 32, -4_000.0_f32).unwrap();
+        let world = WorldElevation::new(edit).unwrap();
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(72, 36),
+            &mut NoopObserver,
+        )
+        .unwrap();
+
+        let hemi_ice_fraction = |month: usize, north: bool| -> f64 {
+            let ice = &sim.ocean.sea_ice_fraction_monthly[month];
+            let (mut ice_area, mut band_area) = (0.0_f64, 0.0_f64);
+            for y in 0..ice.height() {
+                let lat = ice.lat_deg(y);
+                let in_band = if north { lat >= 60.0 } else { lat <= -60.0 };
+                if !in_band {
+                    continue;
+                }
+                let area = ice.cell_area_m2(y);
+                for x in 0..ice.width() {
+                    ice_area += f64::from(*ice.get(x, y)) * area;
+                    band_area += area;
+                }
+            }
+            ice_area / band_area
+        };
+
+        let nh_winter = hemi_ice_fraction(1, true);
+        let sh_winter = hemi_ice_fraction(7, false);
+        assert!(
+            nh_winter > 0.35 && sh_winter > 0.35,
+            "expected substantial winter sea ice in both hemispheres: NH={nh_winter:.2}, SH={sh_winter:.2}"
+        );
+        assert!(
+            (nh_winter - sh_winter).abs() < 0.05,
+            "aqua-planet winter sea ice must be symmetric between hemispheres: NH={nh_winter:.2}, SH={sh_winter:.2}"
+        );
     }
 }
