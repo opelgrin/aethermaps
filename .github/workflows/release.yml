@@ -148,14 +148,40 @@ jobs:
           path: installers
           merge-multiple: true
 
-      - name: List assets to publish
-        run: ls -lh installers
+      - name: Collect and verify assets to publish
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          # upload-artifact preserves subdirectories when multiple paths are uploaded (Windows, Linux).
+          while IFS= read -r -d '' file; do
+            dest="release-assets/$(basename "$file")"
+            if [ -e "$dest" ]; then
+              echo "::error::Duplicate installer filename: $dest (from $file)"
+              exit 1
+            fi
+            mv "$file" "$dest"
+          done < <(find installers -type f -print0 | sort -z)
+
+          ls -lh release-assets
+
+          for ext in dmg msi exe AppImage deb rpm; do
+            if ! compgen -G "release-assets/*.${ext}" > /dev/null; then
+              echo "::error::Missing expected installer format: *.${ext}"
+              exit 1
+            fi
+          done
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: AetherMaps ${{ github.ref_name }}
           body_path: release-notes/release_notes.md
-          files: installers/*
+          files: |
+            release-assets/*.dmg
+            release-assets/*.msi
+            release-assets/*.exe
+            release-assets/*.AppImage
+            release-assets/*.deb
+            release-assets/*.rpm
           fail_on_unmatched_files: true
           generate_release_notes: false
