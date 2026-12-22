@@ -4,8 +4,12 @@ import type {
   CellClimateReport,
   DirtyPatch,
   EngineBridge,
+  ErosionProgress,
+  ErosionProgressCb,
+  ErosionRunResult,
   ExportOutcome,
   ExportRequest,
+  GlobalErosionConfig,
   HeightmapImportConfig,
   LayerId,
   LayerRaster,
@@ -30,6 +34,11 @@ interface ErrorPayload {
 type SimStreamEvent =
   | { type: "progress"; progress: SimProgress }
   | { type: "complete"; summary: SimSummary }
+  | { type: "error"; error: string; code?: string };
+
+type ErosionStreamEvent =
+  | { type: "progress"; progress: ErosionProgress }
+  | { type: "complete"; result: ErosionRunResult }
   | { type: "error"; error: string; code?: string };
 
 const DEFAULT_DEV_API_URL = "http://127.0.0.1:41731";
@@ -219,6 +228,48 @@ export class HttpDevBridge implements EngineBridge {
     return summary;
   }
 
+  async runGlobalErosion(
+    config: GlobalErosionConfig,
+    onProgress: ErosionProgressCb,
+  ): Promise<ErosionRunResult> {
+    const resp = await this.postJsonRaw("/api/world/erode", config);
+
+    if (!resp.body) {
+      const text = await resp.text();
+      return parseErosionStreamLines(text.split("\n"), onProgress);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let result: ErosionRunResult | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        result = consumeErosionStreamLines(lines, onProgress, result);
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0) {
+          result = consumeErosionStreamLines([buffer], onProgress, result);
+        }
+        break;
+      }
+    }
+
+    if (!result) {
+      throw new BridgeError(
+        ERROR_CODES.streamInterrupted,
+        "Erosion stream ended without a completion result",
+      );
+    }
+    return result;
+  }
+
   async inspectPoint(lat: number, lon: number): Promise<CellClimateReport> {
     const query = `?lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}`;
     const resp = await this.fetchImpl(`${this.baseUrl}/api/world/inspect${query}`);
@@ -282,11 +333,48 @@ function parseSimulationStreamLines(
   const summary = consumeStreamLines(lines, onProgress, null);
   if (!summary) {
     throw new BridgeError(
-        ERROR_CODES.streamInterrupted,
-        "Simulation stream ended without a completion summary",
-      );
+      ERROR_CODES.streamInterrupted,
+      "Simulation stream ended without a completion summary",
+    );
   }
   return summary;
+}
+
+function consumeErosionStreamLines(
+  lines: readonly string[],
+  onProgress: ErosionProgressCb,
+  currentResult: ErosionRunResult | null,
+): ErosionRunResult | null {
+  let result = currentResult;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const event = JSON.parse(trimmed) as ErosionStreamEvent;
+    if (event.type === "progress") {
+      onProgress(event.progress);
+    } else if (event.type === "complete") {
+      result = event.result;
+    } else if (event.type === "error") {
+      throw new BridgeError(event.code ?? ERROR_CODES.unknown, event.error);
+    }
+  }
+  return result;
+}
+
+function parseErosionStreamLines(
+  lines: readonly string[],
+  onProgress: ErosionProgressCb,
+): ErosionRunResult {
+  const result = consumeErosionStreamLines(lines, onProgress, null);
+  if (!result) {
+    throw new BridgeError(
+      ERROR_CODES.streamInterrupted,
+      "Erosion stream ended without a completion result",
+    );
+  }
+  return result;
 }
 
 async function assertOk(resp: Response): Promise<void> {

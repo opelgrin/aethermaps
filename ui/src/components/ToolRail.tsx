@@ -4,6 +4,7 @@ import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  Droplets,
   Equal,
   Hand,
   HelpCircle,
@@ -11,6 +12,7 @@ import {
   Minus,
   Mountain,
   PanelRight,
+  Sparkles,
   Waves,
 } from "lucide-react";
 
@@ -22,9 +24,11 @@ import type { ViewMode } from "../webgl/types";
 interface ToolRailProps {
   viewMode: ViewMode;
   activeTool: ActiveTool;
+  erosionPopoverOpen: boolean;
   layersPopoverOpen: boolean;
   rightPanelOpen: boolean;
   onSelectTool: (tool: ActiveTool) => void;
+  onToggleErosionPopover: () => void;
   onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
   onOpenShortcuts: () => void;
@@ -37,14 +41,17 @@ const BRUSH_ICONS: Record<BrushKind, ReactNode> = {
   flatten: <Minus className="h-4 w-4" />,
   smooth: <Waves className="h-4 w-4" />,
   mountain_ridge: <Mountain className="h-4 w-4" />,
+  erode: <Droplets className="h-4 w-4" />,
 };
 
 export const ToolRail = memo(function ToolRail({
   viewMode,
   activeTool,
+  erosionPopoverOpen,
   layersPopoverOpen,
   rightPanelOpen,
   onSelectTool,
+  onToggleErosionPopover,
   onToggleLayersPopover,
   onToggleRightPanel,
   onOpenShortcuts,
@@ -87,6 +94,18 @@ export const ToolRail = memo(function ToolRail({
         ))}
 
         <div className="my-1 h-px w-5 bg-line" />
+
+        <RailButton
+          testId="toggle-erosion-btn"
+          active={erosionPopoverOpen}
+          subtleActive
+          label="Global Erosion"
+          hotkey="E"
+          description="Run hydraulic & thermal erosion pass across the whole planet"
+          onClick={onToggleErosionPopover}
+        >
+          <Sparkles className="h-4 w-4" />
+        </RailButton>
 
         <RailButton
           testId="toggle-layers-btn"

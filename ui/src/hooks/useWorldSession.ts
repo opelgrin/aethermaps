@@ -6,7 +6,10 @@ import type {
   CellClimateReport,
   DirtyPatch,
   EngineBridge,
+  ErosionProgress,
   ExportRequest,
+  GlobalErosionConfig,
+  GlobalErosionSummary,
   HeightmapImportConfig,
   LayerId,
   LayerRaster,
@@ -142,6 +145,9 @@ export function useWorldSession({
   const [simRunning, setSimRunning] = useState(false);
   const [simProgress, setSimProgress] = useState<SimProgress | null>(null);
   const [simSummary, setSimSummary] = useState<SimSummary | null>(null);
+  const [eroding, setEroding] = useState(false);
+  const [erosionProgress, setErosionProgress] = useState<ErosionProgress | null>(null);
+  const [lastErosionSummary, setLastErosionSummary] = useState<GlobalErosionSummary | null>(null);
   const [pinnedPoint, setPinnedPoint] = useState<{ lat: number; lon: number } | null>(null);
   const [inspection, setInspection] = useState<CellClimateReport | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -152,6 +158,7 @@ export function useWorldSession({
   const monthReqIdRef = useRef(0);
   const inspectReqIdRef = useRef(0);
   const simRunningRef = useRef(false);
+  const erodingRef = useRef(false);
   const brushQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingBrushRef = useRef<{ session: number; stroke: BrushStroke } | null>(null);
   // Month whose wind field was last requested (set before awaiting, so concurrent callers dedupe)
@@ -630,6 +637,7 @@ export function useWorldSession({
               : undefined,
         lock: brushSettings.lock,
         stroke_id: stamp.strokeId,
+        erosion_mode: activeTool === "erode" ? brushSettings.erosionMode : undefined,
       };
 
       const session = worldSessionRef.current;
@@ -700,6 +708,8 @@ export function useWorldSession({
       setSelectedMonth(null);
       setTimelinePlaying(false);
       setSimSummary(null);
+      setLastErosionSummary(null);
+      setErosionProgress(null);
       setLakeMask(null);
       setRivers(null);
       setWindField(null);
@@ -945,6 +955,46 @@ export function useWorldSession({
     [bridge, reportError],
   );
 
+  const handleRunGlobalErosion = useCallback(
+    async (config: GlobalErosionConfig) => {
+      if (erodingRef.current || simRunningRef.current || !metaRef.current) return;
+      await flushPendingParams();
+
+      const session = worldSessionRef.current;
+      erodingRef.current = true;
+      setEroding(true);
+      setErosionProgress(null);
+      setErrorMessage(null);
+      try {
+        const result = await bridge.runGlobalErosion(config, (progress) => {
+          if (session === worldSessionRef.current) {
+            setErosionProgress(progress);
+          }
+        });
+        if (session !== worldSessionRef.current) return;
+
+        applyMeta(result.meta);
+        setTerrainDirty(true);
+        setProjectDirty(true);
+        setLastErosionSummary(result.summary);
+        await reloadElevation(session, activeLayerRef.current === "elevation");
+
+        const rainLabel = result.summary.used_simulated_rain ? "rain-weighted" : "uniform";
+        onShowToast(
+          `Eroded terrain (${Math.round(result.summary.elapsed_ms)} ms · ${rainLabel})`,
+        );
+      } catch (err) {
+        if (!isCancelledError(err) && session === worldSessionRef.current) {
+          reportError(err);
+        }
+      } finally {
+        erodingRef.current = false;
+        setEroding(false);
+      }
+    },
+    [applyMeta, bridge, flushPendingParams, onShowToast, reloadElevation, reportError],
+  );
+
   const handleRunExport = useCallback(
     async (req: ExportRequest) => {
       await flushPendingParams();
@@ -1011,12 +1061,16 @@ export function useWorldSession({
     simProgress,
     simSummary,
     simStale,
+    eroding,
+    erosionProgress,
+    lastErosionSummary,
     pinnedPoint,
     inspection,
     errorMessage,
     handleSelectLayer,
     handleSelectMonth,
     handleSimulate,
+    handleRunGlobalErosion,
     handleInspectPoint,
     handleBrushStamp,
     handleUndo,

@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { X } from "lucide-react";
 
-import type { BrushKind, BrushLock } from "../bridge";
+import type { BrushKind, BrushLock, ErosionBrushMode } from "../bridge";
 import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { BrushFalloff, BrushSettings } from "../lib/hotkeys";
 import { useUnitSystem } from "../hooks/useUnitSystem";
@@ -25,6 +25,16 @@ const LOCK_OPTIONS: readonly { value: BrushLock; label: string }[] = [
   { value: "none", label: "All" },
   { value: "land_only", label: "Land" },
   { value: "ocean_only", label: "Ocean" },
+];
+
+const EROSION_MODE_OPTIONS: readonly {
+  value: ErosionBrushMode;
+  label: string;
+  title: string;
+}[] = [
+  { value: "combined", label: "Both", title: "Hydraulic gullies + light thermal weathering" },
+  { value: "hydraulic", label: "Water", title: "Hydraulic droplets carving gullies & fans" },
+  { value: "thermal", label: "Talus", title: "Thermal talus-angle slope weathering" },
 ];
 
 export const BrushOptionsBar = memo(function BrushOptionsBar({
@@ -87,6 +97,30 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
           valueWidthClass="w-16 text-verdigris"
           onChange={(targetElevationM) => onChange({ ...settings, targetElevationM })}
         />
+      )}
+
+      {brushKind === "erode" && (
+        <div
+          data-testid="erosion-brush-mode"
+          className="flex items-center gap-0.5 rounded-sm border border-line bg-sunken p-0.5 text-[11px]"
+        >
+          {EROSION_MODE_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              data-testid={`erosion-mode-${opt.value}`}
+              title={opt.title}
+              onClick={() => onChange({ ...settings, erosionMode: opt.value })}
+              className={`rounded-xs px-1.5 py-0.5 font-medium transition ${
+                settings.erosionMode === opt.value
+                  ? "bg-verdigris-soft text-verdigris"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
       )}
 
       {/* Falloff */}

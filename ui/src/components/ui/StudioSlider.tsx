@@ -12,6 +12,7 @@ interface StudioSliderProps {
   layout?: "stacked" | "inline";
   trackWidthClass?: string;
   valueWidthClass?: string;
+  disabled?: boolean;
   onChange: (value: number) => void;
 }
 
@@ -27,6 +28,7 @@ export function StudioSlider({
   layout = "stacked",
   trackWidthClass = "w-full",
   valueWidthClass = "",
+  disabled = false,
   onChange,
 }: StudioSliderProps) {
   const formatted =
@@ -40,11 +42,12 @@ export function StudioSlider({
 
   const sliderControl = (
     <Slider.Root
-      className={`relative flex h-4 touch-none items-center select-none ${trackWidthClass}`}
+      className={`relative flex h-4 touch-none items-center select-none data-[disabled]:opacity-50 ${trackWidthClass}`}
       value={[value]}
       min={min}
       max={max}
       step={step}
+      disabled={disabled}
       onValueChange={(vals) => {
         const next = vals[0];
         if (next !== undefined) {

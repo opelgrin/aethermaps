@@ -102,7 +102,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
           <span className="truncate">Space+drag pan · [ ] radius · V inspect · Tab zen</span>
         ) : (
           <span className="truncate">
-            Drag pan/orbit · Click inspect · 1–6 brushes · Tab zen · ? hotkeys
+            Drag pan/orbit · Click inspect · 1–7 brushes · E erosion · Tab zen · ? hotkeys
           </span>
         )}
         {meta && (

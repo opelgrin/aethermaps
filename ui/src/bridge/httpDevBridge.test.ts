@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   BridgeError,
+  DEFAULT_GLOBAL_EROSION_CONFIG,
   DEFAULT_PLANET_PARAMS,
   decodeDirtyPatchWire,
   decodeLayerWire,
@@ -12,7 +13,7 @@ import {
   rasterAsFloat32,
   toBridgeError,
 } from "./index";
-import type { SimProgress, SimSummary, WorldMeta } from "./types";
+import type { ErosionProgress, ErosionRunResult, SimProgress, SimSummary, WorldMeta } from "./types";
 
 describe("HttpDevBridge", () => {
   it("fetches WorldMeta and raw Float32Array binary layers", async () => {
@@ -293,5 +294,59 @@ describe("HttpDevBridge", () => {
     expect(patch.canUndo).toBe(true);
     expect(patch.canRedo).toBe(false);
     expect(Array.from(patch.elevation)).toEqual([-100, 0, 250, 1500]);
+  });
+
+  it("streams NDJSON global erosion progress events and resolves ErosionRunResult", async () => {
+    const result: ErosionRunResult = {
+      meta: {
+        name: "Cordillera",
+        engine_id: "aether-2.5d",
+        engine_version: "0.1.0",
+        edit_width: 1024,
+        edit_height: 512,
+        sim_width: 180,
+        sim_height: 90,
+        params: DEFAULT_PLANET_PARAMS,
+        has_simulation: true,
+        simulation_stale: true,
+        terrain_revision: 5,
+        min_elevation_m: -4000,
+        max_elevation_m: 5800,
+        land_fraction: 0.3,
+        undo_depth: 1,
+        redo_depth: 0,
+        bookmarks: [],
+      },
+      summary: {
+        iterations: 16,
+        elapsed_ms: 210.4,
+        mean_abs_delta_m: 52.3,
+        max_incision_m: 1420.0,
+        max_deposition_m: 380.0,
+        used_simulated_rain: true,
+      },
+    };
+    const p1: ErosionProgress = {
+      iteration: 1,
+      total_iterations: 16,
+      fraction: 0.0625,
+      message: "Eroding terrain (1/16)…",
+    };
+    const body = [
+      JSON.stringify({ type: "progress", progress: p1 }),
+      JSON.stringify({ type: "complete", result }),
+    ].join("\n");
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      expect(String(input)).toContain("/api/world/erode");
+      expect(init?.method).toBe("POST");
+      return new Response(body, { status: 200 });
+    });
+
+    const seen: ErosionProgress[] = [];
+    const bridge = new HttpDevBridge("http://127.0.0.1:41731", fetchMock);
+    const out = await bridge.runGlobalErosion(DEFAULT_GLOBAL_EROSION_CONFIG, (p) => seen.push(p));
+    expect(seen).toEqual([p1]);
+    expect(out).toEqual(result);
   });
 });

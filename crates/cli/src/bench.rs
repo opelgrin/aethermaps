@@ -410,6 +410,7 @@ fn run_worker_phase(
                         lock: BrushLock::None,
                         stroke_id: Some(stroke_id),
                         seed: Some(42),
+                        erosion_mode: aether_engine::ErosionBrushMode::Combined,
                     })?;
                     *sample = elapsed_ms(t0);
                     std::hint::black_box(wire);
@@ -441,6 +442,7 @@ fn run_worker_phase(
                     lock: BrushLock::None,
                     stroke_id: Some(stroke_id + i),
                     seed: None,
+                    erosion_mode: aether_engine::ErosionBrushMode::Combined,
                 })?;
                 std::hint::black_box(patch);
             }

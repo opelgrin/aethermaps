@@ -7,6 +7,7 @@ pub mod climate;
 pub mod climate_25d;
 pub mod edit_products;
 pub mod elevation;
+pub mod erosion;
 pub mod error;
 pub mod export;
 pub mod grid;
@@ -44,6 +45,10 @@ pub use edit_products::{
     compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
 };
 pub use elevation::WorldElevation;
+pub use erosion::{
+    ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, GlobalErosionConfig,
+    GlobalErosionSummary, NoopErosionObserver, erode_global,
+};
 pub use error::{CODE_BAD_REQUEST, CODE_INTERNAL, CODE_NOT_FOUND, EngineError, ErrorPayload};
 pub use export::{
     BundleEncoding, BundleResolution, CachedEditClimate, ExportBytesResult, ExportFormat,
@@ -78,10 +83,10 @@ pub use terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
 pub use world_state::{
-    CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
-    NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot,
-    TerrainPreviewRequest, WorldMeta, WorldState, execute_simulation,
-    generate_terrain_preview_wire,
+    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LayerBinary, LayerDtype,
+    LayerGridKind, LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary,
+    SimulationOutput, SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState,
+    execute_global_erosion, execute_simulation, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

@@ -6,10 +6,11 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use aether_engine::{
-    BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErrorPayload,
-    ExportReport, ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, PlanetParams,
-    RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest, ViewportBookmark, WorldMeta,
-    WorldSession, WorldState, generate_terrain_preview_wire, has_extension,
+    BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErosionRunResult,
+    ErrorPayload, ExportReport, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
+    NewWorldSpec, PlanetParams, RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest,
+    ViewportBookmark, WorldMeta, WorldSession, WorldState, generate_terrain_preview_wire,
+    has_extension,
 };
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -20,6 +21,8 @@ use tauri::{AppHandle, Emitter, State};
 
 /// Event name emitted to the frontend with [`aether_engine::SimProgressEvent`] payloads.
 pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
+/// Event name emitted to the frontend with [`aether_engine::ErosionProgress`] payloads.
+pub const EROSION_PROGRESS_EVENT: &str = "erosion-progress";
 /// Event name emitted to the frontend when a native OS menu bar item is triggered.
 pub const MENU_ACTION_EVENT: &str = "menu-action";
 /// Event name emitted when the OS asks an already-running app to open a `.aether` file.
@@ -154,6 +157,20 @@ async fn run_simulation(
     run_session_task(&state, move |session| {
         session.run_simulation(params, sim_config, |event| {
             let _ = app.emit(SIM_PROGRESS_EVENT, event);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn run_global_erosion(
+    app: AppHandle,
+    state: SessionState<'_>,
+    config: GlobalErosionConfig,
+) -> CommandResult<ErosionRunResult> {
+    run_session_task(&state, move |session| {
+        session.run_global_erosion(config, |progress| {
+            let _ = app.emit(EROSION_PROGRESS_EVENT, progress);
         })
     })
     .await
@@ -513,6 +530,7 @@ pub fn run() {
             load_project_path,
             take_launch_open_path,
             export_file,
+            run_global_erosion,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AetherMaps desktop shell");
