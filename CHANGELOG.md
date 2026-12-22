@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- `aether-cli validate` now compares simulated Earth with the ERA5 1991–2020 climatology by region (precipitation, evaporation, temperature, precipitable water, sea surface temperature, and sea ice).
+
 ### Changed
 - macOS builds are now ad-hoc signed. They are still not notarized, so macOS asks you to allow the app once in *System Settings → Privacy & Security*.
 - Clarified that macOS installers support Apple Silicon only. Intel Macs are not officially supported or tested, but can try building from source.

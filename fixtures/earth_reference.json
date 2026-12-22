@@ -69,6 +69,23 @@
       "ICE_CAP": 14
     }
   },
+  "era5_climatology": {
+    "file": "earth_era5_monthly_180x90.png",
+    "width": 180,
+    "height": 90,
+    "layout": "8-bit greyscale tiles stacked vertically: every field in order, 12 months (Jan..Dec) each; within a tile row 0 = North, col 0 = West",
+    "formula": "code 0 = no data; f = (code - 1) / 254, squared when sqrt is true; value = min + f * (max - min)",
+    "source": "ERA5 1991-2020 monthly means (Copernicus Climate Data Store, reanalysis-era5-single-levels-monthly-means), area-averaged from 1 deg onto the 180x90 reference grid",
+    "attribution": "Contains modified Copernicus Climate Change Service information. Neither the European Commission nor ECMWF is responsible for any use of it.",
+    "fields": [
+      { "name": "air_temperature_c", "min": -65.0, "max": 45.0 },
+      { "name": "precipitation_mm", "min": 0.0, "max": 1000.0, "sqrt": true },
+      { "name": "sea_surface_temperature_c", "min": -3.0, "max": 35.0 },
+      { "name": "sea_ice_fraction", "min": 0.0, "max": 1.0 },
+      { "name": "evaporation_mm", "min": -20.0, "max": 380.0 },
+      { "name": "precipitable_water_mm", "min": 0.0, "max": 70.0 }
+    ]
+  },
   "landmarks": [
     {
       "name": "amazon_manaus",

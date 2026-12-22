@@ -102,7 +102,7 @@ aethermaps-next/
 │   └── cli/        # Headless CLI: validate, diff, bench, export, serve-dev, palette-ts, PNG atlases
 ├── src-tauri/      # Thin Tauri v2 desktop shell (WorldSession, binary IPC, native menus)
 ├── ui/             # Vite + React + TypeScript + WebGL2 frontend + Playwright visual tests
-├── fixtures/       # Compact Earth elevation, Köppen/zone references, and landmark definitions
+├── fixtures/       # Compact Earth elevation, Köppen/zone and ERA5 references, and landmark definitions
 └── docs/           # ARCHITECTURE.md, ROADMAP.md, TESTING.md
 ```
 
@@ -151,3 +151,5 @@ After editing any color ramp in `crates/engine/src/palette.rs`, class display na
 ## License
 
 Released under the [MIT License](LICENSE).
+
+`fixtures/earth_era5_monthly_180x90.png` contains modified Copernicus Climate Change Service information (ERA5). Neither the European Commission nor ECMWF is responsible for any use of it.
