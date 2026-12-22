@@ -18,13 +18,15 @@ Download the latest installer from [GitHub Releases](https://github.com/opelgrin
 
 | Platform | Installer Formats |
 |---|---|
-| **macOS** | `.dmg` |
-| **Windows** | `.msi`, `.exe` (NSIS) |
-| **Linux** | `.AppImage`, `.deb`, `.rpm` |
+| **macOS** (Apple Silicon) | `.dmg` |
+| **Windows** (x64) | `.msi`, `.exe` (NSIS) |
+| **Linux** (x86_64) | `.AppImage`, `.deb`, `.rpm` |
 
-> **Note:** Pre-1.0 installers are **unsigned**.
-> - **macOS:** Gatekeeper may warn on first launch; right-click the app and choose **Open** (or allow it in *System Settings → Privacy & Security*).
-> - **Windows:** SmartScreen may warn on first run; click **More info → Run anyway**.
+> **Intel Macs** are not officially supported or tested, but you can try [building from source](#building-from-source).
+
+> **First launch:** Pre-1.0 installers are not signed with a verified developer certificate, so your system may block them once.
+> - **macOS:** Try to open the app, then go to *System Settings → Privacy & Security* and click **Open Anyway**.
+> - **Windows:** If SmartScreen warns, click **More info → Run anyway**.
 
 If no release is posted yet for your platform, see [Building from Source](#building-from-source) below.
 
@@ -59,7 +61,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the mathematical details,
 
 ### Prerequisites
 
-- Rust stable toolchain (edition 2024)
+- Rust via [`rustup`](https://rustup.rs) (the version pinned in `rust-toolchain.toml` is used automatically)
 - Node.js & `pnpm` (for `ui/`)
 - [`just`](https://github.com/casey/just) (optional, recommended for workflow recipes)
 - Tauri v2 OS dependencies if building the desktop shell (on Linux: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `pkg-config`)
@@ -142,6 +144,7 @@ After editing any color ramp in `crates/engine/src/palette.rs`, class display na
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Current milestones and post-MVP plans
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Design charter, coordinate invariants, 5-stage physics, performance targets, and IPC
 - [`docs/TESTING.md`](docs/TESTING.md) — Testing philosophy, high-value invariants, and verification tiers
+- [`docs/RELEASING.md`](docs/RELEASING.md) — Dry runs, publishing a release, and recovering from a failed one
 - [`CHANGELOG.md`](CHANGELOG.md) — Project history and notable changes
 - [`AGENTS.md`](AGENTS.md) — Engineering rules and verification workflow for contributors and AI agents
 
