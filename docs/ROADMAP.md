@@ -152,14 +152,14 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 ### 3.4 Versioning, Cross-Platform Packaging & GitHub Releases
 - **Versioning (`0.x.y` pre-1.0) & release prep:**
   - Keep `Cargo.toml` (`[workspace.package] version`) as the canonical SemVer version (`CLIMATE_ENGINE_25D_VERSION` derives from `env!("CARGO_PKG_VERSION")`; keep `AETHER_PROJECT_SCHEMA_VERSION` independent for save-format compatibility).
-  - Keep `src-tauri/tauri.conf.json` (or omit `"version"` so Tauri inherits from `src-tauri/Cargo.toml`) and `ui/package.json` in sync.
-  - Add a `just release <X.Y.Z>` recipe to bump manifest versions (+ `Cargo.lock`), roll `[Unreleased]` → `[X.Y.Z]` in `CHANGELOG.md`, commit, and tag `v<X.Y.Z>` on `main` (keep non-release milestone tags like `phase-1-climate-frozen` distinct from `v*` release tags).
+  - Omit `version` from `src-tauri/tauri.conf.json` (Tauri inherits it from `src-tauri/Cargo.toml`) and `ui/package.json`, so there is nothing to keep in sync.
+  - Add a `just release <X.Y.Z>` recipe to bump the version (+ `Cargo.lock`), roll `[Unreleased]` → `[X.Y.Z]` in `CHANGELOG.md`, commit, and tag `v<X.Y.Z>` on `main` (keep non-release milestone tags like `phase-1-climate-frozen` distinct from `v*` release tags).
 - Enable `bundle.active` in `src-tauri/tauri.conf.json`, generate full platform icon sets (`.icns`, `.ico`, multi-size PNGs), and populate bundle metadata (category, license, copyright, description).
 - Configure installers:
-  - **macOS:** `.dmg`
+  - **macOS (Apple Silicon only):** `.dmg`, ad-hoc signed
   - **Windows:** `.msi` / NSIS `.exe`
   - **Linux:** `.AppImage`, `.deb`, and `.rpm` (confirm `rpmbuild` availability in CI)
-- Add a tag-triggered (`v*`) GitHub Actions release workflow that verifies the tag is on `main` and matches `Cargo.toml` / `tauri.conf.json` / `ui/package.json`, builds unsigned cross-platform installers, and publishes a GitHub Release with notes from `CHANGELOG.md` (with clear macOS Gatekeeper / Windows SmartScreen notes; code signing, notarization, and auto-updater are deferred post-Phase 3).
+- Add a tag-triggered (`v*`) GitHub Actions release workflow that verifies the tag is on `main` and matches `Cargo.toml`, runs the full CI suite, builds cross-platform installers, and publishes a GitHub Release with notes from `CHANGELOG.md` (with clear macOS Gatekeeper / Windows SmartScreen notes; Developer ID / Windows code signing, notarization, and auto-updater are deferred post-Phase 3). A manual run of the same workflow is a dry run that never publishes; see [`RELEASING.md`](RELEASING.md).
 
 ### Phase 3 Release Gate
 - [ ] `4096×2048` profile recorded with no OOM/hang and `MAX_TEXTURE_SIZE` guard verified.

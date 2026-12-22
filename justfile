@@ -42,7 +42,7 @@ desktop-build:
 desktop-bundle:
     ./ui/node_modules/.bin/tauri build
 
-# Prepare a release on main: bump versions, update Cargo.lock, roll CHANGELOG, commit, and tag v<version>
+# Prepare a release on main: bump version, update Cargo.lock, roll CHANGELOG, commit, and tag v<version>
 release version:
     python3 scripts/release.py prepare {{version}}
 

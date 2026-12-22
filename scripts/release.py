@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import json
 import re
 import subprocess
 import sys
@@ -13,8 +12,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "Cargo.toml"
-TAURI_CONF = ROOT / "src-tauri" / "tauri.conf.json"
-UI_PACKAGE = ROOT / "ui" / "package.json"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
@@ -27,16 +24,17 @@ INSTALL_NOTES = """\
 
 ---
 
-### Downloads & Unsigned Build Notes
+### Downloads
 
-Choose the installer for your platform below:
-- **macOS:** `.dmg`
-- **Windows:** `.msi` or `.exe` (NSIS)
-- **Linux:** `.AppImage`, `.deb`, or `.rpm`
+- **macOS (Apple Silicon only):** `.dmg`
+- **Windows (x64):** `.msi` or `.exe` (NSIS)
+- **Linux (x86_64):** `.AppImage`, `.deb`, or `.rpm`
 
-> **Unsigned pre-1.0 builds:** These installers are not yet code-signed or notarized.
-> - **macOS:** If Gatekeeper warns on first launch, right-click the app and choose **Open** (or allow it in *System Settings → Privacy & Security*).
-> - **Windows:** If SmartScreen warns on first run, click **More info → Run anyway**.
+Intel Macs are not officially supported or tested, but you can try [building from source](https://github.com/opelgrin/aethermaps-next#building-from-source).
+
+> **First launch:** Pre-1.0 installers are not signed with a verified developer certificate, so your system may block them once.
+> - **macOS:** Try to open the app, then go to *System Settings → Privacy & Security* and click **Open Anyway**.
+> - **Windows:** If SmartScreen warns, click **More info → Run anyway**.
 """
 
 
@@ -50,24 +48,11 @@ def run(cmd: list[str], *, check: bool = True, capture: bool = False) -> subproc
     )
 
 
-def read_versions() -> dict[str, str]:
-    cargo_text = CARGO_TOML.read_text(encoding="utf-8")
-    match = WORKSPACE_SECTION_RE.search(cargo_text)
+def read_version() -> str:
+    match = WORKSPACE_SECTION_RE.search(CARGO_TOML.read_text(encoding="utf-8"))
     if not match:
         raise SystemExit("Could not find [workspace.package] version in Cargo.toml")
-    cargo_version = match.group(2)
-
-    tauri_data = json.loads(TAURI_CONF.read_text(encoding="utf-8"))
-    tauri_version = str(tauri_data.get("version", ""))
-
-    ui_data = json.loads(UI_PACKAGE.read_text(encoding="utf-8"))
-    ui_version = str(ui_data.get("version", ""))
-
-    return {
-        "Cargo.toml": cargo_version,
-        "src-tauri/tauri.conf.json": tauri_version,
-        "ui/package.json": ui_version,
-    }
+    return match.group(2)
 
 
 def validate_version(raw: str) -> str:
@@ -77,34 +62,12 @@ def validate_version(raw: str) -> str:
     return version
 
 
-def update_manifests(version: str) -> None:
-    cargo_text = CARGO_TOML.read_text(encoding="utf-8")
-    new_cargo_text, count = WORKSPACE_SECTION_RE.subn(rf"\g<1>{version}\g<3>", cargo_text, count=1)
+def update_version(version: str) -> None:
+    text = CARGO_TOML.read_text(encoding="utf-8")
+    new_text, count = WORKSPACE_SECTION_RE.subn(rf"\g<1>{version}\g<3>", text, count=1)
     if count != 1:
         raise SystemExit("Failed to update [workspace.package] version in Cargo.toml")
-    CARGO_TOML.write_text(new_cargo_text, encoding="utf-8")
-
-    tauri_text = TAURI_CONF.read_text(encoding="utf-8")
-    new_tauri_text, count = re.subn(
-        r'("version"\s*:\s*")[^"]+(")',
-        rf"\g<1>{version}\g<2>",
-        tauri_text,
-        count=1,
-    )
-    if count != 1:
-        raise SystemExit("Failed to update version in src-tauri/tauri.conf.json")
-    TAURI_CONF.write_text(new_tauri_text, encoding="utf-8")
-
-    ui_text = UI_PACKAGE.read_text(encoding="utf-8")
-    new_ui_text, count = re.subn(
-        r'("version"\s*:\s*")[^"]+(")',
-        rf"\g<1>{version}\g<2>",
-        ui_text,
-        count=1,
-    )
-    if count != 1:
-        raise SystemExit("Failed to update version in ui/package.json")
-    UI_PACKAGE.write_text(new_ui_text, encoding="utf-8")
+    CARGO_TOML.write_text(new_text, encoding="utf-8")
 
 
 def roll_changelog(version: str, release_date: str) -> None:
@@ -124,35 +87,31 @@ def roll_changelog(version: str, release_date: str) -> None:
     CHANGELOG.write_text(updated, encoding="utf-8")
 
 
-def extract_changelog_section(version: str) -> str:
+def extract_changelog_section(name: str) -> str:
     text = CHANGELOG.read_text(encoding="utf-8")
     pattern = re.compile(
-        rf"^## \[{re.escape(version)}\](?: - [^\n]+)?\n(.*?)(?=^## \[|\Z)",
+        rf"^## \[{re.escape(name)}\](?: - [^\n]+)?\n(.*?)(?=^## \[|\Z)",
         re.MULTILINE | re.DOTALL,
     )
     match = pattern.search(text)
-    if not match:
-        raise SystemExit(f"Could not find section for [{version}] in CHANGELOG.md")
+    if not match or not match.group(1).strip():
+        raise SystemExit(f"CHANGELOG.md has no entries under [{name}]")
     return match.group(1).strip()
 
 
 def cmd_verify(args: argparse.Namespace) -> None:
     expected = validate_version(args.tag)
-    versions = read_versions()
-    mismatches = {name: ver for name, ver in versions.items() if ver != expected}
-    if mismatches:
-        details = ", ".join(f"{name}={ver}" for name, ver in mismatches.items())
-        raise SystemExit(f"Version mismatch for tag {args.tag!r} (expected {expected}): {details}")
-    print(f"All manifest versions match {expected}: {versions}")
+    actual = read_version()
+    if actual != expected:
+        raise SystemExit(f"Version mismatch: tag {args.tag!r} but Cargo.toml has {actual}")
+    print(f"Cargo.toml version matches {expected}")
 
 
 def cmd_notes(args: argparse.Namespace) -> None:
     version = validate_version(args.tag)
     body = extract_changelog_section(version)
-    if not body:
-        body = f"Release v{version}."
     if args.with_install_notes:
-        body = f"{body}{INSTALL_NOTES}"
+        body = f"{body}\n{INSTALL_NOTES}"
     print(body)
 
 
@@ -172,24 +131,16 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     if existing:
         raise SystemExit(f"Tag {tag} already exists.")
 
+    extract_changelog_section("Unreleased")  # Fail before editing anything if there are no notes.
+
     today = dt.date.today().isoformat()
-    update_manifests(version)
+    update_version(version)
     roll_changelog(version, today)
 
     # Refresh Cargo.lock for workspace crates only (offline-friendly).
     run(["cargo", "update", "--workspace", "--offline"])
 
-    run(
-        [
-            "git",
-            "add",
-            "Cargo.toml",
-            "Cargo.lock",
-            "src-tauri/tauri.conf.json",
-            "ui/package.json",
-            "CHANGELOG.md",
-        ]
-    )
+    run(["git", "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
     run(["git", "commit", "-m", f"chore(release): {tag}"])
     run(["git", "tag", "-a", tag, "-m", f"AetherMaps {tag}"])
 
@@ -201,7 +152,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="AetherMaps release helper")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_verify = sub.add_parser("verify", help="Verify tag matches all manifest versions")
+    p_verify = sub.add_parser("verify", help="Verify tag matches the Cargo.toml version")
     p_verify.add_argument("tag", help="Release tag (e.g. v0.1.0)")
     p_verify.set_defaults(func=cmd_verify)
 
@@ -210,11 +161,11 @@ def main() -> None:
     p_notes.add_argument(
         "--with-install-notes",
         action="store_true",
-        help="Append download formats and unsigned-build notes",
+        help="Append download formats and first-launch notes",
     )
     p_notes.set_defaults(func=cmd_notes)
 
-    p_prepare = sub.add_parser("prepare", help="Bump versions, roll CHANGELOG, commit, and tag")
+    p_prepare = sub.add_parser("prepare", help="Bump version, roll CHANGELOG, commit, and tag")
     p_prepare.add_argument("version", help="SemVer version (e.g. 0.1.0)")
     p_prepare.set_defaults(func=cmd_prepare)
 

@@ -1,0 +1,5 @@
+# Pinned so a new Rust release cannot break CI (Clippy runs with `-D warnings`). Bump deliberately.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

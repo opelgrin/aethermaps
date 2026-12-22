@@ -1,9 +1,12 @@
 name: Release
 
+# Pushing a `v*` tag publishes a release. A manual run is a dry run: it builds and checks
+# every installer but never publishes. See docs/RELEASING.md.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,40 +16,38 @@ env:
 
 jobs:
   verify:
-    name: Verify Tag, Versions & Release Notes
+    name: Verify Tag, Version & Release Notes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Verify tag is on main
+        if: github.event_name == 'push'
         run: |
-          git fetch origin main
           if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
             echo "::error::Release tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on origin/main"
             exit 1
           fi
 
-      - name: Verify manifest versions match tag
-        run: python3 scripts/release.py verify "${GITHUB_REF_NAME}"
+      - name: Verify version and release notes
+        if: github.event_name == 'push'
+        run: |
+          python3 scripts/release.py verify "${GITHUB_REF_NAME}"
+          python3 scripts/release.py notes "${GITHUB_REF_NAME}"
 
-      - name: Extract release notes from CHANGELOG.md
-        run: python3 scripts/release.py notes "${GITHUB_REF_NAME}" --with-install-notes > release_notes.md
-
-      - name: Upload release notes
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: release_notes.md
-          retention-days: 1
-          if-no-files-found: error
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: Build (${{ matrix.label }})
-    needs: verify
+    needs: [verify, ci]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -54,27 +55,15 @@ jobs:
           - label: macOS
             os: macos-latest
             bundles: dmg
-            artifact_name: installers-macos
-            artifact_path: |
-              target/release/bundle/dmg/*.dmg
           - label: Windows
             os: windows-latest
             bundles: msi,nsis
-            artifact_name: installers-windows
-            artifact_path: |
-              target/release/bundle/msi/*.msi
-              target/release/bundle/nsis/*.exe
           - label: Linux
             os: ubuntu-24.04
             bundles: appimage,deb,rpm
-            artifact_name: installers-linux
-            artifact_path: |
-              target/release/bundle/appimage/*.AppImage
-              target/release/bundle/deb/*.deb
-              target/release/bundle/rpm/*.rpm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux Tauri & packaging dependencies
         if: runner.os == 'Linux'
@@ -89,30 +78,25 @@ jobs:
             libfuse2t64 \
             patchelf \
             rpm
-          command -v rpmbuild
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      # No Cargo cache: caches saved from one tag cannot be restored by the next.
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
 
       - name: Install UI dependencies
         run: pnpm --dir ui install --frozen-lockfile
 
-      - name: Build unsigned Tauri installers
+      - name: Build Tauri installers
         env:
           # Avoid AppImage strip failures on newer Linux toolchains.
           NO_STRIP: "true"
@@ -120,68 +104,51 @@ jobs:
         # (using `pnpm --dir ui` sets cwd to ui/, which does not contain src-tauri/).
         run: node ui/node_modules/@tauri-apps/cli/tauri.js build --bundles "${{ matrix.bundles }}"
 
+      # The same path list on every platform gives every artifact the same <format>/<file> layout.
       - name: Upload installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_path }}
+          name: installers-${{ matrix.label }}
+          path: |
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/msi/*.msi
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/appimage/*.AppImage
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
           retention-days: 7
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
-    needs: [verify, build]
+    name: Check Installers & Publish
+    needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download release notes
-        uses: actions/download-artifact@v4
-        with:
-          name: release-notes
-          path: release-notes
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Download installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: installers-*
           path: installers
           merge-multiple: true
 
-      - name: Collect and verify assets to publish
-        shell: bash
-        run: |
-          mkdir -p release-assets
-          # upload-artifact preserves subdirectories when multiple paths are uploaded (Windows, Linux).
-          while IFS= read -r -d '' file; do
-            dest="release-assets/$(basename "$file")"
-            if [ -e "$dest" ]; then
-              echo "::error::Duplicate installer filename: $dest (from $file)"
-              exit 1
-            fi
-            mv "$file" "$dest"
-          done < <(find installers -type f -print0 | sort -z)
-
-          ls -lh release-assets
-
-          for ext in dmg msi exe AppImage deb rpm; do
-            if ! compgen -G "release-assets/*.${ext}" > /dev/null; then
-              echo "::error::Missing expected installer format: *.${ext}"
-              exit 1
-            fi
-          done
+      # An unmatched pattern stays literal, so `ls` fails if any format is missing.
+      - name: Check that every installer format was built
+        run: ls -lh installers/*/*.{dmg,msi,exe,AppImage,deb,rpm}
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: AetherMaps ${{ github.ref_name }}
-          body_path: release-notes/release_notes.md
-          files: |
-            release-assets/*.dmg
-            release-assets/*.msi
-            release-assets/*.exe
-            release-assets/*.AppImage
-            release-assets/*.deb
-            release-assets/*.rpm
-          fail_on_unmatched_files: true
-          generate_release_notes: false
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release.py notes "${GITHUB_REF_NAME}" --with-install-notes > release_notes.md
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --title "AetherMaps ${GITHUB_REF_NAME}" \
+            --notes-file release_notes.md \
+            installers/*/*.{dmg,msi,exe,AppImage,deb,rpm}

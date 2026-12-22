@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AetherMaps",
-  "version": "0.1.0",
   "identifier": "com.aethermaps.editor",
   "build": {
     "beforeDevCommand": {
@@ -50,6 +49,9 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "fileAssociations": [
       {
         "ext": [
