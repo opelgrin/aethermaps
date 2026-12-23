@@ -27,6 +27,17 @@ Keep the test suite **fast, deterministic, and high-signal**. Every test should 
 
 ---
 
+## Extending the Idealized Physics Suite (`crates/engine/tests/synthetic_physics.rs`)
+
+`crates/engine/tests/synthetic_physics.rs` is a living benchmark suite meant to grow alongside the physics engine:
+
+- **When to add a test:** Whenever you fix a cross-stage physics defect or add a physical mechanism (e.g., lake–climate feedback, glaciation, anisotropic storm tracks, orographic refinements), add a synthetic regression test that fails before the change and passes after. Keep narrow single-function math checks as unit tests inside their own module; put end-to-end physical regime checks here.
+- **Reuse existing worlds first:** Prefer adding an assertion or `PlanetParams` variant to an existing canonical world (`aqua_planet`, `flat_slab_continent`, `single_ridge_continent`, `closed_basin_continent`) when it already isolates the mechanism. Introduce a new procedural world only for a genuinely distinct geometry (e.g., narrow strait, archipelago, high plateau, continental ice sheet).
+- **Test physical laws, not snapshots:** Assert symmetries, contrast signs, qualitative ratios, conservation, and monotonicity—never exact cell values that break on routine tuning.
+- **Keep it zero-binary and fast:** Construct worlds procedurally in Rust (no new binary fixtures in `fixtures/`) and use compact simulation grids (`90×45` by default; `180×90` only for resolution-invariance tests) so the full integration suite completes in a few seconds in debug `cargo test`.
+
+---
+
 ## What to Avoid (Noisy or Flaky Tests)
 
 - **Brittle magic numbers / exact-cell snapshots:** Do not assert `temp[42 * 180 + 91] == 14.37281` on physics outputs. Tuning a physical constant shouldn't break dozens of unrelated unit tests.

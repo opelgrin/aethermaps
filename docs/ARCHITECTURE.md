@@ -15,7 +15,7 @@ To avoid repeating the failure modes of the previous prototype:
 
 **Permanent non-goals:**
 - **No 3D primitive-equation GCM.** Multi-year spectral GCMs take minutes to hours, smear narrow mountain ranges at coarse truncation (e.g. T42 ≈ 310 km), and require months of radiative/sea-ice/albedo tuning.
-- **No ERA5 cell-by-cell fitting.** Real Earth is a qualitative & macro-scale sanity check, not an optimization target. Chasing scalar RMS errors or sub-2% Köppen improvements is forbidden.
+- **No Earth cell-by-cell fitting.** Real Earth is a qualitative & macro-scale sanity check, not an optimization target. Chasing scalar RMS errors or sub-2% Köppen improvements is forbidden.
 - **No slow default core loops.** At default resolutions, the core climate loop must stay interactive (roughly a few seconds on a modern laptop, not minutes).
 
 **Deferred past MVP (first release = Phase 2 editor + Phase 3 packaging):**
@@ -41,7 +41,7 @@ aethermaps-next/
 │   └── cli/                   # Headless agent/dev CLI: run, validate, diff, export, PNG atlases, dev server
 ├── src-tauri/                 # Thin Tauri shell: owns WorldState, binary IPC, worker threads
 ├── ui/                        # Vite + React + TypeScript + WebGL2 canvas + Playwright visual tests
-└── fixtures/                  # Compact Earth elevation, Köppen/zone refs, landmarks (<200 KB) + one ERA5 climatology (~410 KB)
+└── fixtures/                  # Compact Earth elevation, Köppen/zone refs, landmarks (<200 KB)
 ```
 
 **Separation rule:** `crates/engine` has **zero** UI, Tauri, or browser dependencies. It compiles cleanly on its own (`cargo test`, `cargo bench`) and drives both `crates/cli` and `src-tauri`.
@@ -179,7 +179,8 @@ Earth reference validation stays anchored at the default `180×90` sim grid (`fi
    - **Ocean SST contrasts**: All 4 cross-ocean pairs have the right sign and realistic magnitude (warm Gulf Stream vs. Labrador, cold Humboldt vs. Coral Sea, cold Benguela vs. Brazil, warm Kuroshio vs. California).
    - **Landmarks**: Amazon wet rainforest (`>1500 mm/yr`), Sahara & Atacama & Gobi arid (`<250–300 mm/yr`), India summer monsoon (`Jul >> Jan`), Seville/Mediterranean summer-dry, Paris noticeably warmer in Jan than Labrador at similar latitude, Yakutsk extreme seasonal range (`>35°C`), Central US continental interior receives meaningful rain (`>400 mm/yr`), PNW wet windward coast.
    - **Coarse Köppen agreement**: **≥ 70% tolerant agreement** (same simplified zone or adjacent Köppen class; ~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
-   - **ERA5 regional comparison** (diagnostic alarm, never a gate or fitting checklist): `validate` reports modeled vs. ERA5 1991–2020 precipitation, evaporation, temperature, and precipitable water by region, plus SST and sea-ice error, against `fixtures/earth_era5_monthly_180x90.png` (`earth_era5_bias` in `report.json`). Use it only to spot gross structural bugs (wrong sign, factor-of-2–3 misallocation), never to justify localized tuning gates.
+   - **Idealized synthetic physics suite** (`crates/engine/tests/synthetic_physics.rs`): Procedural zero-binary diagnostic worlds (aqua-planet, flat slab continent, single N–S ridge, resolution invariance, closed inland basin) verify circulation belts, coastal/interior gradients, monsoon reversal, rain shadows, and lake/runoff balance free of Earth geographic confounding.
+   - **Universal land/ocean macro balance**: `validate` records `land_mean_precip_mm_yr` and `ocean_mean_precip_mm_yr` alongside `global_mean_precip_mm_yr` for every world (Earth and fantasy) so wet-ocean / dry-land misallocations show up immediately without overfitting to Earth reanalysis data.
 4. **3 Synthetic Fantasy Test Worlds** (generated procedurally by `crates/cli`):
    - *Supercontinent (Pangea-like)*: coastal monsoon, dry subtropical interior, western-boundary warmth.
    - *Equatorial Archipelago*: lush tropical islands with local orographic windward/leeward contrast.

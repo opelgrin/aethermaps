@@ -21,38 +21,6 @@ pub(crate) struct ValidationReport {
     pub earth_monsoon_checks: Vec<MonsoonCheckReport>,
     #[serde(default)]
     pub earth_koppen_score: Option<KoppenAgreementReport>,
-    /// Present only at the `180×90` reference sim grid.
-    #[serde(default)]
-    pub earth_era5_bias: Option<Era5BiasReport>,
-}
-
-/// Modeled Earth climate vs. the ERA5 1991–2020 climatology (diagnostic, not a gate).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Era5BiasReport {
-    pub reference_land_cells: usize,
-    /// Reference land cells the sim-grid land mask treats as sea.
-    pub reference_land_cells_modeled_as_ocean: usize,
-    pub regions: Vec<Era5RegionReport>,
-    pub sst_bias_c: f64,
-    pub sst_rmse_c: f64,
-    pub sea_ice_mean_area_million_km2: f64,
-    pub ref_sea_ice_mean_area_million_km2: f64,
-}
-
-/// Area-weighted annual means over one region of reference land cells.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Era5RegionReport {
-    pub region: String,
-    pub cells: usize,
-    pub precip_mm: f64,
-    pub ref_precip_mm: f64,
-    pub precip_ratio: f64,
-    pub evap_mm: f64,
-    pub ref_evap_mm: f64,
-    pub temp_mean_c: f64,
-    pub ref_temp_mean_c: f64,
-    pub precipitable_water_mm: f64,
-    pub ref_precipitable_water_mm: f64,
 }
 
 /// Quantitative Earth Köppen-Geiger & climate-zone agreement against `fixtures/earth_koppen_180x90.png`.
@@ -118,6 +86,10 @@ pub(crate) struct WorldReport {
     pub temp_mean_c: f64,
     #[serde(default)]
     pub global_mean_precip_mm_yr: f64,
+    #[serde(default)]
+    pub land_mean_precip_mm_yr: f64,
+    #[serde(default)]
+    pub ocean_mean_precip_mm_yr: f64,
     #[serde(default)]
     pub precip_max_mm_yr: f32,
     #[serde(default)]
