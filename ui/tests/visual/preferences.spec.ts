@@ -43,3 +43,48 @@ test("preferences persist locally, report graphics and restore defaults", async 
   await page.reload();
   await expect(page.getByTestId("welcome-modal")).toBeVisible();
 });
+
+test("quality controls resize the map, adapt to dragging and persist", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 600 });
+  await page.goto("/?skipWelcome=1&glReadback=1");
+  const canvas = page.getByTestId("map-webgl-canvas");
+  const dialog = page.getByRole("dialog", { name: "Preferences" });
+  const open = async () => {
+    await page.keyboard.press("Control+,");
+    await dialog.getByRole("tab", { name: "Rendering" }).click();
+  };
+  const drag = async (target: number) => {
+    await page.mouse.move(450, 300);
+    await page.mouse.down();
+    await page.mouse.move(480, 300);
+    await expect(canvas).toHaveAttribute("width", String(target));
+    await page.mouse.up();
+    await expect(canvas).toHaveAttribute("width", "1800");
+  };
+  await expect(canvas).toBeVisible();
+  await open();
+  for (const [quality, width] of [
+    ["Performance", 900],
+    ["Balanced", 1350],
+    ["High", 1800],
+  ] as const) {
+    await dialog.getByText(quality, { exact: true }).click();
+    await expect(canvas).toHaveAttribute("width", String(width));
+    await expect(dialog.getByText("Graphics information")).toContainText(String(width));
+    expect((await canvas.boundingBox())?.width).toBe(900);
+  }
+  await dialog.getByText("Done").click();
+  await drag(900);
+  await open();
+  await dialog.getByRole("checkbox", { name: /Adaptive quality/ }).uncheck();
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await expect(canvas).toHaveAttribute("width", "1800");
+  await drag(1800);
+  await open();
+  await expect(dialog.getByRole("radio", { name: "High" })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: /Adaptive quality/ })).not.toBeChecked();
+  await dialog.getByText("Restore defaults").click();
+  await expect(dialog.getByRole("radio", { name: "Auto" })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: /Adaptive quality/ })).toBeChecked();
+});

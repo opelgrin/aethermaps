@@ -192,6 +192,8 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     RED: 0x1903,
     RED_INTEGER: 0x8d94,
     MAX_TEXTURE_SIZE: 0x0d33,
+    MAX_VIEWPORT_DIMS: 0x0d3a,
+    MAX_RENDERBUFFER_SIZE: 0x84e8,
     TEXTURE0: 0x84c0,
     TEXTURE1: 0x84c1,
     TEXTURE2: 0x84c2,
@@ -207,7 +209,7 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     TRIANGLES: 0x0004,
     getExtension: (name: string) =>
       name === "OES_texture_float_linear" && opts.floatLinear ? {} : null,
-    getParameter: (pname: number) => (pname === 0x0d33 ? opts.maxTextureSize : 0),
+    getParameter: (pname: number) => pname === 0x0d3a ? new Int32Array([4096, 4096]) : opts.maxTextureSize,
     createShader: () => ({ id: nextId++ }),
     shaderSource: () => undefined,
     compileShader: () => undefined,
@@ -340,6 +342,7 @@ describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
     const { canvas, calls } = createMockWebGL2({ maxTextureSize: 128, floatLinear: false });
     const renderer = new MapRenderer(canvas);
     expect(renderer.getGpuCapabilities()).toEqual({
+      maxCanvasSize: 128,
       maxTextureSize: 128,
       floatLinearSupported: false,
     });

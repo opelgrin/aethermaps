@@ -29,6 +29,7 @@ import type { ResolvedTheme } from "../lib/theme";
 import type { Camera2D, Camera3D, OverlayOptions, ViewMode } from "./types";
 
 export interface GpuCapabilities {
+  maxCanvasSize: number;
   maxTextureSize: number;
   floatLinearSupported: boolean;
 }
@@ -62,6 +63,7 @@ const SHARED_SURFACE_UNIFORMS = [
   "u_showLakes",
   "u_showGraticule",
   "u_floatLinear",
+  "u_supersampling",
 ] as const;
 const SURFACE_2D_UNIFORMS = [
   ...SHARED_SURFACE_UNIFORMS,
@@ -124,6 +126,7 @@ export class MapRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly floatLinearSupported: boolean;
   private readonly maxTextureSize: number;
+  private readonly maxCanvasSize: number;
 
   private readonly surface2DProg: WebGLProgram;
   private readonly globe3DProg: WebGLProgram;
@@ -183,6 +186,12 @@ export class MapRenderer {
     this.floatLinearSupported = gl.getExtension("OES_texture_float_linear") !== null;
     const rawMaxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
     this.maxTextureSize = Number.isFinite(rawMaxTex) && rawMaxTex >= 64 ? rawMaxTex : 2048;
+    const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
+    this.maxCanvasSize = Math.min(
+      this.maxTextureSize,
+      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+      ...viewport,
+    );
 
     this.surface2DProg = compileProgram(gl, SURFACE_2D_VERT, SURFACE_2D_FRAG);
     this.globe3DProg = compileProgram(gl, GLOBE_3D_VERT, GLOBE_3D_FRAG);
@@ -260,6 +269,7 @@ export class MapRenderer {
 
   getGpuCapabilities(): GpuCapabilities {
     return {
+      maxCanvasSize: this.maxCanvasSize,
       maxTextureSize: this.maxTextureSize,
       floatLinearSupported: this.floatLinearSupported,
     };
@@ -464,6 +474,7 @@ export class MapRenderer {
     cam3d: Camera3D,
     overlays: OverlayOptions,
     theme: ResolvedTheme = "dark",
+    supersampling = 1,
   ): void {
     const gl = this.gl;
     if (viewportWidth <= 0 || viewportHeight <= 0 || gl.isContextLost()) {
@@ -483,9 +494,9 @@ export class MapRenderer {
     this.bindSharedTextures();
 
     if (mode === "2d") {
-      this.render2D(aspect, cam2d, overlays, theme);
+      this.render2D(aspect, cam2d, overlays, theme, supersampling);
     } else {
-      this.render3D(aspect, cam3d, overlays, theme);
+      this.render3D(aspect, cam3d, overlays, theme, supersampling);
     }
   }
 
@@ -519,6 +530,7 @@ export class MapRenderer {
     cam: Camera2D,
     overlays: OverlayOptions,
     theme: ResolvedTheme,
+    supersampling: number,
   ): void {
     const gl = this.gl;
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam.zoom);
@@ -529,7 +541,7 @@ export class MapRenderer {
     gl.disable(gl.BLEND);
 
     gl.useProgram(this.surface2DProg);
-    this.bindSharedSurfaceUniforms(this.surface2DLocs, overlays);
+    this.bindSharedSurfaceUniforms(this.surface2DLocs, overlays, supersampling);
     gl.uniform2f(this.surface2DLocs.u_centerDeg, cam.centerLon, cam.centerLat);
     gl.uniform2f(this.surface2DLocs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
     gl.uniform3f(
@@ -580,6 +592,7 @@ export class MapRenderer {
     cam: Camera3D,
     overlays: OverlayOptions,
     theme: ResolvedTheme,
+    supersampling: number,
   ): void {
     const gl = this.gl;
     const viewProj = buildViewProjMatrix3D(aspect, cam);
@@ -593,7 +606,7 @@ export class MapRenderer {
     gl.disable(gl.BLEND);
 
     gl.useProgram(this.globe3DProg);
-    this.bindSharedSurfaceUniforms(this.globe3DLocs, overlays);
+    this.bindSharedSurfaceUniforms(this.globe3DLocs, overlays, supersampling);
     gl.uniformMatrix4fv(this.globe3DLocs.u_viewProj, false, viewProj);
     gl.uniform3f(this.globe3DLocs.u_cameraPos, eye[0], eye[1], eye[2]);
     gl.uniform1f(this.globe3DLocs.u_isLightTheme, theme === "light" ? 1.0 : 0.0);
@@ -645,6 +658,7 @@ export class MapRenderer {
   private bindSharedSurfaceUniforms(
     locs: SharedSurfaceUniforms,
     overlays: OverlayOptions,
+    supersampling: number,
   ): void {
     const gl = this.gl;
     gl.uniform1i(locs.u_elevTex, 0);
@@ -670,6 +684,7 @@ export class MapRenderer {
     gl.uniform1i(locs.u_showIsolines, overlays.isolines ? 1 : 0);
     gl.uniform1i(locs.u_showLakes, overlays.lakes ? 1 : 0);
     gl.uniform1i(locs.u_showGraticule, overlays.graticule ? 1 : 0);
+    gl.uniform1f(locs.u_supersampling, supersampling);
     gl.uniform1i(locs.u_floatLinear, this.floatLinearSupported ? 1 : 0);
   }
 

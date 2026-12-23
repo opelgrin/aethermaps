@@ -1,10 +1,11 @@
 import * as Tabs from "@radix-ui/react-tabs";
 import { Monitor, Palette, RotateCcw, Settings, SlidersHorizontal, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
 import type { ThemePreference } from "../lib/theme";
 import type { UnitSystem } from "../lib/units";
-import type { WebGLMapCanvasHandle } from "./WebGLMapCanvas";
+import { DEFAULT_RENDER_PREFERENCES, type RenderPreferences } from "../lib/renderQuality";
+import type { GraphicsInfo } from "./WebGLMapCanvas";
 
 interface PreferencesProps {
   onClose: () => void;
@@ -17,7 +18,9 @@ interface PreferencesProps {
   rememberWidth: boolean;
   onRememberWidth: (value: boolean) => void;
   resetWidth: () => void;
-  graphicsInfo: WebGLMapCanvasHandle["graphicsInfo"];
+  rendering: RenderPreferences;
+  onRendering: (value: RenderPreferences) => void;
+  graphicsInfo: GraphicsInfo | null;
 }
 
 const sections = [
@@ -40,7 +43,9 @@ function Choices<T extends string>({
   return (
     <fieldset>
       <legend className="mb-2 font-semibold">{label}</legend>
-      <div className="flex rounded-md border border-line bg-sunken p-1">
+      <div
+        className={`rounded-md border border-line bg-sunken p-1 ${options.length > 3 ? "grid grid-cols-2 sm:flex" : "flex"}`}
+      >
         {options.map(([id, name]) => (
           <label key={id} className="flex-1 cursor-pointer">
             <input
@@ -60,37 +65,78 @@ function Choices<T extends string>({
   );
 }
 
-function GraphicsInfo({ read }: { read: PreferencesProps["graphicsInfo"] }) {
-  const [info, setInfo] = useState(read);
-  useEffect(() => {
-    let frame = 0;
-    const update = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => setInfo(read()));
-    };
-    window.addEventListener("resize", update);
-    return () => {
-      window.removeEventListener("resize", update);
-      cancelAnimationFrame(frame);
-    };
-  }, [read]);
+function GraphicsDetails({ info }: { info: GraphicsInfo | null }) {
   if (!info) return <p>Graphics information unavailable.</p>;
   const rows = [
     ["Graphics API", "WebGL 2"],
     ["Display pixel ratio", info.dpr + "×"],
-    ["Map canvas", `${info.width} × ${info.height} px`],
+    ["Supersampling", Number(info.supersampling.toFixed(2)) + "×"],
     ["Float filtering", info.floatLinearSupported ? "Hardware" : "Shader fallback"],
     ["Maximum texture size", info.maxTextureSize + " px"],
   ];
   return (
-    <dl className="divide-y divide-line">
-      {rows.map(([name, value]) => (
-        <div key={name} className="flex flex-wrap justify-between gap-1 py-2">
-          <dt className="text-ink-muted">{name}</dt>
-          <dd className="font-mono">{value}</dd>
-        </div>
-      ))}
-    </dl>
+    <details
+      className="border-t border-line pt-3"
+      onToggle={(event) => {
+        if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest" });
+      }}
+    >
+      <summary className="cursor-pointer text-ink-muted hover:text-ink">
+        <span className="float-right font-mono">
+          {info.width} × {info.height} px
+        </span>
+        Graphics information
+      </summary>
+      <dl className="mt-2 divide-y divide-line">
+        {rows.map(([name, value]) => (
+          <div key={name} className="flex flex-wrap justify-between gap-1 py-2">
+            <dt className="text-ink-muted">{name}</dt>
+            <dd className="font-mono">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+}
+
+const qualityHints = {
+  auto: "Chooses a scale up to 2× based on display density, map size and GPU support.",
+  performance: "Uses the display’s pixel density, capped at 2×. No extra samples.",
+  balanced: "Targets 1.5× on standard displays and preserves higher densities up to 2×.",
+  high: "Targets 2× for smoother edges. Uses more GPU memory and power.",
+};
+
+function RenderingPanel({ rendering, onRendering, graphicsInfo }: PreferencesProps) {
+  return (
+    <Tabs.Content value="Rendering" className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5">
+      <Choices
+        label="Rendering quality"
+        options={[
+          ["auto", "Auto"],
+          ["performance", "Performance"],
+          ["balanced", "Balanced"],
+          ["high", "High"],
+        ]}
+        value={rendering.quality}
+        onChange={(quality) => onRendering({ ...rendering, quality })}
+      />
+      <p className="min-h-8 text-ink-muted">{qualityHints[rendering.quality]}</p>
+      <label className="flex items-start gap-2">
+        <input
+          type="checkbox"
+          className="mt-0.5 accent-brass"
+          checked={rendering.adaptive}
+          onChange={(e) => onRendering({ ...rendering, adaptive: e.target.checked })}
+        />
+        <span>
+          Adaptive quality
+          <span className="mt-1 block text-ink-muted">
+            Pause supersampling while navigating, sculpting or playing the timeline.
+          </span>
+        </span>
+      </label>
+      <GraphicsDetails info={graphicsInfo} />
+    </Tabs.Content>
   );
 }
 
@@ -109,6 +155,7 @@ export function PreferencesModal(props: PreferencesProps) {
     props.onWelcome(true);
     props.onRememberWidth(true);
     props.resetWidth();
+    props.onRendering(DEFAULT_RENDER_PREFERENCES);
   }
 
   return (
@@ -200,10 +247,7 @@ export function PreferencesModal(props: PreferencesProps) {
             System follows your device’s light or dark appearance.
           </p>
         </Tabs.Content>
-        <Tabs.Content value="Rendering" className="flex-1 p-5">
-          <h3 className="mb-2 font-semibold">Graphics information</h3>
-          <GraphicsInfo read={props.graphicsInfo} />
-        </Tabs.Content>
+        <RenderingPanel {...props} />
       </Tabs.Root>
       <footer className="flex items-center justify-between border-t border-line px-5 py-3">
         <button

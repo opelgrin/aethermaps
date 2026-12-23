@@ -79,6 +79,7 @@ uniform int u_showIsolines;
 uniform int u_showLakes;
 uniform int u_showGraticule;
 uniform int u_floatLinear;
+uniform float u_supersampling;
 
 const float PI = 3.14159265359;
 const float EARTH_RADIUS_M = 6371000.0;
@@ -267,15 +268,19 @@ vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
   bool isLand = elevM >= 0.0;
   vec2 acrossUv;
   float acrossM;
-  float shorePx = shoreDistance(uv, dx, dy, elevM, acrossUv, acrossM);
+  // Stroke widths are in display pixels. The fill and texture footprint still
+  // use the finer framebuffer samples so downscaling improves edge coverage.
+  float shorePx = shoreDistance(uv, dx * u_supersampling, dy * u_supersampling,
+                                elevM, acrossUv, acrossM);
+  float shoreSamples = shorePx * u_supersampling;
   // Only low-pass the display height. Never let a mixed land/ocean
   // average erase an island or invent a coastline in a shallow bay.
   float displayM = elevLod > 0.0 ? filteredFloat(u_elevTex, uv, elevLod) : elevM;
   if ((displayM >= 0.0) != isLand) displayM = elevM;
   vec3 color = layerColor(uv, displayM, dataLod);
   // Approximate pixel coverage independently of the optional ink overlay.
-  if (shorePx < 0.5) {
-    color = mix(color, layerColor(acrossUv, acrossM, dataLod), 0.5 - shorePx);
+  if (shoreSamples < 0.5) {
+    color = mix(color, layerColor(acrossUv, acrossM, dataLod), 0.5 - shoreSamples);
   }
 
   // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture
@@ -296,7 +301,7 @@ vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
 
   // Elevation isolines over land (minor 500 m, major 1500 m), screen-space anti-aliased
   if (u_showIsolines == 1 && isLand && elevM > 25.0 && lakeId == 0u) {
-    float fwElev = max(fwidth(elevM), 1.0);
+    float fwElev = max(fwidth(elevM) * u_supersampling, 1.0);
     float dMinor = abs(fract(elevM / 500.0 + 0.5) - 0.5) * 500.0;
     float dMajor = abs(fract(elevM / 1500.0 + 0.5) - 0.5) * 1500.0;
     float minorLine = 1.0 - smoothstep(0.0, 1.15 * fwElev, dMinor);
@@ -314,8 +319,8 @@ vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
   if (u_showGraticule == 1) {
     float lonDeg = fract(uv.x) * 360.0 - 180.0;
     float latDeg = 90.0 - clamp(uv.y, 0.0, 1.0) * 180.0;
-    float fwLon = max(fwidth(uv.x) * 360.0, 0.01);
-    float fwLat = max(fwidth(latDeg), 0.01);
+    float fwLon = max(fwidth(uv.x) * 360.0 * u_supersampling, 0.01);
+    float fwLat = max(fwidth(latDeg) * u_supersampling, 0.01);
 
     float dLon30 = abs(fract(lonDeg / 30.0 + 0.5) - 0.5) * 30.0;
     float dLat30 = abs(fract(latDeg / 30.0 + 0.5) - 0.5) * 30.0;
@@ -364,7 +369,7 @@ void main() {
   if (latDeg > 90.0 || latDeg < -90.0) {
     // Polar outer frame border & theme-matched canvas backdrop
     float dist = max(latDeg - 90.0, -90.0 - latDeg);
-    float border = 1.0 - smoothstep(0.0, max(fwidth(latDeg) * 1.6, 0.15), dist);
+    float border = 1.0 - smoothstep(0.0, max(fwidth(latDeg) * 1.6 * u_supersampling, 0.15), dist);
     fragColor = vec4(mix(u_backdropColor, u_frameBorderColor, border * 0.7), 1.0);
     return;
   }

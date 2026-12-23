@@ -23,7 +23,7 @@ import { ToolRail } from "./components/ToolRail";
 import { SimProgressCard } from "./components/SimProgressCard";
 import { TopBar } from "./components/TopBar";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
-import type { HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
+import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useTheme } from "./hooks/useTheme";
@@ -38,6 +38,7 @@ import {
 } from "./lib/hotkeys";
 import type { ActiveTool, BrushSettings } from "./lib/hotkeys";
 import { listenUntilCleanup } from "./lib/listenUntilCleanup";
+import { readRenderPreferences, saveRenderPreferences } from "./lib/renderQuality";
 import type { ViewMode } from "./webgl/types";
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
@@ -213,7 +214,9 @@ export function App() {
     setBookmarksMenuOpen(false);
     setPreferencesOpen(true);
   }, []);
-  const graphicsInfo = useCallback(() => canvasHandleRef.current?.graphicsInfo() ?? null, []);
+  const [graphicsInfo, setGraphicsInfo] = useState<GraphicsInfo | null>(null);
+  const [rendering, setRendering] = useState(readRenderPreferences);
+  useEffect(() => saveRenderPreferences(rendering), [rendering]);
   const openShortcuts = useCallback(() => setShortcutsOpen(true), []);
   const renameWorld = useCallback(
     (name: string) => void handleRenameWorld(name),
@@ -577,6 +580,9 @@ export function App() {
           ref={canvasHandleRef}
           viewMode={viewMode}
           theme={theme}
+          rendering={rendering}
+          timelinePlaying={timelinePlaying}
+          onGraphicsInfo={preferencesOpen ? setGraphicsInfo : undefined}
           activeTool={activeTool}
           brushRadiusKm={brushSettings.radiusKm}
           spacePanActive={spacePanActive}
@@ -709,6 +715,8 @@ export function App() {
           rememberWidth={layout.rememberWidth}
           onRememberWidth={layout.changeRememberWidth}
           resetWidth={resetRightWidth}
+          rendering={rendering}
+          onRendering={setRendering}
           graphicsInfo={graphicsInfo}
         />
       )}
