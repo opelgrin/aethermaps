@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 - **Preferences Dialog & Simplified Top Bar:** Consolidated editor settings into a tabbed **Preferences** dialog (`Ctrl+,` / `Cmd+,` and the native app/Edit menu) covering **General** (welcome screen on startup, remembering and resetting panel width), **Appearance** (theme, units), and **Rendering** (quality presets, adaptive quality, classification boundaries, and a collapsible *Graphics information* summary).
 - **Adaptive Rendering Quality & Supersampling:** Added display-aware rendering quality presets (`Auto`, `Performance`, `Balanced`, `High`) and **Adaptive quality** to pause extra supersampling and simplify Cartographic smoothing during navigation, sculpting, and timeline playback.
