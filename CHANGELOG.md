@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Preferences Dialog & Simplified Top Bar:** Consolidated editor settings into a tabbed **Preferences** dialog (`Ctrl+,` / `Cmd+,` and the native app/Edit menu) covering **General** (welcome screen on startup, remembering and resetting panel width), **Appearance** (theme, units), and **Rendering** (quality presets, adaptive quality, classification boundaries, and a collapsible *Graphics information* summary).
+- **Adaptive Rendering Quality & Supersampling:** Added display-aware rendering quality presets (`Auto`, `Performance`, `Balanced`, `High`) and **Adaptive quality** to pause extra supersampling and simplify Cartographic smoothing during navigation, sculpting, and timeline playback.
+- **Cartographic Classification Boundaries:** Added a **Scientific** vs **Cartographic** mode for biome and Köppen maps to smooth boundaries in the editor preview while keeping the inspector and exports on the original grid cells.
+
+### Changed
+- **Higher-Quality Map Rendering:** Traced and antialiased actual sea-level crossings in the shared WebGL2 shader, and filtered continuous map textures and hillshading at the visible pixel scale using float mipmaps (with a shader fallback when hardware float filtering is unavailable).
+- **Faster Cartographic Navigation:** Added uniform-neighborhood detection, adaptive smoothing, and coalesced redraws for smoother panning and zooming on biome and Köppen maps.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
