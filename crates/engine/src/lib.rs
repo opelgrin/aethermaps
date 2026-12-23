@@ -12,6 +12,7 @@ pub mod export;
 pub mod grid;
 pub mod hydrology;
 pub mod import;
+mod math;
 pub mod noise;
 pub mod palette;
 pub mod params;
@@ -21,6 +22,7 @@ pub mod session;
 mod solar;
 pub mod spherical_pde;
 pub mod terrain;
+mod water_balance;
 pub mod world_state;
 
 pub use classification::{

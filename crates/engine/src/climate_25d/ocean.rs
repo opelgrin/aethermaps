@@ -20,13 +20,13 @@ use crate::climate::{
 use crate::climate_25d::saturate_speed;
 use crate::error::EngineError;
 use crate::grid::{EARTH_OMEGA_RAD_PER_S, EARTH_RADIUS_M, Grid, to_f32};
+use crate::math::smoothstep;
 use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
     SphericalPdeSpec, solve_spherical_pde,
 };
-use crate::terrain::smoothstep;
 
 /// Reference seawater density (`kg/m³`).
 const SEAWATER_DENSITY_KG_M3: f64 = 1_025.0;

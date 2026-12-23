@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col};
+use crate::math::smoothstep;
 use crate::noise::SphericalNoise;
 use crate::params::BoundedParam;
 
@@ -513,12 +514,6 @@ impl OceanProfile {
         let abyss = self.abyss_m * slope + self.detail_m * detail * slope;
         (shelf + abyss).clamp(self.floor_m, -5.0)
     }
-}
-
-#[inline]
-pub(crate) fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]

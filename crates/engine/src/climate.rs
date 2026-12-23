@@ -486,10 +486,12 @@ impl MoistureClimate {
     ) -> Result<Grid<f32>, EngineError> {
         check_month(month)?;
         crate::climate_25d::moisture::downscale_orographic_precip_month_mm(
-            &self.precip_synoptic_monthly_mm[month],
-            &self.transport_wind_u_monthly_mps[month],
-            &self.transport_wind_v_monthly_mps[month],
-            edit_effective_elev_m,
+            &crate::climate_25d::moisture::OrographicFields {
+                precip_synoptic_mm: &self.precip_synoptic_monthly_mm[month],
+                wind_u_mps: &self.transport_wind_u_monthly_mps[month],
+                wind_v_mps: &self.transport_wind_v_monthly_mps[month],
+                edit_effective_elev_m,
+            },
             &self.orographic_params,
         )
     }
@@ -506,10 +508,12 @@ impl MoistureClimate {
         check_month(month)?;
         Ok(
             crate::climate_25d::moisture::sample_orographic_precip_cell_mm(
-                &self.precip_synoptic_monthly_mm[month],
-                &self.transport_wind_u_monthly_mps[month],
-                &self.transport_wind_v_monthly_mps[month],
-                edit_effective_elev_m,
+                &crate::climate_25d::moisture::OrographicFields {
+                    precip_synoptic_mm: &self.precip_synoptic_monthly_mm[month],
+                    wind_u_mps: &self.transport_wind_u_monthly_mps[month],
+                    wind_v_mps: &self.transport_wind_v_monthly_mps[month],
+                    edit_effective_elev_m,
+                },
                 x,
                 y,
                 edit_effective_elev_m.dy_m().max(25_000.0),

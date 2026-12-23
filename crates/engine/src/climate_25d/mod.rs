@@ -130,16 +130,18 @@ pub fn simulate_climate_with_config(
         observer,
     )?;
     let moisture = moisture::solve_moisture_stage(
-        &geom,
-        &sim_elevation_m,
-        &ocean_mask,
-        &sim_land_fraction,
-        &ocean,
-        &atmosphere,
-        &temperature,
-        params,
-        &solver_config.atmosphere,
-        &solver_config.moisture,
+        &moisture::MoistureStageInputs {
+            geom: &geom,
+            sim_elevation_m: &sim_elevation_m,
+            ocean_mask: &ocean_mask,
+            sim_land_fraction: &sim_land_fraction,
+            ocean: &ocean,
+            atmosphere: &atmosphere,
+            temperature: &temperature,
+            params,
+            atm_cfg: &solver_config.atmosphere,
+            cfg: &solver_config.moisture,
+        },
         observer,
     )?;
 
