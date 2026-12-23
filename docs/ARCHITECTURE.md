@@ -161,11 +161,13 @@ Computed on the **edit grid** from annual/monthly downscaled climate (using stre
    - **Ecological Biomes (14 classes)**: Elevation-, aridity-, and seasonality-aware Whittaker scheme (Ice Sheet, Tundra, Boreal Forest, Temperate Rainforest, Temperate Deciduous Forest, Temperate Grassland, Mediterranean, Subtropical Scrub, Savanna, Tropical Seasonal Forest, Tropical Rainforest, Hot Desert, Temperate/Cold Desert, Alpine).
 
 ### Known 1-Level 2.5D Scope Boundaries
-The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE model. The following real-world phenomena are **known structural limits** of this formulation and are explicitly deferred to a future pluggable `2.5D+` backend (see [`docs/ROADMAP.md`](ROADMAP.md#mid-term-horizon-expanded-genesis-exotic-physics--artistic-control)) rather than approximated with stacked latitude/temperature gates inside Stage 4:
-- Splitting subtropical highs into distinct oceanic anticyclone cells (stationary planetary waves feeding humid subtropical east coasts).
-- Separating shallow, dry continental summer heat lows from deep, moist monsoon troughs.
-- Zonal overturning cells (Walker circulation) and multi-layer convective stratification / cloud-albedo radiative feedback.
-- Dynamic multi-season snowpack, glaciation, and inland lake–climate feedback (tracked separately as explicit post-MVP extensions).
+The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE model. The following real-world phenomena are **known structural limits** of this formulation and are explicitly deferred to post-MVP extensions or a future pluggable `2.5D+` / exoplanet backend (see [`docs/ROADMAP.md`](ROADMAP.md#post-mvp-horizon-aspirational--out-of-scope-for-phases-13)) rather than approximated with stacked latitude/temperature gates inside Stage 4:
+- **Subtropical oceanic anticyclones:** Splitting the subtropical high belt into distinct oceanic cells via stationary planetary waves (which feed warm, moist return flow onto humid subtropical east coasts); without them, subtropical east coasts run drier than on Earth.
+- **Vertical separation of heat lows & monsoons:** Separating shallow, dry continental summer heat lows from deep, moist monsoon troughs.
+- **Multi-layer convection & radiative feedbacks:** Zonal overturning cells (Walker circulation), explicit CAPE / convective adjustment (equatorial rainforests currently rely on a unified ITCZ land-convection boost and RH exemption), and cloud-albedo radiative feedback.
+- **High-latitude boreal interior wet bias:** Broad mid-latitude baroclinic storm-track eddy diffusivity combined with high cold-air relative humidity leaves deep subarctic continental interiors slightly wetter than Earth's driest boreal basins.
+- **Earth-like rotation rate & gravity:** Baseline Hadley, ITCZ, and storm-track latitudes migrate with `axial_tilt_deg` but are fixed for Earth-like planetary rotation and radius rather than dynamically rescaled for exotic or tidally locked worlds.
+- **Uncoupled surface reservoirs:** Dynamic continental ice sheets, multi-season snowpack albedo/meltwater feedback, and inland lake–climate feedback (tracked as explicit near-term post-MVP extensions).
 
 ---
 
