@@ -93,6 +93,22 @@ impl WorldElevation {
             .downsample_elevation_for_sim(sim_width, sim_height, sea_level_offset_m)
     }
 
+    /// Downsamples effective elevation alongside the continuous spherical area-weighted land
+    /// fraction (`[0.0, 1.0]`) per simulation cell.
+    pub(crate) fn downsample_for_sim_with_land_fraction(
+        &self,
+        sim_width: usize,
+        sim_height: usize,
+        sea_level_offset_m: f32,
+    ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+        self.sculpted_m
+            .downsample_elevation_and_land_fraction_for_sim(
+                sim_width,
+                sim_height,
+                sea_level_offset_m,
+            )
+    }
+
     /// Downsamples effective elevation onto the default `180×90` climate simulation grid.
     pub fn downsample_default_sim(
         &self,

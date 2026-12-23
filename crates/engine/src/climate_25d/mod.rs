@@ -101,7 +101,7 @@ pub fn simulate_climate_with_config(
     }
 
     let geom = SphericalGeometry::new(sim_config.sim_width, sim_config.sim_height)?;
-    let sim_elevation_m = elevation.downsample_for_sim(
+    let (sim_elevation_m, sim_land_fraction) = elevation.downsample_for_sim_with_land_fraction(
         sim_config.sim_width,
         sim_config.sim_height,
         params.sea_level_offset_m,
@@ -133,6 +133,7 @@ pub fn simulate_climate_with_config(
         &geom,
         &sim_elevation_m,
         &ocean_mask,
+        &sim_land_fraction,
         &ocean,
         &atmosphere,
         &temperature,
