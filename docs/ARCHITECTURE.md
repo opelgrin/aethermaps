@@ -160,6 +160,13 @@ Computed on the **edit grid** from annual/monthly downscaled climate (using stre
    - **Köppen-Geiger (30 land classes + ocean; 14 simplified zones + ocean)**: Standard Peel/Beck rules on 12-month downscaled `T` and `P` (inclusive IDs `0..=30` for Köppen and `0..=14` for zones, where `0 = OCEAN`, matching `fixtures/earth_reference.json`).
    - **Ecological Biomes (14 classes)**: Elevation-, aridity-, and seasonality-aware Whittaker scheme (Ice Sheet, Tundra, Boreal Forest, Temperate Rainforest, Temperate Deciduous Forest, Temperate Grassland, Mediterranean, Subtropical Scrub, Savanna, Tropical Seasonal Forest, Tropical Rainforest, Hot Desert, Temperate/Cold Desert, Alpine).
 
+### Known 1-Level 2.5D Scope Boundaries
+The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE model. The following real-world phenomena are **known structural limits** of this formulation and are explicitly deferred to a future pluggable `2.5D+` backend (see [`docs/ROADMAP.md`](ROADMAP.md#mid-term-horizon-expanded-genesis-exotic-physics--artistic-control)) rather than approximated with stacked latitude/temperature gates inside Stage 4:
+- Splitting subtropical highs into distinct oceanic anticyclone cells (stationary planetary waves feeding humid subtropical east coasts).
+- Separating shallow, dry continental summer heat lows from deep, moist monsoon troughs.
+- Zonal overturning cells (Walker circulation) and multi-layer convective stratification / cloud-albedo radiative feedback.
+- Dynamic multi-season snowpack, glaciation, and inland lake–climate feedback (tracked separately as explicit post-MVP extensions).
+
 ---
 
 ## 6. Macro-Plausibility Validation Criteria
@@ -172,7 +179,7 @@ Earth reference validation stays anchored at the default `180×90` sim grid (`fi
    - **Ocean SST contrasts**: All 4 cross-ocean pairs have the right sign and realistic magnitude (warm Gulf Stream vs. Labrador, cold Humboldt vs. Coral Sea, cold Benguela vs. Brazil, warm Kuroshio vs. California).
    - **Landmarks**: Amazon wet rainforest (`>1500 mm/yr`), Sahara & Atacama & Gobi arid (`<250–300 mm/yr`), India summer monsoon (`Jul >> Jan`), Seville/Mediterranean summer-dry, Paris noticeably warmer in Jan than Labrador at similar latitude, Yakutsk extreme seasonal range (`>35°C`), Central US continental interior receives meaningful rain (`>400 mm/yr`), PNW wet windward coast.
    - **Coarse Köppen agreement**: **≥ 70% tolerant agreement** (same simplified zone or adjacent Köppen class; ~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
-   - **ERA5 regional comparison** (diagnostic, not a gate): `validate` reports modeled vs. ERA5 1991–2020 precipitation, evaporation, temperature, and precipitable water by region, plus SST and sea-ice error, against `fixtures/earth_era5_monthly_180x90.png` (`earth_era5_bias` in `report.json`). It shows rain falling in the wrong place, which Köppen agreement and the global mean cannot.
+   - **ERA5 regional comparison** (diagnostic alarm, never a gate or fitting checklist): `validate` reports modeled vs. ERA5 1991–2020 precipitation, evaporation, temperature, and precipitable water by region, plus SST and sea-ice error, against `fixtures/earth_era5_monthly_180x90.png` (`earth_era5_bias` in `report.json`). Use it only to spot gross structural bugs (wrong sign, factor-of-2–3 misallocation), never to justify localized tuning gates.
 4. **3 Synthetic Fantasy Test Worlds** (generated procedurally by `crates/cli`):
    - *Supercontinent (Pangea-like)*: coastal monsoon, dry subtropical interior, western-boundary warmth.
    - *Equatorial Archipelago*: lush tropical islands with local orographic windward/leeward contrast.

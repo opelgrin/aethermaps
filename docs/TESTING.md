@@ -13,10 +13,11 @@ Keep the test suite **fast, deterministic, and high-signal**. Every test should 
    - Safe boundary handling at poles (no out-of-bounds panics or NaNs).
 
 2. **Numerical & Physical Invariants**
-   - Zero `NaN` or `Inf` values across all outputs, including extreme parameter bounds (`PlanetParams` min/max corners).
+   - Zero `NaN` or `Inf` values across all outputs, including extreme parameter bounds (`PlanetParams` min/max corners) and non-default sim resolutions (`180×90` vs. `360×180`).
    - Non-negativity where physically required (precipitation, discharge, cell area, runoff).
    - Conservation & monotonicity: e.g., area-weighted downsampling preserves constant fields; raising `sea_level_offset_m` monotonically reduces land fraction; raising `global_temp_offset_c` raises mean temperature.
    - Directional / qualitative signs: e.g., cross-ocean SST contrast signs, rain shadow drier on leeward side than windward side, summer monsoon wetter than winter.
+   - **Minimal synthetic reproductions for physics changes:** when fixing a climate/hydrology bug or adding a physical mechanism, isolate it in a minimal synthetic setup (aqua-planet, flat slab continent, step coastline, single ridge) rather than testing only on Earth geography.
 
 3. **Determinism**
    - Same inputs + explicit seed produce bit-identical results across repeated runs (including parallel `rayon` loops—never let thread scheduling affect reduction order or RNG streams).
