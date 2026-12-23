@@ -1,6 +1,7 @@
 import type { RiverNetwork } from "../bridge";
 import { rasterAsFloat32 } from "../bridge";
 import { buildViewProjMatrix3D, cameraPosition3D, worldHalfSpan2D } from "./camera";
+import { classificationTexels } from "./classification";
 import { floatMipmaps, patchFloatMipmaps } from "./floatMipmaps";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
@@ -37,6 +38,7 @@ export interface GpuCapabilities {
 interface SurfaceSampling {
   supersampling?: number;
   classification?: ClassificationMode;
+  interactive?: boolean;
 }
 
 interface OverlayBuffer {
@@ -135,12 +137,22 @@ function surfacePrograms<const Names extends readonly string[]>(
   }
   const standard = compile(fragment);
   let cartographic: typeof standard | undefined;
+  let interactive: typeof standard | undefined;
+  function compileCartographic(preview: boolean) {
+    const defines = preview ? "#define CARTOGRAPHIC\n#define INTERACTIVE" : "#define CARTOGRAPHIC";
+    return compile(fragment.replace("#version 300 es", `$&\n${defines}`));
+  }
   return {
     use(mode: number, sampling: SurfaceSampling) {
       let active = standard;
       if (mode === 2 && sampling.classification === "cartographic") {
-        cartographic ??= compile(fragment.replace("#version 300 es", "$&\n#define CARTOGRAPHIC"));
-        active = cartographic;
+        if (sampling.interactive) {
+          interactive ??= compileCartographic(true);
+          active = interactive;
+        } else {
+          cartographic ??= compileCartographic(false);
+          active = cartographic;
+        }
       }
       gl.useProgram(active.program);
       return active.locs;
@@ -148,6 +160,7 @@ function surfacePrograms<const Names extends readonly string[]>(
     dispose() {
       gl.deleteProgram(standard.program);
       if (cartographic) gl.deleteProgram(cartographic.program);
+      if (interactive) gl.deleteProgram(interactive.program);
     },
   };
 }
@@ -286,8 +299,8 @@ export class MapRenderer {
 
     uploadR32F(gl, this.elevTex, new Float32Array([0]), 1, 1, false);
     uploadR32F(gl, this.dataFloatTex, new Float32Array([0]), 1, 1, false);
-    uploadR8UI(gl, this.dataUintTex, new Uint8Array([0]), 1, 1, false);
-    uploadR8UI(gl, this.lakeTex, new Uint8Array([0]), 1, 1, false);
+    uploadUint8(gl, this.dataUintTex, new Uint8Array(2), 1, 1, false, 2);
+    uploadUint8(gl, this.lakeTex, new Uint8Array([0]), 1, 1, false);
 
     this.layerParams = buildLayerLut("elevation", false);
     this.uploadLut(this.layerParams);
@@ -401,7 +414,8 @@ export class MapRenderer {
         : bytes;
       const reuse =
         this.dataUintAlloc[0] === scale.texWidth && this.dataUintAlloc[1] === scale.texHeight;
-      uploadR8UI(this.gl, this.dataUintTex, upload, scale.texWidth, scale.texHeight, reuse);
+      const packed = classificationTexels(upload, scale.texWidth, scale.texHeight);
+      uploadUint8(this.gl, this.dataUintTex, packed, scale.texWidth, scale.texHeight, reuse, 2);
       this.dataUintAlloc = [scale.texWidth, scale.texHeight];
       this.dataSize = [scale.texWidth, scale.texHeight];
     } else {
@@ -434,7 +448,7 @@ export class MapRenderer {
       this.hasLakes &&
       this.lakeAlloc[0] === scale.texWidth &&
       this.lakeAlloc[1] === scale.texHeight;
-    uploadR8UI(this.gl, this.lakeTex, upload, scale.texWidth, scale.texHeight, reuse);
+    uploadUint8(this.gl, this.lakeTex, upload, scale.texWidth, scale.texHeight, reuse);
     this.lakeAlloc = [scale.texWidth, scale.texHeight];
     this.lakeSize = [scale.texWidth, scale.texHeight];
     this.hasLakes = true;
@@ -829,20 +843,23 @@ function uploadR32F(
   return levels;
 }
 
-function uploadR8UI(
+function uploadUint8(
   gl: WebGL2RenderingContext,
   tex: WebGLTexture,
   data: Uint8Array,
   width: number,
   height: number,
   reuseExisting: boolean,
+  channels: 1 | 2 = 1,
 ): void {
+  const format = channels === 2 ? gl.RG_INTEGER : gl.RED_INTEGER;
+  const internalFormat = channels === 2 ? gl.RG8UI : gl.R8UI;
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   if (reuseExisting) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, format, gl.UNSIGNED_BYTE, data);
   } else {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8UI, width, height, 0, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, gl.UNSIGNED_BYTE, data);
   }
 }
 

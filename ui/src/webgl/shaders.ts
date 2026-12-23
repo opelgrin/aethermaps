@@ -230,6 +230,33 @@ vec3 classColor(uint id) {
 }
 
 #ifdef CARTOGRAPHIC
+#ifdef INTERACTIVE
+// Four bilinear taps during motion. Sum coverage for equal IDs before
+// sharpening the boundary, with no dynamic indexing or per-class search.
+vec3 previewColor(ivec2 center, vec2 offset, uint id, float elevM, float span) {
+  ivec2 stepDir = ivec2(sign(offset));
+  int x = (center.x + stepDir.x + u_dataSize.x) % u_dataSize.x;
+  int y = clamp(center.y + stepDir.y, 0, u_dataSize.y - 1);
+  uvec4 ids = uvec4(id,
+    texelFetch(u_dataUintTex, ivec2(x, center.y), 0).r,
+    texelFetch(u_dataUintTex, ivec2(center.x, y), 0).r,
+    texelFetch(u_dataUintTex, ivec2(x, y), 0).r);
+  vec2 f = abs(offset);
+  vec4 w = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x)
+         * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+  w *= vec4(notEqual(ids, uvec4(0u)));
+  float total = dot(w, vec4(1.0));
+  if (total == 0.0) return bathymetryTint(elevM);
+  vec4 coverage = vec4(dot(w, vec4(equal(ids, ids.xxxx))),
+                       dot(w, vec4(equal(ids, ids.yyyy))),
+                       dot(w, vec4(equal(ids, ids.zzzz))),
+                       dot(w, vec4(equal(ids, ids.wwww))));
+  float best = max(max(coverage.x, coverage.y), max(coverage.z, coverage.w));
+  w *= smoothstep(best - clamp(span, 0.06, 1.0) * total, best, coverage);
+  return (classColor(ids.x) * w.x + classColor(ids.y) * w.y
+        + classColor(ids.z) * w.z + classColor(ids.w) * w.w) / dot(w, vec4(1.0));
+}
+#else
 // Quadratic B-spline weights for cell centers one step left, at and
 // one step right of the nearest cell. The center retains at least half
 // the weight on each axis, keeping even isolated classes visible.
@@ -239,12 +266,19 @@ vec3 classWeights(float offset) {
   return vec3(sides.x, 1.0 - sides.x - sides.y, sides.y);
 }
 
+#endif
+
 // Estimate coverage per class, never interpolate numeric IDs. Count all
 // cells of the same class together before deciding where two regions meet.
 vec3 cartographicColor(vec2 uv, float elevM, float span) {
   vec2 grid = vec2(fract(uv.x), clamp(uv.y, 0.0, 1.0)) * vec2(u_dataSize);
-  ivec2 center = ivec2(floor(grid));
-  vec2 offset = fract(grid) - 0.5;
+  ivec2 center = min(ivec2(floor(grid)), u_dataSize - 1);
+  uvec2 cell = texelFetch(u_dataUintTex, center, 0).rg;
+  if (cell.g != 0u) return classColor(cell.r);
+  vec2 offset = grid - vec2(center) - 0.5;
+#ifdef INTERACTIVE
+  return previewColor(center, offset, cell.r, elevM, span);
+#else
   vec3 wx = classWeights(offset.x);
   vec3 wy = classWeights(offset.y);
   uint ids[9];
@@ -256,7 +290,7 @@ vec3 cartographicColor(vec2 uv, float elevM, float span) {
     int row = clamp(center.y + y - 1, 0, u_dataSize.y - 1);
     for (int x = 0; x < 3; ++x) {
       int col = (center.x + x - 1 + u_dataSize.x) % u_dataSize.x;
-      uint id = texelFetch(u_dataUintTex, ivec2(col, row), 0).r;
+      uint id = x == 1 && y == 1 ? cell.r : texelFetch(u_dataUintTex, ivec2(col, row), 0).r;
       // Ocean coverage is already handled by the elevation contour.
       if (id == 0u) continue;
       float w = wx[x] * wy[y];
@@ -286,6 +320,7 @@ vec3 cartographicColor(vec2 uv, float elevM, float span) {
     sum += w;
   }
   return color / sum;
+#endif
 }
 
 #endif

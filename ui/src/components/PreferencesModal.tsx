@@ -134,7 +134,7 @@ function RenderingPanel({ rendering, onRendering, graphicsInfo }: PreferencesPro
         <span>
           Adaptive quality
           <span className="mt-1 block text-ink-muted">
-            Pause supersampling while navigating, sculpting or playing the timeline.
+            Pause supersampling and simplify Cartographic boundaries during navigation, sculpting and playback.
           </span>
         </span>
       </label>

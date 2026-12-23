@@ -9,6 +9,7 @@ import {
   screenToLatLon3D,
   wrapLonDeg,
 } from "./camera";
+import { classificationTexels } from "./classification";
 import { floatMipmaps, patchFloatMipmaps } from "./floatMipmaps";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
@@ -188,6 +189,8 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     RGBA8: 0x8058,
     RGBA: 0x1908,
     R32F: 0x822e,
+    RG_INTEGER: 0x8228,
+    RG8UI: 0x8238,
     R8UI: 0x8232,
     RED: 0x1903,
     RED_INTEGER: 0x8d94,
@@ -379,5 +382,22 @@ describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
     );
     expect(calls.clearColors[calls.clearColors.length - 1]?.[0] ?? 0).toBeGreaterThan(0.8);
     renderer.dispose();
+  });
+});
+
+describe("classification neighbourhoods", () => {
+  it("preserves every ID, ignores ocean and wraps horizontally only", () => {
+    const ids = new Uint8Array([
+      255, 255, 0, 0, 1,
+      255, 0, 0, 0, 1,
+      2, 2, 2, 2, 2,
+    ]);
+    const texels = classificationTexels(ids, 5, 3);
+    expect(texels.filter((_, i) => i % 2 === 0)).toEqual(ids);
+    expect([...texels.filter((_, i) => i % 2 === 1)]).toEqual([
+      0, 1, 0, 0, 0,
+      0, 0, 0, 0, 0,
+      0, 0, 1, 0, 0,
+    ]);
   });
 });

@@ -26,7 +26,7 @@ test("cartographic boundaries round corners while preserving class centers, coas
     ids.fill(0, width * 3);
     const terrain = Float32Array.from(ids, (id) => (id === 0 ? -200 : 200));
     renderer.setElevation(new Uint8Array(terrain.buffer), width, height);
-    const draw = (classification: "scientific" | "cartographic", centerLon = 0) => {
+    const draw = (classification: "scientific" | "cartographic", centerLon = 0, interactive = false) => {
       renderer.render(
         "2d",
         canvas.width,
@@ -44,7 +44,7 @@ test("cartographic boundaries round corners while preserving class centers, coas
           isolines: false,
         },
         "dark",
-        { classification },
+        { classification, interactive },
       );
       const rgba = new Uint8Array(canvas.width * canvas.height * 4);
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
@@ -57,6 +57,9 @@ test("cartographic boundaries round corners while preserving class centers, coas
       const raw = draw("scientific");
       const smooth = draw("cartographic");
       const wrapped = draw("cartographic", 180);
+      const preview = draw("cartographic", 0, true);
+      const previewWrapped = draw("cartographic", 180, true);
+      const settled = draw("cartographic");
       const restored = draw("scientific");
       const center = 4 * cell + cell / 2;
       const row = cell + cell / 2;
@@ -67,6 +70,17 @@ test("cartographic boundaries round corners while preserving class centers, coas
         originalCorner: raw(4 * cell, cell) === inside,
         roundedCorner: smooth(4 * cell, cell) === outside,
         classCenter: smooth(center, row) === inside,
+        previewCenter: preview(center, row) === inside,
+        previewCorner: preview(4 * cell, cell) === outside,
+        previewWrap: Array.from({ length: cell }, (_, i) => i - cell / 2).every(
+          (dx) => preview((canvas.width + dx) % canvas.width, row) === previewWrapped(4 * cell + dx, row),
+        ),
+        simplified: Array.from({ length: cell }, (_, i) => 4 * cell + i).some(
+          (x) => preview(x, row) !== smooth(x, row),
+        ),
+        settles: Array.from({ length: cell }, (_, i) => 4 * cell + i).every(
+          (x) => settled(x, row) === smooth(x, row),
+        ),
         restored: restored(4 * cell, cell) === inside,
         wrap: Array.from({ length: cell }, (_, i) => i - cell / 2).every(
           (dx) => smooth((canvas.width + dx) % canvas.width, row) === wrapped(4 * cell + dx, row),
@@ -85,6 +99,11 @@ test("cartographic boundaries round corners while preserving class centers, coas
       originalCorner: true,
       roundedCorner: true,
       classCenter: true,
+      previewCenter: true,
+      previewCorner: true,
+      previewWrap: true,
+      simplified: true,
+      settles: true,
       restored: true,
       wrap: true,
       coast: true,

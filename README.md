@@ -42,7 +42,7 @@ If no release is posted yet for your platform, see [Building from Source](#build
   - Switch between the seamless-wrap 2D canvas (with hillshading, bathymetry, coastlines, rivers, wind/current streamlines, and isolines) and a read-only 3D globe preview sharing the same textures.
   - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport bookmarks, and press `?` for keyboard shortcuts.
   - Open **Preferences** from the AetherMaps menu (`Ctrl+,` or `Cmd+,`) to choose units and theme, manage startup and panel width, or adjust rendering quality.
-    - **Auto** accounts for display density, map size and GPU support. **Adaptive quality** pauses extra sampling during navigation, sculpting and timeline playback.
+    - **Auto** accounts for display density, map size and GPU support. **Adaptive quality** pauses extra sampling and uses lighter Cartographic smoothing during navigation, sculpting and timeline playback.
     - Under **Classification boundaries**, choose **Scientific** for original grid cells or **Cartographic** for smoother biome and Köppen boundaries. These settings affect the editor preview only.
 - **Save & export anywhere**
   - Save compact `.aether` project files (heightfield, parameters, and bookmarks).

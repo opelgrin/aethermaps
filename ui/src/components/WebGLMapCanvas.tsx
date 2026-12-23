@@ -177,7 +177,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const canvasRectRef = useRef<DOMRect | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const nextStrokeIdRef = useRef<number>(1);
-  const patchRafRef = useRef<number | null>(null);
+  const frameRef = useRef<number | null>(null);
 
   const [viewport, setViewport] = useState<{ width: number; height: number; dpr: number }>({
     width: 0,
@@ -236,6 +236,17 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     ? mapResolution(viewport, gpuCaps, rendering, renderingActive)
     : { width: 0, height: 0, supersampling: 1 };
   const redrawRef = useRef<() => void>(() => {});
+
+  const interactive =
+    rendering.adaptive && renderingActive && rendering.classification === "cartographic";
+  // Camera events and brush patches share one frame, using the latest committed view.
+  const scheduleRedraw = useCallback(() => {
+    if (frameRef.current !== null) return;
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null;
+      redrawRef.current();
+    });
+  }, []);
 
   const zoomStep = useCallback(
     (multiplier: number) => {
@@ -296,14 +307,9 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
       // Partial GPU texture upload via texSubImage2D + rAF-coalesced frame redraw
       renderer.updateElevationRect(x, y, width, height, patch.elevation, elevView ?? undefined);
-      if (patchRafRef.current === null) {
-        patchRafRef.current = window.requestAnimationFrame(() => {
-          patchRafRef.current = null;
-          redrawRef.current();
-        });
-      }
+      scheduleRedraw();
     },
-    [editHeight, editWidth, elevView],
+    [editHeight, editWidth, elevView, scheduleRedraw],
   );
 
   const captureCameraSnapshot = useCallback((): ViewportCameraSnapshot => {
@@ -420,9 +426,9 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     return () => {
       canvas.removeEventListener("webglcontextlost", handleContextLost);
       canvas.removeEventListener("webglcontextrestored", handleContextRestored);
-      if (patchRafRef.current !== null) {
-        window.cancelAnimationFrame(patchRafRef.current);
-        patchRafRef.current = null;
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
       }
       rendererRef.current?.dispose();
       rendererRef.current = null;
@@ -575,16 +581,18 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     renderer.render(viewMode, pixelWidth, pixelHeight, cam2d, cam3d, overlays, theme, {
       supersampling,
       classification: rendering.classification,
+      interactive,
     });
   }, [
     viewMode, theme, pixelWidth, pixelHeight, supersampling,
-    rendering.classification, cam2d, cam3d, overlays,
+    rendering.classification, interactive, cam2d, cam3d, overlays,
   ]);
 
   useEffect(() => {
     redrawRef.current = redraw;
-    redraw();
+    scheduleRedraw();
   }, [
+    scheduleRedraw,
     redraw,
     elevationBuffer,
     dataBuffer,
