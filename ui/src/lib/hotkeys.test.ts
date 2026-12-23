@@ -27,6 +27,19 @@ function makeHandlers(): HotkeyHandlers {
 }
 
 describe("creative studio hotkey dispatcher", () => {
+  it("distinguishes Preferences from stepping back one month", () => {
+    const h = { ...makeHandlers(), preferences: vi.fn() };
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      const shortcut = new KeyboardEvent("keydown", { key: ",", ...modifier });
+      expect(dispatchHotkey(shortcut, h)).toBe(true);
+      expect(dispatchHotkey(shortcut, makeHandlers())).toBe(false);
+    }
+    expect(h.preferences).toHaveBeenCalledTimes(2);
+    expect(h.stepMonth).not.toHaveBeenCalled();
+    dispatchHotkey(new KeyboardEvent("keydown", { key: "," }), h);
+    expect(h.stepMonth).toHaveBeenCalledWith(-1);
+  });
+
   it("routes tool selection, brush resizing, Zen mode, and 2D/3D toggle", () => {
     const h = makeHandlers();
 

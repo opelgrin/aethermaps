@@ -14,6 +14,7 @@ import { ErosionPopover } from "./components/ErosionPopover";
 import { ExportModal } from "./components/ExportModal";
 import { LayerSwitcherPopover } from "./components/LayerSwitcherPopover";
 import { NewWorldModal } from "./components/NewWorldModal";
+import { PreferencesModal } from "./components/PreferencesModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TelemetryFooter } from "./components/TelemetryFooter";
 import type { TelemetryFooterHandle } from "./components/TelemetryFooter";
@@ -73,6 +74,7 @@ export function App() {
   } = layout;
 
   // Modals, menus & tool state
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState<boolean>(() => readShowWelcome());
   const [showWelcomeOnStartup, setShowWelcomeOnStartup] = useState<boolean>(() => {
@@ -100,8 +102,8 @@ export function App() {
   const [brushSettings, setBrushSettings] = useState<BrushSettings>(DEFAULT_BRUSH_SETTINGS);
   const [spacePanActive, setSpacePanActive] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const { theme, toggleTheme } = useTheme();
-  const { unitSystem, toggleUnitSystem } = useUnitSystemState();
+  const { theme, preference, changeTheme } = useTheme();
+  const { unitSystem, changeUnitSystem } = useUnitSystemState();
 
   const showToast = useCallback((msg: string) => setToastMessage(msg), []);
   useEffect(() => {
@@ -206,6 +208,12 @@ export function App() {
   );
   const openExport = useCallback(() => setExportOpen(true), []);
   const openWelcome = useCallback(() => setWelcomeOpen(true), []);
+  const openPreferences = useCallback(() => {
+    setAppMenuOpen(false);
+    setBookmarksMenuOpen(false);
+    setPreferencesOpen(true);
+  }, []);
+  const graphicsInfo = useCallback(() => canvasHandleRef.current?.graphicsInfo() ?? null, []);
   const openShortcuts = useCallback(() => setShortcutsOpen(true), []);
   const renameWorld = useCallback(
     (name: string) => void handleRenameWorld(name),
@@ -246,6 +254,7 @@ export function App() {
   useEffect(() => {
     const isTauri = runtimeMode === "tauri";
     const onKeyDown = (event: KeyboardEvent) => {
+      if (preferencesOpen) return;
       if (event.code === "Space" && !isEditableEventTarget(event.target)) {
         event.preventDefault();
         setSpacePanActive(true);
@@ -294,6 +303,7 @@ export function App() {
           const next = (cur + delta + 12) % 12;
           void handleSelectMonth(next);
         },
+        preferences: isTauri ? undefined : openPreferences,
         toggleShortcutsHelp: () => setShortcutsOpen((o) => !o),
         newProject: isTauri ? undefined : () => setNewWorldOpen(true),
         openProject: isTauri ? undefined : handleOpenProject,
@@ -363,6 +373,8 @@ export function App() {
     selectedMonth,
     setTimelinePlaying,
     shortcutsOpen,
+    preferencesOpen,
+    openPreferences,
     simulate,
     closeLayersPopover,
     handleToggleLayersPopover,
@@ -377,7 +389,11 @@ export function App() {
   const menuActionHandlerRef = useRef<(actionId: string) => void>(() => {});
   useEffect(() => {
     menuActionHandlerRef.current = (actionId: string) => {
+      if (preferencesOpen) return;
       switch (actionId) {
+        case "app.preferences":
+          openPreferences();
+          break;
         case "file.new":
           setNewWorldOpen(true);
           break;
@@ -419,7 +435,7 @@ export function App() {
           break;
       }
     };
-  }, [handleOpenProject, handleRedo, handleSaveProject, handleUndo, simulate, toggleZenMode]);
+  }, [handleOpenProject, handleRedo, handleSaveProject, handleUndo, openPreferences, preferencesOpen, simulate, toggleZenMode]);
 
   useEffect(
     () =>
@@ -522,8 +538,7 @@ export function App() {
         simRunning={session.simRunning}
         simStale={session.simStale}
         isZen={layout.isZen}
-        theme={theme}
-        unitSystem={unitSystem}
+        onOpenPreferences={openPreferences}
         appMenuOpen={appMenuOpen}
         bookmarksMenuOpen={bookmarksMenuOpen}
         onSetAppMenuOpen={setAppMenuOpen}
@@ -544,8 +559,6 @@ export function App() {
         onChangeSimGrid={session.updateSimGrid}
         onSimulate={simulate}
         onToggleZen={toggleZenMode}
-        onToggleTheme={toggleTheme}
-        onToggleUnitSystem={toggleUnitSystem}
       />
 
       {session.errorMessage && (
@@ -684,6 +697,21 @@ export function App() {
         runtimeMode={runtimeMode}
       />
 
+      {preferencesOpen && (
+        <PreferencesModal
+          onClose={() => setPreferencesOpen(false)}
+          theme={preference}
+          onTheme={changeTheme}
+          units={unitSystem}
+          onUnits={changeUnitSystem}
+          showWelcome={showWelcomeOnStartup}
+          onWelcome={handleToggleShowWelcome}
+          rememberWidth={layout.rememberWidth}
+          onRememberWidth={layout.changeRememberWidth}
+          resetWidth={resetRightWidth}
+          graphicsInfo={graphicsInfo}
+        />
+      )}
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       {welcomeOpen && (
         <WelcomeModal

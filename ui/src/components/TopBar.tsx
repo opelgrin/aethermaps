@@ -9,39 +9,19 @@ import {
   Keyboard,
   Map as MapIcon,
   Maximize2,
-  Moon,
   Play,
   Plus,
   Redo2,
-  Ruler,
+  Settings,
   Save,
-  Sun,
   Trash2,
   Undo2,
 } from "lucide-react";
 
 import { SIM_GRID_PRESETS } from "../bridge";
 import type { RuntimeMode, ViewportBookmark, WorldMeta } from "../bridge";
-import type { ResolvedTheme } from "../lib/theme";
-import type { UnitSystem } from "../lib/units";
 import type { ViewMode } from "../webgl/types";
 import { AetherMark } from "./ui/AetherMark";
-
-/** Unit toggle copy, keyed by the active unit system. */
-const UNIT_TOGGLE = {
-  metric: {
-    short: "°C·m",
-    menuLabel: "Switch to Imperial (°F, ft, in, mi)",
-    ariaLabel: "Switch to imperial units",
-    title: "Units: Metric (°C, m, mm, km) — click for Imperial",
-  },
-  imperial: {
-    short: "°F·ft",
-    menuLabel: "Switch to Metric (°C, m, mm, km)",
-    ariaLabel: "Switch to metric units",
-    title: "Units: Imperial (°F, ft, in, mi) — click for Metric",
-  },
-} as const;
 
 interface TopBarProps {
   meta: WorldMeta | null;
@@ -54,8 +34,6 @@ interface TopBarProps {
   simRunning: boolean;
   simStale: boolean;
   isZen: boolean;
-  theme: ResolvedTheme;
-  unitSystem: UnitSystem;
   appMenuOpen: boolean;
   bookmarksMenuOpen: boolean;
   onSetAppMenuOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
@@ -76,8 +54,7 @@ interface TopBarProps {
   onChangeSimGrid: (grid: { width: number; height: number }) => void;
   onSimulate: () => void;
   onToggleZen: () => void;
-  onToggleTheme: () => void;
-  onToggleUnitSystem: () => void;
+  onOpenPreferences: () => void;
 }
 
 interface MenuItemProps {
@@ -133,8 +110,6 @@ export const TopBar = memo(function TopBar({
   simRunning,
   simStale,
   isZen,
-  theme,
-  unitSystem,
   appMenuOpen,
   bookmarksMenuOpen,
   onSetAppMenuOpen,
@@ -155,10 +130,8 @@ export const TopBar = memo(function TopBar({
   onChangeSimGrid,
   onSimulate,
   onToggleZen,
-  onToggleTheme,
-  onToggleUnitSystem,
+  onOpenPreferences,
 }: TopBarProps) {
-  const unitToggle = UNIT_TOGGLE[unitSystem];
   const closeMenuThen = (action: () => void) => () => {
     onSetAppMenuOpen(false);
     action();
@@ -258,19 +231,14 @@ export const TopBar = memo(function TopBar({
                 <div className="my-1 h-px bg-line" />
                 <MenuItem
                   muted
-                  icon={theme === "dark" ? Sun : Moon}
+                  icon={Settings}
                   iconClassName="text-ink-muted"
-                  label={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
-                  onSelect={closeMenuThen(onToggleTheme)}
+                  testId="menu-preferences"
+                  label="Preferences…"
+                  shortcut={/Mac/.test(navigator.platform) ? "⌘," : "Ctrl+,"}
+                  onSelect={closeMenuThen(onOpenPreferences)}
                 />
-                <MenuItem
-                  muted
-                  testId="menu-toggle-units"
-                  icon={Ruler}
-                  iconClassName="text-ink-muted"
-                  label={unitToggle.menuLabel}
-                  onSelect={closeMenuThen(onToggleUnitSystem)}
-                />
+                <div className="my-1 h-px bg-line" />
                 <MenuItem
                   muted
                   icon={WelcomeMenuIcon}
@@ -490,7 +458,7 @@ export const TopBar = memo(function TopBar({
         </div>
       </div>
 
-      {/* Right Actions: Export + Split Sim-Res / Simulate + Theme + Zen */}
+      {/* Right Actions: Export + Split Sim-Res / Simulate + Zen */}
       <div className="flex items-center gap-1.5">
         <button
           type="button"
@@ -549,28 +517,6 @@ export const TopBar = memo(function TopBar({
             </span>
           </button>
         </div>
-
-        <button
-          type="button"
-          data-testid="unit-toggle-btn"
-          aria-label={unitToggle.ariaLabel}
-          title={unitToggle.title}
-          onClick={onToggleUnitSystem}
-          className="inline-flex h-[26px] items-center justify-center rounded-sm border border-line-strong bg-panel-raised px-1.5 font-mono text-[10px] font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
-        >
-          {unitToggle.short}
-        </button>
-
-        <button
-          type="button"
-          data-testid="theme-toggle-btn"
-          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-          title={theme === "dark" ? "Light theme (Atlas Plate)" : "Dark theme (Obsidian Slate)"}
-          onClick={onToggleTheme}
-          className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-sm border border-line-strong bg-panel-raised text-ink-muted transition hover:bg-hover hover:text-ink"
-        >
-          {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-        </button>
 
         <button
           type="button"

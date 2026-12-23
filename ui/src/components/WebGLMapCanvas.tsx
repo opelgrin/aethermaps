@@ -60,6 +60,7 @@ export interface ViewportCameraSnapshot {
 }
 
 export interface WebGLMapCanvasHandle {
+  graphicsInfo: () => (GpuCapabilities & { width: number; height: number; dpr: number }) | null;
   zoomIn: () => void;
   zoomOut: () => void;
   resetCamera: () => void;
@@ -358,6 +359,17 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   useImperativeHandle(
     ref,
     () => ({
+      graphicsInfo() {
+        const canvas = canvasRef.current;
+        const renderer = rendererRef.current;
+        if (!canvas || !renderer) return null;
+        return {
+          ...renderer.getGpuCapabilities(),
+          width: canvas.width,
+          height: canvas.height,
+          dpr: window.devicePixelRatio,
+        };
+      },
       zoomIn: handleZoomIn,
       zoomOut: handleZoomOut,
       resetCamera,

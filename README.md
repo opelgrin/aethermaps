@@ -40,7 +40,8 @@ If no release is posted yet for your platform, see [Building from Source](#build
   - Scrub through all 12 months to watch seasonal winds, temperatures, precipitation, soil moisture, runoff, and sea ice shift across your map.
 - **Inspect & explore**
   - Switch between the seamless-wrap 2D canvas (with hillshading, bathymetry, coastlines, rivers, wind/current streamlines, and isolines) and a read-only 3D globe preview sharing the same textures.
-  - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport bookmarks, toggle dark/light themes, and press `?` for keyboard shortcuts.
+  - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport bookmarks, and press `?` for keyboard shortcuts.
+  - Open **Preferences** from the AetherMaps menu (`Ctrl+,` or `Cmd+,`) to choose units and theme, manage startup and panel width, or check graphics information.
 - **Save & export anywhere**
   - Save compact `.aether` project files (heightfield, parameters, and bookmarks).
   - Export visual PNG renders (with optional 12-month sequences), 16-bit heightmaps, categorical masks (biome, Köppen, land/sea/lake, rivers), or self-describing static + 12-month **Game Data Bundles** for engines and GIS tools.

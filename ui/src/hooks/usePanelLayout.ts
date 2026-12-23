@@ -28,17 +28,28 @@ function writeStoredWidth(key: string, widthPx: number): void {
   }
 }
 
+const REMEMBER_WIDTH_KEY = "aethermaps.rememberPanelWidth";
+
 export function usePanelLayout() {
+  const [rememberWidth, setRememberWidth] = useState(() => {
+    try {
+      return localStorage.getItem(REMEMBER_WIDTH_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [layersPopoverOpen, setLayersPopoverOpen] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightTab, setRightTab] = useState<"inspector" | "planet">("inspector");
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() =>
-    readStoredWidth(
-      RIGHT_PANEL_STORAGE_KEY,
-      RIGHT_PANEL_DEFAULT_PX,
-      RIGHT_PANEL_MIN_PX,
-      RIGHT_PANEL_MAX_PX,
-    ),
+    !rememberWidth
+      ? RIGHT_PANEL_DEFAULT_PX
+      : readStoredWidth(
+          RIGHT_PANEL_STORAGE_KEY,
+          RIGHT_PANEL_DEFAULT_PX,
+          RIGHT_PANEL_MIN_PX,
+          RIGHT_PANEL_MAX_PX,
+        ),
   );
   const [resizing, setResizing] = useState(false);
   const isZen = !rightPanelOpen && !layersPopoverOpen;
@@ -121,12 +132,23 @@ export function usePanelLayout() {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
-      writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, rightPanelWidth);
+      if (rememberWidth) writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, rightPanelWidth);
       resizeSessionRef.current = null;
       setResizing(false);
     },
-    [rightPanelWidth],
+    [rememberWidth, rightPanelWidth],
   );
+
+  function changeRememberWidth(enabled: boolean) {
+    setRememberWidth(enabled);
+    try {
+      localStorage.setItem(REMEMBER_WIDTH_KEY, String(enabled));
+      if (enabled) writeStoredWidth(RIGHT_PANEL_STORAGE_KEY, rightPanelWidth);
+      else localStorage.removeItem(RIGHT_PANEL_STORAGE_KEY);
+    } catch {
+      // Keep the session preference even if storage is unavailable.
+    }
+  }
 
   const resetRightWidth = useCallback(() => {
     setRightPanelWidth(RIGHT_PANEL_DEFAULT_PX);
@@ -137,6 +159,8 @@ export function usePanelLayout() {
   const hudInsetRightPx = rightPanelOpen ? 12 + rightPanelWidth + 12 : 12;
 
   return {
+    rememberWidth,
+    changeRememberWidth,
     layersPopoverOpen,
     toggleLayersPopover,
     closeLayersPopover,
