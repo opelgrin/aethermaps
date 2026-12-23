@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use rayon::prelude::*;
 
-use crate::d8::{FloodQueue, d8_dir_code, d8_neighbor_indices};
+use crate::d8::{FloodQueue, d8_dir_code};
 use crate::grid::{lon_deg_for_col, to_f32};
 use crate::math::cell_u32;
 
@@ -489,16 +489,7 @@ pub(super) fn resolve_depression_lakes(
                 &routing.downstream_idx,
                 q_acc,
             );
-            reroute_endorheic_basin_inward(
-                &basin.cells,
-                basin.id,
-                grid.w,
-                grid.h,
-                elev_s,
-                basin_id,
-                &mut routing.flow_dir,
-                &mut routing.downstream_idx,
-            );
+            reroute_endorheic_basin_inward(grid, basin, basin_id, routing);
         }
     }
 
@@ -558,59 +549,48 @@ fn subtract_downstream_q(
     }
 }
 
-/// Re-routes all cells of an endorheic basin inward to its lowest cell (`cells[0]`) via BFS so
+/// Re-routes all cells of an endorheic `basin` inward to its lowest cell (`cells[0]`) via BFS so
 /// the flow graph remains strictly acyclic and terminates cleanly at the basin sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "in-place BFS rerouting over explicit grid slices"
-)]
 fn reroute_endorheic_basin_inward(
-    sorted_cells: &[u32],
-    bid: u32,
-    w: usize,
-    h: usize,
-    elev_s: &[f32],
+    grid: &RoutingGrid<'_>,
+    basin: &DepressionBasin,
     basin_id: &[u32],
-    flow_dir: &mut [u8],
-    downstream_idx: &mut [u32],
+    routing: &mut FlowRouting,
 ) {
-    let Some(&sink) = sorted_cells.first() else {
+    let FlowRouting {
+        flow_dir,
+        downstream_idx,
+    } = routing;
+    let Some((&sink, other_cells)) = basin.cells.split_first() else {
         return;
     };
-    for &c_u32 in sorted_cells {
-        let c = c_u32 as usize;
-        flow_dir[c] = FLOW_DIR_SINK;
-        downstream_idx[c] = NO_DOWNSTREAM;
+    flow_dir[sink as usize] = FLOW_DIR_SINK;
+    downstream_idx[sink as usize] = NO_DOWNSTREAM;
+    for &c_u32 in other_cells {
+        flow_dir[c_u32 as usize] = FLOW_DIR_SINK;
+        downstream_idx[c_u32 as usize] = BASIN_UNVISITED;
     }
 
     // BFS outward from the deepest sink cell inside the basin using a min-heap by elevation
     // so water routes strictly downhill toward the lake bottom with zero cycles.
     let mut heap = FloodQueue::default();
-    // Mark unvisited basin cells with a temporary sentinel (`BASIN_UNVISITED`), leaving `sink` as
-    // `NO_DOWNSTREAM` (visited root).
-    for &c_u32 in &sorted_cells[1..] {
-        downstream_idx[c_u32 as usize] = BASIN_UNVISITED;
-    }
-    heap.push(elev_s[sink as usize], sink);
-
+    heap.push(grid.elev_s[sink as usize], sink);
     while let Some((_, c_u32)) = heap.pop() {
-        let c = c_u32 as usize;
-        for (dir, n_idx) in d8_neighbor_indices(c, w, h) {
-            if basin_id[n_idx] == bid && downstream_idx[n_idx] == BASIN_UNVISITED {
-                // Reverse direction points from neighbor `n_idx` back to `c`.
+        for (dir, n_idx) in grid.neighbors(c_u32 as usize) {
+            if basin_id[n_idx] == basin.id && downstream_idx[n_idx] == BASIN_UNVISITED {
+                // Reverse direction points from neighbor `n_idx` back to the popped cell.
                 flow_dir[n_idx] = d8_dir_code((dir + 4) % 8);
                 downstream_idx[n_idx] = c_u32;
-                heap.push(elev_s[n_idx], cell_u32(n_idx));
+                heap.push(grid.elev_s[n_idx], cell_u32(n_idx));
             }
         }
     }
 
     // Clear any unreachable sentinel (cannot happen in an 8-connected component, defensive).
-    for &c_u32 in sorted_cells {
+    for &c_u32 in other_cells {
         let c = c_u32 as usize;
         if downstream_idx[c] == BASIN_UNVISITED {
             downstream_idx[c] = NO_DOWNSTREAM;
-            flow_dir[c] = FLOW_DIR_SINK;
         }
     }
 }
