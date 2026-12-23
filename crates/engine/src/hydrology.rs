@@ -1706,6 +1706,10 @@ fn endorheic_equilibrium_cell_count(cell_evap_m3ps: &[f64], inflow_m3ps: f64) ->
     eq_count
 }
 
+/// Fewest lake cells worth handing to another thread. Most basins are far smaller, and waking the
+/// thread pool costs more than evaluating their evaporation.
+const MIN_LAKE_CELLS_PER_TASK: usize = 1024;
+
 /// Annual climate inputs for a depression's open-water balance on the edit grid.
 struct LakeClimate<'a> {
     precip_s: &'a [f32],
@@ -1728,6 +1732,7 @@ impl LakeClimate<'_> {
     ) -> Vec<f64> {
         cells
             .par_iter()
+            .with_min_len(MIN_LAKE_CELLS_PER_TASK)
             .map(|&c_u32| {
                 let c = c_u32 as usize;
                 let (x, y) = (c % grid.w, c / grid.w);
