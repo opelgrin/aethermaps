@@ -1,7 +1,7 @@
 //! D8 grid topology shared by river routing and erosion: wrapped neighbors, spherical step
 //! distances, and the Priority-Flood queue.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::grid::Grid;
@@ -118,33 +118,42 @@ pub(crate) const fn d8_dir_code(dir: usize) -> u8 {
     code
 }
 
-/// Cell waiting in a [`FloodQueue`], ordered by ascending elevation, then cell index for exact
-/// determinism across ties.
-#[derive(Debug, Clone, Copy)]
-struct FloodEntry {
-    elev_m: f32,
-    idx: u32,
-}
+/// Cell waiting in a [`FloodQueue`]: elevation in the high 32 bits, cell index in the low 32.
+///
+/// The elevation bits are mapped so that unsigned order equals [`f32::total_cmp`]. One integer
+/// comparison then orders by elevation and breaks ties by index, which keeps results deterministic
+/// and heap sifts cheap at `4096×2048`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FloodEntry(u64);
 
-impl PartialEq for FloodEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
+impl FloodEntry {
+    const SIGN_BIT: u32 = 1 << 31;
+
+    #[inline]
+    fn new(elev_m: f32, idx: u32) -> Self {
+        let bits = elev_m.to_bits();
+        // Larger magnitudes sort lower among negatives, so those flip every bit.
+        let key = if bits & Self::SIGN_BIT == 0 {
+            bits | Self::SIGN_BIT
+        } else {
+            !bits
+        };
+        Self(u64::from(key) << 32 | u64::from(idx))
     }
-}
 
-impl Eq for FloodEntry {}
-
-impl PartialOrd for FloodEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for FloodEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.elev_m
-            .total_cmp(&other.elev_m)
-            .then_with(|| self.idx.cmp(&other.idx))
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "splits the two packed 32-bit halves"
+    )]
+    const fn unpack(self) -> (f32, u32) {
+        let (key, idx) = ((self.0 >> 32) as u32, self.0 as u32);
+        let bits = if key & Self::SIGN_BIT == 0 {
+            !key
+        } else {
+            key ^ Self::SIGN_BIT
+        };
+        (f32::from_bits(bits), idx)
     }
 }
 
@@ -154,14 +163,12 @@ pub(crate) struct FloodQueue(BinaryHeap<Reverse<FloodEntry>>);
 
 impl FloodQueue {
     pub(crate) fn push(&mut self, elev_m: f32, idx: u32) {
-        self.0.push(Reverse(FloodEntry { elev_m, idx }));
+        self.0.push(Reverse(FloodEntry::new(elev_m, idx)));
     }
 
     /// Removes and returns the lowest `(elev_m, idx)`.
     pub(crate) fn pop(&mut self) -> Option<(f32, u32)> {
-        self.0
-            .pop()
-            .map(|Reverse(FloodEntry { elev_m, idx })| (elev_m, idx))
+        self.0.pop().map(|Reverse(entry)| entry.unpack())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
