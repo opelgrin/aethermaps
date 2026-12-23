@@ -593,9 +593,27 @@ impl Grid<f32> {
         target_height: usize,
         sea_level_offset_m: f32,
     ) -> Result<Self, EngineError> {
-        let _ = checked_len(target_width, target_height)?;
+        let (elev, _) = self.downsample_elevation_and_land_fraction_for_sim(
+            target_width,
+            target_height,
+            sea_level_offset_m,
+        )?;
+        Ok(elev)
+    }
+
+    /// Downsamples effective elevation alongside the continuous spherical area-weighted land
+    /// fraction (`[0.0, 1.0]`) per target cell in one parallel pass.
+    pub fn downsample_elevation_and_land_fraction_for_sim(
+        &self,
+        target_width: usize,
+        target_height: usize,
+        sea_level_offset_m: f32,
+    ) -> Result<(Self, Self), EngineError> {
+        let len = checked_len(target_width, target_height)?;
         if self.width == target_width && self.height == target_height {
-            return Ok(self.map(|&v| v - sea_level_offset_m));
+            let elev = self.map(|&v| v - sea_level_offset_m);
+            let land_frac = elev.map(|&v| if v >= 0.0 { 1.0_f32 } else { 0.0_f32 });
+            return Ok((elev, land_frac));
         }
 
         let src_w = self.width as f64;
@@ -612,37 +630,59 @@ impl Grid<f32> {
             .map(|ty| overlap_spans(ty, dst_h, src_h, self.height))
             .collect();
 
-        Self::from_par_fn(target_width, target_height, |tx, ty| {
-            let mut land_sum = 0.0_f64;
-            let mut land_w = 0.0_f64;
-            let mut ocean_sum = 0.0_f64;
-            let mut ocean_w = 0.0_f64;
-            for &(sy, y_frac) in &y_spans[ty] {
-                let row_weight = y_frac * row_areas[sy];
-                let row_offset = sy * self.width;
-                for &(sx, x_frac) in &x_spans[tx] {
-                    let w = row_weight * x_frac;
-                    let eff = f64::from(self.data[row_offset + sx]) - offset;
-                    if eff >= 0.0 {
-                        land_sum += eff * w;
-                        land_w += w;
-                    } else {
-                        ocean_sum += eff * w;
-                        ocean_w += w;
+        let mut elev_data = vec![0.0_f32; len];
+        let mut frac_data = vec![0.0_f32; len];
+
+        elev_data
+            .par_chunks_exact_mut(target_width)
+            .zip(frac_data.par_chunks_exact_mut(target_width))
+            .enumerate()
+            .for_each(|(ty, (elev_row, frac_row))| {
+                for tx in 0..target_width {
+                    let mut land_sum = 0.0_f64;
+                    let mut land_w = 0.0_f64;
+                    let mut ocean_sum = 0.0_f64;
+                    let mut ocean_w = 0.0_f64;
+                    for &(sy, y_frac) in &y_spans[ty] {
+                        let row_weight = y_frac * row_areas[sy];
+                        let row_offset = sy * self.width;
+                        for &(sx, x_frac) in &x_spans[tx] {
+                            let w = row_weight * x_frac;
+                            let eff = f64::from(self.data[row_offset + sx]) - offset;
+                            if eff >= 0.0 {
+                                land_sum += eff * w;
+                                land_w += w;
+                            } else {
+                                ocean_sum += eff * w;
+                                ocean_w += w;
+                            }
+                        }
+                    }
+                    let total_w = land_w + ocean_w;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "averaged elevation and land fraction convert back to f32 grid precision"
+                    )]
+                    {
+                        frac_row[tx] = if total_w > 0.0 {
+                            (land_w / total_w).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        elev_row[tx] = if land_w >= ocean_w {
+                            ((land_sum / land_w).max(0.0)) as f32
+                        } else {
+                            let avg = (ocean_sum / ocean_w) as f32;
+                            if avg < 0.0 { avg } else { -f32::MIN_POSITIVE }
+                        };
                     }
                 }
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "averaged elevation converts back to f32 grid precision"
-            )]
-            if land_w >= ocean_w {
-                ((land_sum / land_w).max(0.0)) as f32
-            } else {
-                let avg = (ocean_sum / ocean_w) as f32;
-                if avg < 0.0 { avg } else { -f32::MIN_POSITIVE }
-            }
-        })
+            });
+
+        Ok((
+            Self::from_vec(target_width, target_height, elev_data)?,
+            Self::from_vec(target_width, target_height, frac_data)?,
+        ))
     }
 
     /// Returns `true` if every cell is finite (no `NaN` or `Inf`).
