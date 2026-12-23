@@ -9,6 +9,7 @@ function makeHandlers(): HotkeyHandlers {
     toggleLastBrush: vi.fn(),
     adjustBrushRadius: vi.fn(),
     toggleZenMode: vi.fn(),
+    toggleErosionPopover: vi.fn(),
     toggleLayersPopover: vi.fn(),
     toggleRightPanel: vi.fn(),
     toggleViewMode: vi.fn(),
@@ -34,6 +35,12 @@ describe("creative studio hotkey dispatcher", () => {
 
     expect(dispatchHotkey(new KeyboardEvent("keydown", { key: "6" }), h)).toBe(true);
     expect(h.selectTool).toHaveBeenCalledWith("mountain_ridge");
+
+    expect(dispatchHotkey(new KeyboardEvent("keydown", { key: "7" }), h)).toBe(true);
+    expect(h.selectTool).toHaveBeenCalledWith("erode");
+
+    expect(dispatchHotkey(new KeyboardEvent("keydown", { key: "e" }), h)).toBe(true);
+    expect(h.toggleErosionPopover).toHaveBeenCalledTimes(1);
 
     expect(dispatchHotkey(new KeyboardEvent("keydown", { key: "v" }), h)).toBe(true);
     expect(h.selectTool).toHaveBeenCalledWith("inspect");

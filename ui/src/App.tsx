@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { createEngineBridge, getRuntimeMode } from "./bridge";
-import type { BrushKind, LayerId, TerrainPreviewRequest, ViewportBookmark } from "./bridge";
+import { createEngineBridge, DEFAULT_GLOBAL_EROSION_CONFIG, getRuntimeMode } from "./bridge";
+import type {
+  BrushKind,
+  GlobalErosionConfig,
+  LayerId,
+  TerrainPreviewRequest,
+  ViewportBookmark,
+} from "./bridge";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { CellInspectorPanel } from "./components/CellInspectorPanel";
+import { ErosionPopover } from "./components/ErosionPopover";
 import { ExportModal } from "./components/ExportModal";
 import { LayerSwitcherPopover } from "./components/LayerSwitcherPopover";
 import { NewWorldModal } from "./components/NewWorldModal";
@@ -80,6 +87,10 @@ export function App() {
     "procedural" | "import" | "blank"
   >("procedural");
   const [exportOpen, setExportOpen] = useState(false);
+  const [erosionPopoverOpen, setErosionPopoverOpen] = useState(false);
+  const [erosionConfig, setErosionConfig] = useState<GlobalErosionConfig>(
+    DEFAULT_GLOBAL_EROSION_CONFIG,
+  );
   const [appMenuOpen, setAppMenuOpen] = useState(false);
   const [bookmarksMenuOpen, setBookmarksMenuOpen] = useState(false);
 
@@ -119,6 +130,7 @@ export function App() {
     handleSelectMonth,
     handleInspectPoint,
     handleSimulate,
+    handleRunGlobalErosion,
     handleUndo,
     handleRedo,
     handleSelectLayer,
@@ -204,6 +216,22 @@ export function App() {
     [handleDeleteBookmark],
   );
   const simulate = useCallback(() => void handleSimulate(), [handleSimulate]);
+  const runGlobalErosion = useCallback(
+    (cfg: GlobalErosionConfig) => void handleRunGlobalErosion(cfg),
+    [handleRunGlobalErosion],
+  );
+  const toggleErosionPopover = useCallback(() => {
+    setErosionPopoverOpen((open) => {
+      const next = !open;
+      if (next) closeLayersPopover();
+      return next;
+    });
+  }, [closeLayersPopover]);
+  const closeErosionPopover = useCallback(() => setErosionPopoverOpen(false), []);
+  const handleToggleLayersPopover = useCallback(() => {
+    setErosionPopoverOpen(false);
+    toggleLayersPopover();
+  }, [toggleLayersPopover]);
   const selectLayer = useCallback(
     (layer: LayerId) => void handleSelectLayer(layer),
     [handleSelectLayer],
@@ -244,7 +272,8 @@ export function App() {
           }));
         },
         toggleZenMode,
-        toggleLayersPopover,
+        toggleErosionPopover,
+        toggleLayersPopover: handleToggleLayersPopover,
         toggleRightPanel,
         toggleViewMode: () => setViewMode((m) => (m === "2d" ? "3d" : "2d")),
         zoomIn: () => canvasHandleRef.current?.zoomIn(),
@@ -284,6 +313,8 @@ export function App() {
             setAppMenuOpen(false);
           } else if (bookmarksMenuOpen) {
             setBookmarksMenuOpen(false);
+          } else if (erosionPopoverOpen) {
+            setErosionPopoverOpen(false);
           } else if (layersPopoverOpen) {
             closeLayersPopover();
           } else if (activeTool !== "inspect") {
@@ -316,6 +347,7 @@ export function App() {
     activeTool,
     appMenuOpen,
     bookmarksMenuOpen,
+    erosionPopoverOpen,
     exportOpen,
     handleOpenProject,
     handleRedo,
@@ -333,7 +365,8 @@ export function App() {
     shortcutsOpen,
     simulate,
     closeLayersPopover,
-    toggleLayersPopover,
+    handleToggleLayersPopover,
+    toggleErosionPopover,
     toggleRightPanel,
     toggleTimelinePlaying,
     toggleZenMode,
@@ -553,7 +586,7 @@ export function App() {
           hudTransitionDisabled={layout.resizing}
           layerPopoverOpen={layersPopoverOpen}
           layerPopoverContent={layerPopoverElement}
-          onToggleLayerPopover={toggleLayersPopover}
+          onToggleLayerPopover={handleToggleLayersPopover}
           onCloseLayerPopover={closeLayersPopover}
           bottomCenterSlot={timelineElement}
           onHover={handleHover}
@@ -563,21 +596,41 @@ export function App() {
 
         {/* Floating Overlay Chrome Layer */}
         <div className="pointer-events-none absolute inset-0">
-          <div className="absolute top-3 left-3">
+          <div className="absolute top-3 left-3 z-20 flex items-start gap-2">
             <ToolRail
               viewMode={viewMode}
               activeTool={activeTool}
+              erosionPopoverOpen={erosionPopoverOpen}
               layersPopoverOpen={layersPopoverOpen}
               rightPanelOpen={layout.rightPanelOpen}
               onSelectTool={selectTool}
-              onToggleLayersPopover={toggleLayersPopover}
+              onToggleErosionPopover={toggleErosionPopover}
+              onToggleLayersPopover={handleToggleLayersPopover}
               onToggleRightPanel={toggleRightPanel}
               onOpenShortcuts={openShortcuts}
             />
+            {erosionPopoverOpen && (
+              <ErosionPopover
+                config={erosionConfig}
+                hasSimulation={hasSimulation}
+                simStale={session.simStale}
+                simRunning={session.simRunning}
+                eroding={session.eroding}
+                progress={session.erosionProgress}
+                lastSummary={session.lastErosionSummary}
+                onChangeConfig={setErosionConfig}
+                onRunErosion={runGlobalErosion}
+                onResimulate={simulate}
+                onClose={closeErosionPopover}
+              />
+            )}
           </div>
 
           <div
-            style={{ left: `${layout.hudInsetLeftPx}px`, right: `${layout.hudInsetRightPx}px` }}
+            style={{
+              left: `${layout.hudInsetLeftPx + (erosionPopoverOpen ? 296 : 0)}px`,
+              right: `${layout.hudInsetRightPx}px`,
+            }}
             className={`pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
               layout.resizing ? "" : "transition-[left,right] duration-150"
             }`}

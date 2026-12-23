@@ -12,9 +12,10 @@ use std::thread;
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
-    ExportRequest, HeightmapImportConfig, LayerId, NewWorldSpec, NoopObserver, PlanetParams,
-    SimConfig, SimProgressEvent, SimSummary, SyntheticWorldKind, TerrainPreviewRequest,
-    ViewportBookmark, WorldSession, WorldState, generate_terrain_preview_wire, sanitize_filename,
+    ErosionProgress, ErosionRunResult, ExportRequest, GlobalErosionConfig, HeightmapImportConfig,
+    LayerId, NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SimProgressEvent, SimSummary,
+    SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark, WorldSession, WorldState,
+    generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -111,6 +112,14 @@ struct SetBookmarksRequest {
 enum SimStreamLine {
     Progress { progress: SimProgressEvent },
     Complete { summary: SimSummary },
+    Error { code: &'static str, error: String },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ErosionStreamLine {
+    Progress { progress: ErosionProgress },
+    Complete { result: ErosionRunResult },
     Error { code: &'static str, error: String },
 }
 
@@ -234,9 +243,13 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
     let url = request.url().to_string();
     let (path, query) = split_url(&url);
 
-    // The simulation stream writes to the socket itself, so that each progress line is flushed.
+    // Streamed endpoints write directly to the socket so each progress line flushes immediately.
     if method == Method::Post && path == "/api/world/simulate" {
         handle_simulate(request, session);
+        return;
+    }
+    if method == Method::Post && path == "/api/world/erode" {
+        handle_erode(request, session);
         return;
     }
 
@@ -417,6 +430,31 @@ fn handle_simulate(mut request: Request, session: &WorldSession) {
     let _ = write_stream_end(&mut writer);
 }
 
+fn handle_erode(mut request: Request, session: &WorldSession) {
+    let config = match read_json_body::<GlobalErosionConfig>(&mut request) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            respond(request, error_response(&err));
+            return;
+        }
+    };
+
+    let mut writer = request.into_writer();
+    let _ = write_stream_head(&mut writer);
+    let result = session.run_global_erosion(config, |progress| {
+        let _ = write_stream_line(&mut writer, &ErosionStreamLine::Progress { progress });
+    });
+    let last = match result {
+        Ok(result) => ErosionStreamLine::Complete { result },
+        Err(err) => ErosionStreamLine::Error {
+            code: err.code(),
+            error: err.to_string(),
+        },
+    };
+    let _ = write_stream_line(&mut writer, &last);
+    let _ = write_stream_end(&mut writer);
+}
+
 /// Writes the status line and headers of a chunked NDJSON response.
 ///
 /// `tiny_http` buffers chunked bodies until `8 KiB` have accumulated, which would deliver every
@@ -434,8 +472,8 @@ fn write_stream_head(writer: &mut impl Write) -> io::Result<()> {
 }
 
 /// Writes one NDJSON line as its own HTTP chunk and flushes it.
-fn write_stream_line(writer: &mut impl Write, line: &SimStreamLine) -> Result<()> {
-    let mut bytes = serde_json::to_vec(line).context("serializing simulation stream line")?;
+fn write_stream_line<T: Serialize>(writer: &mut impl Write, line: &T) -> Result<()> {
+    let mut bytes = serde_json::to_vec(line).context("serializing stream line")?;
     bytes.push(b'\n');
     write!(writer, "{:x}\r\n", bytes.len())?;
     writer.write_all(&bytes)?;

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::erosion::{ErosionBrushMode, ErosionBrushParams, apply_erosion_brush};
 use crate::error::EngineError;
 use crate::grid::{
     EARTH_RADIUS_M, Grid, extend_f32_slice_le_bytes, lat_deg_for_row, lon_deg_for_col, to_f32,
@@ -57,6 +58,8 @@ pub enum BrushKind {
     Smooth,
     /// Stamp deterministic ridged multifractal mountain chains.
     MountainRidge,
+    /// Localized hydraulic droplet and/or thermal talus erosion.
+    Erode,
 }
 
 /// Radial falloff curve from brush center (`r = 0`) to edge (`r = 1`).
@@ -126,9 +129,12 @@ pub struct BrushStroke {
     /// Optional logical drag stroke ID; stamps sharing an ID coalesce into one Undo/Redo step.
     #[serde(default)]
     pub stroke_id: Option<u64>,
-    /// Optional noise seed for `MountainRidge` (deterministic default if omitted).
+    /// Optional noise seed for `MountainRidge` or `Erode` (deterministic default if omitted).
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Optional sub-mode for `Erode` (`combined`, `hydraulic`, or `thermal`).
+    #[serde(default)]
+    pub erosion_mode: ErosionBrushMode,
 }
 
 impl BrushStroke {
@@ -332,6 +338,49 @@ impl TileUndoStack {
         }
     }
 
+    /// Records a single Undo step covering every `64×64` tile whose contents changed between
+    /// `before` and `after` (leaving untouched tiles—such as ocean—unallocated).
+    ///
+    /// Returns `true` if at least one tile changed and was pushed onto the Undo stack.
+    pub fn record_grid_diff(&mut self, before: &Grid<f32>, after: &Grid<f32>) -> bool {
+        debug_assert_eq!(before.width(), after.width());
+        debug_assert_eq!(before.height(), after.height());
+        let tiles_x = before.width().div_ceil(UNDO_TILE_SIZE);
+        let tiles_y = before.height().div_ceil(UNDO_TILE_SIZE);
+        let mut tiles = BTreeMap::new();
+
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let (tile_w, tile_h, before_data) = read_tile(before, tx, ty);
+                let (_, _, after_data) = read_tile(after, tx, ty);
+                if before_data != after_data {
+                    tiles.insert(
+                        (tx, ty),
+                        TileDiff {
+                            tile_w,
+                            tile_h,
+                            before: before_data,
+                            after: after_data,
+                        },
+                    );
+                }
+            }
+        }
+
+        if tiles.is_empty() {
+            return false;
+        }
+        self.redo.clear();
+        if self.undo.len() >= MAX_UNDO_STEPS {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(UndoEntry {
+            stroke_id: None,
+            tiles,
+        });
+        true
+    }
+
     /// Undoes the most recent stroke, returning the modified `(x, y, width, height)` bounding box.
     pub fn undo(&mut self, grid: &mut Grid<f32>) -> Option<(usize, usize, usize, usize)> {
         let entry = self.undo.pop_back()?;
@@ -430,6 +479,32 @@ pub fn apply_brush_to_grid(
     let touched_tiles = tiles_overlapping_band(y_min, y_max, &col_list);
     history.capture_before(sculpted_m, &touched_tiles, stroke.stroke_id);
 
+    if stroke.kind == BrushKind::Erode {
+        let base_seed = stroke
+            .seed
+            .unwrap_or(0xE0DE_5EED)
+            .wrapping_add(stroke.stroke_id.unwrap_or(0).wrapping_mul(0x9E37_79B9));
+        apply_erosion_brush(
+            sculpted_m,
+            sea_level_offset_m,
+            y_min,
+            y_max,
+            &col_list,
+            ErosionBrushParams {
+                lat_deg: lat_c,
+                lon_deg: lon_c,
+                radius_km: stroke.radius_km,
+                strength: stroke.strength,
+                falloff: stroke.falloff,
+                lock: stroke.lock,
+                mode: stroke.erosion_mode,
+                seed: base_seed,
+            },
+        );
+        history.capture_after(sculpted_m, &touched_tiles);
+        return Ok(dirty_rect);
+    }
+
     // Reference elevation for Flatten (explicit anchor or center cell)
     let flatten_target_sculpted = if let Some(target_eff) = stroke.target_elevation_m {
         target_eff + sea_level_offset_m
@@ -526,6 +601,7 @@ pub fn apply_brush_to_grid(
                     current_sculpted
                         + stroke.strength * RIDGE_STEP_M * weight * (0.25 + 1.15 * noise_val)
                 }
+                BrushKind::Erode => current_sculpted,
             };
 
             row[x] = updated.clamp(MIN_SCULPT_ELEVATION_M, MAX_SCULPT_ELEVATION_M);
@@ -755,6 +831,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(1),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -778,6 +855,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(2),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -800,6 +878,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(3),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -822,6 +901,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(4),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -844,6 +924,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(5),
                 seed: Some(42),
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -877,6 +958,7 @@ mod tests {
                 lock: BrushLock::LandOnly,
                 stroke_id: Some(10),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -913,6 +995,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(1),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -938,6 +1021,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(1),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -966,6 +1050,7 @@ mod tests {
                     lock: BrushLock::None,
                     stroke_id: Some(id),
                     seed: None,
+                    erosion_mode: ErosionBrushMode::Combined,
                 },
                 &mut hist,
             )
@@ -994,6 +1079,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(1),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -1020,6 +1106,7 @@ mod tests {
                 lock: BrushLock::None,
                 stroke_id: Some(99),
                 seed: None,
+                erosion_mode: ErosionBrushMode::Combined,
             },
             &mut hist,
         )
@@ -1032,5 +1119,139 @@ mod tests {
             "expected only west/east edge tiles, got {:?}",
             entry.tiles.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn erode_brush_is_deterministic_respects_lock_and_undoes_cleanly() {
+        let mut g = flat_grid(128, 64, -500.0);
+        // Build a steep ridge island centered at lon=0, lat=0.
+        for y in 18..46 {
+            for x in 48..80 {
+                let r = ((x as f32 - 64.0).abs()).hypot((y as f32 - 32.0).abs());
+                if r < 14.0 {
+                    *g.get_mut(x, y) = 200.0 + (14.0 - r) * 280.0;
+                }
+            }
+        }
+        let original = g.clone();
+        let mut g_dup = g.clone();
+        let mut hist = TileUndoStack::default();
+        let mut hist_dup = TileUndoStack::default();
+
+        for mode in [
+            ErosionBrushMode::Combined,
+            ErosionBrushMode::Hydraulic,
+            ErosionBrushMode::Thermal,
+        ] {
+            let stroke = BrushStroke {
+                kind: BrushKind::Erode,
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                radius_km: 1_400.0,
+                strength: 0.85,
+                falloff: BrushFalloff::Smooth,
+                target_elevation_m: None,
+                lock: BrushLock::LandOnly,
+                stroke_id: Some(77),
+                seed: Some(1234),
+                erosion_mode: mode,
+            };
+            apply_brush_to_grid(&mut g, 0.0, stroke, &mut hist).expect("erode brush");
+            apply_brush_to_grid(&mut g_dup, 0.0, stroke, &mut hist_dup).expect("erode dup");
+            assert!(g.is_all_finite());
+            assert_eq!(
+                g.as_slice(),
+                g_dup.as_slice(),
+                "mode {mode:?} deterministic"
+            );
+        }
+        assert_ne!(g.as_slice(), original.as_slice());
+
+        // Ocean cells strictly preserved under LandOnly lock.
+        for (&before, &after) in original.as_slice().iter().zip(g.as_slice()) {
+            if before < 0.0 {
+                assert_eq!(before, after);
+            }
+        }
+
+        // Coalesced stroke undoes cleanly in one step.
+        assert_eq!(hist.undo_depth(), 1);
+        assert!(hist.undo(&mut g).is_some());
+        assert_eq!(g, original);
+    }
+
+    #[test]
+    fn record_grid_diff_stores_only_modified_tiles_and_roundtrips() {
+        let before = flat_grid(256, 128, -500.0);
+        let mut after = before.clone();
+        // Modify only a single cell inside tile (0, 0).
+        *after.get_mut(5, 5) = 1_200.0;
+
+        let mut hist = TileUndoStack::default();
+        assert!(hist.record_grid_diff(&before, &after));
+        assert_eq!(hist.undo_depth(), 1);
+        assert_eq!(hist.undo.back().expect("entry").tiles.len(), 1);
+
+        let mut live = after.clone();
+        assert!(hist.undo(&mut live).is_some());
+        assert_eq!(live, before);
+        assert!(hist.redo(&mut live).is_some());
+        assert_eq!(live, after);
+    }
+
+    #[test]
+    fn erode_brush_across_steep_coast_never_flattens_shore_to_zero_m() {
+        // Steep coastal landmass next to deep -3,000 m ocean with BrushLock::None.
+        let mut g = flat_grid(256, 128, -3_000.0);
+        for y in 44..84 {
+            for x in 128..168 {
+                let inland = (x - 128) as f32;
+                *g.get_mut(x, y) = 40.0 + inland * 120.0;
+            }
+        }
+        let before = g.clone();
+        let mut hist = TileUndoStack::default();
+
+        for mode in [
+            ErosionBrushMode::Combined,
+            ErosionBrushMode::Hydraulic,
+            ErosionBrushMode::Thermal,
+        ] {
+            for pass in 0..5_u64 {
+                apply_brush_to_grid(
+                    &mut g,
+                    0.0,
+                    BrushStroke {
+                        kind: BrushKind::Erode,
+                        lat_deg: 0.0,
+                        lon_deg: 0.0,
+                        radius_km: 1_200.0,
+                        strength: 1.0,
+                        falloff: BrushFalloff::Smooth,
+                        target_elevation_m: None,
+                        lock: BrushLock::None,
+                        stroke_id: Some(pass + 1),
+                        seed: Some(99),
+                        erosion_mode: mode,
+                    },
+                    &mut hist,
+                )
+                .expect("coastal erode succeeds");
+            }
+        }
+
+        for (&orig, &now) in before.as_slice().iter().zip(g.as_slice()) {
+            if orig >= 5.0 {
+                assert!(
+                    now >= 2.0,
+                    "coastal land cell ({orig} m) flattened into 0 m contour band: {now} m"
+                );
+            } else {
+                assert!(
+                    now < 0.0,
+                    "ocean cell ({orig} m) pushed above sea level by erosion brush: {now} m"
+                );
+            }
+        }
     }
 }

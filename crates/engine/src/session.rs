@@ -8,9 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::climate::{SimConfig, SimObserver, SimProgress};
+use crate::erosion::{ErosionObserver, ErosionProgress, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::params::PlanetParams;
-use crate::world_state::{SimProgressEvent, SimSummary, WorldState, execute_simulation};
+use crate::world_state::{
+    ErosionRunResult, SimProgressEvent, SimSummary, WorldState, execute_global_erosion,
+    execute_simulation,
+};
 
 /// Authoritative world plus a simulation generation counter used for cooperative cancellation.
 #[derive(Debug)]
@@ -84,6 +88,47 @@ impl WorldSession {
             }
             Ok(w.commit_simulation(output))
         })
+    }
+
+    /// Runs a global hydraulic + thermal erosion pass, cancelling any earlier in-flight simulation
+    /// or erosion pass and committing as a single Undo step if not superseded.
+    pub fn run_global_erosion(
+        &self,
+        config: GlobalErosionConfig,
+        on_progress: impl FnMut(ErosionProgress),
+    ) -> Result<ErosionRunResult, EngineError> {
+        let generation = self.bump_generation();
+        let snapshot = self.with_world(|w| w.prepare_global_erosion(config))?;
+        let mut observer = SessionErosionObserver {
+            session: self,
+            generation,
+            on_progress,
+        };
+        let output = execute_global_erosion(&snapshot, &mut observer)?;
+        self.with_world(|w| {
+            if !self.is_current(generation) {
+                return Err(EngineError::Cancelled);
+            }
+            w.commit_global_erosion(output)
+        })
+    }
+}
+
+struct SessionErosionObserver<'a, F> {
+    session: &'a WorldSession,
+    generation: u64,
+    on_progress: F,
+}
+
+impl<F: FnMut(ErosionProgress)> ErosionObserver for SessionErosionObserver<'_, F> {
+    fn on_progress(&mut self, progress: ErosionProgress) {
+        if !self.is_cancelled() {
+            (self.on_progress)(progress);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        !self.session.is_current(self.generation)
     }
 }
 
@@ -195,5 +240,58 @@ mod tests {
         );
         assert!(SimConfig::from_optional(Some(36), None).is_err());
         assert!(SimConfig::from_optional(Some(1), Some(1)).is_err());
+    }
+
+    #[test]
+    fn global_erosion_uses_cached_rain_marks_stale_and_undoes_in_one_step() {
+        let session = WorldSession::new(
+            WorldState::new_synthetic(
+                crate::SyntheticWorldKind::Cordillera,
+                128,
+                64,
+                Some(crate::SyntheticWorldKind::Cordillera.default_seed()),
+            )
+            .expect("cordillera"),
+        );
+        session
+            .run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                |_| {},
+            )
+            .expect("initial simulation");
+        let elev_before = session
+            .with_world(|w| w.layer_binary(crate::LayerId::Elevation, None))
+            .expect("elev before");
+
+        let mut progress_count = 0_usize;
+        let res = session
+            .run_global_erosion(
+                GlobalErosionConfig {
+                    iterations: 6,
+                    ..GlobalErosionConfig::default()
+                },
+                |_| progress_count += 1,
+            )
+            .expect("erosion succeeds");
+        assert!(progress_count >= 6);
+        assert!(res.summary.used_simulated_rain);
+        assert!(res.meta.undo_depth > 0);
+        assert!(res.meta.simulation_stale);
+
+        let elev_after = session
+            .with_world(|w| w.layer_binary(crate::LayerId::Elevation, None))
+            .expect("elev after");
+        assert_ne!(elev_before.bytes, elev_after.bytes);
+
+        // Single undo restores the exact pre-erosion elevation buffer.
+        session
+            .mutate_terrain(|w| Ok(w.undo_patch()))
+            .expect("undo")
+            .expect("patch returned");
+        let elev_undone = session
+            .with_world(|w| w.layer_binary(crate::LayerId::Elevation, None))
+            .expect("elev undone");
+        assert_eq!(elev_before.bytes, elev_undone.bytes);
     }
 }

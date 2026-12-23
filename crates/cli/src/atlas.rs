@@ -407,6 +407,204 @@ pub(crate) fn render_diff_png(
     })
 }
 
+/// Renders a 2x2 visual before/after comparison plate for hydraulic & thermal erosion:
+/// 1. Before elevation + Stage 5 rivers
+/// 2. After erosion + re-simulated Stage 5 rivers
+/// 3. Elevation delta heatmap (red = incised valleys, blue = deposited fans / uplift)
+/// 4. 1:1 native-resolution zoomed mountain crop (left = before, right = after)
+pub(crate) fn render_erosion_comparison_png(
+    title: &str,
+    subtitle: &str,
+    before_elev: &Grid<f32>,
+    before_hydro: &HydrologyMaps,
+    after_elev: &Grid<f32>,
+    after_hydro: &HydrologyMaps,
+    out_path: &Path,
+) -> Result<()> {
+    let canvas_w = MARGIN * 2 + PANEL_W * 2 + GUTTER;
+    let canvas_h = MARGIN * 2 + HEADER_H + PANEL_H * 2 + GUTTER;
+    let mut img = RgbaImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
+
+    draw_text(&mut img, MARGIN, MARGIN, title, 2, TEXT_PRIMARY);
+    draw_text(&mut img, MARGIN, MARGIN + 24, subtitle, 1, TEXT_MUTED);
+
+    // Panel (0, 0): Before elevation + rivers
+    let (ox, oy) = open_panel(&mut img, 0, 0, "1. BEFORE EROSION (HILLSHADE + RIVERS)");
+    render_elevation_map(&mut img, ox, oy, before_elev);
+    draw_river_network(&mut img, ox, oy, before_hydro);
+    draw_caption(
+        &mut img,
+        ox,
+        oy,
+        &format!(
+            "LAKES: {} FRESH / {} ENDORHEIC | MAX Q: {:.0} M3/S",
+            before_hydro.stats.freshwater_lake_count,
+            before_hydro.stats.endorheic_lake_count,
+            before_hydro.stats.max_discharge_m3ps
+        ),
+    );
+
+    // Panel (1, 0): After elevation + rivers
+    let (ox, oy) = open_panel(&mut img, 1, 0, "2. AFTER EROSION (HILLSHADE + RIVERS)");
+    render_elevation_map(&mut img, ox, oy, after_elev);
+    draw_river_network(&mut img, ox, oy, after_hydro);
+    draw_caption(
+        &mut img,
+        ox,
+        oy,
+        &format!(
+            "LAKES: {} FRESH / {} ENDORHEIC | MAX Q: {:.0} M3/S",
+            after_hydro.stats.freshwater_lake_count,
+            after_hydro.stats.endorheic_lake_count,
+            after_hydro.stats.max_discharge_m3ps
+        ),
+    );
+
+    // Panel (0, 1): Signed elevation delta (red = incision, blue = deposition/rebound)
+    let (ox, oy) = open_panel(
+        &mut img,
+        0,
+        1,
+        "3. ELEVATION DELTA (RED = CUT, BLUE = DEPOSIT)",
+    );
+    let (gw, gh) = (before_elev.width(), before_elev.height());
+    let mut max_abs_delta = 1.0_f32;
+    for (&b, &a) in before_elev.as_slice().iter().zip(after_elev.as_slice()) {
+        max_abs_delta = max_abs_delta.max((a - b).abs());
+    }
+    let scale = max_abs_delta.clamp(50.0, 1_200.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "channel values are clamped in 0..=255"
+    )]
+    let chan = |v: f32| v.clamp(0.0, 255.0) as u8;
+    render_map(&mut img, ox, oy, (gw, gh), |px, py, sx, sy| {
+        let b = *before_elev.get(sx, sy);
+        let a = *after_elev.get(sx, sy);
+        let pixel = if b < 0.0 && a < 0.0 {
+            Rgba([22, 30, 44, 255])
+        } else {
+            let d = ((a - b) / scale).clamp(-1.0, 1.0);
+            if d < 0.0 {
+                let t = (-d).powf(0.65);
+                Rgba([
+                    chan(40.0 + 215.0 * t),
+                    chan(46.0 + 30.0 * (1.0 - t)),
+                    chan(54.0 * (1.0 - t)),
+                    255,
+                ])
+            } else {
+                let t = d.powf(0.65);
+                Rgba([
+                    chan(40.0 * (1.0 - t)),
+                    chan(46.0 + 145.0 * t),
+                    chan(54.0 + 201.0 * t),
+                    255,
+                ])
+            }
+        };
+        overlay_coast_graticule(
+            pixel,
+            is_edge(after_elev, sx, sy, |e| e >= 0.0),
+            0.70,
+            (px, py),
+            (0.20, 0.10),
+        )
+    });
+    draw_caption(
+        &mut img,
+        ox,
+        oy,
+        &format!("PEAK ABS DELTA: {max_abs_delta:.0} M (COLOR SCALE +/-{scale:.0} M)"),
+    );
+
+    // Panel (1, 1): 1:1 native zoom around the highest-relief mountain region (left=before, right=after)
+    let (ox, oy) = open_panel(
+        &mut img,
+        1,
+        1,
+        "4. NATIVE 1:1 ZOOM (LEFT = BEFORE | RIGHT = AFTER)",
+    );
+    // Locate the peak cell on `before_elev` so the zoom always frames an interesting mountain range.
+    let mut peak_x = gw / 2;
+    let mut peak_y = gh / 2;
+    let mut peak_h = f32::NEG_INFINITY;
+    for sy in (gh / 8)..(gh - gh / 8) {
+        for sx in 0..gw {
+            let v = *before_elev.get(sx, sy);
+            if v > peak_h {
+                peak_h = v;
+                peak_x = sx;
+                peak_y = sy;
+            }
+        }
+    }
+    let half_w = (MAP_W / 2) as usize;
+    let crop_h = (MAP_H as usize).min(gh);
+    let y0 = peak_y
+        .saturating_sub(crop_h / 2)
+        .min(gh.saturating_sub(crop_h));
+    let x0 = (peak_x + gw - (half_w / 2) % gw) % gw;
+
+    let dx_rows_m: Vec<f64> = (0..gh).map(|y| before_elev.dx_m(y).max(1_000.0)).collect();
+    let dy_m = before_elev.dy_m().max(1_000.0);
+
+    let shade_cell = |grid: &Grid<f32>, sx: usize, sy: usize| -> Rgba<u8> {
+        let elev = *grid.get(sx, sy);
+        if elev < 0.0 {
+            return opaque(elevation_color(elev));
+        }
+        let (gx, gy) = central_gradient(grid, sx, sy, dx_rows_m[sy], dy_m);
+        let nx = -gx * 52.0;
+        let ny = -gy * 52.0;
+        let nz = 1.0;
+        let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+        let dot = (nx * (-0.55) + ny * (-0.55) + nz * 0.63) * inv_len;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "hillshade factor is in 0.48..1.44"
+        )]
+        let s = (0.48 + 0.96 * dot.max(0.0)) as f32;
+        let mut p = apply_shade(elevation_color(elev), s);
+        if is_edge(grid, sx, sy, |e| e >= 0.0) {
+            p = blend(p, COAST_COLOR, 0.72);
+        }
+        p
+    };
+
+    for py in 0..MAP_H {
+        let sy = (y0 + ((py as usize) * crop_h) / (MAP_H as usize)).min(gh - 1);
+        for px in 0..MAP_W {
+            let local_x = (px as usize) % half_w;
+            let sx = (x0 + local_x) % gw;
+            let pixel = if (px as usize) < half_w {
+                shade_cell(before_elev, sx, sy)
+            } else {
+                shade_cell(after_elev, sx, sy)
+            };
+            img.put_pixel(ox + px, oy + py, pixel);
+        }
+    }
+    // Draw vertical split divider down center of Panel 4.
+    for py in 0..MAP_H {
+        img.put_pixel(ox + MAP_W / 2, oy + py, Rgba([255, 224, 120, 255]));
+    }
+    stroke_rect(&mut img, ox, oy, MAP_W, MAP_H, BORDER_COLOR);
+    draw_caption(
+        &mut img,
+        ox,
+        oy,
+        &format!(
+            "CENTERED ON PEAK ({peak_h:.0} M) AT ({peak_x}, {peak_y}) | NATIVE {gw}X{gh} CELLS"
+        ),
+    );
+
+    img.save(out_path)
+        .with_context(|| format!("failed to write erosion comparison {}", out_path.display()))?;
+    Ok(())
+}
+
 /// Draws the frame and title of grid panel `(col, row)` and returns its map origin.
 fn open_panel(img: &mut RgbaImage, col: u32, row: u32, title: &str) -> (u32, u32) {
     let x = MARGIN + col * (PANEL_W + GUTTER);

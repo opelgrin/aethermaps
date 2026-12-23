@@ -24,6 +24,7 @@ use crate::edit_products::{
     DownscaledMonths, EditProducts, stream_edit_climate, stream_edit_climate_keeping_months,
 };
 use crate::elevation::WorldElevation;
+use crate::erosion::{ErosionObserver, GlobalErosionConfig, GlobalErosionSummary, erode_global};
 use crate::error::EngineError;
 use crate::export::{
     CachedEditClimate, ExportBytesResult, ExportReport, ExportRequest, ExportSource,
@@ -718,6 +719,53 @@ pub struct SimulationOutput {
     cache: SimulationCache,
 }
 
+/// Immutable inputs snapshotted from [`WorldState`] so [`execute_global_erosion`] runs lock-free.
+#[derive(Debug, Clone)]
+pub struct ErosionSnapshot {
+    sculpted_m: Grid<f32>,
+    sea_level_offset_m: f32,
+    config: GlobalErosionConfig,
+    rainfall_mm: Option<Grid<f32>>,
+    terrain_revision: u64,
+}
+
+/// Completed lock-free global erosion outputs ready to commit into [`WorldState`].
+#[derive(Debug)]
+pub struct ErosionOutput {
+    eroded_sculpted_m: Grid<f32>,
+    summary: GlobalErosionSummary,
+    terrain_revision: u64,
+}
+
+/// Combined result returned to the editor after a global erosion pass commits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErosionRunResult {
+    /// Updated world metadata (bumped `terrain_revision`, `can_undo = true`, `simulation_stale = true`).
+    pub meta: WorldMeta,
+    /// Diagnostic erosion summary (incision/deposition/timing/rain-weighting).
+    pub summary: GlobalErosionSummary,
+}
+
+/// Executes [`erode_global`] on an immutable [`ErosionSnapshot`] without holding any session lock.
+pub fn execute_global_erosion(
+    snapshot: &ErosionSnapshot,
+    observer: &mut dyn ErosionObserver,
+) -> Result<ErosionOutput, EngineError> {
+    let mut eroded_sculpted_m = snapshot.sculpted_m.clone();
+    let summary = erode_global(
+        &mut eroded_sculpted_m,
+        snapshot.sea_level_offset_m,
+        &snapshot.config,
+        snapshot.rainfall_mm.as_ref(),
+        observer,
+    )?;
+    Ok(ErosionOutput {
+        eroded_sculpted_m,
+        summary,
+        terrain_revision: snapshot.terrain_revision,
+    })
+}
+
 /// Executes the full 5-stage climate, classification, and hydrology simulation on an immutable
 /// [`SimulationSnapshot`] without holding any shared state lock.
 pub fn execute_simulation(
@@ -1095,6 +1143,66 @@ impl WorldState {
         self.cache = None;
         self.history.clear();
         self.bookmarks.clear();
+    }
+
+    /// Snapshots immutable terrain and optional cached runoff so [`execute_global_erosion`] can run
+    /// without holding any lock on `self`.
+    pub fn prepare_global_erosion(
+        &self,
+        config: GlobalErosionConfig,
+    ) -> Result<ErosionSnapshot, EngineError> {
+        config.validate()?;
+        let sculpted_m = self.elevation.sculpted_grid().clone();
+        let rainfall_mm = if config.use_simulated_rain {
+            self.cache.as_ref().and_then(|cache| {
+                let runoff = &cache.edit_products.hydrology.annual_runoff_mm;
+                (runoff.width() == sculpted_m.width() && runoff.height() == sculpted_m.height())
+                    .then(|| runoff.clone())
+            })
+        } else {
+            None
+        };
+        Ok(ErosionSnapshot {
+            sculpted_m,
+            sea_level_offset_m: self.params.sea_level_offset_m,
+            config,
+            rainfall_mm,
+            terrain_revision: self.terrain_revision,
+        })
+    }
+
+    /// Commits a completed [`ErosionOutput`] into `self`, recording a single tile-diff Undo step
+    /// and marking any cached simulation as stale.
+    pub fn commit_global_erosion(
+        &mut self,
+        output: ErosionOutput,
+    ) -> Result<ErosionRunResult, EngineError> {
+        if self.terrain_revision != output.terrain_revision {
+            return Err(EngineError::Cancelled);
+        }
+        let changed = self
+            .history
+            .record_grid_diff(self.elevation.sculpted_grid(), &output.eroded_sculpted_m);
+        if changed {
+            self.elevation = WorldElevation::new(output.eroded_sculpted_m)?;
+            self.terrain_revision = self.terrain_revision.saturating_add(1);
+            self.simulation_stale = true;
+        }
+        Ok(ErosionRunResult {
+            meta: self.meta(),
+            summary: output.summary,
+        })
+    }
+
+    /// Runs a synchronous global hydraulic + thermal erosion pass on `self`.
+    pub fn run_global_erosion(
+        &mut self,
+        config: GlobalErosionConfig,
+        observer: &mut dyn ErosionObserver,
+    ) -> Result<ErosionRunResult, EngineError> {
+        let snapshot = self.prepare_global_erosion(config)?;
+        let output = execute_global_erosion(&snapshot, observer)?;
+        self.commit_global_erosion(output)
     }
 
     /// Snapshots immutable terrain and configuration inputs so [`execute_simulation`] can run
@@ -2032,6 +2140,7 @@ mod tests {
                 lock: crate::sculpt::BrushLock::None,
                 stroke_id: Some(1),
                 seed: None,
+                erosion_mode: crate::erosion::ErosionBrushMode::Combined,
             })
             .expect("brush");
         let after_brush = state.meta();
@@ -2269,6 +2378,7 @@ mod tests {
                 lock: crate::sculpt::BrushLock::None,
                 stroke_id: Some(7),
                 seed: None,
+                erosion_mode: crate::erosion::ErosionBrushMode::Combined,
             })
             .expect("brush succeeds");
         assert!(patch.can_undo);

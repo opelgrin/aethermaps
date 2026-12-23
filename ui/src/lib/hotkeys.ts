@@ -1,4 +1,4 @@
-import type { BrushFalloff, BrushKind, BrushLock } from "../bridge";
+import type { BrushFalloff, BrushKind, BrushLock, ErosionBrushMode } from "../bridge";
 
 export type { BrushFalloff };
 export type ActiveTool = "inspect" | BrushKind;
@@ -9,6 +9,7 @@ export interface BrushSettings {
   falloff: BrushFalloff;
   lock: BrushLock;
   targetElevationM: number;
+  erosionMode: ErosionBrushMode;
 }
 
 export const DEFAULT_BRUSH_SETTINGS: BrushSettings = {
@@ -17,6 +18,7 @@ export const DEFAULT_BRUSH_SETTINGS: BrushSettings = {
   falloff: "smooth",
   lock: "none",
   targetElevationM: 1200,
+  erosionMode: "combined",
 };
 
 export interface ShortcutEntry {
@@ -28,7 +30,8 @@ export interface ShortcutEntry {
 export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "V", label: "Inspect / Hand tool", category: "Tools" },
   { keys: "B", label: "Toggle last sculpting brush", category: "Tools" },
-  { keys: "1 – 6", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge)", category: "Tools" },
+  { keys: "1 – 7", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge, Erode)", category: "Tools" },
+  { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
   { keys: "Space + Drag", label: "Temporary pan while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
@@ -92,6 +95,13 @@ export const BRUSH_TOOL_ORDER: readonly {
     hotkey: "6",
     description: "Stamp ridged multifractal mountain chains",
   },
+  {
+    kind: "erode",
+    label: "Erode Terrain",
+    shortLabel: "Erode",
+    hotkey: "7",
+    description: "Carve hydraulic gullies and soften steep slopes into talus aprons",
+  },
 ];
 
 export interface HotkeyHandlers {
@@ -99,6 +109,7 @@ export interface HotkeyHandlers {
   toggleLastBrush: () => void;
   adjustBrushRadius: (deltaScale: number) => void;
   toggleZenMode: () => void;
+  toggleErosionPopover?: () => void;
   toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
@@ -254,6 +265,15 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case "6":
       handlers.selectTool("mountain_ridge");
       return true;
+    case "7":
+      handlers.selectTool("erode");
+      return true;
+    case "e":
+      if (handlers.toggleErosionPopover) {
+        handlers.toggleErosionPopover();
+        return true;
+      }
+      return false;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;

@@ -17,9 +17,13 @@ import type {
   CellClimateReport,
   DirtyPatch,
   EngineBridge,
+  ErosionProgress,
+  ErosionProgressCb,
+  ErosionRunResult,
   ExportOutcome,
   ExportReport,
   ExportRequest,
+  GlobalErosionConfig,
   HeightmapImportConfig,
   LayerId,
   NewWorldSpec,
@@ -35,6 +39,7 @@ import type {
 } from "./types";
 
 const SIM_PROGRESS_EVENT = "sim-progress";
+const EROSION_PROGRESS_EVENT = "erosion-progress";
 const MENU_ACTION_EVENT = "menu-action";
 const OPEN_FILE_EVENT = "open-file-requested";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
@@ -181,6 +186,20 @@ export class TauriBridge implements EngineBridge {
         simWidth: simGrid?.width ?? null,
         simHeight: simGrid?.height ?? null,
       });
+    } finally {
+      unlisten();
+    }
+  }
+
+  async runGlobalErosion(
+    config: GlobalErosionConfig,
+    onProgress: ErosionProgressCb,
+  ): Promise<ErosionRunResult> {
+    const unlisten = await listen<ErosionProgress>(EROSION_PROGRESS_EVENT, (event) => {
+      onProgress(event.payload);
+    });
+    try {
+      return await invoke<ErosionRunResult>("run_global_erosion", { config });
     } finally {
       unlisten();
     }

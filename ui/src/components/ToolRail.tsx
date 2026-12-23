@@ -18,13 +18,16 @@ import type { BrushKind } from "../bridge";
 import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { ActiveTool } from "../lib/hotkeys";
 import type { ViewMode } from "../webgl/types";
+import { ErodeBrushIcon, GlobalErosionIcon } from "./ui/ErosionIcons";
 
 interface ToolRailProps {
   viewMode: ViewMode;
   activeTool: ActiveTool;
+  erosionPopoverOpen: boolean;
   layersPopoverOpen: boolean;
   rightPanelOpen: boolean;
   onSelectTool: (tool: ActiveTool) => void;
+  onToggleErosionPopover: () => void;
   onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
   onOpenShortcuts: () => void;
@@ -37,14 +40,17 @@ const BRUSH_ICONS: Record<BrushKind, ReactNode> = {
   flatten: <Minus className="h-4 w-4" />,
   smooth: <Waves className="h-4 w-4" />,
   mountain_ridge: <Mountain className="h-4 w-4" />,
+  erode: <ErodeBrushIcon className="h-4 w-4" />,
 };
 
 export const ToolRail = memo(function ToolRail({
   viewMode,
   activeTool,
+  erosionPopoverOpen,
   layersPopoverOpen,
   rightPanelOpen,
   onSelectTool,
+  onToggleErosionPopover,
   onToggleLayersPopover,
   onToggleRightPanel,
   onOpenShortcuts,
@@ -87,6 +93,18 @@ export const ToolRail = memo(function ToolRail({
         ))}
 
         <div className="my-1 h-px w-5 bg-line" />
+
+        <RailButton
+          testId="toggle-erosion-btn"
+          active={erosionPopoverOpen}
+          subtleActive
+          label="Global Erosion"
+          hotkey="E"
+          description="Run hydraulic & thermal erosion pass across the whole planet"
+          onClick={onToggleErosionPopover}
+        >
+          <GlobalErosionIcon className="h-4 w-4" />
+        </RailButton>
 
         <RailButton
           testId="toggle-layers-btn"

@@ -1,7 +1,10 @@
 import {
   CUSTOM_TERRAIN_LIMITS,
   DEFAULT_CUSTOM_TERRAIN_PARAMS as ENGINE_TERRAIN_DEFAULTS,
+  DEFAULT_EROSION_PARAMS as ENGINE_EROSION_DEFAULTS,
   DEFAULT_PLANET_PARAMS as ENGINE_PLANET_DEFAULTS,
+  EROSION_PARAM_LIMITS,
+  EROSION_PRESETS as ENGINE_EROSION_PRESETS,
   PLANET_PARAM_LIMITS,
 } from "../lib/engine.generated";
 
@@ -317,7 +320,64 @@ export type BrushKind =
   | "set_altitude"
   | "flatten"
   | "smooth"
-  | "mountain_ridge";
+  | "mountain_ridge"
+  | "erode";
+
+export type ErosionBrushMode = "combined" | "hydraulic" | "thermal";
+
+export type ErosionPreset = "subtle" | "mature" | "alpine" | "ancient";
+
+export interface GlobalErosionConfig {
+  iterations: number;
+  hydraulic_strength: number;
+  thermal_strength: number;
+  talus_angle_deg: number;
+  deposition_fraction: number;
+  uplift_preservation: number;
+  protect_ocean: boolean;
+  use_simulated_rain: boolean;
+  seed: number;
+}
+
+export const EROSION_PRESETS: Record<ErosionPreset, GlobalErosionConfig> = ENGINE_EROSION_PRESETS;
+
+export const DEFAULT_GLOBAL_EROSION_CONFIG: GlobalErosionConfig = {
+  ...ENGINE_EROSION_PRESETS.mature,
+  ...ENGINE_EROSION_DEFAULTS,
+};
+
+/** Engine-enforced erosion limits plus the slider step each control uses. */
+export const EROSION_PARAM_BOUNDS = {
+  iterations: { ...EROSION_PARAM_LIMITS.iterations, step: 1 },
+  hydraulic_strength: { ...EROSION_PARAM_LIMITS.hydraulic_strength, step: 0.05 },
+  thermal_strength: { ...EROSION_PARAM_LIMITS.thermal_strength, step: 0.05 },
+  talus_angle_deg: { ...EROSION_PARAM_LIMITS.talus_angle_deg, step: 0.1 },
+  deposition_fraction: { ...EROSION_PARAM_LIMITS.deposition_fraction, step: 0.05 },
+  uplift_preservation: { ...EROSION_PARAM_LIMITS.uplift_preservation, step: 0.05 },
+} as const;
+
+export interface ErosionProgress {
+  iteration: number;
+  total_iterations: number;
+  fraction: number;
+  message: string;
+}
+
+export type ErosionProgressCb = (progress: ErosionProgress) => void;
+
+export interface GlobalErosionSummary {
+  iterations: number;
+  elapsed_ms: number;
+  mean_abs_delta_m: number;
+  max_incision_m: number;
+  max_deposition_m: number;
+  used_simulated_rain: boolean;
+}
+
+export interface ErosionRunResult {
+  meta: WorldMeta;
+  summary: GlobalErosionSummary;
+}
 
 export type BrushFalloff = "smooth" | "linear" | "sharp";
 
@@ -334,6 +394,7 @@ export interface BrushStroke {
   lock?: BrushLock;
   stroke_id?: number;
   seed?: number;
+  erosion_mode?: ErosionBrushMode;
 }
 
 export interface DirtyRect {
@@ -602,6 +663,10 @@ export interface EngineBridge {
     onProgress: ProgressCb,
     simGrid?: { width: number; height: number },
   ): Promise<SimSummary>;
+  runGlobalErosion(
+    config: GlobalErosionConfig,
+    onProgress: ErosionProgressCb,
+  ): Promise<ErosionRunResult>;
   setPlanetParams(
     params: PlanetParams,
     simGrid?: { width: number; height: number },

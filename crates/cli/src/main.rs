@@ -14,17 +14,21 @@ use std::time::Instant;
 
 use aether_engine::{
     Biome, BundleEncoding, BundleResolution, ClassificationMaps, DEFAULT_EDIT_HEIGHT,
-    DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, EditProducts, ExportFormat,
-    ExportMonthlyLayer, ExportOverlayConfig, ExportRequest, GeoCropBounds, Grid, HydrologyConfig,
-    HydrologyMaps, KoppenClass, LayerId, NoopObserver, PlanetParams, SEAWATER_FREEZING_C,
-    SimClimate, SimConfig, SimObserver, SimProgress, SimStage, SyntheticWorldKind, WorldElevation,
-    WorldState, classify_sim_grid, generate_synthetic_world, koppen_agreement, simulate_climate,
+    DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, EditProducts, ErosionPreset,
+    ExportFormat, ExportMonthlyLayer, ExportOverlayConfig, ExportRequest, GeoCropBounds, Grid,
+    HydrologyConfig, HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver, NoopObserver,
+    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
+    SyntheticWorldKind, WorldElevation, WorldState, classify_sim_grid, erode_global,
+    generate_procedural_world, generate_synthetic_world, koppen_agreement, simulate_climate,
     stream_edit_climate,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
+use crate::atlas::{
+    AtlasSummary, EarthOverlayRefs, render_diff_png, render_erosion_comparison_png,
+    render_world_atlas,
+};
 use crate::fixtures::{EarthFixtures, OceanSstContrast};
 use crate::report::{
     DiffReport, ImageDiffReport, KoppenAgreementReport, LandmarkClimateReport, MonsoonCheckReport,
@@ -204,6 +208,18 @@ enum Command {
     Export(CliExportArgs),
     /// Run isolated high-res (`2048×1024`, `4096×2048`) timing & peak-RSS benchmarks.
     Bench(bench::BenchArgs),
+    /// Render before/after hydraulic & thermal erosion comparison PNGs for visual inspection.
+    ErodePreview {
+        /// Output directory for erosion comparison PNGs.
+        #[arg(long, default_value = "target/agent-reports/erosion-preview")]
+        out: PathBuf,
+        /// Edit grid width.
+        #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
+        edit_width: usize,
+        /// Edit grid height.
+        #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
+        edit_height: usize,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -361,7 +377,103 @@ fn main() -> Result<()> {
         Command::PaletteTs { out, check } => palette_ts::run(&out, check),
         Command::Export(args) => run_cli_export(&args),
         Command::Bench(args) => bench::run_bench(&args),
+        Command::ErodePreview {
+            out,
+            edit_width,
+            edit_height,
+        } => run_erode_preview(&out, edit_width, edit_height),
     }
+}
+
+fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> Result<()> {
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed to create {}", out_dir.display()))?;
+    let params = PlanetParams::default();
+    let sim_cfg = SimConfig::default();
+
+    let worlds: Vec<(&str, WorldElevation)> = vec![
+        (
+            "cordillera",
+            generate_synthetic_world(
+                SyntheticWorldKind::Cordillera,
+                edit_width,
+                edit_height,
+                SyntheticWorldKind::Cordillera.default_seed(),
+            )?,
+        ),
+        (
+            "procedural",
+            generate_procedural_world(
+                edit_width,
+                edit_height,
+                42,
+                &aether_engine::CustomTerrainParams::default(),
+            )?,
+        ),
+    ];
+
+    for (slug, world) in worlds {
+        let before_run = run_world(Instant::now(), &world, &params, &sim_cfg)?;
+        for (preset_slug, preset, use_rain) in [
+            ("mature_rain", ErosionPreset::Mature, true),
+            ("alpine_rain", ErosionPreset::Alpine, true),
+            ("ancient_uniform", ErosionPreset::Ancient, false),
+        ] {
+            let mut eroded_grid = world.sculpted_grid().clone();
+            let mut cfg = preset.config();
+            cfg.use_simulated_rain = use_rain;
+            let rain_ref = use_rain.then_some(&before_run.hydro.annual_runoff_mm);
+            let summary = erode_global(
+                &mut eroded_grid,
+                params.sea_level_offset_m,
+                &cfg,
+                rain_ref,
+                &mut NoopErosionObserver,
+            )?;
+            let eroded_world = WorldElevation::new(eroded_grid)?;
+            let after_run = run_world(Instant::now(), &eroded_world, &params, &sim_cfg)?;
+
+            let title = format!(
+                "EROSION PREVIEW: {} / {} ({}X{})",
+                slug.to_uppercase(),
+                preset_slug.to_uppercase(),
+                edit_width,
+                edit_height
+            );
+            let subtitle = format!(
+                "ITERS={} | TIME={:.0}MS | MEAN |DH|={:.1}M | MAX CUT={:.0}M | MAX DEP={:.0}M | RAIN={}",
+                summary.iterations,
+                summary.elapsed_ms,
+                summary.mean_abs_delta_m,
+                summary.max_incision_m,
+                summary.max_deposition_m,
+                if summary.used_simulated_rain {
+                    "SIM"
+                } else {
+                    "UNIFORM"
+                }
+            );
+            let out_png = out_dir.join(format!("{slug}_{preset_slug}.png"));
+            render_erosion_comparison_png(
+                &title,
+                &subtitle,
+                &before_run.edit,
+                &before_run.hydro,
+                &after_run.edit,
+                &after_run.hydro,
+                &out_png,
+            )?;
+            println!(
+                "wrote {} ({:.0} ms erosion, mean |dh|={:.1} m, cut={:.0} m, dep={:.0} m)",
+                out_png.display(),
+                summary.elapsed_ms,
+                summary.mean_abs_delta_m,
+                summary.max_incision_m,
+                summary.max_deposition_m
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_crop_arg(raw: &str) -> Result<GeoCropBounds> {
