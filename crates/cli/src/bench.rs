@@ -326,6 +326,304 @@ fn median_ms(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
+#[derive(Clone, Copy)]
+struct BenchGridSpec {
+    w: usize,
+    h: usize,
+    sim_cfg: SimConfig,
+    kind: SyntheticWorldKind,
+    seed: u64,
+}
+
+fn bench_stream_edit(
+    spec: BenchGridSpec,
+    params: &PlanetParams,
+    out: &mut WorkerOutput,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let world = generate_synthetic_world(spec.kind, spec.w, spec.h, spec.seed)?;
+    out.metrics_ms.insert("terrain_gen".into(), elapsed_ms(t0));
+
+    let t1 = Instant::now();
+    let sim = simulate_climate(&world, params, &spec.sim_cfg, &mut NoopObserver)?;
+    out.metrics_ms.insert("sim_climate".into(), elapsed_ms(t1));
+
+    let edit = world.effective_grid(params.sea_level_offset_m);
+    drop(world);
+
+    let t2 = Instant::now();
+    let pass = stream_edit_climate(&sim, &edit, params, &HydrologyConfig::default())?;
+    out.metrics_ms
+        .insert("stream_edit_climate".into(), elapsed_ms(t2));
+    std::hint::black_box(pass);
+    Ok(())
+}
+
+fn bench_route_hydro(
+    spec: BenchGridSpec,
+    params: &PlanetParams,
+    out: &mut WorkerOutput,
+) -> Result<()> {
+    let world = generate_synthetic_world(spec.kind, spec.w, spec.h, spec.seed)?;
+    let sim = simulate_climate(&world, params, &spec.sim_cfg, &mut NoopObserver)?;
+    let edit = world.effective_grid(params.sea_level_offset_m);
+    drop(world);
+
+    let t0 = Instant::now();
+    let pass = stream_edit_climate(&sim, &edit, params, &HydrologyConfig::default())?;
+    out.metrics_ms
+        .insert("stream_edit_climate".into(), elapsed_ms(t0));
+
+    let t1 = Instant::now();
+    let products = pass.route_hydrology(&edit)?;
+    out.metrics_ms
+        .insert("route_hydrology".into(), elapsed_ms(t1));
+
+    let t2 = Instant::now();
+    let rivers = products.hydrology.extract_river_polylines(600.0);
+    out.metrics_ms
+        .insert("extract_rivers".into(), elapsed_ms(t2));
+    std::hint::black_box((products, rivers));
+    Ok(())
+}
+
+fn bench_world_sim(
+    spec: BenchGridSpec,
+    params: PlanetParams,
+    out: &mut WorkerOutput,
+) -> Result<()> {
+    let mut ws = WorldState::new_synthetic(spec.kind, spec.w, spec.h, Some(spec.seed))?;
+    let t0 = Instant::now();
+    let summary = ws.run_simulation(params, Some(spec.sim_cfg), &mut NoopObserver)?;
+    out.metrics_ms
+        .insert("run_simulation".into(), elapsed_ms(t0));
+    std::hint::black_box((ws, summary));
+    Ok(())
+}
+
+fn bench_brush_undo(spec: BenchGridSpec, out: &mut WorkerOutput) -> Result<()> {
+    let mut ws = WorldState::new_synthetic(spec.kind, spec.w, spec.h, Some(spec.seed))?;
+    let cases: &[(&str, BrushKind, f32)] = &[
+        ("raise_400km", BrushKind::Raise, 400.0),
+        ("raise_1500km", BrushKind::Raise, 1500.0),
+        ("raise_4000km", BrushKind::Raise, 4000.0),
+        ("smooth_1500km", BrushKind::Smooth, 1500.0),
+        ("ridge_1500km", BrushKind::MountainRidge, 1500.0),
+    ];
+    let mut stroke_id = 1_u64;
+    for &(label, bkind, radius_km) in cases {
+        let mut samples = [0.0_f64; 3];
+        for sample in &mut samples {
+            let t0 = Instant::now();
+            let wire = ws.apply_brush_wire_bytes(BrushStroke {
+                kind: bkind,
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                radius_km,
+                strength: 0.5,
+                falloff: BrushFalloff::Smooth,
+                target_elevation_m: None,
+                lock: BrushLock::None,
+                stroke_id: Some(stroke_id),
+                seed: Some(42),
+                erosion_mode: aether_engine::ErosionBrushMode::Combined,
+            })?;
+            *sample = elapsed_ms(t0);
+            std::hint::black_box(wire);
+            stroke_id += 1;
+        }
+        out.metrics_ms.insert(label.into(), median_ms(&mut samples));
+    }
+    let t_undo = Instant::now();
+    let u = ws.undo_patch();
+    out.metrics_ms
+        .insert("undo_patch".into(), elapsed_ms(t_undo));
+    let t_redo = Instant::now();
+    let r = ws.redo_patch();
+    out.metrics_ms
+        .insert("redo_patch".into(), elapsed_ms(t_redo));
+    std::hint::black_box((u, r));
+
+    // Exercise 64 distinct large strokes so peak RSS reflects a full Undo stack.
+    let t64 = Instant::now();
+    for i in 0..64_u64 {
+        let lon = -160.0 + (i as f64) * 5.0;
+        let lat = -40.0 + ((i % 9) as f64) * 10.0;
+        let patch = ws.apply_brush_patch(BrushStroke {
+            kind: BrushKind::Raise,
+            lat_deg: lat,
+            lon_deg: lon,
+            radius_km: 1500.0,
+            strength: 0.3,
+            falloff: BrushFalloff::Smooth,
+            target_elevation_m: None,
+            lock: BrushLock::None,
+            stroke_id: Some(stroke_id + i),
+            seed: None,
+            erosion_mode: aether_engine::ErosionBrushMode::Combined,
+        })?;
+        std::hint::black_box(patch);
+    }
+    out.metrics_ms
+        .insert("undo_64_large_strokes".into(), elapsed_ms(t64));
+    std::hint::black_box(ws);
+    Ok(())
+}
+
+fn bench_ipc_layers(
+    spec: BenchGridSpec,
+    params: PlanetParams,
+    out: &mut WorkerOutput,
+) -> Result<()> {
+    let mut ws = WorldState::new_synthetic(spec.kind, spec.w, spec.h, Some(spec.seed))?;
+    ws.run_simulation(params, Some(spec.sim_cfg), &mut NoopObserver)?;
+
+    // Cold monthly downscales (measured once before cache hit).
+    for (label, layer, month) in [
+        ("temp_m0_cold_wire", LayerId::Temperature, Some(0)),
+        ("precip_m0_cold_wire", LayerId::Precipitation, Some(0)),
+    ] {
+        let t0 = Instant::now();
+        let wire = ws.layer_wire_bytes(layer, month)?;
+        out.metrics_ms.insert(label.into(), elapsed_ms(t0));
+        out.sizes_mb
+            .insert(label.into(), wire.len() as f64 / (1024.0 * 1024.0));
+        std::hint::black_box(wire);
+    }
+
+    // Warm / cached layers (median of 3).
+    for (label, layer, month) in [
+        ("elevation_wire", LayerId::Elevation, None),
+        ("biome_wire", LayerId::Biome, None),
+        ("precip_m0_warm_wire", LayerId::Precipitation, Some(0)),
+    ] {
+        let mut samples = [0.0_f64; 3];
+        let mut wire_len = 0_usize;
+        for sample in &mut samples {
+            let t0 = Instant::now();
+            let wire = ws.layer_wire_bytes(layer, month)?;
+            *sample = elapsed_ms(t0);
+            wire_len = wire.len();
+            std::hint::black_box(wire);
+        }
+        out.metrics_ms.insert(label.into(), median_ms(&mut samples));
+        out.sizes_mb
+            .insert(label.into(), wire_len as f64 / (1024.0 * 1024.0));
+    }
+    Ok(())
+}
+
+fn bench_project_io(spec: BenchGridSpec, out: &mut WorkerOutput) -> Result<()> {
+    let mut ws = WorldState::new_synthetic(spec.kind, spec.w, spec.h, Some(spec.seed))?;
+    let path = std::env::temp_dir().join(format!(
+        "aether_bench_{}x{}_{}.aether",
+        spec.w,
+        spec.h,
+        std::process::id()
+    ));
+
+    let t_save = Instant::now();
+    let saved_bytes = ws.save_project_path(&path)?;
+    out.metrics_ms
+        .insert("save_aether".into(), elapsed_ms(t_save));
+    out.sizes_mb
+        .insert("aether_file".into(), saved_bytes as f64 / (1024.0 * 1024.0));
+
+    let t_load = Instant::now();
+    let meta = ws.load_project_path(&path)?;
+    out.metrics_ms
+        .insert("load_aether".into(), elapsed_ms(t_load));
+
+    let _ = fs::remove_file(&path);
+    std::hint::black_box(meta);
+    Ok(())
+}
+
+fn build_export_bench_requests(base_dir: &Path) -> Vec<(&'static str, ExportRequest)> {
+    let base_req = |format: ExportFormat, name: &str| ExportRequest {
+        format,
+        destination_path: base_dir.join(name).display().to_string(),
+        layer: None,
+        month: None,
+        include_monthly_sequence: false,
+        overlays: ExportOverlayConfig::default(),
+        crop: None,
+        bundle_encoding: BundleEncoding::RawBinary,
+        bundle_resolution: BundleResolution::EditGrid,
+        as_zip: false,
+        include_rivers_json: false,
+        monthly_layers: Vec::new(),
+    };
+    vec![
+        (
+            "png_biome",
+            ExportRequest {
+                layer: Some(LayerId::Biome),
+                ..base_req(ExportFormat::PngRender, "biome.png")
+            },
+        ),
+        (
+            "heightmap16",
+            base_req(ExportFormat::Heightmap16Bit, "heightmap.png"),
+        ),
+        (
+            "masks_dir",
+            base_req(ExportFormat::CategoricalMasks, "masks"),
+        ),
+        (
+            "bundle_static_raw_zip",
+            ExportRequest {
+                as_zip: true,
+                include_rivers_json: true,
+                ..base_req(ExportFormat::GameDataBundle, "bundle_static_raw.zip")
+            },
+        ),
+        (
+            "bundle_static_raw_dir",
+            ExportRequest {
+                include_rivers_json: true,
+                ..base_req(ExportFormat::GameDataBundle, "bundle_static_raw_dir")
+            },
+        ),
+        (
+            "bundle_monthly_raw_dir",
+            ExportRequest {
+                monthly_layers: vec![
+                    ExportMonthlyLayer::Temperature,
+                    ExportMonthlyLayer::Precipitation,
+                    ExportMonthlyLayer::SoilMoisture,
+                    ExportMonthlyLayer::Runoff,
+                ],
+                ..base_req(ExportFormat::GameDataBundle, "bundle_monthly_raw_dir")
+            },
+        ),
+    ]
+}
+
+fn bench_exports(spec: BenchGridSpec, params: PlanetParams, out: &mut WorkerOutput) -> Result<()> {
+    let mut ws = WorldState::new_synthetic(spec.kind, spec.w, spec.h, Some(spec.seed))?;
+    ws.run_simulation(params, Some(spec.sim_cfg), &mut NoopObserver)?;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "aether_bench_exp_{}x{}_{}",
+        spec.w,
+        spec.h,
+        std::process::id()
+    ));
+    fs::create_dir_all(&base_dir)?;
+
+    for (label, req) in build_export_bench_requests(&base_dir) {
+        let t0 = Instant::now();
+        let rep = ws.export_file(&req)?;
+        out.metrics_ms.insert(label.into(), elapsed_ms(t0));
+        out.sizes_mb
+            .insert(label.into(), rep.total_bytes as f64 / (1024.0 * 1024.0));
+    }
+
+    let _ = fs::remove_dir_all(&base_dir);
+    Ok(())
+}
+
 fn run_worker_phase(
     phase: BenchPhase,
     w: usize,
@@ -334,317 +632,30 @@ fn run_worker_phase(
     sim_h: usize,
 ) -> Result<WorkerOutput> {
     let params = PlanetParams::default();
-    let sim_cfg = SimConfig::new(sim_w, sim_h);
     let kind = SyntheticWorldKind::Supercontinent;
-    let seed = kind.default_seed();
-
-    let mut metrics_ms = BTreeMap::new();
-    let mut sizes_mb = BTreeMap::new();
+    let spec = BenchGridSpec {
+        w,
+        h,
+        sim_cfg: SimConfig::new(sim_w, sim_h),
+        kind,
+        seed: kind.default_seed(),
+    };
+    let mut out = WorkerOutput {
+        metrics_ms: BTreeMap::new(),
+        sizes_mb: BTreeMap::new(),
+    };
 
     match phase {
-        BenchPhase::StreamEdit => {
-            let t0 = Instant::now();
-            let world = generate_synthetic_world(kind, w, h, seed)?;
-            metrics_ms.insert("terrain_gen".into(), elapsed_ms(t0));
-
-            let t1 = Instant::now();
-            let sim = simulate_climate(&world, &params, &sim_cfg, &mut NoopObserver)?;
-            metrics_ms.insert("sim_climate".into(), elapsed_ms(t1));
-
-            let edit = world.effective_grid(params.sea_level_offset_m);
-            drop(world);
-
-            let t2 = Instant::now();
-            let pass = stream_edit_climate(&sim, &edit, &params, &HydrologyConfig::default())?;
-            metrics_ms.insert("stream_edit_climate".into(), elapsed_ms(t2));
-            std::hint::black_box(pass);
-        }
-        BenchPhase::RouteHydro => {
-            let world = generate_synthetic_world(kind, w, h, seed)?;
-            let sim = simulate_climate(&world, &params, &sim_cfg, &mut NoopObserver)?;
-            let edit = world.effective_grid(params.sea_level_offset_m);
-            drop(world);
-
-            let t0 = Instant::now();
-            let pass = stream_edit_climate(&sim, &edit, &params, &HydrologyConfig::default())?;
-            metrics_ms.insert("stream_edit_climate".into(), elapsed_ms(t0));
-
-            let t1 = Instant::now();
-            let products = pass.route_hydrology(&edit)?;
-            metrics_ms.insert("route_hydrology".into(), elapsed_ms(t1));
-
-            let t2 = Instant::now();
-            let rivers = products.hydrology.extract_river_polylines(600.0);
-            metrics_ms.insert("extract_rivers".into(), elapsed_ms(t2));
-            std::hint::black_box((products, rivers));
-        }
-        BenchPhase::WorldSim => {
-            let mut ws = WorldState::new_synthetic(kind, w, h, Some(seed))?;
-            let t0 = Instant::now();
-            let summary = ws.run_simulation(params, Some(sim_cfg), &mut NoopObserver)?;
-            metrics_ms.insert("run_simulation".into(), elapsed_ms(t0));
-            std::hint::black_box((ws, summary));
-        }
-        BenchPhase::BrushUndo => {
-            let mut ws = WorldState::new_synthetic(kind, w, h, Some(seed))?;
-            let cases: &[(&str, BrushKind, f32)] = &[
-                ("raise_400km", BrushKind::Raise, 400.0),
-                ("raise_1500km", BrushKind::Raise, 1500.0),
-                ("raise_4000km", BrushKind::Raise, 4000.0),
-                ("smooth_1500km", BrushKind::Smooth, 1500.0),
-                ("ridge_1500km", BrushKind::MountainRidge, 1500.0),
-            ];
-            let mut stroke_id = 1_u64;
-            for &(label, bkind, radius_km) in cases {
-                let mut samples = [0.0_f64; 3];
-                for sample in &mut samples {
-                    let t0 = Instant::now();
-                    let wire = ws.apply_brush_wire_bytes(BrushStroke {
-                        kind: bkind,
-                        lat_deg: 0.0,
-                        lon_deg: 0.0,
-                        radius_km,
-                        strength: 0.5,
-                        falloff: BrushFalloff::Smooth,
-                        target_elevation_m: None,
-                        lock: BrushLock::None,
-                        stroke_id: Some(stroke_id),
-                        seed: Some(42),
-                        erosion_mode: aether_engine::ErosionBrushMode::Combined,
-                    })?;
-                    *sample = elapsed_ms(t0);
-                    std::hint::black_box(wire);
-                    stroke_id += 1;
-                }
-                metrics_ms.insert(label.into(), median_ms(&mut samples));
-            }
-            let t_undo = Instant::now();
-            let u = ws.undo_patch();
-            metrics_ms.insert("undo_patch".into(), elapsed_ms(t_undo));
-            let t_redo = Instant::now();
-            let r = ws.redo_patch();
-            metrics_ms.insert("redo_patch".into(), elapsed_ms(t_redo));
-            std::hint::black_box((u, r));
-
-            // Exercise 64 distinct large strokes so peak RSS reflects a full Undo stack.
-            let t64 = Instant::now();
-            for i in 0..64_u64 {
-                let lon = -160.0 + (i as f64) * 5.0;
-                let lat = -40.0 + ((i % 9) as f64) * 10.0;
-                let patch = ws.apply_brush_patch(BrushStroke {
-                    kind: BrushKind::Raise,
-                    lat_deg: lat,
-                    lon_deg: lon,
-                    radius_km: 1500.0,
-                    strength: 0.3,
-                    falloff: BrushFalloff::Smooth,
-                    target_elevation_m: None,
-                    lock: BrushLock::None,
-                    stroke_id: Some(stroke_id + i),
-                    seed: None,
-                    erosion_mode: aether_engine::ErosionBrushMode::Combined,
-                })?;
-                std::hint::black_box(patch);
-            }
-            metrics_ms.insert("undo_64_large_strokes".into(), elapsed_ms(t64));
-            std::hint::black_box(ws);
-        }
-        BenchPhase::IpcLayers => {
-            let mut ws = WorldState::new_synthetic(kind, w, h, Some(seed))?;
-            ws.run_simulation(params, Some(sim_cfg), &mut NoopObserver)?;
-
-            // Cold monthly downscales (measured once before cache hit).
-            for (label, layer, month) in [
-                ("temp_m0_cold_wire", LayerId::Temperature, Some(0)),
-                ("precip_m0_cold_wire", LayerId::Precipitation, Some(0)),
-            ] {
-                let t0 = Instant::now();
-                let wire = ws.layer_wire_bytes(layer, month)?;
-                metrics_ms.insert(label.into(), elapsed_ms(t0));
-                sizes_mb.insert(label.into(), wire.len() as f64 / (1024.0 * 1024.0));
-                std::hint::black_box(wire);
-            }
-
-            // Warm / cached layers (median of 3).
-            for (label, layer, month) in [
-                ("elevation_wire", LayerId::Elevation, None),
-                ("biome_wire", LayerId::Biome, None),
-                ("precip_m0_warm_wire", LayerId::Precipitation, Some(0)),
-            ] {
-                let mut samples = [0.0_f64; 3];
-                let mut wire_len = 0_usize;
-                for sample in &mut samples {
-                    let t0 = Instant::now();
-                    let wire = ws.layer_wire_bytes(layer, month)?;
-                    *sample = elapsed_ms(t0);
-                    wire_len = wire.len();
-                    std::hint::black_box(wire);
-                }
-                metrics_ms.insert(label.into(), median_ms(&mut samples));
-                sizes_mb.insert(label.into(), wire_len as f64 / (1024.0 * 1024.0));
-            }
-        }
-        BenchPhase::ProjectIo => {
-            let mut ws = WorldState::new_synthetic(kind, w, h, Some(seed))?;
-            let path = std::env::temp_dir().join(format!(
-                "aether_bench_{w}x{h}_{}.aether",
-                std::process::id()
-            ));
-
-            let t_save = Instant::now();
-            let saved_bytes = ws.save_project_path(&path)?;
-            metrics_ms.insert("save_aether".into(), elapsed_ms(t_save));
-            sizes_mb.insert("aether_file".into(), saved_bytes as f64 / (1024.0 * 1024.0));
-
-            let t_load = Instant::now();
-            let meta = ws.load_project_path(&path)?;
-            metrics_ms.insert("load_aether".into(), elapsed_ms(t_load));
-
-            let _ = fs::remove_file(&path);
-            std::hint::black_box(meta);
-        }
-        BenchPhase::Exports => {
-            let mut ws = WorldState::new_synthetic(kind, w, h, Some(seed))?;
-            ws.run_simulation(params, Some(sim_cfg), &mut NoopObserver)?;
-
-            let base_dir = std::env::temp_dir()
-                .join(format!("aether_bench_exp_{w}x{h}_{}", std::process::id()));
-            fs::create_dir_all(&base_dir)?;
-
-            let reqs: Vec<(&str, ExportRequest)> = vec![
-                (
-                    "png_biome",
-                    ExportRequest {
-                        format: ExportFormat::PngRender,
-                        destination_path: base_dir.join("biome.png").display().to_string(),
-                        layer: Some(LayerId::Biome),
-                        month: None,
-                        include_monthly_sequence: false,
-                        overlays: ExportOverlayConfig::default(),
-                        crop: None,
-                        bundle_encoding: BundleEncoding::RawBinary,
-                        bundle_resolution: BundleResolution::EditGrid,
-                        as_zip: false,
-                        include_rivers_json: false,
-                        monthly_layers: Vec::new(),
-                    },
-                ),
-                (
-                    "heightmap16",
-                    ExportRequest {
-                        format: ExportFormat::Heightmap16Bit,
-                        destination_path: base_dir.join("heightmap.png").display().to_string(),
-                        layer: None,
-                        month: None,
-                        include_monthly_sequence: false,
-                        overlays: ExportOverlayConfig::default(),
-                        crop: None,
-                        bundle_encoding: BundleEncoding::RawBinary,
-                        bundle_resolution: BundleResolution::EditGrid,
-                        as_zip: false,
-                        include_rivers_json: false,
-                        monthly_layers: Vec::new(),
-                    },
-                ),
-                (
-                    "masks_dir",
-                    ExportRequest {
-                        format: ExportFormat::CategoricalMasks,
-                        destination_path: base_dir.join("masks").display().to_string(),
-                        layer: None,
-                        month: None,
-                        include_monthly_sequence: false,
-                        overlays: ExportOverlayConfig::default(),
-                        crop: None,
-                        bundle_encoding: BundleEncoding::RawBinary,
-                        bundle_resolution: BundleResolution::EditGrid,
-                        as_zip: false,
-                        include_rivers_json: false,
-                        monthly_layers: Vec::new(),
-                    },
-                ),
-                (
-                    "bundle_static_raw_zip",
-                    ExportRequest {
-                        format: ExportFormat::GameDataBundle,
-                        destination_path: base_dir
-                            .join("bundle_static_raw.zip")
-                            .display()
-                            .to_string(),
-                        layer: None,
-                        month: None,
-                        include_monthly_sequence: false,
-                        overlays: ExportOverlayConfig::default(),
-                        crop: None,
-                        bundle_encoding: BundleEncoding::RawBinary,
-                        bundle_resolution: BundleResolution::EditGrid,
-                        as_zip: true,
-                        include_rivers_json: true,
-                        monthly_layers: Vec::new(),
-                    },
-                ),
-                (
-                    "bundle_static_raw_dir",
-                    ExportRequest {
-                        format: ExportFormat::GameDataBundle,
-                        destination_path: base_dir
-                            .join("bundle_static_raw_dir")
-                            .display()
-                            .to_string(),
-                        layer: None,
-                        month: None,
-                        include_monthly_sequence: false,
-                        overlays: ExportOverlayConfig::default(),
-                        crop: None,
-                        bundle_encoding: BundleEncoding::RawBinary,
-                        bundle_resolution: BundleResolution::EditGrid,
-                        as_zip: false,
-                        include_rivers_json: true,
-                        monthly_layers: Vec::new(),
-                    },
-                ),
-                (
-                    "bundle_monthly_raw_dir",
-                    ExportRequest {
-                        format: ExportFormat::GameDataBundle,
-                        destination_path: base_dir
-                            .join("bundle_monthly_raw_dir")
-                            .display()
-                            .to_string(),
-                        layer: None,
-                        month: None,
-                        include_monthly_sequence: false,
-                        overlays: ExportOverlayConfig::default(),
-                        crop: None,
-                        bundle_encoding: BundleEncoding::RawBinary,
-                        bundle_resolution: BundleResolution::EditGrid,
-                        as_zip: false,
-                        include_rivers_json: false,
-                        monthly_layers: vec![
-                            ExportMonthlyLayer::Temperature,
-                            ExportMonthlyLayer::Precipitation,
-                            ExportMonthlyLayer::SoilMoisture,
-                            ExportMonthlyLayer::Runoff,
-                        ],
-                    },
-                ),
-            ];
-
-            for (label, req) in reqs {
-                let t0 = Instant::now();
-                let rep = ws.export_file(&req)?;
-                metrics_ms.insert(label.into(), elapsed_ms(t0));
-                sizes_mb.insert(label.into(), rep.total_bytes as f64 / (1024.0 * 1024.0));
-            }
-
-            let _ = fs::remove_dir_all(&base_dir);
-        }
+        BenchPhase::StreamEdit => bench_stream_edit(spec, &params, &mut out)?,
+        BenchPhase::RouteHydro => bench_route_hydro(spec, &params, &mut out)?,
+        BenchPhase::WorldSim => bench_world_sim(spec, params, &mut out)?,
+        BenchPhase::BrushUndo => bench_brush_undo(spec, &mut out)?,
+        BenchPhase::IpcLayers => bench_ipc_layers(spec, params, &mut out)?,
+        BenchPhase::ProjectIo => bench_project_io(spec, &mut out)?,
+        BenchPhase::Exports => bench_exports(spec, params, &mut out)?,
     }
 
-    Ok(WorkerOutput {
-        metrics_ms,
-        sizes_mb,
-    })
+    Ok(out)
 }
 
 fn find_baseline_phase<'a>(

@@ -159,7 +159,6 @@ pub(crate) fn solve_ocean_stage(
 
     let w = geom.width();
     let h = geom.height();
-    let n = w * h;
 
     observer.on_progress(SimProgress {
         stage: SimStage::OceanGyresAndSst,
@@ -207,8 +206,6 @@ pub(crate) fn solve_ocean_stage(
         max_iterations: 400,
     };
 
-    let temp_offset_c = f64::from(params.global_temp_offset_c);
-
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
@@ -231,74 +228,99 @@ pub(crate) fn solve_ocean_stage(
         &r_sst,
     )?;
 
-    let mask_s = ocean_mask.as_slice();
+    let ctx = SstMonthCtx {
+        geom,
+        mask_s: ocean_mask.as_slice(),
+        upwelling_cooling_c: &upwelling_cooling_c,
+        prepared_sst: &prepared_sst,
+        params,
+        cfg,
+        solver_cfg,
+    };
     let monthly_results: Vec<(Grid<f32>, Grid<f32>)> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
-        .map(|month| -> Result<(Grid<f32>, Grid<f32>), EngineError> {
-            // Ocean heating lags the solstice by `sst_seasonal_lag_days`.
-            let dec_ocean_rad =
-                solar_declination_rad(month, params.axial_tilt_deg, cfg.sst_seasonal_lag_days);
-
-            let mut source_data = Vec::with_capacity(n);
-            let mut guess_data = Vec::with_capacity(n);
-            for y in 0..h {
-                let lat_rad = geom.lat_rad(y);
-                let t_eq_base =
-                    radiative_equilibrium_sst_c(lat_rad, dec_ocean_rad, temp_offset_c, cfg);
-                let row_off = y * w;
-                for x in 0..w {
-                    let idx = row_off + x;
-                    if mask_s[idx] != 0 {
-                        let t_eq = t_eq_base - upwelling_cooling_c[idx];
-                        source_data.push(to_f32(t_eq * inv_tau));
-                        guess_data.push(to_f32(t_eq));
-                    } else {
-                        source_data.push(0.0);
-                        guess_data.push(0.0);
-                    }
-                }
-            }
-            let source = Grid::from_vec(w, h, source_data)?;
-            let guess = Grid::from_vec(w, h, guess_data)?;
-
-            let sol = prepared_sst
-                .solve_rhs_sequential(&source, Some(&guess), solver_cfg)?
-                .into_converged_field("ocean.sst")?;
-
-            // Clamp ocean cells at the seawater freezing floor (`-1.8 °C`), keeping the
-            // lost deficit as a sea-ice fraction; land cells stay `0.0` in both.
-            let mut clamped = Vec::with_capacity(n);
-            let mut ice_fraction = Vec::with_capacity(n);
-            for (&raw, &is_ocean) in sol.as_slice().iter().zip(mask_s.iter()) {
-                if is_ocean != 0 {
-                    clamped.push(raw.max(SEAWATER_FREEZING_C));
-                    ice_fraction.push(to_f32(sea_ice_fraction(
-                        raw,
-                        cfg.sea_ice_full_cover_deficit_c,
-                    )));
-                } else {
-                    clamped.push(0.0);
-                    ice_fraction.push(0.0);
-                }
-            }
-            Ok((
-                Grid::from_vec(w, h, clamped)?,
-                Grid::from_vec(w, h, ice_fraction)?,
-            ))
-        })
+        .map(|month| solve_sst_month(month, &ctx))
         .collect::<Result<Vec<_>, _>>()?;
     let (sst_months, ice_months): (Vec<_>, Vec<_>) = monthly_results.into_iter().unzip();
-
-    let sst_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(sst_months)?;
-    let sea_ice_fraction_monthly: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(ice_months)?;
 
     Ok(OceanClimate {
         streamfunction_m2ps: Some(psi),
         current_u_mps,
         current_v_mps,
-        sst_monthly_c,
-        sea_ice_fraction_monthly,
+        sst_monthly_c: into_monthly(sst_months)?,
+        sea_ice_fraction_monthly: into_monthly(ice_months)?,
     })
+}
+
+struct SstMonthCtx<'a> {
+    geom: &'a SphericalGeometry,
+    mask_s: &'a [u8],
+    upwelling_cooling_c: &'a [f64],
+    prepared_sst: &'a PreparedSphericalPde,
+    params: &'a PlanetParams,
+    cfg: &'a Ocean25dConfig,
+    solver_cfg: PdeSolverConfig,
+}
+
+/// Solves one calendar month's steady-state SST advection–diffusion–restoring PDE and sea-ice cover.
+fn solve_sst_month(
+    month: usize,
+    ctx: &SstMonthCtx<'_>,
+) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+    let (w, h) = (ctx.geom.width(), ctx.geom.height());
+    let n = w * h;
+    let inv_tau = 1.0 / ctx.cfg.sst_restoring_time_s;
+    let temp_offset_c = f64::from(ctx.params.global_temp_offset_c);
+    let dec_ocean_rad = solar_declination_rad(
+        month,
+        ctx.params.axial_tilt_deg,
+        ctx.cfg.sst_seasonal_lag_days,
+    );
+
+    let mut source_data = Vec::with_capacity(n);
+    let mut guess_data = Vec::with_capacity(n);
+    for y in 0..h {
+        let lat_rad = ctx.geom.lat_rad(y);
+        let t_eq_base = radiative_equilibrium_sst_c(lat_rad, dec_ocean_rad, temp_offset_c, ctx.cfg);
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            if ctx.mask_s[idx] != 0 {
+                let t_eq = t_eq_base - ctx.upwelling_cooling_c[idx];
+                source_data.push(to_f32(t_eq * inv_tau));
+                guess_data.push(to_f32(t_eq));
+            } else {
+                source_data.push(0.0);
+                guess_data.push(0.0);
+            }
+        }
+    }
+    let source = Grid::from_vec(w, h, source_data)?;
+    let guess = Grid::from_vec(w, h, guess_data)?;
+
+    let sol = ctx
+        .prepared_sst
+        .solve_rhs_sequential(&source, Some(&guess), ctx.solver_cfg)?
+        .into_converged_field("ocean.sst")?;
+
+    let mut clamped = Vec::with_capacity(n);
+    let mut ice_fraction = Vec::with_capacity(n);
+    for (&raw, &is_ocean) in sol.as_slice().iter().zip(ctx.mask_s.iter()) {
+        if is_ocean != 0 {
+            clamped.push(raw.max(SEAWATER_FREEZING_C));
+            ice_fraction.push(to_f32(sea_ice_fraction(
+                raw,
+                ctx.cfg.sea_ice_full_cover_deficit_c,
+            )));
+        } else {
+            clamped.push(0.0);
+            ice_fraction.push(0.0);
+        }
+    }
+    Ok((
+        Grid::from_vec(w, h, clamped)?,
+        Grid::from_vec(w, h, ice_fraction)?,
+    ))
 }
 
 /// Solves the 2nd-order Stommel barotropic vorticity equation on the ocean mask:

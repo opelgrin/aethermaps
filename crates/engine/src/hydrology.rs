@@ -312,34 +312,12 @@ impl HydrologyMaps {
 
                 let dlon = v_next[0] - v_prev[0];
                 if dlon.abs() > 180.0 {
-                    // Split cleanly across ±180° antimeridian.
-                    let edge_lon = if dlon > 180.0 { -180.0_f32 } else { 180.0_f32 };
-                    let wrapped_next_lon = if dlon > 180.0 {
-                        v_next[0] - 360.0
-                    } else {
-                        v_next[0] + 360.0
-                    };
-                    let denom = wrapped_next_lon - v_prev[0];
-                    let t = if denom.abs() > 1e-6 {
-                        ((edge_lon - v_prev[0]) / denom).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    let cross_lat = v_prev[1] + (v_next[1] - v_prev[1]) * t;
-                    let cross_q = v_prev[2] + (v_next[2] - v_prev[2]) * t;
-
-                    current_seg.push([edge_lon, cross_lat, cross_q]);
-                    push_smoothed_polyline(&mut polylines, current_seg);
-                    current_seg = vec![[-edge_lon, cross_lat, cross_q], v_next];
+                    split_antimeridian_segment(&mut polylines, &mut current_seg, v_prev, v_next);
                 } else {
                     current_seg.push(v_next);
                 }
 
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "edit grid cell index fits in u32"
-                )]
-                let cur_u32 = cur as u32;
+                let cur_u32 = cell_u32(cur);
                 if !next_is_river || primary_upstream[next] != cur_u32 {
                     break;
                 }
@@ -355,6 +333,35 @@ impl HydrologyMaps {
             polylines,
         }
     }
+}
+
+/// Splits a river segment crossing the `±180°` antimeridian, pushing the completed segment and
+/// starting a fresh segment on the opposite side of the wrap.
+fn split_antimeridian_segment(
+    polylines: &mut Vec<RiverPolyline>,
+    current_seg: &mut Vec<[f32; 3]>,
+    v_prev: [f32; 3],
+    v_next: [f32; 3],
+) {
+    let dlon = v_next[0] - v_prev[0];
+    let edge_lon = if dlon > 180.0 { -180.0_f32 } else { 180.0_f32 };
+    let wrapped_next_lon = if dlon > 180.0 {
+        v_next[0] - 360.0
+    } else {
+        v_next[0] + 360.0
+    };
+    let denom = wrapped_next_lon - v_prev[0];
+    let t = if denom.abs() > 1e-6 {
+        ((edge_lon - v_prev[0]) / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cross_lat = v_prev[1] + (v_next[1] - v_prev[1]) * t;
+    let cross_q = v_prev[2] + (v_next[2] - v_prev[2]) * t;
+
+    current_seg.push([edge_lon, cross_lat, cross_q]);
+    let finished = std::mem::replace(current_seg, vec![[-edge_lon, cross_lat, cross_q], v_next]);
+    push_smoothed_polyline(polylines, finished);
 }
 
 /// Applies one light 3-point smoothing pass to interior vertices (anchoring endpoints) to reduce

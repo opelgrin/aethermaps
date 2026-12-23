@@ -324,15 +324,7 @@ async fn export_file(state: SessionState<'_>, req: ExportRequest) -> CommandResu
 #[cfg(not(target_os = "macos"))]
 const MENU_QUIT_ID: &str = "app.quit";
 
-/// Builds the native menu following each platform's conventions.
-///
-/// Every custom action id is shared across platforms and forwarded to the UI via
-/// [`MENU_ACTION_EVENT`]; only placement, labels and a few accelerators differ:
-/// - **macOS:** app menu (About/Hide/Quit), Edit with native Cut/Copy/Paste/Select All (required
-///   for clipboard shortcuts inside the webview), full screen, Window and Help menus.
-/// - **Windows / Linux:** window menu bar with Alt mnemonics, Exit (Windows) or Quit Ctrl+Q
-///   (Linux) at the end of File, Ctrl+Y redo on Windows, and About under Help.
-fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+fn build_file_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let new_item = MenuItemBuilder::with_id("file.new", "&New Project…")
         .accelerator("CmdOrCtrl+N")
         .build(app)?;
@@ -368,8 +360,10 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
             .build(app)?;
         file_builder.separator().item(&quit_item)
     };
-    let file_menu = file_builder.build()?;
+    file_builder.build()
+}
 
+fn build_edit_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     // Windows users expect Ctrl+Y; macOS and GNOME/KDE use Shift+Cmd/Ctrl+Z.
     #[cfg(target_os = "windows")]
     let redo_accelerator = "Ctrl+Y";
@@ -395,8 +389,10 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&PredefinedMenuItem::copy(app, None)?)
         .item(&PredefinedMenuItem::paste(app, None)?)
         .item(&PredefinedMenuItem::select_all(app, None)?);
-    let edit_menu = edit_builder.build()?;
+    edit_builder.build()
+}
 
+fn build_view_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let sim_item = MenuItemBuilder::with_id("world.simulate", "&Simulate Climate")
         .accelerator("CmdOrCtrl+Return")
         .build(app)?;
@@ -415,8 +411,10 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     let view_builder = view_builder
         .separator()
         .item(&PredefinedMenuItem::fullscreen(app, None)?);
-    let view_menu = view_builder.build()?;
+    view_builder.build()
+}
 
+fn build_help_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let shortcuts_item =
         MenuItemBuilder::with_id("help.shortcuts", "&Keyboard Shortcuts").build(app)?;
     let help_builder = SubmenuBuilder::new(app, "&Help").item(&shortcuts_item);
@@ -436,7 +434,22 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
             Some(metadata),
         )?)
     };
-    let help_menu = help_builder.build()?;
+    help_builder.build()
+}
+
+/// Builds the native menu following each platform's conventions.
+///
+/// Every custom action id is shared across platforms and forwarded to the UI via
+/// [`MENU_ACTION_EVENT`]; only placement, labels and a few accelerators differ:
+/// - **macOS:** app menu (About/Hide/Quit), Edit with native Cut/Copy/Paste/Select All (required
+///   for clipboard shortcuts inside the webview), full screen, Window and Help menus.
+/// - **Windows / Linux:** window menu bar with Alt mnemonics, Exit (Windows) or Quit Ctrl+Q
+///   (Linux) at the end of File, Ctrl+Y redo on Windows, and About under Help.
+fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let file_menu = build_file_menu(app)?;
+    let edit_menu = build_edit_menu(app)?;
+    let view_menu = build_view_menu(app)?;
+    let help_menu = build_help_menu(app)?;
 
     #[cfg(target_os = "macos")]
     let menu = {

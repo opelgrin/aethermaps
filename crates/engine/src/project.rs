@@ -358,28 +358,47 @@ fn read_project_archive_from<R: Read + Seek>(
         detail: format!("not a valid .aether zip archive: {err}"),
     })?;
 
-    let manifest_bytes = {
-        let entry = archive
-            .by_name(MANIFEST_ENTRY)
-            .map_err(|err| EngineError::InvalidProject {
-                detail: format!("missing `{MANIFEST_ENTRY}` in .aether archive: {err}"),
-            })?;
-        let mut buf = Vec::new();
-        entry
-            .take(MAX_MANIFEST_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|err| EngineError::InvalidProject {
-                detail: format!("failed reading `{MANIFEST_ENTRY}`: {err}"),
-            })?;
-        if buf.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(EngineError::InvalidProject {
-                detail: format!(
-                    "`{MANIFEST_ENTRY}` exceeds {MAX_MANIFEST_BYTES} byte safety limit"
-                ),
-            });
-        }
-        buf
-    };
+    let manifest = read_and_validate_manifest(&mut archive)?;
+    let expected_cells = manifest
+        .edit_width
+        .checked_mul(manifest.edit_height)
+        .ok_or(EngineError::InvalidDimensions {
+            width: manifest.edit_width,
+            height: manifest.edit_height,
+        })?;
+    let expected_bytes = expected_cells
+        .checked_mul(4)
+        .ok_or(EngineError::InvalidDimensions {
+            width: manifest.edit_width,
+            height: manifest.edit_height,
+        })?;
+
+    let data = read_zstd_elevation_payload(&mut archive, expected_cells, expected_bytes)?;
+    let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
+    let elevation = WorldElevation::new(grid)?;
+    Ok((manifest, elevation))
+}
+
+fn read_and_validate_manifest<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<ProjectManifest, EngineError> {
+    let entry = archive
+        .by_name(MANIFEST_ENTRY)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("missing `{MANIFEST_ENTRY}` in .aether archive: {err}"),
+        })?;
+    let mut manifest_bytes = Vec::new();
+    entry
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("failed reading `{MANIFEST_ENTRY}`: {err}"),
+        })?;
+    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(EngineError::InvalidProject {
+            detail: format!("`{MANIFEST_ENTRY}` exceeds {MAX_MANIFEST_BYTES} byte safety limit"),
+        });
+    }
 
     let manifest: ProjectManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|err| EngineError::InvalidProject {
@@ -409,91 +428,77 @@ fn read_project_archive_from<R: Read + Seek>(
     for bm in &manifest.bookmarks {
         bm.validate()?;
     }
+    Ok(manifest)
+}
 
-    let expected_cells = manifest
-        .edit_width
-        .checked_mul(manifest.edit_height)
-        .ok_or(EngineError::InvalidDimensions {
-            width: manifest.edit_width,
-            height: manifest.edit_height,
+fn read_zstd_elevation_payload<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    expected_cells: usize,
+    expected_bytes: usize,
+) -> Result<Vec<f32>, EngineError> {
+    let entry = archive
+        .by_name(ELEVATION_ENTRY)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("missing `{ELEVATION_ENTRY}` in .aether archive: {err}"),
         })?;
-    let expected_bytes = expected_cells
-        .checked_mul(4)
-        .ok_or(EngineError::InvalidDimensions {
-            width: manifest.edit_width,
-            height: manifest.edit_height,
-        })?;
-
+    let decoder = zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to open zstd stream for `{ELEVATION_ENTRY}`: {err}"),
+    })?;
+    let mut limited = decoder.take(expected_bytes as u64 + 1);
     let mut data = Vec::with_capacity(expected_cells);
-    {
-        let entry =
-            archive
-                .by_name(ELEVATION_ENTRY)
-                .map_err(|err| EngineError::InvalidProject {
-                    detail: format!("missing `{ELEVATION_ENTRY}` in .aether archive: {err}"),
-                })?;
-        let decoder =
-            zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
-                detail: format!("failed to open zstd stream for `{ELEVATION_ENTRY}`: {err}"),
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut leftover = [0_u8; 4];
+    let mut leftover_len = 0_usize;
+    let mut total_read = 0_usize;
+
+    loop {
+        let n = limited
+            .read(&mut buf)
+            .map_err(|err| EngineError::InvalidProject {
+                detail: format!("failed to decompress `{ELEVATION_ENTRY}`: {err}"),
             })?;
-        let mut limited = decoder.take(expected_bytes as u64 + 1);
-        let mut buf = vec![0_u8; 64 * 1024];
-        let mut leftover = [0_u8; 4];
-        let mut leftover_len = 0_usize;
-        let mut total_read = 0_usize;
-
-        loop {
-            let n = limited
-                .read(&mut buf)
-                .map_err(|err| EngineError::InvalidProject {
-                    detail: format!("failed to decompress `{ELEVATION_ENTRY}`: {err}"),
-                })?;
-            if n == 0 {
-                break;
-            }
-            total_read += n;
-            if total_read > expected_bytes {
-                return Err(EngineError::InvalidProject {
-                    detail: format!(
-                        "`{ELEVATION_ENTRY}` decompressed payload exceeds expected {expected_bytes} bytes"
-                    ),
-                });
-            }
-
-            let mut slice = &buf[..n];
-            if leftover_len > 0 {
-                let need = 4 - leftover_len;
-                if slice.len() < need {
-                    leftover[leftover_len..leftover_len + slice.len()].copy_from_slice(slice);
-                    leftover_len += slice.len();
-                    continue;
-                }
-                leftover[leftover_len..4].copy_from_slice(&slice[..need]);
-                data.push(f32::from_le_bytes(leftover));
-                leftover_len = 0;
-                slice = &slice[need..];
-            }
-            let (chunks, rem) = slice.as_chunks::<4>();
-            for &chunk in chunks {
-                data.push(f32::from_le_bytes(chunk));
-            }
-            if !rem.is_empty() {
-                leftover[..rem.len()].copy_from_slice(rem);
-                leftover_len = rem.len();
-            }
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+        if total_read > expected_bytes {
+            return Err(EngineError::InvalidProject {
+                detail: format!(
+                    "`{ELEVATION_ENTRY}` decompressed payload exceeds expected {expected_bytes} bytes"
+                ),
+            });
         }
 
-        if total_read != expected_bytes || leftover_len != 0 {
-            return Err(EngineError::BufferLengthMismatch {
-                expected: expected_bytes,
-                actual: total_read,
-            });
+        let mut slice = &buf[..n];
+        if leftover_len > 0 {
+            let need = 4 - leftover_len;
+            if slice.len() < need {
+                leftover[leftover_len..leftover_len + slice.len()].copy_from_slice(slice);
+                leftover_len += slice.len();
+                continue;
+            }
+            leftover[leftover_len..4].copy_from_slice(&slice[..need]);
+            data.push(f32::from_le_bytes(leftover));
+            leftover_len = 0;
+            slice = &slice[need..];
+        }
+        let (chunks, rem) = slice.as_chunks::<4>();
+        for &chunk in chunks {
+            data.push(f32::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            leftover[..rem.len()].copy_from_slice(rem);
+            leftover_len = rem.len();
         }
     }
 
-    let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
-    let elevation = WorldElevation::new(grid)?;
-    Ok((manifest, elevation))
+    if total_read != expected_bytes || leftover_len != 0 {
+        return Err(EngineError::BufferLengthMismatch {
+            expected: expected_bytes,
+            actual: total_read,
+        });
+    }
+    Ok(data)
 }
 
 /// Serializes `manifest` and `elevation` into a `.aether` ZIP archive in memory.

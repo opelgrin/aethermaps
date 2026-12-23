@@ -566,8 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn procedural_world_parameters_shift_terrain_monotonically() {
-        // Peak height & coverage
+    fn procedural_world_mountain_and_latitude_parameters_shift_monotonically() {
         let low = generate_procedural_world(
             180,
             90,
@@ -592,7 +591,7 @@ mod tests {
         .unwrap();
         assert!(high.sculpted_grid().min_max().1 > low.sculpted_grid().min_max().1 + 1_500.0);
 
-        let high_land_mean = |w: &WorldElevation| -> f64 {
+        let land_mean = |w: &WorldElevation| -> f64 {
             let (sum, n) = w
                 .sculpted_grid()
                 .as_slice()
@@ -601,9 +600,8 @@ mod tests {
                 .fold((0.0_f64, 0_usize), |(s, c), &v| (s + f64::from(v), c + 1));
             sum / n.max(1) as f64
         };
-        assert!(high_land_mean(&high) > high_land_mean(&low) + 400.0);
+        assert!(land_mean(&high) > land_mean(&low) + 400.0);
 
-        // Latitude bias: equatorial belt concentrates land near equator vs polar continents
         let polar = generate_procedural_world(
             180,
             90,
@@ -624,16 +622,18 @@ mod tests {
             },
         )
         .unwrap();
-        let equatorial_land_count = |w: &WorldElevation| -> usize {
+        let eq_land = |w: &WorldElevation| -> usize {
             let g = w.sculpted_grid();
             (0..g.height())
                 .filter(|&y| lat_deg_for_row(y, g.height()).abs() < 25.0)
                 .map(|y| (0..g.width()).filter(|&x| *g.get(x, y) >= 0.0).count())
                 .sum()
         };
-        assert!(equatorial_land_count(&equatorial) > equatorial_land_count(&polar));
+        assert!(eq_land(&equatorial) > eq_land(&polar));
+    }
 
-        // Continental shelf width increases shallow ocean cell count
+    #[test]
+    fn procedural_world_shelf_and_fragmentation_shift_monotonically() {
         let narrow = generate_procedural_world(
             180,
             90,
@@ -663,7 +663,6 @@ mod tests {
         };
         assert!(shallow_count(&wide) > shallow_count(&narrow));
 
-        // Fragmentation increases land/ocean coastline transitions
         let pangea = generate_procedural_world(
             180,
             90,
@@ -688,17 +687,15 @@ mod tests {
         .unwrap();
         let transitions = |w: &WorldElevation| -> usize {
             let g = w.sculpted_grid();
-            let mut count = 0;
-            for y in 0..g.height() {
-                for x in 0..g.width() {
-                    let cur = *g.get(x, y) >= 0.0;
-                    let nxt = *g.get((x + 1) % g.width(), y) >= 0.0;
-                    if cur != nxt {
-                        count += 1;
-                    }
-                }
-            }
-            count
+            (0..g.height())
+                .map(|y| {
+                    (0..g.width())
+                        .filter(|&x| {
+                            (*g.get(x, y) >= 0.0) != (*g.get((x + 1) % g.width(), y) >= 0.0)
+                        })
+                        .count()
+                })
+                .sum()
         };
         assert!(transitions(&islands) > transitions(&pangea));
     }

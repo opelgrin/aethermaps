@@ -314,27 +314,16 @@ fn route(
         }
         (Method::Post, "/api/world/brush") => {
             let stroke: BrushStroke = read_json_body(request)?;
-            let wire = session.mutate_terrain(|w| w.apply_brush_wire_bytes(stroke))?;
-            Ok(binary_octet_response(wire))
+            Ok(binary_octet_response(
+                session.mutate_terrain(|w| w.apply_brush_wire_bytes(stroke))?,
+            ))
         }
         (Method::Post, "/api/world/undo" | "/api/world/redo") => {
-            let redo = path.ends_with("redo");
-            let wire = session.mutate_terrain(|w| {
-                Ok(if redo {
-                    w.redo_wire_bytes()
-                } else {
-                    w.undo_wire_bytes()
-                })
-            })?;
-            Ok(wire.map_or_else(
-                || Response::empty(StatusCode(204)).boxed(),
-                binary_octet_response,
-            ))
+            handle_undo_redo(path.ends_with("redo"), session)
         }
         (Method::Post, "/api/world/preview") => {
             let req: TerrainPreviewRequest = read_json_body(request)?;
-            let wire = generate_terrain_preview_wire(&req)?;
-            Ok(binary_octet_response(wire))
+            Ok(binary_octet_response(generate_terrain_preview_wire(&req)?))
         }
         (Method::Post, "/api/world/new") => {
             let spec: NewWorldSpec = read_json_body(request)?;
@@ -344,15 +333,7 @@ fn route(
             ))
         }
         (Method::Post, "/api/world/import-heightmap") => {
-            let raw_cfg = query_param(query, "config")
-                .ok_or_else(|| bad_request("missing `config` query parameter"))?;
-            let cfg: HeightmapImportConfig = serde_json::from_str(&percent_decode_simple(raw_cfg))
-                .map_err(|err| bad_request(format!("invalid heightmap import config: {err}")))?;
-            let png_bytes = read_binary_body(request, MAX_UPLOAD_BYTES)?;
-            Ok(json_response(
-                200,
-                &session.mutate_terrain(|w| w.import_heightmap(&png_bytes, &cfg))?,
-            ))
+            handle_import_heightmap(request, query, session)
         }
         (Method::Post, "/api/world/rename") => {
             let body: RenameWorldRequest = read_json_body(request)?;
@@ -368,17 +349,7 @@ fn route(
                 &session.with_world(|w| w.set_bookmarks(body.bookmarks))?,
             ))
         }
-        (Method::Get, "/api/world/project/save") => {
-            let (filename, bytes) = session.with_world(|w| {
-                let filename = format!("{}.aether", sanitize_filename(w.name()));
-                w.save_project_bytes().map(|bytes| (filename, bytes))
-            })?;
-            let mut resp = Response::from_data(bytes).boxed();
-            push_header(&mut resp, "Content-Type", "application/octet-stream");
-            push_header(&mut resp, "X-Aether-Filename", &filename);
-            push_header(&mut resp, "Cache-Control", "no-store");
-            Ok(resp)
-        }
+        (Method::Get, "/api/world/project/save") => handle_project_save(session),
         (Method::Post, "/api/world/project/load") => {
             let bytes = read_binary_body(request, MAX_UPLOAD_BYTES)?;
             Ok(json_response(
@@ -389,6 +360,48 @@ fn route(
         (Method::Post, "/api/world/export-download") => handle_export_download(request, session),
         _ => Err(HttpError::NotFound(format!("route not found: {path}"))),
     }
+}
+
+fn handle_undo_redo(redo: bool, session: &WorldSession) -> HandlerResult {
+    let wire = session.mutate_terrain(|w| {
+        Ok(if redo {
+            w.redo_wire_bytes()
+        } else {
+            w.undo_wire_bytes()
+        })
+    })?;
+    Ok(wire.map_or_else(
+        || Response::empty(StatusCode(204)).boxed(),
+        binary_octet_response,
+    ))
+}
+
+fn handle_import_heightmap(
+    request: &mut Request,
+    query: Option<&str>,
+    session: &WorldSession,
+) -> HandlerResult {
+    let raw_cfg = query_param(query, "config")
+        .ok_or_else(|| bad_request("missing `config` query parameter"))?;
+    let cfg: HeightmapImportConfig = serde_json::from_str(&percent_decode_simple(raw_cfg))
+        .map_err(|err| bad_request(format!("invalid heightmap import config: {err}")))?;
+    let png_bytes = read_binary_body(request, MAX_UPLOAD_BYTES)?;
+    Ok(json_response(
+        200,
+        &session.mutate_terrain(|w| w.import_heightmap(&png_bytes, &cfg))?,
+    ))
+}
+
+fn handle_project_save(session: &WorldSession) -> HandlerResult {
+    let (filename, bytes) = session.with_world(|w| {
+        let filename = format!("{}.aether", sanitize_filename(w.name()));
+        w.save_project_bytes().map(|bytes| (filename, bytes))
+    })?;
+    let mut resp = Response::from_data(bytes).boxed();
+    push_header(&mut resp, "Content-Type", "application/octet-stream");
+    push_header(&mut resp, "X-Aether-Filename", &filename);
+    push_header(&mut resp, "Cache-Control", "no-store");
+    Ok(resp)
 }
 
 fn handle_layer(layer_name: &str, query: Option<&str>, session: &WorldSession) -> HandlerResult {

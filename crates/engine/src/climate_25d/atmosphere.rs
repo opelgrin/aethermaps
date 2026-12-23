@@ -192,7 +192,6 @@ pub(crate) fn solve_atmosphere_stage(
 
     let w = geom.width();
     let h = geom.height();
-    let n = w * h;
 
     // Precompute Helmholtz smoothing inputs (shared across all 12 months).
     // Solves `(1 - L² ∇²) q = ΔT_raw` scaled by `1e-6 s⁻¹` so coefficients stay well-conditioned.
@@ -213,7 +212,6 @@ pub(crate) fn solve_atmosphere_stage(
 
     // Precompute per-cell Ekman friction coefficient `κ(x, y)` (higher over land and mountains).
     let kappa_grid = build_ekman_drag_field(sim_elevation_m, ocean_mask, cfg);
-    let temp_offset_c = f64::from(params.global_temp_offset_c);
 
     observer.on_progress(SimProgress {
         stage: SimStage::SurfacePressureAndWinds,
@@ -233,81 +231,21 @@ pub(crate) fn solve_atmosphere_stage(
         &smooth_r,
     )?;
 
-    let mask_s = ocean_mask.as_slice();
+    let ctx = AtmosphereMonthCtx {
+        geom,
+        ocean_mask,
+        mask_s: ocean_mask.as_slice(),
+        ocean,
+        params,
+        cfg,
+        prepared_helmholtz: &prepared_helmholtz,
+        kappa_grid: &kappa_grid,
+        scale_inv_s,
+        smooth_solver_cfg,
+    };
     let monthly_results: Vec<AtmosphereMonthOutput> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
-        .map(|month| -> Result<AtmosphereMonthOutput, EngineError> {
-            let sst = &ocean.sst_monthly_c[month];
-            let dec_rad =
-                solar_declination_rad(month, params.axial_tilt_deg, cfg.seasonal_lag_days);
-
-            // 1. Compute zonal-mean SST baseline for each latitude row (falling back to radiative
-            //    land proxy on all-land latitude bands such as Antarctica).
-            let zonal_ocean_sst =
-                compute_zonal_ocean_sst_c(geom, ocean_mask, sst, dec_rad, temp_offset_c, cfg);
-
-            // 2. Build raw land–sea thermal contrast `ΔT_raw` (`> 0` warm land/ocean -> thermal low).
-            let mut raw_source = Vec::with_capacity(n);
-            let mut raw_guess = Vec::with_capacity(n);
-            let sst_s = sst.as_slice();
-            for (y, &t_base) in zonal_ocean_sst.iter().enumerate() {
-                let lat_rad = geom.lat_rad(y);
-                let t_land = radiative_land_temp_proxy_c(lat_rad, dec_rad, temp_offset_c, cfg);
-                let row_off = y * w;
-                for x in 0..w {
-                    let idx = row_off + x;
-                    let dt_raw = if mask_s[idx] == 0 {
-                        t_land - t_base
-                    } else {
-                        // Mild ocean SST anomaly feedback (warm currents slightly lower pressure;
-                        // cold eastern-boundary currents slightly strengthen coastal highs).
-                        0.35 * (f64::from(sst_s[idx]) - t_base)
-                    };
-                    raw_source.push(to_f32(dt_raw * scale_inv_s));
-                    raw_guess.push(to_f32(dt_raw * 0.5));
-                }
-            }
-            let source_grid = Grid::from_vec(w, h, raw_source)?;
-            let guess_grid = Grid::from_vec(w, h, raw_guess)?;
-
-            // 3. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere.
-            let smooth_dt = prepared_helmholtz
-                .solve_rhs_sequential(&source_grid, Some(&guess_grid), smooth_solver_cfg)?
-                .into_converged_field("atmosphere.thermal_smoothing")?;
-
-            // 4. Combine zonal pressure belts with smoothed thermal anomaly (blending zonal-contrast
-            //    and raw components so adjacent continents and oceans form compensating highs/lows).
-            let mut pressure_data = Vec::with_capacity(n);
-            let dt_s = smooth_dt.as_slice();
-            let z_weight = cfg.zonal_contrast_weight;
-            for y in 0..h {
-                let lat_rad = geom.lat_rad(y);
-                let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, cfg);
-                let row_off = y * w;
-                let row_mean: f64 = dt_s[row_off..row_off + w]
-                    .iter()
-                    .map(|&v| f64::from(v))
-                    .sum::<f64>()
-                    / w as f64;
-                for x in 0..w {
-                    let dt_val = f64::from(dt_s[row_off + x]);
-                    let dt_eff = z_weight * (dt_val - row_mean) + (1.0 - z_weight) * dt_val;
-                    // Warm anomaly (`dt_eff > 0`) lowers surface pressure (`ΔP < 0`).
-                    let p_pa = p_zonal - cfg.thermal_pressure_pa_per_c * dt_eff;
-                    pressure_data.push(to_f32(p_pa));
-                }
-            }
-            let pressure_grid = Grid::from_vec(w, h, pressure_data)?;
-
-            // 5. Solve algebraic 2×2 Coriolis + Ekman friction wind balance per cell.
-            let (u_grid, v_grid) =
-                solve_ekman_winds(geom, &pressure_grid, &kappa_grid, cfg.max_wind_speed_mps)?;
-            Ok(AtmosphereMonthOutput {
-                pressure: pressure_grid,
-                wind_u: u_grid,
-                wind_v: v_grid,
-            })
-        })
+        .map(|month| solve_atmosphere_month(month, &ctx))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut pressure_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
@@ -319,14 +257,106 @@ pub(crate) fn solve_atmosphere_stage(
         wind_v_months.push(m.wind_v);
     }
 
-    let pressure_monthly_pa: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(pressure_months)?;
-    let wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(wind_u_months)?;
-    let wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(wind_v_months)?;
-
     Ok(AtmosphereClimate {
-        pressure_monthly_pa,
-        wind_u_monthly_mps,
-        wind_v_monthly_mps,
+        pressure_monthly_pa: into_monthly(pressure_months)?,
+        wind_u_monthly_mps: into_monthly(wind_u_months)?,
+        wind_v_monthly_mps: into_monthly(wind_v_months)?,
+    })
+}
+
+struct AtmosphereMonthCtx<'a> {
+    geom: &'a SphericalGeometry,
+    ocean_mask: &'a Grid<u8>,
+    mask_s: &'a [u8],
+    ocean: &'a OceanClimate,
+    params: &'a PlanetParams,
+    cfg: &'a Atmosphere25dConfig,
+    prepared_helmholtz: &'a PreparedSphericalPde,
+    kappa_grid: &'a [f64],
+    scale_inv_s: f64,
+    smooth_solver_cfg: PdeSolverConfig,
+}
+
+/// Solves one calendar month's surface pressure and near-surface Ekman winds on `ctx.geom`.
+fn solve_atmosphere_month(
+    month: usize,
+    ctx: &AtmosphereMonthCtx<'_>,
+) -> Result<AtmosphereMonthOutput, EngineError> {
+    let (w, h) = (ctx.geom.width(), ctx.geom.height());
+    let n = w * h;
+    let sst = &ctx.ocean.sst_monthly_c[month];
+    let temp_offset_c = f64::from(ctx.params.global_temp_offset_c);
+    let dec_rad =
+        solar_declination_rad(month, ctx.params.axial_tilt_deg, ctx.cfg.seasonal_lag_days);
+
+    // 1. Zonal-mean SST baseline per latitude row (falling back to radiative proxy on all-land rows).
+    let zonal_ocean_sst = compute_zonal_ocean_sst_c(
+        ctx.geom,
+        ctx.ocean_mask,
+        sst,
+        dec_rad,
+        temp_offset_c,
+        ctx.cfg,
+    );
+
+    // 2. Raw land–sea thermal contrast `ΔT_raw` (`> 0` warm land/ocean -> thermal low).
+    let mut raw_source = Vec::with_capacity(n);
+    let mut raw_guess = Vec::with_capacity(n);
+    let sst_s = sst.as_slice();
+    for (y, &t_base) in zonal_ocean_sst.iter().enumerate() {
+        let lat_rad = ctx.geom.lat_rad(y);
+        let t_land = radiative_land_temp_proxy_c(lat_rad, dec_rad, temp_offset_c, ctx.cfg);
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let dt_raw = if ctx.mask_s[idx] == 0 {
+                t_land - t_base
+            } else {
+                0.35 * (f64::from(sst_s[idx]) - t_base)
+            };
+            raw_source.push(to_f32(dt_raw * ctx.scale_inv_s));
+            raw_guess.push(to_f32(dt_raw * 0.5));
+        }
+    }
+    let source_grid = Grid::from_vec(w, h, raw_source)?;
+    let guess_grid = Grid::from_vec(w, h, raw_guess)?;
+
+    // 3. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere.
+    let smooth_dt = ctx
+        .prepared_helmholtz
+        .solve_rhs_sequential(&source_grid, Some(&guess_grid), ctx.smooth_solver_cfg)?
+        .into_converged_field("atmosphere.thermal_smoothing")?;
+
+    // 4. Combine zonal pressure belts with smoothed thermal anomaly.
+    let mut pressure_data = Vec::with_capacity(n);
+    let dt_s = smooth_dt.as_slice();
+    let z_weight = ctx.cfg.zonal_contrast_weight;
+    for y in 0..h {
+        let lat_rad = ctx.geom.lat_rad(y);
+        let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, ctx.cfg);
+        let row_off = y * w;
+        let row_mean: f64 = dt_s[row_off..row_off + w]
+            .iter()
+            .map(|&v| f64::from(v))
+            .sum::<f64>()
+            / w as f64;
+        for x in 0..w {
+            let dt_val = f64::from(dt_s[row_off + x]);
+            let dt_eff = z_weight * (dt_val - row_mean) + (1.0 - z_weight) * dt_val;
+            pressure_data.push(to_f32(p_zonal - ctx.cfg.thermal_pressure_pa_per_c * dt_eff));
+        }
+    }
+    let pressure = Grid::from_vec(w, h, pressure_data)?;
+    let (wind_u, wind_v) = solve_ekman_winds(
+        ctx.geom,
+        &pressure,
+        ctx.kappa_grid,
+        ctx.cfg.max_wind_speed_mps,
+    )?;
+    Ok(AtmosphereMonthOutput {
+        pressure,
+        wind_u,
+        wind_v,
     })
 }
 
