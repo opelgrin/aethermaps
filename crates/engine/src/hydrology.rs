@@ -12,9 +12,11 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::climate::{DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate};
+use crate::climate::{
+    DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate, apply_lapse_rate_c,
+};
 use crate::error::EngineError;
-use crate::grid::{BilinearStencil, Grid, to_f32};
+use crate::grid::{BilinearStencil, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::math::cell_u32;
 use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
@@ -428,6 +430,47 @@ pub(crate) struct WaterBalanceGrids {
     pub(crate) annual_pet_mm: Grid<f32>,
     pub(crate) annual_runoff_mm: Grid<f32>,
     pub(crate) mean_soil_moisture: Grid<f32>,
+    /// Climate for re-evaluating PET at a lake's water surface; `None` uses `annual_pet_mm` as is.
+    pub(crate) open_water: Option<OpenWaterClimate>,
+}
+
+/// Compact sim-grid climate (`< 1 MB` at `180×90`) for evaluating PET at a lake's water surface.
+///
+/// `annual_pet_mm` is downscaled to the terrain, which under a lake is its bed: hundreds of metres
+/// lower, and therefore warmer, than the water that actually evaporates.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenWaterClimate {
+    sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR],
+    lapse_rate_c_per_m: f32,
+    dec_by_month: [f64; MONTHS_PER_YEAR],
+}
+
+impl OpenWaterClimate {
+    pub(crate) fn new(climate: &SimClimate, dec_by_month: [f64; MONTHS_PER_YEAR]) -> Self {
+        Self {
+            sealevel_temp_monthly_c: climate.temperature.sealevel_temp_monthly_c.clone(),
+            lapse_rate_c_per_m: climate.temperature.lapse_rate_c_per_m,
+            dec_by_month,
+        }
+    }
+
+    /// Annual Oudin PET (`mm/yr`) at `(lat_deg, lon_deg)` for a surface at `surface_elev_m`.
+    fn annual_pet_mm(&self, lat_deg: f64, lon_deg: f64, surface_elev_m: f32) -> f64 {
+        let stencil = self.sealevel_temp_monthly_c[0].bilinear_stencil(lat_deg, lon_deg);
+        self.sealevel_temp_monthly_c
+            .iter()
+            .zip(&self.dec_by_month)
+            .map(|(sealevel_c, &dec_rad)| {
+                let temp_c = apply_lapse_rate_c(
+                    sealevel_c.sample_stencil(stencil),
+                    surface_elev_m,
+                    self.lapse_rate_c_per_m,
+                );
+                let re = extraterrestrial_radiation_mj_m2_day(lat_deg.to_radians(), dec_rad);
+                oudin_pet_month_mm(f64::from(temp_c), re)
+            })
+            .sum()
+    }
 }
 
 /// Per-cell root-zone soil bucket state and running annual water-balance sums (`mm`).
@@ -451,6 +494,7 @@ pub(crate) struct WaterBalanceAccumulator {
     height: usize,
     cfg: HydrologyConfig,
     dec_by_month: [f64; MONTHS_PER_YEAR],
+    open_water: OpenWaterClimate,
     cells: Vec<WaterBalanceCell>,
 }
 
@@ -622,6 +666,7 @@ impl WaterBalanceAccumulator {
             height: h,
             cfg: *cfg,
             dec_by_month: spinup.dec_by_month,
+            open_water: OpenWaterClimate::new(climate, spinup.dec_by_month),
             cells,
         })
     }
@@ -680,6 +725,7 @@ impl WaterBalanceAccumulator {
                 h,
                 collect(&|c| to_f32((c.sum_storage_mm * inv_soil_norm).clamp(0.0, 1.0))),
             )?,
+            open_water: Some(self.open_water),
         })
     }
 }
@@ -881,21 +927,6 @@ impl<'a> RoutingGrid<'a> {
     fn cell_area_km2(&self, idx: usize) -> f64 {
         self.row_area_m2[idx / self.w] * 1.0e-6
     }
-
-    /// Volumetric open-water net evaporation (`m³/s`, may be negative) if land cell `idx` is submerged.
-    #[inline]
-    fn cell_lake_net_evap_m3ps(
-        &self,
-        idx: usize,
-        precip_s: &[f32],
-        pet_s: &[f32],
-        cfg: &HydrologyConfig,
-    ) -> f64 {
-        let mm_yr_to_m3ps = (1.0e-3 * self.row_area_m2[idx / self.w]) / SECONDS_PER_YEAR;
-        let open_evap_mm = cfg.open_water_evap_factor * f64::from(pet_s[idx]).max(0.0);
-        let net_evap_mm = open_evap_mm - f64::from(precip_s[idx]).max(0.0);
-        net_evap_mm * mm_yr_to_m3ps
-    }
 }
 
 /// Core Barnes (2014) Priority-Flood + emergent endorheic lake equilibrium + spherical D8 routing.
@@ -915,6 +946,7 @@ pub(crate) fn route_hydrology_from_water_balance(
         annual_pet_mm,
         annual_runoff_mm,
         mean_soil_moisture,
+        open_water,
     } = wb;
     let (w, h) = (
         edit_effective_elev_m.width(),
@@ -939,9 +971,12 @@ pub(crate) fn route_hydrology_from_water_balance(
     let lakes = resolve_depression_lakes(
         &grid,
         cfg,
-        annual_precip_mm.as_slice(),
-        annual_pet_mm.as_slice(),
-        &local_q_m3ps,
+        &LakeClimate {
+            precip_s: annual_precip_mm.as_slice(),
+            pet_s: annual_pet_mm.as_slice(),
+            local_q_m3ps: &local_q_m3ps,
+            open_water: open_water.as_ref(),
+        },
         &mut basins,
         &mut routing,
         &mut q_acc,
@@ -1224,6 +1259,21 @@ struct DepressionBasin {
     cells: Vec<u32>,
 }
 
+impl DepressionBasin {
+    /// Water surface elevation (`m`) of a closed lake covering the `eq_count >= 1` deepest cells
+    /// (`cells` sorted floor-upward).
+    fn closed_lake_surface_m(&self, elev_s: &[f32], eq_count: usize) -> f32 {
+        if eq_count < self.cells.len() {
+            f32::midpoint(
+                elev_s[self.cells[eq_count - 1] as usize],
+                elev_s[self.cells[eq_count] as usize],
+            )
+        } else {
+            self.spill_elev_m
+        }
+    }
+}
+
 /// Every filled depression on the edit grid.
 struct DepressionBasins {
     /// Basin id per cell (`u32::MAX` outside any depression).
@@ -1302,8 +1352,8 @@ fn identify_depression_basins(grid: &RoutingGrid<'_>, surface: &FilledSurface) -
 struct LakeState {
     lake_mask: Vec<u8>,
     lake_depth_m: Vec<f32>,
-    /// Sparse open-water evaporation demand (`m³/s`) for freshwater lake cells (`<1%` of grid),
-    /// avoiding a 64 MiB dense `Vec<f64>` at `4096×2048`.
+    /// Sparse lake evaporation (`m³/s`) debited at each freshwater lake's spill exit cells, where
+    /// the whole lake's inflow has gathered (a lake cell's own flow may not cover its evaporation).
     freshwater_evap_sink_m3ps: HashMap<u32, f64>,
     freshwater_lake_count: usize,
     endorheic_lake_count: usize,
@@ -1324,14 +1374,15 @@ impl LakeState {
         }
     }
 
-    /// Floods an exorheic basin to its spill lip and returns the lake's total evaporation
-    /// (`m³/s`) drawn from the water that would otherwise spill downstream.
+    /// Floods an exorheic basin to its spill lip and debits the lake's evaporation from `exits`.
+    /// Returns that total evaporation (`m³/s`).
     fn fill_freshwater_lake(
         &mut self,
         grid: &RoutingGrid<'_>,
         cfg: &HydrologyConfig,
         basin: &DepressionBasin,
         cell_evap_m3ps: &[f64],
+        exits: &[SpillExit],
     ) -> f64 {
         let mut lake_evap_m3ps = 0.0_f64;
         let mut lake_area_km2 = 0.0_f64;
@@ -1341,9 +1392,6 @@ impl LakeState {
             if depth > 0.0 {
                 self.lake_mask[c] = LakeKind::Freshwater.id();
                 self.lake_depth_m[c] = depth;
-                if cell_evap > 0.0 {
-                    self.freshwater_evap_sink_m3ps.insert(c_u32, cell_evap);
-                }
                 lake_evap_m3ps += cell_evap;
                 lake_area_km2 += grid.cell_area_km2(c);
             }
@@ -1352,6 +1400,9 @@ impl LakeState {
             self.freshwater_lake_count += 1;
             self.freshwater_lake_area_km2 += lake_area_km2;
         }
+        self.freshwater_evap_sink_m3ps.extend(
+            split_across_exits(exits, lake_evap_m3ps).map(|(exit, share)| (exit.from, share)),
+        );
         lake_evap_m3ps
     }
 
@@ -1371,15 +1422,7 @@ impl LakeState {
             .map(|&c| grid.cell_area_km2(c as usize))
             .sum();
         if eq_count > 0 && eq_area_km2 >= cfg.min_lake_area_km2 {
-            let water_surface_m = if eq_count < basin.cells.len() {
-                f32::midpoint(
-                    elev_s[basin.cells[eq_count - 1] as usize],
-                    elev_s[basin.cells[eq_count] as usize],
-                )
-            } else {
-                basin.spill_elev_m
-            };
-
+            let water_surface_m = basin.closed_lake_surface_m(elev_s, eq_count);
             self.endorheic_lake_count += 1;
             self.endorheic_lake_area_km2 += eq_area_km2;
             for &c_u32 in lake_cells {
@@ -1391,12 +1434,20 @@ impl LakeState {
     }
 }
 
+/// A basin cell whose water leaves the basin.
+#[derive(Debug, Clone, Copy)]
+struct SpillExit {
+    from: u32,
+    /// Receiving cell outside the basin (or [`NO_DOWNSTREAM`]).
+    to: u32,
+    discharge_m3ps: f64,
+}
+
 /// A depression basin's routing boundary under the initial (evaporation-free) accumulation.
 struct BasinBoundary {
     /// Discharge entering the basin from upstream land cells outside it (`m³/s`).
     external_inflow_m3ps: f64,
-    /// Spill exits as `(downstream cell, discharge the basin cell sends through it)`.
-    exits: Vec<(u32, f64)>,
+    exits: Vec<SpillExit>,
 }
 
 fn basin_boundary(
@@ -1409,12 +1460,16 @@ fn basin_boundary(
     let elev_s = grid.elev_s;
     let bid = basin.id;
     let mut external_inflow_m3ps = 0.0_f64;
-    let mut exits: Vec<(u32, f64)> = Vec::new();
+    let mut exits: Vec<SpillExit> = Vec::new();
     for &c_u32 in &basin.cells {
         let c = c_u32 as usize;
         let ds = downstream_idx[c];
         if ds == NO_DOWNSTREAM || elev_s[ds as usize] < 0.0 || basin_id[ds as usize] != bid {
-            exits.push((ds, q_acc[c]));
+            exits.push(SpillExit {
+                from: c_u32,
+                to: ds,
+                discharge_m3ps: q_acc[c],
+            });
         }
         for (_, n_idx) in grid.neighbors(c) {
             if elev_s[n_idx] >= 0.0 && basin_id[n_idx] != bid && downstream_idx[n_idx] == c_u32 {
@@ -1452,22 +1507,88 @@ fn endorheic_equilibrium_cell_count(cell_evap_m3ps: &[f64], inflow_m3ps: f64) ->
     eq_count
 }
 
+/// Annual climate inputs for a depression's open-water balance on the edit grid.
+struct LakeClimate<'a> {
+    precip_s: &'a [f32],
+    /// Annual PET at the terrain (lake bed) elevation, used when `open_water` is `None`.
+    pet_s: &'a [f32],
+    local_q_m3ps: &'a [f64],
+    open_water: Option<&'a OpenWaterClimate>,
+}
+
+impl LakeClimate<'_> {
+    /// Water each of `cells` loses (`m³/s`) once submerged by a lake whose surface is at
+    /// `surface_m`: open-water evaporation minus rain, plus the local runoff already counted as
+    /// inflow (capped `>= 0` so wet lakes don't synthesize extra water).
+    fn submerged_evap_m3ps(
+        &self,
+        grid: &RoutingGrid<'_>,
+        cfg: &HydrologyConfig,
+        cells: &[u32],
+        surface_m: f32,
+    ) -> Vec<f64> {
+        cells
+            .par_iter()
+            .map(|&c_u32| {
+                let c = c_u32 as usize;
+                let (x, y) = (c % grid.w, c / grid.w);
+                let pet_mm = self.open_water.map_or_else(
+                    || f64::from(self.pet_s[c]),
+                    |climate| {
+                        let lat_deg = lat_deg_for_row(y, grid.h);
+                        let lon_deg = lon_deg_for_col(x, grid.w);
+                        climate.annual_pet_mm(lat_deg, lon_deg, surface_m)
+                    },
+                );
+                let net_evap_mm = cfg.open_water_evap_factor * pet_mm.max(0.0)
+                    - f64::from(self.precip_s[c]).max(0.0);
+                let mm_yr_to_m3ps = (1.0e-3 * grid.row_area_m2[y]) / SECONDS_PER_YEAR;
+                (net_evap_mm * mm_yr_to_m3ps + self.local_q_m3ps[c]).max(0.0)
+            })
+            .collect()
+    }
+}
+
+/// Maximum refinements of a closed lake's level against its level-dependent evaporation. A level
+/// shift of 100 m changes PET by only a few percent, so the cell count settles almost at once.
+const CLOSED_LAKE_LEVEL_ITERS: usize = 4;
+
+/// Number of the basin's deepest cells covered by a closed lake that evaporates `inflow_m3ps`,
+/// starting from `spill_evap_m3ps` (evaporation with the surface at the spill lip).
+fn solve_closed_lake_cell_count(
+    grid: &RoutingGrid<'_>,
+    cfg: &HydrologyConfig,
+    climate: &LakeClimate<'_>,
+    basin: &DepressionBasin,
+    spill_evap_m3ps: &[f64],
+    inflow_m3ps: f64,
+) -> usize {
+    let mut eq_count = endorheic_equilibrium_cell_count(spill_evap_m3ps, inflow_m3ps);
+    for _ in 0..CLOSED_LAKE_LEVEL_ITERS {
+        if eq_count == 0 {
+            break;
+        }
+        let surface_m = basin.closed_lake_surface_m(grid.elev_s, eq_count);
+        let evap_m3ps = climate.submerged_evap_m3ps(grid, cfg, &basin.cells, surface_m);
+        let refined = endorheic_equilibrium_cell_count(&evap_m3ps, inflow_m3ps);
+        if refined == eq_count {
+            break;
+        }
+        eq_count = refined;
+    }
+    eq_count
+}
+
 /// Stage 6: solves each significant depression's water balance, upstream to downstream.
 ///
 /// A basin whose full open-water evaporation is below its inflow becomes an exorheic freshwater
 /// lake that spills downstream minus its evaporation. Otherwise it becomes a closed endorheic
 /// basin: its spill outflow is cut off downstream and its cells are rerouted inward to its floor.
 /// `q_acc` is kept up to date so downstream basins see the reduced inflow.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "basin water-balance solver borrows explicit annual precip/PET/runoff slices"
-)]
 fn resolve_depression_lakes(
     grid: &RoutingGrid<'_>,
     cfg: &HydrologyConfig,
-    precip_s: &[f32],
-    pet_s: &[f32],
-    local_q_m3ps: &[f64],
+    climate: &LakeClimate<'_>,
     depressions: &mut DepressionBasins,
     routing: &mut FlowRouting,
     q_acc: &mut [f64],
@@ -1488,7 +1609,11 @@ fn resolve_depression_lakes(
         }
 
         let boundary = basin_boundary(grid, basin, basin_id, &routing.downstream_idx, q_acc);
-        let internal_runoff_m3ps: f64 = basin.cells.iter().map(|&c| local_q_m3ps[c as usize]).sum();
+        let internal_runoff_m3ps: f64 = basin
+            .cells
+            .iter()
+            .map(|&c| climate.local_q_m3ps[c as usize])
+            .sum();
         let initial_outflow_m3ps = boundary.external_inflow_m3ps + internal_runoff_m3ps;
 
         // Sort basin cells from deepest floor upward to evaluate lake level equilibrium.
@@ -1498,23 +1623,15 @@ fn resolve_depression_lakes(
                 .then_with(|| a.cmp(&b))
         });
 
-        // Net evaporation over a submerged cell equals open-water loss (capped >= 0 so
-        // wet lakes don't synthesize extra water beyond `local_q_m3ps` already counted).
-        let cell_evap_m3ps: Vec<f64> = basin
-            .cells
-            .iter()
-            .map(|&c_u32| {
-                let c = c_u32 as usize;
-                let net_evap = grid.cell_lake_net_evap_m3ps(c, precip_s, pet_s, cfg);
-                (net_evap + local_q_m3ps[c]).max(0.0)
-            })
-            .collect();
-        let full_evap_m3ps = cell_evap_m3ps.iter().fold(0.0_f64, |acc, &e| acc + e);
+        let spill_evap_m3ps =
+            climate.submerged_evap_m3ps(grid, cfg, &basin.cells, basin.spill_elev_m);
+        let full_evap_m3ps = spill_evap_m3ps.iter().fold(0.0_f64, |acc, &e| acc + e);
 
         if full_evap_m3ps < initial_outflow_m3ps {
             // Exorheic freshwater lake: fills to spill elevation and overflows downstream, so
             // propagate its evaporation loss downstream for the basins below it.
-            let lake_evap_m3ps = lakes.fill_freshwater_lake(grid, cfg, basin, &cell_evap_m3ps);
+            let lake_evap_m3ps =
+                lakes.fill_freshwater_lake(grid, cfg, basin, &spill_evap_m3ps, &boundary.exits);
             subtract_split_across_exits(
                 &boundary.exits,
                 lake_evap_m3ps,
@@ -1525,7 +1642,14 @@ fn resolve_depression_lakes(
         } else {
             // Endorheic closed basin: evaporation balances inflow below the spill lip, so no
             // spill river leaves it.
-            let eq_count = endorheic_equilibrium_cell_count(&cell_evap_m3ps, initial_outflow_m3ps);
+            let eq_count = solve_closed_lake_cell_count(
+                grid,
+                cfg,
+                climate,
+                basin,
+                &spill_evap_m3ps,
+                initial_outflow_m3ps,
+            );
             lakes.fill_endorheic_lake(grid, cfg, basin, eq_count);
             subtract_split_across_exits(
                 &boundary.exits,
@@ -1641,10 +1765,6 @@ fn accumulate_and_summarize_discharge(
 
     for_each_land_cell_topological(elev_s, downstream_idx, |u, land_ds| {
         let avail = discharge_buf[u].max(0.0);
-        let q_f32 = to_f32(avail);
-        discharge_m3ps[u] = q_f32;
-        max_discharge_m3ps = max_discharge_m3ps.max(q_f32);
-
         let evap = if lake_mask[u] == freshwater_id {
             freshwater_evap_sink_m3ps
                 .get(&cell_u32(u))
@@ -1654,8 +1774,12 @@ fn accumulate_and_summarize_discharge(
         } else {
             0.0
         };
+        // A lake's evaporation is debited at its spill exits, so they report the river leaving it.
         let out = (avail - evap).max(0.0);
         lake_evap_m3ps += evap;
+        let q_f32 = to_f32(out);
+        discharge_m3ps[u] = q_f32;
+        max_discharge_m3ps = max_discharge_m3ps.max(q_f32);
 
         if let Some(ds) = land_ds {
             discharge_buf[ds] += out;
@@ -1679,27 +1803,37 @@ fn accumulate_and_summarize_discharge(
     }
 }
 
-/// Splits a discharge reduction `total_m3ps` across a basin's spill `exits`
-/// (`(downstream cell, discharge through that exit)`) in proportion to each exit's discharge,
-/// and propagates each share downstream. Falls back to an even split when no exit carries flow.
+/// Splits `total_m3ps` across a basin's spill `exits` in proportion to each exit's discharge,
+/// falling back to an even split when no exit carries flow.
+fn split_across_exits(
+    exits: &[SpillExit],
+    total_m3ps: f64,
+) -> impl Iterator<Item = (SpillExit, f64)> {
+    let exit_q_sum: f64 = exits.iter().map(|e| e.discharge_m3ps.max(0.0)).sum();
+    exits.iter().map(move |&exit| {
+        let share = if exit_q_sum > 0.0 {
+            total_m3ps * (exit.discharge_m3ps.max(0.0) / exit_q_sum)
+        } else {
+            total_m3ps / exits.len() as f64
+        };
+        (exit, share)
+    })
+}
+
+/// Removes `total_m3ps` from the rivers leaving a basin through `exits` and propagates each
+/// exit's share downstream.
 fn subtract_split_across_exits(
-    exits: &[(u32, f64)],
+    exits: &[SpillExit],
     total_m3ps: f64,
     elev_s: &[f32],
     downstream_idx: &[u32],
     q_acc: &mut [f64],
 ) {
-    if total_m3ps <= 0.0 || exits.is_empty() {
+    if total_m3ps <= 0.0 {
         return;
     }
-    let exit_q_sum: f64 = exits.iter().map(|&(_, q)| q.max(0.0)).sum();
-    for &(ds, exit_q) in exits {
-        let share = if exit_q_sum > 0.0 {
-            total_m3ps * (exit_q.max(0.0) / exit_q_sum)
-        } else {
-            total_m3ps / exits.len() as f64
-        };
-        subtract_downstream_q(ds, share, elev_s, downstream_idx, q_acc);
+    for (exit, share) in split_across_exits(exits, total_m3ps) {
+        subtract_downstream_q(exit.to, share, elev_s, downstream_idx, q_acc);
     }
 }
 
@@ -1789,7 +1923,7 @@ fn reroute_endorheic_basin_inward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::climate::{NoopObserver, SimConfig};
+    use crate::climate::{NoopObserver, STANDARD_LAPSE_RATE_C_PER_M, SimConfig};
     use crate::climate_25d::simulate_climate;
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
@@ -1843,6 +1977,7 @@ mod tests {
                 annual_pet_mm: wet_pet,
                 annual_runoff_mm: wet_ro,
                 mean_soil_moisture: wet_sm,
+                open_water: None,
             },
             &cfg,
         )
@@ -1865,6 +2000,7 @@ mod tests {
                 annual_pet_mm: arid_pet,
                 annual_runoff_mm: arid_ro,
                 mean_soil_moisture: arid_sm,
+                open_water: None,
             },
             &cfg,
         )
@@ -1881,6 +2017,104 @@ mod tests {
         assert!(
             balance_err < 1.0e-6,
             "water conservation error too large: {balance_err}"
+        );
+    }
+
+    /// Plain sloping east to the ocean with a `5 × 5` pit (`pit_depth_m` below the slope) fed by
+    /// the rows west of it, so the lake's catchment is several times larger than the lake.
+    fn sloping_plain_with_pit(w: usize, h: usize, pit_depth_m: f32) -> Grid<f32> {
+        Grid::from_fn(w, h, |x, y| {
+            if !(10..40).contains(&x) || !(8..24).contains(&y) {
+                return -500.0;
+            }
+            let plain_m = 2_600.0 - 20.0 * (x - 10) as f32;
+            if (28..33).contains(&x) && (14..19).contains(&y) {
+                plain_m - pit_depth_m
+            } else {
+                plain_m
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn overflowing_lake_evaporates_its_full_open_water_demand() {
+        let (w, h) = (64, 32);
+        let elev = sloping_plain_with_pit(w, h, 300.0);
+        let cfg = HydrologyConfig::default();
+        let (precip_mm, pet_mm, runoff_mm) = (1_000.0_f32, 1_200.0_f32, 600.0_f32);
+        let hydro = route_hydrology_from_water_balance(
+            &elev,
+            WaterBalanceGrids {
+                annual_precip_mm: Grid::new(w, h, precip_mm).unwrap(),
+                annual_pet_mm: Grid::new(w, h, pet_mm).unwrap(),
+                annual_runoff_mm: Grid::new(w, h, runoff_mm).unwrap(),
+                mean_soil_moisture: Grid::new(w, h, 0.7_f32).unwrap(),
+                open_water: None,
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert!(hydro.is_valid_for(w, h));
+        assert_eq!(hydro.stats.freshwater_lake_count, 1);
+
+        // Each lake cell evaporates more than its own runoff; the river feeding the lake covers
+        // the rest, wherever in the lake it happens to be routed.
+        let net_evap_mm =
+            cfg.open_water_evap_factor * f64::from(pet_mm) - f64::from(precip_mm - runoff_mm);
+        let demand_m3ps =
+            hydro.stats.freshwater_lake_area_km2 * 1.0e3 * net_evap_mm / SECONDS_PER_YEAR;
+        let rel_err = (hydro.stats.lake_evap_m3ps - demand_m3ps).abs() / demand_m3ps;
+        assert!(
+            rel_err < 1.0e-6,
+            "lake evaporated {:.1} m3/s of its {demand_m3ps:.1} m3/s demand",
+            hydro.stats.lake_evap_m3ps
+        );
+    }
+
+    #[test]
+    fn lake_outflow_does_not_depend_on_how_deep_its_floor_is() {
+        // Same lake surface, area, rain, and catchment; only the submerged floor differs. PET at
+        // the floor is far higher in the deep pit, but the water evaporates at its surface.
+        let (w, h) = (64, 32);
+        let climate = OpenWaterClimate {
+            sealevel_temp_monthly_c: std::array::from_fn(|_| Grid::new(8, 4, 25.0_f32).unwrap()),
+            lapse_rate_c_per_m: STANDARD_LAPSE_RATE_C_PER_M,
+            dec_by_month: std::array::from_fn(|m| solar_declination_rad(m, 23.44, 0.0)),
+        };
+        let route = |pit_depth_m: f32| {
+            let elev = sloping_plain_with_pit(w, h, pit_depth_m);
+            let bed_pet_mm = Grid::from_fn(w, h, |x, y| {
+                let (lat, lon) = (elev.lat_deg(y), elev.lon_deg(x));
+                to_f32(climate.annual_pet_mm(lat, lon, *elev.get(x, y)))
+            })
+            .unwrap();
+            route_hydrology_from_water_balance(
+                &elev,
+                WaterBalanceGrids {
+                    annual_precip_mm: Grid::new(w, h, 1_000.0_f32).unwrap(),
+                    annual_pet_mm: bed_pet_mm,
+                    annual_runoff_mm: Grid::new(w, h, 600.0_f32).unwrap(),
+                    mean_soil_moisture: Grid::new(w, h, 0.7_f32).unwrap(),
+                    open_water: Some(climate.clone()),
+                },
+                &HydrologyConfig::default(),
+            )
+            .unwrap()
+        };
+        let (shallow, deep) = (route(300.0), route(1_800.0));
+        for hydro in [&shallow, &deep] {
+            assert!(hydro.is_valid_for(w, h));
+            assert_eq!(hydro.stats.freshwater_lake_count, 1);
+        }
+        assert!(shallow.stats.lake_evap_m3ps > 0.0);
+        let (q_shallow, q_deep) = (
+            shallow.stats.ocean_outflow_m3ps,
+            deep.stats.ocean_outflow_m3ps,
+        );
+        assert!(
+            (q_shallow - q_deep).abs() < 1.0e-6 * q_shallow,
+            "deeper floor changed the outflow: shallow={q_shallow:.1}, deep={q_deep:.1} m3/s"
         );
     }
 
@@ -1969,10 +2203,15 @@ mod tests {
         let elev_s = [10.0_f32, 5.0, 10.0, 5.0, -10.0];
         let downstream_idx = [1_u32, 4, 3, 4, NO_DOWNSTREAM];
         let mut q_acc = vec![90.0, 90.0, 10.0, 10.0, 0.0];
+        let exit = |from, to, discharge_m3ps| SpillExit {
+            from,
+            to,
+            discharge_m3ps,
+        };
 
         // Exits `1` and `3` carry 90 and 10 m³/s; removing 50 m³/s should take 45 and 5.
         subtract_split_across_exits(
-            &[(1, 90.0), (3, 10.0)],
+            &[exit(0, 1, 90.0), exit(2, 3, 10.0)],
             50.0,
             &elev_s,
             &downstream_idx,
@@ -1984,7 +2223,7 @@ mod tests {
         // Zero-flow exits fall back to an even split.
         let mut q_even = vec![0.0, 8.0, 0.0, 8.0, 0.0];
         subtract_split_across_exits(
-            &[(1, 0.0), (3, 0.0)],
+            &[exit(0, 1, 0.0), exit(2, 3, 0.0)],
             4.0,
             &elev_s,
             &downstream_idx,
@@ -2018,6 +2257,7 @@ mod tests {
                 annual_pet_mm: pet,
                 annual_runoff_mm: ro,
                 mean_soil_moisture: sm,
+                open_water: None,
             },
             &HydrologyConfig::default(),
         )

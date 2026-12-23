@@ -32,8 +32,8 @@ use crate::climate_25d::moisture::{
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
 use crate::hydrology::{
-    HydrologyConfig, HydrologyMaps, WaterBalanceAccumulator, WaterBalanceGrids, WaterBalanceSpinup,
-    route_hydrology_from_water_balance,
+    HydrologyConfig, HydrologyMaps, OpenWaterClimate, WaterBalanceAccumulator, WaterBalanceGrids,
+    WaterBalanceSpinup, route_hydrology_from_water_balance,
 };
 use crate::params::PlanetParams;
 use crate::water_balance::{
@@ -358,6 +358,7 @@ fn stream_edit_climate_fused(
             annual_pet_mm: Grid::from_vec(w, h, annual_pet_out)?,
             annual_runoff_mm: Grid::from_vec(w, h, annual_runoff_out)?,
             mean_soil_moisture: Grid::from_vec(w, h, mean_soil_out)?,
+            open_water: Some(OpenWaterClimate::new(climate, spinup.dec_by_month)),
         },
         cfg: *cfg,
         downscaled_months: None,
