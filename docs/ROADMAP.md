@@ -180,6 +180,7 @@ Long-term directions to guide architectural boundaries without expanding MVP sco
 - **Hydraulic & Thermal Erosion:** Multi-threaded global erosion passes and interactive erosion brush (`crates/engine/src/erosion/`) carving dendritic valleys, talus slopes, and alluvial fans into the edit heightfield.
 - **Continuous Coastal Blending & Stage 4 Simplification:** Fractional coastal land/ocean blending (`f_land ∈ [0, 1]`) on the sim grid, procedural idealized physics benchmarks (`crates/engine/tests/synthetic_physics.rs`), and Stage 4 moisture ablation/simplification.
 - **Lake–Climate Feedback:** Emergent lakes feed back into Stages 3 and 4 once, through area-weighted sim-grid lake cover with evaporation capped by hydrology (`crates/engine/src/coupled.rs`), so inland seas moderate and moisten their surroundings.
+- **Lake Outlet Incision:** Overflowing lakes cut down their outlets in the routing surface (`crates/engine/src/hydrology/outlets.rs`), removing most of the oversized lakes that coarse or noisy terrain used to hold.
 
 **Up next:**
 - **Edit-Grid Lake-Effect Plume:** Fast upwind plume for lake-effect precipitation and shore thermal moderation narrower than a sim cell, on top of the sim-grid lake feedback. Only worth adding if the coupled atlases show shores that need it.

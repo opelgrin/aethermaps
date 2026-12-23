@@ -26,6 +26,11 @@ use crate::water_balance::{
     extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
 };
 
+mod outlets;
+
+pub(crate) use outlets::OutletCut;
+use outlets::{Overflow, RoutedPass, cut_outlets};
+
 /// Seconds per year (`365 × 86,400`).
 const SECONDS_PER_YEAR: f64 = DAYS_PER_YEAR * SECONDS_PER_DAY;
 
@@ -99,6 +104,11 @@ pub struct HydrologyConfig {
     pub min_lake_depth_m: f32,
     /// Minimum standing lake surface area (`km²`) required to classify a depression as a lake.
     pub min_lake_area_km2: f64,
+    /// Length (`km`) of barrier that a lake outlet of `1000 m³/s` has cut through over the age of
+    /// the landscape; scales with the square root of discharge. `0` keeps every barrier.
+    pub outlet_retreat_km: f64,
+    /// Deepest gorge (`m`) an outlet cuts below the original terrain.
+    pub max_outlet_incision_m: f32,
 }
 
 impl Default for HydrologyConfig {
@@ -109,6 +119,8 @@ impl Default for HydrologyConfig {
             open_water_evap_factor: 1.15,
             min_lake_depth_m: 25.0,
             min_lake_area_km2: 8_000.0,
+            outlet_retreat_km: 200.0,
+            max_outlet_incision_m: 300.0,
         }
     }
 }
@@ -185,6 +197,9 @@ pub struct HydrologyMaps {
     pub lake_depth_m: Grid<f32>,
     /// Annual evaporation of every lake cell, feeding [`Self::sim_lakes`].
     pub(crate) lake_evap: Vec<LakeCellEvap>,
+    /// Gorges that lake outlets cut below the terrain, reusable as a head start when routing the
+    /// same terrain under a slightly different climate.
+    pub(crate) outlet_cuts: Vec<OutletCut>,
     /// Mass-balance and lake/river summary statistics.
     pub stats: HydrologyStats,
 }
@@ -468,7 +483,7 @@ pub fn compute_hydrology_with_config(
             water.push_month(month, edit_effective_elev_m, t, p);
         },
     )?;
-    route_hydrology_from_water_balance(edit_effective_elev_m, water.finish()?, cfg)
+    route_hydrology_from_water_balance(edit_effective_elev_m, water.finish()?, cfg, Vec::new())
 }
 
 /// Intermediate edit-grid annual water-balance outputs before D8 routing.
@@ -993,6 +1008,7 @@ pub(crate) fn route_hydrology_from_water_balance(
     edit_effective_elev_m: &Grid<f32>,
     wb: WaterBalanceGrids,
     cfg: &HydrologyConfig,
+    mut outlet_cuts: Vec<OutletCut>,
 ) -> Result<HydrologyMaps, EngineError> {
     let WaterBalanceGrids {
         annual_precip_mm,
@@ -1005,46 +1021,36 @@ pub(crate) fn route_hydrology_from_water_balance(
         edit_effective_elev_m.width(),
         edit_effective_elev_m.height(),
     );
-    let grid = RoutingGrid::new(edit_effective_elev_m);
+    let climate = LakeClimateGrids {
+        precip_s: annual_precip_mm.as_slice(),
+        pet_s: annual_pet_mm.as_slice(),
+        runoff_s: annual_runoff_mm.as_slice(),
+        open_water: open_water.as_ref(),
+    };
+    let terrain_m = edit_effective_elev_m.as_slice();
 
-    // 1. Depression filling (ocean cells = outlets).
-    let surface = priority_flood_fill(&grid);
-    // 2. Cycle-free flat-aware D8 flow directions on the filled surface.
-    let mut routing = compute_flow_directions(&grid, &surface);
-    // 3. Group depressions into connected basins immediately, then drop the 64 MiB filled surface
-    //    before allocating runoff/discharge buffers.
-    let mut basins = identify_depression_basins(&grid, &surface);
-    drop(surface);
-    // 4. Per-cell volumetric local runoff (`m³/s`).
-    let (local_q_m3ps, total_runoff_m3ps) =
-        compute_local_runoff_m3ps(&grid, annual_runoff_mm.as_slice());
-    // 5. Initial exorheic flow accumulation (zero lake evaporation).
-    let mut q_acc = accumulate_discharge_dag(grid.elev_s, &routing.downstream_idx, &local_q_m3ps);
-    // 6. Emergent endorheic / exorheic lake balance (drops `q_acc` and `basins` right after).
-    let lakes = resolve_depression_lakes(
-        &grid,
-        cfg,
-        &LakeClimate {
-            precip_s: annual_precip_mm.as_slice(),
-            pet_s: annual_pet_mm.as_slice(),
-            local_q_m3ps: &local_q_m3ps,
-            open_water: open_water.as_ref(),
-        },
-        &mut basins,
-        &mut routing,
-        &mut q_acc,
-    );
-    drop(q_acc);
-    drop(basins);
-    // 7. Final mass-conserving discharge accumulation & scalar summary (reuses `local_q_m3ps`
-    //    in-place and avoids dense `outflow`/`evaporated` buffers).
-    let discharge = accumulate_and_summarize_discharge(
-        grid.elev_s,
-        &routing.downstream_idx,
-        local_q_m3ps,
-        &lakes.lake_mask,
-        &lakes.freshwater_evap_sink_m3ps,
-    );
+    // Overflowing lakes cut their outlets; a cut can expose further sills behind it, so route
+    // again over the cut surface until nothing changes.
+    let mut cut_surface: Option<Grid<f32>> = None;
+    lower_outlets(&mut cut_surface, edit_effective_elev_m, &outlet_cuts);
+    let max_passes = if outlet_cuts.is_empty() {
+        MAX_OUTLET_PASSES
+    } else {
+        REFINE_OUTLET_PASSES
+    };
+    let mut pass = 0;
+    let (routing, lakes, discharge, total_runoff_m3ps) = loop {
+        let surface_m = cut_surface.as_ref().unwrap_or(edit_effective_elev_m);
+        let last = pass == max_passes || cfg.outlet_retreat_km <= 0.0;
+        match route_once(surface_m, terrain_m, &climate, cfg, last) {
+            RouteOutcome::Settled(result) => break *result,
+            RouteOutcome::Cut(cuts) => {
+                lower_outlets(&mut cut_surface, edit_effective_elev_m, &cuts);
+                outlet_cuts.extend(cuts);
+            }
+        }
+        pass += 1;
+    };
 
     Ok(HydrologyMaps {
         annual_precip_mm,
@@ -1056,6 +1062,7 @@ pub(crate) fn route_hydrology_from_water_balance(
         lake_mask: Grid::from_vec(w, h, lakes.lake_mask)?,
         lake_depth_m: Grid::from_vec(w, h, lakes.lake_depth_m)?,
         lake_evap: lakes.lake_evap,
+        outlet_cuts,
         stats: HydrologyStats {
             freshwater_lake_count: lakes.freshwater_lake_count,
             endorheic_lake_count: lakes.endorheic_lake_count,
@@ -1067,6 +1074,108 @@ pub(crate) fn route_hydrology_from_water_balance(
             lake_evap_m3ps: discharge.lake_evap_m3ps,
         },
     })
+}
+
+/// Most times water is rerouted after cutting lake outlets. Three passes come within about 5% of the
+/// settled lake area; the rest are small lakes nested behind several sills.
+const MAX_OUTLET_PASSES: usize = 3;
+/// The same limit when starting from the outlets of an earlier routing. Nested sills are already
+/// exposed then, so one pass covers lakes whose outflow changed or that newly overflow.
+const REFINE_OUTLET_PASSES: usize = 1;
+
+/// Annual climate rasters driving lake balance and runoff.
+struct LakeClimateGrids<'a> {
+    precip_s: &'a [f32],
+    pet_s: &'a [f32],
+    runoff_s: &'a [f32],
+    open_water: Option<&'a OpenWaterClimate>,
+}
+
+/// Applies `cuts` to `cut_surface`, which starts as a copy of `terrain` on the first cut.
+fn lower_outlets(cut_surface: &mut Option<Grid<f32>>, terrain: &Grid<f32>, cuts: &[OutletCut]) {
+    if cuts.is_empty() {
+        return;
+    }
+    let surface_s = cut_surface
+        .get_or_insert_with(|| terrain.clone())
+        .as_mut_slice();
+    for cut in cuts {
+        let e = &mut surface_s[cut.idx as usize];
+        *e = e.min(cut.level_m);
+    }
+}
+
+enum RouteOutcome {
+    /// Outlet cells to lower before routing again.
+    Cut(Vec<OutletCut>),
+    /// Routing, lakes, discharge, and total runoff (`m³/s`) over a settled surface.
+    Settled(Box<(FlowRouting, LakeState, DischargeSummary, f64)>),
+}
+
+/// Routes water over `surface_m` (`terrain_m` with some lake outlets cut). Unless this is the
+/// `last` pass, asks for a reroute when lakes cut their outlets further.
+fn route_once(
+    surface_m: &Grid<f32>,
+    terrain_m: &[f32],
+    climate: &LakeClimateGrids<'_>,
+    cfg: &HydrologyConfig,
+    last: bool,
+) -> RouteOutcome {
+    let grid = RoutingGrid::new(surface_m);
+    // 1. Depression filling (ocean cells = outlets).
+    let surface = priority_flood_fill(&grid);
+    // 2. Cycle-free flat-aware D8 flow directions on the filled surface.
+    let mut routing = compute_flow_directions(&grid, &surface);
+    // 3. Group depressions into connected basins, then drop the filled surface (unless outlets
+    //    still need it) before allocating runoff/discharge buffers.
+    let mut basins = identify_depression_basins(&grid, &surface);
+    let filled_m = (!last).then_some(surface.filled_m);
+    // 4. Per-cell volumetric local runoff (`m³/s`).
+    let (local_q_m3ps, total_runoff_m3ps) = compute_local_runoff_m3ps(&grid, climate.runoff_s);
+    // 5. Initial exorheic flow accumulation (zero lake evaporation).
+    let mut q_acc = accumulate_discharge_dag(grid.elev_s, &routing.downstream_idx, &local_q_m3ps);
+    // 6. Emergent endorheic / exorheic lake balance (drops `q_acc` and `basins` right after).
+    let lakes = resolve_depression_lakes(
+        &grid,
+        cfg,
+        &LakeClimate {
+            precip_s: climate.precip_s,
+            pet_s: climate.pet_s,
+            local_q_m3ps: &local_q_m3ps,
+            open_water: climate.open_water,
+        },
+        &mut basins,
+        &mut routing,
+        &mut q_acc,
+    );
+    drop(q_acc);
+    if let Some(filled_m) = filled_m {
+        let cuts = cut_outlets(
+            &RoutedPass {
+                grid: &grid,
+                filled_m: &filled_m,
+                routing: &routing,
+                depressions: &basins,
+                lakes: &lakes,
+            },
+            terrain_m,
+            cfg,
+        );
+        if !cuts.is_empty() {
+            return RouteOutcome::Cut(cuts);
+        }
+    }
+    drop(basins);
+    // 7. Final mass-conserving discharge accumulation & scalar summary (reuses `local_q_m3ps`
+    //    in-place and avoids dense `outflow`/`evaporated` buffers).
+    let discharge = accumulate_and_summarize_discharge(
+        grid.elev_s,
+        &routing.downstream_idx,
+        local_q_m3ps,
+        &lakes.lake_mask,
+        &lakes.freshwater_evap_sink_m3ps,
+    );
+    RouteOutcome::Settled(Box::new((routing, lakes, discharge, total_runoff_m3ps)))
 }
 
 /// Depression-filled surface produced by Priority-Flood.
@@ -1410,6 +1519,7 @@ struct LakeState {
     /// the whole lake's inflow has gathered (a lake cell's own flow may not cover its evaporation).
     freshwater_evap_sink_m3ps: HashMap<u32, f64>,
     lake_evap: Vec<LakeCellEvap>,
+    overflows: Vec<Overflow>,
     freshwater_lake_count: usize,
     endorheic_lake_count: usize,
     freshwater_lake_area_km2: f64,
@@ -1423,6 +1533,7 @@ impl LakeState {
             lake_depth_m: vec![0.0_f32; n],
             freshwater_evap_sink_m3ps: HashMap::new(),
             lake_evap: Vec::new(),
+            overflows: Vec::new(),
             freshwater_lake_count: 0,
             endorheic_lake_count: 0,
             freshwater_lake_area_km2: 0.0,
@@ -1687,7 +1798,7 @@ fn resolve_depression_lakes(
     let DepressionBasins { basin_id, basins } = depressions;
     let mut lakes = LakeState::new(grid.len());
 
-    for basin in basins {
+    for (basin_idx, basin) in basins.iter_mut().enumerate() {
         // Skip tiny quantization micro-pits (keep them filled and spilling cleanly).
         let basin_area_km2: f64 = basin
             .cells
@@ -1736,6 +1847,17 @@ fn resolve_depression_lakes(
                 &routing.downstream_idx,
                 q_acc,
             );
+            if let Some(&exit) = boundary
+                .exits
+                .iter()
+                .max_by(|a, b| a.discharge_m3ps.total_cmp(&b.discharge_m3ps))
+            {
+                lakes.overflows.push(Overflow {
+                    basin: basin_idx,
+                    exit,
+                    outflow_m3ps: initial_outflow_m3ps - lake_evap_m3ps,
+                });
+            }
         } else {
             // Endorheic closed basin: evaporation balances inflow below the spill lip, so no
             // spill river leaves it.
@@ -2084,6 +2206,7 @@ mod tests {
                 open_water: None,
             },
             &cfg,
+            Vec::new(),
         )
         .unwrap();
         assert!(wet.is_valid_for(w, h));
@@ -2107,6 +2230,7 @@ mod tests {
                 open_water: None,
             },
             &cfg,
+            Vec::new(),
         )
         .unwrap();
         assert!(arid.is_valid_for(w, h));
@@ -2157,11 +2281,19 @@ mod tests {
         .unwrap()
     }
 
+    /// Default settings with every lake kept behind its original barrier.
+    fn uncut_outlets() -> HydrologyConfig {
+        HydrologyConfig {
+            outlet_retreat_km: 0.0,
+            ..HydrologyConfig::default()
+        }
+    }
+
     #[test]
     fn overflowing_lake_evaporates_its_full_open_water_demand() {
         let (w, h) = (64, 32);
         let elev = sloping_plain_with_pit(w, h, 300.0);
-        let cfg = HydrologyConfig::default();
+        let cfg = uncut_outlets();
         let (precip_mm, pet_mm, runoff_mm) = (1_000.0_f32, 1_200.0_f32, 600.0_f32);
         let hydro = route_hydrology_from_water_balance(
             &elev,
@@ -2173,6 +2305,7 @@ mod tests {
                 open_water: None,
             },
             &cfg,
+            Vec::new(),
         )
         .unwrap();
         assert!(hydro.is_valid_for(w, h));
@@ -2218,7 +2351,8 @@ mod tests {
                     mean_soil_moisture: Grid::new(w, h, 0.7_f32).unwrap(),
                     open_water: Some(climate.clone()),
                 },
-                &HydrologyConfig::default(),
+                &uncut_outlets(),
+                Vec::new(),
             )
             .unwrap()
         };
@@ -2380,6 +2514,7 @@ mod tests {
                 open_water: None,
             },
             &HydrologyConfig::default(),
+            Vec::new(),
         )
         .unwrap();
         assert!(hydro.is_valid_for(w, h));

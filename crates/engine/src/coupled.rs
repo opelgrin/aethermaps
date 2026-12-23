@@ -7,6 +7,7 @@
 //! the lake evaporates, so each further pass changes lakes about ten times less than the previous
 //! one (about four times less for a continent-sized closed basin).
 
+use std::mem;
 use std::time::Instant;
 
 use crate::climate::{SimClimate, SimConfig, SimObserver, SimProgress, SimStage};
@@ -17,14 +18,16 @@ use crate::edit_products::{
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::Grid;
-use crate::hydrology::HydrologyConfig;
+use crate::hydrology::{HydrologyConfig, OutletCut};
 use crate::params::PlanetParams;
 
 /// Options for [`simulate_world`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldSimOptions {
     /// Climate simulation grid.
     pub sim_config: SimConfig,
+    /// Lake and river settings.
+    pub hydrology: HydrologyConfig,
     /// Feeds emergent lakes back into temperature and precipitation.
     pub lake_feedback: bool,
     /// Returns the 12 downscaled month pairs (`24 × 4 B` per edit cell) instead of dropping them.
@@ -34,9 +37,10 @@ pub struct WorldSimOptions {
 impl WorldSimOptions {
     /// Default options (lake feedback on, months dropped) at `sim_config`.
     #[must_use]
-    pub const fn new(sim_config: SimConfig) -> Self {
+    pub fn new(sim_config: SimConfig) -> Self {
         Self {
             sim_config,
+            hydrology: HydrologyConfig::default(),
             lake_feedback: true,
             keep_months: false,
         }
@@ -82,6 +86,8 @@ pub fn simulate_world(
     let mut run = WorldRunner {
         effective_edit,
         params,
+        hydrology: &options.hydrology,
+        outlet_cuts: Vec::new(),
         timings: WorldSimTimings::default(),
     };
     let base_share = if options.lake_feedback { 0.45 } else { 0.75 };
@@ -96,7 +102,7 @@ pub fn simulate_world(
     if options.lake_feedback {
         check_cancelled(observer)?;
         report(observer, 0.47, "Finding lakes in the lake-free climate");
-        let (products, months) =
+        let (mut products, months) =
             run.edit_products(&climate, effective_edit, options.keep_months)?;
         check_cancelled(observer)?;
 
@@ -121,6 +127,7 @@ pub fn simulate_world(
                 ),
             )?;
             run.timings.lake_resolve_ms = elapsed_ms(start);
+            run.outlet_cuts = mem::take(&mut products.hydrology.outlet_cuts);
             lake_filled_elev_m = Some(products.hydrology.water_surface_elev_m(effective_edit));
         } else {
             return Ok(run.finish(climate, products, None, months));
@@ -143,6 +150,9 @@ pub fn simulate_world(
 struct WorldRunner<'a> {
     effective_edit: &'a Grid<f32>,
     params: &'a PlanetParams,
+    hydrology: &'a HydrologyConfig,
+    /// Lake outlets already cut by the lake-free routing.
+    outlet_cuts: Vec<OutletCut>,
     timings: WorldSimTimings,
 }
 
@@ -160,22 +170,18 @@ impl WorldRunner<'_> {
         } else {
             stream_edit_climate
         };
-        let mut pass = stream(
-            climate,
-            surface_elev_m,
-            self.params,
-            &HydrologyConfig::default(),
-        )?;
+        let mut pass = stream(climate, surface_elev_m, self.params, self.hydrology)?;
         let months = pass.take_downscaled_months();
         self.timings.edit_pass_ms += elapsed_ms(start);
 
+        pass.set_outlet_cuts(mem::take(&mut self.outlet_cuts));
         let start = Instant::now();
         let products = pass.route_hydrology(self.effective_edit)?;
         self.timings.routing_ms += elapsed_ms(start);
         Ok((products, months))
     }
 
-    const fn finish(
+    fn finish(
         self,
         climate: SimClimate,
         edit_products: EditProducts,
