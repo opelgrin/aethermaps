@@ -58,6 +58,9 @@ pub(crate) struct WorldReport {
     pub classification_elapsed_ms: f64,
     #[serde(default)]
     pub hydrology_elapsed_ms: f64,
+    /// Stage 3–4 re-solve with lakes (`0` without lake feedback and in older reports).
+    #[serde(default)]
+    pub lake_resolve_elapsed_ms: f64,
     pub min_elevation_m: f32,
     pub max_elevation_m: f32,
     pub mean_elevation_m: f64,

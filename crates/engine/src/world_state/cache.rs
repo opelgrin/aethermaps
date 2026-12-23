@@ -90,6 +90,8 @@ pub(super) struct SimulationCache {
     pub(super) climate: SimClimate,
     pub(super) edit_products: EditProducts,
     pub(super) effective_edit: Grid<f32>,
+    /// `effective_edit` with the lakes that fed back into `climate` filled to their surface.
+    lake_filled_elev_m: Option<Grid<f32>>,
     /// Bounded LRU cache of monthly downscaled edit-grid temperature rasters (`°C`).
     pub(super) downscaled_temp_monthly_c: MonthlyGridLru,
     /// Bounded LRU cache of monthly downscaled edit-grid precipitation rasters (`mm/month`).
@@ -100,11 +102,12 @@ pub(super) struct SimulationCache {
 
 impl SimulationCache {
     /// `downscaled_months` and `annual_temp_edit_c` must have been downscaled from `climate` over
-    /// `effective_edit`; they pre-fill the on-demand caches.
+    /// [`Self::climate_elev_m`]; they pre-fill the on-demand caches.
     pub(super) fn new(
         climate: SimClimate,
         edit_products: EditProducts,
         effective_edit: Grid<f32>,
+        lake_filled_elev_m: Option<Grid<f32>>,
         downscaled_months: Option<DownscaledMonths>,
         annual_temp_edit_c: Option<Grid<f32>>,
     ) -> Self {
@@ -123,10 +126,18 @@ impl SimulationCache {
             climate,
             edit_products,
             effective_edit,
+            lake_filled_elev_m,
             downscaled_temp_monthly_c,
             downscaled_precip_monthly_mm,
             annual_temp_edit_c,
         }
+    }
+
+    /// Elevation (`m`) to downscale `climate` over: water surface on lakes, terrain elsewhere.
+    pub(super) fn climate_elev_m(&self) -> &Grid<f32> {
+        self.lake_filled_elev_m
+            .as_ref()
+            .unwrap_or(&self.effective_edit)
     }
 
     /// Borrows every cached downscaled edit-grid raster for the export pipeline.
@@ -141,18 +152,24 @@ impl SimulationCache {
     pub(super) fn temp_month_c(&mut self, month: usize) -> Result<&Grid<f32>, EngineError> {
         check_month(month)?;
         let temperature = &self.climate.temperature;
-        let effective_edit = &self.effective_edit;
+        let climate_elev_m = self
+            .lake_filled_elev_m
+            .as_ref()
+            .unwrap_or(&self.effective_edit);
         self.downscaled_temp_monthly_c.get_or_compute(month, || {
-            temperature.downscale_month_c(month, effective_edit)
+            temperature.downscale_month_c(month, climate_elev_m)
         })
     }
 
     pub(super) fn precip_month_mm(&mut self, month: usize) -> Result<&Grid<f32>, EngineError> {
         check_month(month)?;
         let moisture = &self.climate.moisture;
-        let effective_edit = &self.effective_edit;
+        let climate_elev_m = self
+            .lake_filled_elev_m
+            .as_ref()
+            .unwrap_or(&self.effective_edit);
         self.downscaled_precip_monthly_mm.get_or_compute(month, || {
-            moisture.downscale_precip_month_mm(month, effective_edit)
+            moisture.downscale_precip_month_mm(month, climate_elev_m)
         })
     }
 
@@ -161,7 +178,7 @@ impl SimulationCache {
             let annual = self
                 .climate
                 .temperature
-                .downscale_annual_mean_c(&self.effective_edit)?;
+                .downscale_annual_mean_c(self.climate_elev_m())?;
             self.annual_temp_edit_c = Some(annual);
         }
         self.annual_temp_edit_c

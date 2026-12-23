@@ -227,17 +227,20 @@ pub struct ExportSource<'a> {
     pub params: PlanetParams,
     /// Effective elevation on the edit grid (`m`, `sculpted - sea_level_offset_m`).
     pub effective_edit: &'a Grid<f32>,
+    /// Elevation `climate` is downscaled over (`m`): [`Self::effective_edit`], with lakes filled to
+    /// their water surface when they fed back into the climate.
+    pub climate_elev_m: &'a Grid<f32>,
     /// Optional completed climate outputs.
     pub climate: Option<&'a SimClimate>,
     /// Optional completed edit-grid classification and hydrology products.
     pub edit_products: Option<&'a EditProducts>,
-    /// Edit-grid climate rasters already downscaled over `effective_edit`, reused instead of
+    /// Edit-grid climate rasters already downscaled over `climate_elev_m`, reused instead of
     /// downscaling them again. Leave it [`Default`] when there are none.
     pub cached: CachedEditClimate<'a>,
 }
 
 /// Borrowed edit-grid climate rasters already downscaled from [`ExportSource::climate`] over
-/// [`ExportSource::effective_edit`]. Each `None` entry is downscaled on demand instead.
+/// [`ExportSource::climate_elev_m`]. Each `None` entry is downscaled on demand instead.
 ///
 /// Every entry must be bit-identical to the on-demand downscale it replaces
 /// ([`TemperatureClimate::downscale_month_c`], [`MoistureClimate::downscale_precip_month_mm`],
@@ -262,7 +265,7 @@ impl ExportSource<'_> {
     }
 
     /// Edit-grid surface temperature (`°C`) for `month`, borrowed from [`Self::cached`] when
-    /// present and downscaled over [`Self::effective_edit`] otherwise.
+    /// present and downscaled over [`Self::climate_elev_m`] otherwise.
     pub(super) fn edit_temp_month_c(
         &self,
         month: usize,
@@ -272,12 +275,12 @@ impl ExportSource<'_> {
         }
         self.climate_or_err()?
             .temperature
-            .downscale_month_c(month, self.effective_edit)
+            .downscale_month_c(month, self.climate_elev_m)
             .map(Cow::Owned)
     }
 
     /// Edit-grid precipitation (`mm/month`) for `month`, borrowed from [`Self::cached`] when
-    /// present and downscaled over [`Self::effective_edit`] otherwise.
+    /// present and downscaled over [`Self::climate_elev_m`] otherwise.
     pub(super) fn edit_precip_month_mm(
         &self,
         month: usize,
@@ -287,19 +290,19 @@ impl ExportSource<'_> {
         }
         self.climate_or_err()?
             .moisture
-            .downscale_precip_month_mm(month, self.effective_edit)
+            .downscale_precip_month_mm(month, self.climate_elev_m)
             .map(Cow::Owned)
     }
 
     /// Edit-grid annual mean surface temperature (`°C`), borrowed from [`Self::cached`] when
-    /// present and downscaled over [`Self::effective_edit`] otherwise.
+    /// present and downscaled over [`Self::climate_elev_m`] otherwise.
     pub(super) fn edit_annual_temp_c(&self) -> Result<Cow<'_, Grid<f32>>, EngineError> {
         if let Some(grid) = self.cached.annual_temp_c {
             return Ok(Cow::Borrowed(grid));
         }
         self.climate_or_err()?
             .temperature
-            .downscale_annual_mean_c(self.effective_edit)
+            .downscale_annual_mean_c(self.climate_elev_m)
             .map(Cow::Owned)
     }
 }
@@ -540,6 +543,7 @@ mod tests {
             engine_version: CLIMATE_ENGINE_25D_VERSION,
             params: PlanetParams::default(),
             effective_edit: &effective,
+            climate_elev_m: &effective,
             climate: Some(&climate),
             edit_products: Some(&products),
             cached: CachedEditClimate::default(),
@@ -604,6 +608,7 @@ mod tests {
             engine_version: CLIMATE_ENGINE_25D_VERSION,
             params: PlanetParams::default(),
             effective_edit: &effective,
+            climate_elev_m: &effective,
             climate: Some(&climate),
             edit_products: Some(&products),
             cached: CachedEditClimate::default(),
@@ -661,6 +666,7 @@ mod tests {
             engine_version: CLIMATE_ENGINE_25D_VERSION,
             params: PlanetParams::default(),
             effective_edit: &effective,
+            climate_elev_m: &effective,
             climate: Some(&climate),
             edit_products: Some(&products),
             cached: CachedEditClimate::default(),

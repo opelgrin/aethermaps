@@ -160,6 +160,17 @@ Computed on the **edit grid** from annual/monthly downscaled climate (using stre
    - **Köppen-Geiger (30 land classes + ocean; 14 simplified zones + ocean)**: Standard Peel/Beck rules on 12-month downscaled `T` and `P` (inclusive IDs `0..=30` for Köppen and `0..=14` for zones, where `0 = OCEAN`, matching `fixtures/earth_reference.json`).
    - **Ecological Biomes (14 classes)**: Elevation-, aridity-, and seasonality-aware Whittaker scheme (Ice Sheet, Tundra, Boreal Forest, Temperate Rainforest, Temperate Deciduous Forest, Temperate Grassland, Mediterranean, Subtropical Scrub, Savanna, Tropical Seasonal Forest, Tropical Rainforest, Hot Desert, Temperate/Cold Desert, Alpine).
 
+### Lake–Climate Feedback (Stages 5 → 3 → 4 → 5)
+Lakes are only known once Stage 5 has routed water, so `simulate_world` (`crates/engine/src/coupled.rs`, shared by the editor and `aether-cli`) feeds them back once:
+1. Stages 1–5 run without lakes. If none emerge, that result is final.
+2. Lakes are aggregated onto the sim grid by exact area overlap (`SimLakes`: cover `f_lake`, surface elevation, depth, annual evaporation). Stages 1–4 only see this leaf type and never depend on Stage 5.
+3. **Lake surface:** a well-mixed layer (up to `50 m`) follows the lake-free air temperature with time constant $\tau = \rho c_p H / \lambda$, so deep lakes lag and damp the seasons. Below `0 °C` it freezes over with an insulating ice skin.
+4. **Stage 3** is re-solved with each cell relaxing toward a flux-weighted mix of land ($\tau_{\text{land}}$) and lake ($\tau_{\text{marine}}$).
+5. **Stage 4** is re-solved with lake evaporation as an extra vapor source, while only the lake-free part of the cell recycles rain through soil. The annual total is what hydrology says each lake actually loses (a closed lake cannot evaporate more than flows in); the lake–air vapor pressure deficit spreads it over the ice-free months.
+6. Stage 5 is rerun. Temperature and precipitation are downscaled over the water surface on lakes, not the submerged terrain.
+
+Ocean currents and winds are not re-solved. One pass is enough: a further pass changes lakes several times less than the first, and a fixed pass count cannot oscillate. Use `aether-cli validate --no-lake-feedback` to compare against the uncoupled climate.
+
 ### Known 1-Level 2.5D Scope Boundaries
 The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE model. The following real-world phenomena are **known structural limits** of this formulation and are explicitly deferred to post-MVP extensions or a future pluggable `2.5D+` / exoplanet backend (see [`docs/ROADMAP.md`](ROADMAP.md#post-mvp-horizon-aspirational--out-of-scope-for-phases-13)) rather than approximated with stacked latitude/temperature gates inside Stage 4:
 - **Subtropical oceanic anticyclones:** Splitting the subtropical high belt into distinct oceanic cells via stationary planetary waves (which feed warm, moist return flow onto humid subtropical east coasts); without them, subtropical east coasts run drier than on Earth.
@@ -167,7 +178,8 @@ The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE mo
 - **Multi-layer convection & radiative feedbacks:** Zonal overturning cells (Walker circulation), explicit CAPE / convective adjustment (equatorial rainforests currently rely on a unified ITCZ land-convection boost and RH exemption), and cloud-albedo radiative feedback.
 - **High-latitude boreal interior wet bias:** Broad mid-latitude baroclinic storm-track eddy diffusivity combined with high cold-air relative humidity leaves deep subarctic continental interiors slightly wetter than Earth's driest boreal basins.
 - **Earth-like rotation rate & gravity:** Baseline Hadley, ITCZ, and storm-track latitudes migrate with `axial_tilt_deg` but are fixed for Earth-like planetary rotation and radius rather than dynamically rescaled for exotic or tidally locked worlds.
-- **Uncoupled surface reservoirs:** Dynamic continental ice sheets, multi-season snowpack albedo/meltwater feedback, and inland lake–climate feedback (tracked as explicit near-term post-MVP extensions).
+- **Simplified lakes:** Lakes do not alter winds (no lake breezes) and all freeze at `0 °C`, since salinity is not simulated. Lake-effect rain and shore moderation narrower than a sim cell are not resolved.
+- **Uncoupled surface reservoirs:** Dynamic continental ice sheets and multi-season snowpack albedo/meltwater feedback (tracked as explicit near-term post-MVP extensions).
 
 ---
 
@@ -181,7 +193,7 @@ Earth reference validation stays anchored at the default `180×90` sim grid (`fi
    - **Ocean SST contrasts**: All 4 cross-ocean pairs have the right sign and realistic magnitude (warm Gulf Stream vs. Labrador, cold Humboldt vs. Coral Sea, cold Benguela vs. Brazil, warm Kuroshio vs. California).
    - **Landmarks**: Amazon wet rainforest (`>1500 mm/yr`), Sahara & Atacama & Gobi arid (`<250–300 mm/yr`), India summer monsoon (`Jul >> Jan`), Seville/Mediterranean summer-dry, Paris noticeably warmer in Jan than Labrador at similar latitude, Yakutsk extreme seasonal range (`>35°C`), Central US continental interior receives meaningful rain (`>400 mm/yr`), PNW wet windward coast.
    - **Coarse Köppen agreement**: **≥ 70% tolerant agreement** (same simplified zone or adjacent Köppen class; ~75–80% aspirational) against `fixtures/earth_koppen_180x90.png`.
-   - **Idealized synthetic physics suite** (`crates/engine/tests/synthetic_physics.rs`): Procedural zero-binary diagnostic worlds (aqua-planet, flat slab continent, single N–S ridge, resolution invariance, closed inland basin) verify circulation belts, coastal/interior gradients, monsoon reversal, rain shadows, and lake/runoff balance free of Earth geographic confounding.
+   - **Idealized synthetic physics suite** (`crates/engine/tests/synthetic_physics.rs`): Procedural zero-binary diagnostic worlds (aqua-planet, flat slab continent, single N–S ridge, resolution invariance, closed inland basin, inland sea) verify circulation belts, coastal/interior gradients, monsoon reversal, rain shadows, lake/runoff balance, and lake–climate feedback free of Earth geographic confounding.
    - **Universal land/ocean macro balance**: `validate` records `land_mean_precip_mm_yr` and `ocean_mean_precip_mm_yr` alongside `global_mean_precip_mm_yr` for every world (Earth and fantasy) so wet-ocean / dry-land misallocations show up immediately without overfitting to Earth reanalysis data.
 4. **3 Synthetic Fantasy Test Worlds** (generated procedurally by `crates/cli`):
    - *Supercontinent (Pangea-like)*: coastal monsoon, dry subtropical interior, western-boundary warmth.

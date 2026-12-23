@@ -93,7 +93,7 @@ fn simulated_cordillera(seed: u64) -> WorldState {
 fn simulation_seeds_monthly_caches_with_exact_on_demand_downscales() {
     let state = simulated_cordillera(5);
     let cache = state.cache.as_ref().expect("cache");
-    let edit = &cache.effective_edit;
+    let edit = cache.climate_elev_m();
     for m in 0..MONTHS_PER_YEAR {
         let t = cache
             .climate
@@ -140,6 +140,7 @@ fn exports_reusing_cached_downscales_match_fresh_downscales_bytewise() {
         engine_version: CLIMATE_ENGINE_25D_VERSION,
         params: state.params,
         effective_edit: &cache.effective_edit,
+        climate_elev_m: cache.climate_elev_m(),
         climate: Some(&cache.climate),
         edit_products: Some(&cache.edit_products),
         cached: CachedEditClimate::default(),

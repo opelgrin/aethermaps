@@ -14,7 +14,7 @@ use super::forcing::{
     split_recycling_rates,
 };
 
-/// Upper clamp (`mm`) on the initial local equilibrium guess `E_ocean / γ_net` for Picard pass 0.
+/// Upper clamp (`mm`) on the initial local equilibrium guess `E_water / γ_net` for Picard pass 0.
 const INIT_Q_GUESS_MAX_MM: f64 = 80.0;
 
 /// Mutable Picard iteration state for a single month's moisture solve.
@@ -30,7 +30,7 @@ pub(super) struct PicardState {
 pub(super) struct PicardSolveInputs<'a> {
     pub(super) geom: &'a SphericalGeometry,
     pub(super) all_active: &'a Grid<CellKind>,
-    pub(super) land_frac_s: &'a [f32],
+    pub(super) soil_frac_s: &'a [f32],
     pub(super) u_q: &'a Grid<f32>,
     pub(super) v_q: &'a Grid<f32>,
     pub(super) forcing: &'a MonthForcing,
@@ -73,7 +73,7 @@ pub(super) fn run_picard_loop(
             state.gamma_rec[i] = g_rec;
             gamma_net_data.push(to_f32(g_net));
             if needs_init_guess {
-                q_guess_init.push(to_f32((f.e_ocean[i] / g_net).min(INIT_Q_GUESS_MAX_MM)));
+                q_guess_init.push(to_f32((f.e_water[i] / g_net).min(INIT_Q_GUESS_MAX_MM)));
             }
         }
 
@@ -110,7 +110,7 @@ pub(super) fn run_picard_loop(
         if !is_last {
             update_picard_feedback(
                 sol.as_slice(),
-                inputs.land_frac_s,
+                inputs.soil_frac_s,
                 f,
                 inputs.cfg.max_evap_recycle_fraction,
                 state,
@@ -126,7 +126,7 @@ pub(super) fn run_picard_loop(
 /// after an intermediate Picard PDE solve.
 fn update_picard_feedback(
     q_s: &[f32],
-    land_frac_s: &[f32],
+    soil_frac_s: &[f32],
     forcing: &MonthForcing,
     max_evap_recycle_fraction: f64,
     state: &mut PicardState,
@@ -141,10 +141,10 @@ fn update_picard_feedback(
         };
         state.rh_factor[i] += PICARD_RELAXATION * (target_rh - state.rh_factor[i]);
 
-        let f_land = f64::from(land_frac_s[i]).clamp(0.0, 1.0);
-        if f_land > 0.0 {
+        let f_soil = f64::from(soil_frac_s[i]).clamp(0.0, 1.0);
+        if f_soil > 0.0 {
             let p_mm = q_mm * (state.gamma_net[i] + state.gamma_rec[i]) * SECONDS_PER_MONTH;
-            let max_r = f_land * max_evap_recycle_fraction;
+            let max_r = f_soil * max_evap_recycle_fraction;
             let target_r = budyko_recycle_fraction(p_mm, forcing.pet_land_mm[i], max_r);
             state.recycle_frac[i] += PICARD_RELAXATION * (target_r - state.recycle_frac[i]);
         }

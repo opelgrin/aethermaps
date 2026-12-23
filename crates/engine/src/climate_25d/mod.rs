@@ -4,6 +4,7 @@
 //! [`SimClimate`] output contract consumed by Stage 5, `aether-cli`, and the editor UI.
 
 pub mod atmosphere;
+pub mod lake_surface;
 pub mod moisture;
 pub mod ocean;
 pub mod temperature;
@@ -14,10 +15,14 @@ use crate::climate::{
 };
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
+use crate::lakes::SimLakes;
 use crate::params::PlanetParams;
 use crate::spherical_pde::SphericalGeometry;
 
+use lake_surface::LakeSurface;
+
 pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
+pub use lake_surface::Lake25dConfig;
 pub use moisture::Moisture25dConfig;
 pub use ocean::{Ocean25dConfig, SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
@@ -68,6 +73,8 @@ pub struct Climate25dConfig {
     pub temperature: Temperature25dConfig,
     /// Stage 1.4 synoptic moisture and Smith–Barstad orography parameters.
     pub moisture: Moisture25dConfig,
+    /// Lake surface parameters for lake–climate feedback.
+    pub lakes: Lake25dConfig,
 }
 
 /// Runs the built-in 2.5D climate engine with default solver tuning.
@@ -120,13 +127,16 @@ pub fn simulate_climate_with_config(
         observer,
     )?;
     let temperature = temperature::solve_temperature_stage(
-        &geom,
-        &sim_elevation_m,
-        &ocean_mask,
-        &ocean,
-        &atmosphere,
-        params,
-        &solver_config.temperature,
+        &temperature::TemperatureStageInputs {
+            geom: &geom,
+            sim_elevation_m: &sim_elevation_m,
+            ocean_mask: &ocean_mask,
+            ocean: &ocean,
+            atmosphere: &atmosphere,
+            params,
+            cfg: &solver_config.temperature,
+            lakes: None,
+        },
         observer,
     )?;
     let moisture = moisture::solve_moisture_stage(
@@ -141,6 +151,7 @@ pub fn simulate_climate_with_config(
             params,
             atm_cfg: &solver_config.atmosphere,
             cfg: &solver_config.moisture,
+            lakes: None,
         },
         observer,
     )?;
@@ -153,6 +164,80 @@ pub fn simulate_climate_with_config(
             sim_height: sim_config.sim_height,
             params: *params,
         },
+        sim_elevation_m,
+        ocean_mask,
+        ocean,
+        atmosphere,
+        temperature,
+        moisture,
+    })
+}
+
+/// Re-solves Stages 3 and 4 of a lake-free `climate` with `lakes` (from
+/// [`HydrologyMaps::sim_lakes`](crate::HydrologyMaps::sim_lakes) on that same climate) moderating
+/// temperature and evaporating moisture. Ocean circulation and winds are kept as they are.
+pub fn resolve_climate_with_lakes(
+    climate: SimClimate,
+    lakes: &SimLakes,
+    elevation: &WorldElevation,
+    solver_config: &Climate25dConfig,
+    observer: &mut dyn SimObserver,
+) -> Result<SimClimate, EngineError> {
+    let SimClimate {
+        meta,
+        sim_elevation_m,
+        ocean_mask,
+        ocean,
+        atmosphere,
+        temperature: lake_free_temperature,
+        moisture: _,
+    } = climate;
+    let params = &meta.params;
+    let geom = SphericalGeometry::new(meta.sim_width, meta.sim_height)?;
+    let (_, sim_land_fraction) = elevation.downsample_for_sim_with_land_fraction(
+        meta.sim_width,
+        meta.sim_height,
+        params.sea_level_offset_m,
+    )?;
+    let lake_surface = LakeSurface::new(
+        lakes,
+        &lake_free_temperature,
+        solver_config.temperature.sea_ice_insulation_factor,
+        &solver_config.lakes,
+    );
+
+    let temperature = temperature::solve_temperature_stage(
+        &temperature::TemperatureStageInputs {
+            geom: &geom,
+            sim_elevation_m: &sim_elevation_m,
+            ocean_mask: &ocean_mask,
+            ocean: &ocean,
+            atmosphere: &atmosphere,
+            params,
+            cfg: &solver_config.temperature,
+            lakes: Some(&lake_surface),
+        },
+        observer,
+    )?;
+    let moisture = moisture::solve_moisture_stage(
+        &moisture::MoistureStageInputs {
+            geom: &geom,
+            sim_elevation_m: &sim_elevation_m,
+            ocean_mask: &ocean_mask,
+            sim_land_fraction: &sim_land_fraction,
+            ocean: &ocean,
+            atmosphere: &atmosphere,
+            temperature: &temperature,
+            params,
+            atm_cfg: &solver_config.atmosphere,
+            cfg: &solver_config.moisture,
+            lakes: Some(&lake_surface),
+        },
+        observer,
+    )?;
+
+    Ok(SimClimate {
+        meta,
         sim_elevation_m,
         ocean_mask,
         ocean,

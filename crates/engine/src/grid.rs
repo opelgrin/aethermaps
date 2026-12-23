@@ -819,7 +819,14 @@ fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
         + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
-fn overlap_spans(dst_idx: usize, dst_n: f64, src_n: f64, src_len: usize) -> Vec<(usize, f64)> {
+/// Source cells overlapped by destination cell `dst_idx` when `src_n` cells are regridded onto
+/// `dst_n`, as `(source index, overlap in source-cell units)`.
+pub(crate) fn overlap_spans(
+    dst_idx: usize,
+    dst_n: f64,
+    src_n: f64,
+    src_len: usize,
+) -> Vec<(usize, f64)> {
     let start = (dst_idx as f64) * (src_n / dst_n);
     let end = ((dst_idx + 1) as f64) * (src_n / dst_n);
 

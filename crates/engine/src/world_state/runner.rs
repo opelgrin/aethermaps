@@ -5,13 +5,12 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::climate::{SimClimate, SimConfig, SimObserver, SimProgress, SimStage};
-use crate::climate_25d::simulate_climate;
-use crate::edit_products::{EditProducts, stream_edit_climate, stream_edit_climate_keeping_months};
+use crate::coupled::{WorldSimOptions, WorldSimulation, simulate_world};
+use crate::edit_products::EditProducts;
 use crate::elevation::WorldElevation;
 use crate::erosion::{ErosionObserver, GlobalErosionConfig, GlobalErosionSummary, erode_global};
 use crate::error::EngineError;
 use crate::grid::Grid;
-use crate::hydrology::HydrologyConfig;
 use crate::params::PlanetParams;
 
 use super::cache::{SimulationCache, caches_all_months};
@@ -96,60 +95,34 @@ pub fn execute_simulation(
 ) -> Result<SimulationOutput, EngineError> {
     let start = Instant::now();
 
-    let mut scaled_observer = ScaledClimateObserver { inner: observer };
-    let climate = simulate_climate(
-        &snapshot.elevation,
-        &snapshot.params,
-        &snapshot.sim_config,
-        &mut scaled_observer,
-    )?;
-    if observer.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
-
-    observer.on_progress(SimProgress {
-        stage: SimStage::HydrologyAndBiomes,
-        fraction: 0.78,
-        message: "Downscaling monthly climate for biomes & runoff",
-    });
-
     let effective_edit = snapshot
         .elevation
         .effective_grid(snapshot.params.sea_level_offset_m);
-    // When the cache will hold all 12 months anyway, keep the ones this pass downscales instead
-    // of recomputing them on first view (inside the session lock).
+    // When the cache will hold all 12 months anyway, keep the ones the final pass downscales
+    // instead of recomputing them on first view (inside the session lock).
     let keep_months = caches_all_months(effective_edit.len());
-    let stream = if keep_months {
-        stream_edit_climate_keeping_months
-    } else {
-        stream_edit_climate
-    };
-    let mut edit_pass = stream(
-        &climate,
+    let WorldSimulation {
+        climate,
+        edit_products,
+        lake_filled_elev_m,
+        downscaled_months,
+        timings: _,
+    } = simulate_world(
+        &snapshot.elevation,
         &effective_edit,
         &snapshot.params,
-        &HydrologyConfig::default(),
+        &WorldSimOptions {
+            keep_months,
+            ..WorldSimOptions::new(snapshot.sim_config)
+        },
+        observer,
     )?;
-    let downscaled_months = edit_pass.take_downscaled_months();
-    if observer.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
-
-    observer.on_progress(SimProgress {
-        stage: SimStage::HydrologyAndBiomes,
-        fraction: 0.90,
-        message: "Routing lakes & rivers (Priority-Flood D8)",
-    });
-
-    let edit_products = edit_pass.route_hydrology(&effective_edit)?;
-    if observer.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
 
     // The annual mean is downscaled from the annual sea-level mean (not averaged from the kept
     // months, which would differ in the last bits); it costs about one temperature month.
+    let climate_elev_m = lake_filled_elev_m.as_ref().unwrap_or(&effective_edit);
     let annual_temp_edit_c = keep_months
-        .then(|| climate.temperature.downscale_annual_mean_c(&effective_edit))
+        .then(|| climate.temperature.downscale_annual_mean_c(climate_elev_m))
         .transpose()?;
 
     let summary = build_sim_summary(
@@ -176,29 +149,11 @@ pub fn execute_simulation(
             climate,
             edit_products,
             effective_edit,
+            lake_filled_elev_m,
             downscaled_months,
             annual_temp_edit_c,
         ),
     })
-}
-
-/// Scales Stage 1–4 progress (`0.0..=1.0`) into `[0.0, 0.75]` so Stage 5 occupies `[0.75, 1.0]`.
-struct ScaledClimateObserver<'a> {
-    inner: &'a mut dyn SimObserver,
-}
-
-impl SimObserver for ScaledClimateObserver<'_> {
-    fn on_progress(&mut self, progress: SimProgress) {
-        self.inner.on_progress(SimProgress {
-            stage: progress.stage,
-            fraction: (progress.fraction.clamp(0.0, 1.0)) * 0.75,
-            message: progress.message,
-        });
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
-    }
 }
 
 pub(super) fn build_sim_summary(
