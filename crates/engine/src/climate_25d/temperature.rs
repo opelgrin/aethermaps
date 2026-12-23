@@ -18,6 +18,7 @@ use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
     SimProgress, SimStage, TemperatureClimate, apply_lapse_rate_c, into_monthly,
 };
+use crate::climate_25d::lake_surface::LakeSurface;
 use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
@@ -108,19 +109,33 @@ fn radiative_land_equilibrium_c(
     cfg.t_rad_polar_night_c + span * norm.powf(cfg.t_rad_insol_power) + global_temp_offset_c
 }
 
-/// Evaluates the surface temperature (`°C`) that marine air relaxes toward: SST over open water,
-/// blended by `ice_fraction` toward the insulated sea-ice skin temperature.
+/// Evaluates the surface temperature (`°C`) that air over water relaxes toward: `water_c` over open
+/// water, blended by `ice_fraction` toward an ice skin that `insulation_factor` decouples from the
+/// `freezing_c` water below toward `cold_c`.
 #[must_use]
-fn ocean_surface_target_c(
-    sst_c: f64,
+pub(crate) fn ice_covered_surface_c(
+    water_c: f64,
     ice_fraction: f64,
-    t_rad_c: f64,
-    cfg: &Temperature25dConfig,
+    cold_c: f64,
+    freezing_c: f64,
+    insulation_factor: f64,
 ) -> f64 {
-    // Sea ice insulates winter polar air from liquid seawater, but never warms it above freezing.
-    let freeze_c = f64::from(SEAWATER_FREEZING_C);
-    let ice_skin_c = freeze_c + cfg.sea_ice_insulation_factor * (t_rad_c - freeze_c).min(0.0);
-    sst_c + ice_fraction * (ice_skin_c - sst_c)
+    // Ice insulates winter air from liquid water, but never warms it above freezing.
+    let ice_skin_c = freezing_c + insulation_factor * (cold_c - freezing_c).min(0.0);
+    water_c + ice_fraction * (ice_skin_c - water_c)
+}
+
+/// Borrowed upstream fields and solver config for running Stage 1.3.
+pub(crate) struct TemperatureStageInputs<'a> {
+    pub(crate) geom: &'a SphericalGeometry,
+    pub(crate) sim_elevation_m: &'a Grid<f32>,
+    pub(crate) ocean_mask: &'a Grid<u8>,
+    pub(crate) ocean: &'a OceanClimate,
+    pub(crate) atmosphere: &'a AtmosphereClimate,
+    pub(crate) params: &'a PlanetParams,
+    pub(crate) cfg: &'a Temperature25dConfig,
+    /// Lakes from a previous lake-free solution, if any.
+    pub(crate) lakes: Option<&'a LakeSurface>,
 }
 
 struct TemperatureMonthCtx<'a> {
@@ -139,6 +154,7 @@ struct TemperatureMonthCtx<'a> {
     inv_tau_marine: f64,
     cfg: &'a Temperature25dConfig,
     solver_cfg: PdeSolverConfig,
+    lakes: Option<&'a LakeSurface>,
 }
 
 fn solve_temperature_month(
@@ -165,14 +181,26 @@ fn solve_temperature_month(
                 (t_rad, ctx.inv_tau_land)
             } else {
                 (
-                    ocean_surface_target_c(
+                    ice_covered_surface_c(
                         f64::from(sst_s[idx]),
                         f64::from(ice_s[idx]),
                         t_rad,
-                        ctx.cfg,
+                        f64::from(SEAWATER_FREEZING_C),
+                        ctx.cfg.sea_ice_insulation_factor,
                     ),
                     ctx.inv_tau_marine,
                 )
+            };
+            let (target_c, inv_tau) = match ctx.lakes {
+                Some(lakes) if lakes.fraction[idx] > 0.0 => blend_lake_restoring(
+                    (target_c, inv_tau),
+                    (
+                        f64::from(lakes.sealevel_temp_c[month][idx]),
+                        ctx.inv_tau_marine,
+                    ),
+                    f64::from(lakes.fraction[idx]),
+                ),
+                _ => (target_c, inv_tau),
             };
             source_data.push(to_f32(target_c * inv_tau));
             guess_data.push(to_f32(target_c));
@@ -209,21 +237,30 @@ fn solve_temperature_month(
     Ok((sealevel_grid, surface_grid))
 }
 
-/// Runs Stage 1.3: computes 12 monthly sea-level and surface air temperature grids on `geom`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "stage solver takes explicit immutable upstream climate fields"
-)]
+/// Combined `(target °C, 1/τ)` of air exchanging heat with a surface that is `lake_fraction` lake:
+/// the two heat fluxes add, so the target is weighted by each surface's exchange rate.
+fn blend_lake_restoring(ground: (f64, f64), lake: (f64, f64), lake_fraction: f64) -> (f64, f64) {
+    let ground_rate = (1.0 - lake_fraction) * ground.1;
+    let lake_rate = lake_fraction * lake.1;
+    let rate = ground_rate + lake_rate;
+    ((ground_rate * ground.0 + lake_rate * lake.0) / rate, rate)
+}
+
+/// Runs Stage 1.3: computes 12 monthly sea-level and surface air temperature grids.
 pub(crate) fn solve_temperature_stage(
-    geom: &SphericalGeometry,
-    sim_elevation_m: &Grid<f32>,
-    ocean_mask: &Grid<u8>,
-    ocean: &OceanClimate,
-    atmosphere: &AtmosphereClimate,
-    params: &PlanetParams,
-    cfg: &Temperature25dConfig,
+    inputs: &TemperatureStageInputs<'_>,
     observer: &mut dyn SimObserver,
 ) -> Result<TemperatureClimate, EngineError> {
+    let &TemperatureStageInputs {
+        geom,
+        sim_elevation_m,
+        ocean_mask,
+        ocean,
+        atmosphere,
+        params,
+        cfg,
+        lakes,
+    } = inputs;
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
@@ -233,13 +270,15 @@ pub(crate) fn solve_temperature_stage(
     let k_air = Grid::new(w, h, to_f32(cfg.air_diffusivity_m2ps))?;
     let inv_tau_land = 1.0 / cfg.land_restoring_time_s;
     let inv_tau_marine = 1.0 / cfg.marine_restoring_time_s;
-    let restoring_inv_s = ocean_mask.map(|&is_ocean| {
-        to_f32(if is_ocean == 0 {
+    let restoring_inv_s = Grid::from_fn(w, h, |x, y| {
+        let inv_tau = if *ocean_mask.get(x, y) == 0 {
             inv_tau_land
         } else {
             inv_tau_marine
-        })
-    });
+        };
+        let lake_fraction = lakes.map_or(0.0, |l| f64::from(l.fraction[y * w + x]));
+        to_f32(inv_tau + lake_fraction * (inv_tau_marine - inv_tau))
+    })?;
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
         absolute_tolerance: 1.0e-10,
@@ -282,6 +321,7 @@ pub(crate) fn solve_temperature_stage(
         inv_tau_marine,
         cfg,
         solver_cfg,
+        lakes,
     };
 
     let monthly_results: Vec<(Grid<f32>, Grid<f32>)> = (0..MONTHS_PER_YEAR)

@@ -207,7 +207,10 @@ fn draw_fantasy_atlas_panels(
     run: &WorldRun,
     report: &WorldReport,
 ) -> Result<()> {
-    let temp_jul_edit = run.climate.temperature.downscale_month_c(6, &run.edit)?;
+    let temp_jul_edit = run
+        .climate
+        .temperature
+        .downscale_month_c(6, run.climate_elev_m())?;
     let jul_title = format!(
         "3. JULY SURFACE TEMP ({}X{} DOWNSCALED)",
         run.edit.width(),

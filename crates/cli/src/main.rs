@@ -16,11 +16,11 @@ use aether_engine::{
     Biome, BundleEncoding, BundleResolution, ClassificationMaps, DEFAULT_EDIT_HEIGHT,
     DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, EditProducts, ErosionPreset,
     ExportFormat, ExportMonthlyLayer, ExportOverlayConfig, ExportRequest, GeoCropBounds, Grid,
-    HydrologyConfig, HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver, NoopObserver,
-    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
-    SyntheticWorldKind, WorldElevation, WorldState, classify_sim_grid, erode_global,
-    generate_procedural_world, generate_synthetic_world, koppen_agreement, simulate_climate,
-    stream_edit_climate,
+    HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver, NoopObserver, PlanetParams,
+    SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
+    SyntheticWorldKind, WorldElevation, WorldSimOptions, WorldSimulation, WorldState,
+    classify_sim_grid, erode_global, generate_procedural_world, generate_synthetic_world,
+    koppen_agreement, simulate_world,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -51,6 +51,7 @@ struct StageTimings {
 /// All per-world products of one simulate → classify → hydrology pipeline run.
 pub(crate) struct WorldRun {
     pub edit: Grid<f32>,
+    lake_filled_elev_m: Option<Grid<f32>>,
     pub climate: SimClimate,
     pub sim_classes: ClassificationMaps,
     pub edit_classes: ClassificationMaps,
@@ -60,46 +61,55 @@ pub(crate) struct WorldRun {
     elapsed_ms: f64,
     classification_ms: f64,
     hydrology_ms: f64,
+    lake_resolve_ms: f64,
 }
 
-/// Runs the full climate → classification → hydrology pipeline on `world`, timing each part;
-/// `start` marks when the world began loading so `elapsed_ms` covers the whole world.
+impl WorldRun {
+    /// Elevation (`m`) to downscale `climate` over: water surface on lakes, terrain elsewhere.
+    pub(crate) fn climate_elev_m(&self) -> &Grid<f32> {
+        self.lake_filled_elev_m.as_ref().unwrap_or(&self.edit)
+    }
+}
+
+/// Runs the engine's full world simulation on `world`, timing each part; `start` marks when the
+/// world began loading so `elapsed_ms` covers the whole world.
 fn run_world(
     start: Instant,
     world: &WorldElevation,
     params: &PlanetParams,
-    sim_config: &SimConfig,
+    options: &WorldSimOptions,
 ) -> Result<WorldRun> {
     let mut timer = StageTimerObserver::new();
-    let climate = simulate_climate(world, params, sim_config, &mut timer)?;
-    let timings = timer.finish();
     let edit = world.effective_grid(params.sea_level_offset_m);
+    let WorldSimulation {
+        climate,
+        edit_products:
+            EditProducts {
+                classification: edit_classes,
+                hydrology: hydro,
+            },
+        lake_filled_elev_m,
+        downscaled_months: _,
+        timings: sim_timings,
+    } = simulate_world(world, &edit, params, options, &mut timer)?;
+    let timings = timer.finish();
 
-    // One shared 12-month edit-grid downscale pass feeds both classification and the soil
-    // water balance. `classification_ms` covers that shared pass (incl. water-balance
-    // accumulation); `hydrology_ms` covers lake equilibrium and D8 routing.
     let cls_start = Instant::now();
     let sim_classes = classify_sim_grid(&climate)?;
-    let edit_pass = stream_edit_climate(&climate, &edit, params, &HydrologyConfig::default())?;
-    let classification_ms = cls_start.elapsed().as_secs_f64() * 1_000.0;
-
-    let hyd_start = Instant::now();
-    let EditProducts {
-        classification: edit_classes,
-        hydrology: hydro,
-    } = edit_pass.route_hydrology(&edit)?;
-    let hydrology_ms = hyd_start.elapsed().as_secs_f64() * 1_000.0;
+    let sim_classification_ms = cls_start.elapsed().as_secs_f64() * 1_000.0;
 
     Ok(WorldRun {
         edit,
+        lake_filled_elev_m,
         climate,
         sim_classes,
         edit_classes,
         hydro,
         timings,
         elapsed_ms: start.elapsed().as_secs_f64() * 1_000.0,
-        classification_ms,
-        hydrology_ms,
+        classification_ms: sim_classification_ms + sim_timings.edit_pass_ms,
+        hydrology_ms: sim_timings.routing_ms,
+        lake_resolve_ms: sim_timings.lake_resolve_ms,
     })
 }
 
@@ -182,6 +192,9 @@ enum Command {
         /// Edit grid height for synthetic fantasy worlds (defaults to 256 to match Earth fixture).
         #[arg(long, default_value_t = 256)]
         edit_height: usize,
+        /// Skip feeding emergent lakes back into the climate (for before/after comparison).
+        #[arg(long, default_value_t = false)]
+        no_lake_feedback: bool,
     },
     /// Compare two `validate` output directories (metrics + side-by-side PNG diff heatmaps).
     Diff {
@@ -361,13 +374,15 @@ fn main() -> Result<()> {
             sim_height,
             edit_width,
             edit_height,
+            no_lake_feedback,
         } => run_validate(
             &out,
             &fixtures,
-            sim_width,
-            sim_height,
-            edit_width,
-            edit_height,
+            &WorldSimOptions {
+                lake_feedback: !no_lake_feedback,
+                ..WorldSimOptions::new(SimConfig::new(sim_width, sim_height))
+            },
+            (edit_width, edit_height),
         ),
         Command::Diff { dir_a, dir_b, out } => {
             let out_dir = out.unwrap_or_else(|| dir_b.join("diff"));
@@ -413,7 +428,12 @@ fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> R
     ];
 
     for (slug, world) in worlds {
-        let before_run = run_world(Instant::now(), &world, &params, &sim_cfg)?;
+        let before_run = run_world(
+            Instant::now(),
+            &world,
+            &params,
+            &WorldSimOptions::new(sim_cfg),
+        )?;
         for (preset_slug, preset, use_rain) in [
             ("mature_rain", ErosionPreset::Mature, true),
             ("alpine_rain", ErosionPreset::Alpine, true),
@@ -431,7 +451,12 @@ fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> R
                 &mut NoopErosionObserver,
             )?;
             let eroded_world = WorldElevation::new(eroded_grid)?;
-            let after_run = run_world(Instant::now(), &eroded_world, &params, &sim_cfg)?;
+            let after_run = run_world(
+                Instant::now(),
+                &eroded_world,
+                &params,
+                &WorldSimOptions::new(sim_cfg),
+            )?;
 
             let title = format!(
                 "EROSION PREVIEW: {} / {} ({}X{})",
@@ -632,10 +657,10 @@ fn evaluate_earth_landmarks(
     let earth_precip_annual_edit = &earth_run.hydro.annual_precip_mm;
     let earth_precip_jan_edit = earth_climate
         .moisture
-        .downscale_precip_month_mm(0, earth_edit)?;
+        .downscale_precip_month_mm(0, earth_run.climate_elev_m())?;
     let earth_precip_jul_edit = earth_climate
         .moisture
-        .downscale_precip_month_mm(6, earth_edit)?;
+        .downscale_precip_month_mm(6, earth_run.climate_elev_m())?;
 
     Ok(earth
         .reference
@@ -643,24 +668,25 @@ fn evaluate_earth_landmarks(
         .iter()
         .map(|lm| {
             let edit_elevation_m = earth_edit.sample_bilinear(lm.lat, lm.lon);
+            let air_elevation_m = earth_run.climate_elev_m().sample_bilinear(lm.lat, lm.lon);
             let (sx, sy) = earth_climate.sim_elevation_m.nearest_cell(lm.lat, lm.lon);
             let sim_elevation_m = *earth_climate.sim_elevation_m.get(sx, sy);
             let (ex, ey) = earth_edit.nearest_cell(lm.lat, lm.lon);
             let t_jan_c =
                 earth_climate
                     .temperature
-                    .sample_point_c(0, lm.lat, lm.lon, edit_elevation_m);
+                    .sample_point_c(0, lm.lat, lm.lon, air_elevation_m);
             let t_jul_c =
                 earth_climate
                     .temperature
-                    .sample_point_c(6, lm.lat, lm.lon, edit_elevation_m);
+                    .sample_point_c(6, lm.lat, lm.lon, air_elevation_m);
             let t_mean_f64: f64 = (0..aether_engine::MONTHS_PER_YEAR)
                 .map(|m| {
                     f64::from(earth_climate.temperature.sample_point_c(
                         m,
                         lm.lat,
                         lm.lon,
-                        edit_elevation_m,
+                        air_elevation_m,
                     ))
                 })
                 .sum::<f64>()
@@ -720,11 +746,12 @@ fn validate_earth_world(
     fixtures_dir: &Path,
     out_dir: &Path,
     params: &PlanetParams,
-    sim_config: &SimConfig,
+    options: &WorldSimOptions,
 ) -> Result<EarthValidationOutput> {
+    let sim_config = &options.sim_config;
     let earth_start = Instant::now();
     let earth = EarthFixtures::load(fixtures_dir)?;
-    let earth_run = run_world(earth_start, &earth.elevation, params, sim_config)?;
+    let earth_run = run_world(earth_start, &earth.elevation, params, options)?;
 
     let at_reference_grid = sim_config.sim_width == earth.koppen.width()
         && sim_config.sim_height == earth.koppen.height();
@@ -793,13 +820,14 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}) | Qmax={:>7.0} m3/s | L={}/{} | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}) | Qmax={:>7.0} m3/s | L={}/{} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
             w.atmosphere_elapsed_ms,
             w.temperature_elapsed_ms,
             w.moisture_elapsed_ms,
+            w.lake_resolve_elapsed_ms,
             w.classification_elapsed_ms,
             w.hydrology_elapsed_ms,
             w.temp_mean_c,
@@ -853,10 +881,8 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
 fn run_validate(
     out_dir: &Path,
     fixtures_dir: &Path,
-    sim_width: usize,
-    sim_height: usize,
-    edit_width: usize,
-    edit_height: usize,
+    options: &WorldSimOptions,
+    (edit_width, edit_height): (usize, usize),
 ) -> Result<()> {
     let total_start = Instant::now();
     fs::create_dir_all(out_dir)
@@ -864,18 +890,21 @@ fn run_validate(
 
     let params = PlanetParams::default();
     params.validate()?;
-    let sim_config = SimConfig::new(sim_width, sim_height);
-    sim_config.validate()?;
+    options.sim_config.validate()?;
+    let SimConfig {
+        sim_width,
+        sim_height,
+    } = options.sim_config;
 
     let mut worlds = Vec::with_capacity(4);
-    let earth_out = validate_earth_world(fixtures_dir, out_dir, &params, &sim_config)?;
+    let earth_out = validate_earth_world(fixtures_dir, out_dir, &params, options)?;
     worlds.push(earth_out.world_report);
 
     for kind in SyntheticWorldKind::ALL {
         let seed = kind.default_seed();
         let w_start = Instant::now();
         let world = generate_synthetic_world(kind, edit_width, edit_height, seed)?;
-        let run = run_world(w_start, &world, &params, &sim_config)?;
+        let run = run_world(w_start, &world, &params, options)?;
 
         let slug = kind.slug();
         let atlas_file = format!("fantasy_{slug}_atlas.png");
@@ -902,7 +931,7 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 9,
+        schema_version: 10,
         phase: "phase-1.5".to_string(),
         sim_width,
         sim_height,
@@ -1223,6 +1252,7 @@ fn summarize_world(
         moisture_elapsed_ms: timings.moisture_ms,
         classification_elapsed_ms: run.classification_ms,
         hydrology_elapsed_ms: run.hydrology_ms,
+        lake_resolve_elapsed_ms: run.lake_resolve_ms,
         min_elevation_m,
         max_elevation_m,
         mean_elevation_m,
@@ -1485,7 +1515,13 @@ mod tests {
                 sea_level_offset_m: offset_m,
                 ..PlanetParams::default()
             };
-            let run = run_world(Instant::now(), &world, &params, &sim_cfg).unwrap();
+            let run = run_world(
+                Instant::now(),
+                &world,
+                &params,
+                &WorldSimOptions::new(sim_cfg),
+            )
+            .unwrap();
             let report = summarize_world("w", "synthetic", None, &run, "w.png");
 
             assert!(
@@ -1510,9 +1546,10 @@ mod tests {
         let dir_a = temp_test_dir("run_a");
         let dir_b = temp_test_dir("run_b");
         let diff_dir = temp_test_dir("diff");
+        let options = WorldSimOptions::new(SimConfig::new(90, 45));
 
-        run_validate(&dir_a, &fixtures, 90, 45, 128, 64).unwrap();
-        run_validate(&dir_b, &fixtures, 90, 45, 128, 64).unwrap();
+        run_validate(&dir_a, &fixtures, &options, (128, 64)).unwrap();
+        run_validate(&dir_b, &fixtures, &options, (128, 64)).unwrap();
         run_diff(&dir_a, &dir_b, &diff_dir).unwrap();
 
         let report = load_report(&dir_a).unwrap();

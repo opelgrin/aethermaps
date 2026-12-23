@@ -10,8 +10,9 @@
 //! world following the guidelines in `docs/TESTING.md`.
 
 use aether_engine::{
-    Grid, LakeKind, NoopObserver, PlanetParams, SimConfig, WorldElevation, compute_edit_products,
-    lat_deg_for_row, lon_deg_for_col, simulate_climate,
+    Climate25dConfig, Grid, LakeKind, NoopObserver, PlanetParams, SimConfig, WorldElevation,
+    WorldSimOptions, WorldSimulation, compute_edit_products, lat_deg_for_row, lon_deg_for_col,
+    resolve_climate_with_lakes, simulate_climate, simulate_world,
 };
 
 fn build_aqua_planet(w: usize, h: usize) -> WorldElevation {
@@ -356,5 +357,152 @@ fn closed_inland_basin_conserves_runoff_and_shifts_endorheic_vs_exorheic() {
         wet_products.hydrology.stats.total_runoff_m3ps
             > arid_products.hydrology.stats.total_runoff_m3ps * 1.8,
         "expected wet forcing to drive substantially higher runoff than semi-arid forcing"
+    );
+}
+
+/// Wet version of the closed basin, whose floor holds a lake hundreds of kilometres across.
+fn simulate_inland_sea(lake_feedback: bool, sim_config: SimConfig) -> (Grid<f32>, WorldSimulation) {
+    let world = build_closed_basin_continent(256, 128);
+    let eff = world.effective_grid(0.0);
+    let params = PlanetParams {
+        moisture_factor: 1.5,
+        ..PlanetParams::default()
+    };
+    let options = WorldSimOptions {
+        lake_feedback,
+        ..WorldSimOptions::new(sim_config)
+    };
+    let sim = simulate_world(&world, &eff, &params, &options, &mut NoopObserver)
+        .expect("inland sea world simulates");
+    (eff, sim)
+}
+
+#[test]
+fn lake_feedback_leaves_a_world_without_lakes_untouched() {
+    let world = build_flat_slab_continent(180, 90);
+    let eff = world.effective_grid(0.0);
+    let params = PlanetParams::default();
+    let run = |lake_feedback| {
+        let options = WorldSimOptions {
+            lake_feedback,
+            ..WorldSimOptions::new(SimConfig::new(60, 30))
+        };
+        simulate_world(&world, &eff, &params, &options, &mut NoopObserver).unwrap()
+    };
+    let (coupled, uncoupled) = (run(true), run(false));
+    assert!(coupled.lake_filled_elev_m.is_none());
+    assert_eq!(coupled.climate, uncoupled.climate);
+    assert_eq!(coupled.edit_products, uncoupled.edit_products);
+}
+
+#[test]
+fn inland_sea_moderates_its_shores_and_moistens_the_land_around_it() {
+    let sim_config = SimConfig::new(90, 45);
+    let (eff, dry) = simulate_inland_sea(false, sim_config);
+    let (_, lake) = simulate_inland_sea(true, sim_config);
+    assert!(lake.climate.is_valid());
+    assert!(
+        lake.edit_products
+            .hydrology
+            .is_valid_for(eff.width(), eff.height())
+    );
+
+    let temp_c = |sim: &WorldSimulation, month: usize| {
+        let sealevel = &sim.climate.temperature.sealevel_temp_monthly_c[month];
+        f64::from(sealevel.sample_bilinear(42.0, 0.0))
+    };
+    let (jan_dry, jul_dry) = (temp_c(&dry, 0), temp_c(&dry, 6));
+    let (jan_lake, jul_lake) = (temp_c(&lake, 0), temp_c(&lake, 6));
+    assert!(
+        jan_lake > jan_dry + 1.0 && jul_lake < jul_dry - 1.0,
+        "lake should warm winter and cool summer: Jan {jan_dry:.1} -> {jan_lake:.1} C, Jul {jul_dry:.1} -> {jul_lake:.1} C"
+    );
+
+    // The evaporated water must come back as rain around the lake...
+    let basin_precip_mm = |sim: &WorldSimulation| {
+        let precip = sim.climate.moisture.annual_precip_synoptic_mm();
+        let (mut sum, mut count) = (0.0, 0.0);
+        for lat in [36.0, 42.0, 48.0] {
+            for lon in [-10.0, 0.0, 10.0, 20.0] {
+                sum += f64::from(precip.sample_bilinear(lat, lon));
+                count += 1.0;
+            }
+        }
+        sum / count
+    };
+    assert!(basin_precip_mm(&lake) > basin_precip_mm(&dry) * 1.02);
+
+    // ...without disturbing the far side of the planet.
+    let far = |sim: &WorldSimulation| {
+        let precip = sim.climate.moisture.annual_precip_synoptic_mm();
+        f64::from(precip.sample_bilinear(-30.0, 180.0))
+    };
+    assert!((far(&lake) / far(&dry) - 1.0).abs() < 1.0e-3);
+}
+
+#[test]
+fn lake_feedback_is_consistent_across_sim_resolutions() {
+    // How much the lake warms winter air must not depend on how many sim cells it spans.
+    let winter_warming_c = |sim_config| {
+        let area_mean = |sim: &WorldSimulation| {
+            let jan = &sim.climate.temperature.sealevel_temp_monthly_c[0];
+            let (mut sum, mut count) = (0.0, 0.0);
+            for dy in -6..=6 {
+                for dx in -8..=8 {
+                    sum += f64::from(jan.sample_bilinear(42.0 + f64::from(dy), f64::from(dx)));
+                    count += 1.0;
+                }
+            }
+            sum / count
+        };
+        area_mean(&simulate_inland_sea(true, sim_config).1)
+            - area_mean(&simulate_inland_sea(false, sim_config).1)
+    };
+    let coarse = winter_warming_c(SimConfig::new(90, 45));
+    let default = winter_warming_c(SimConfig::new(180, 90));
+    assert!(default > 0.5, "expected winter warming, got {default:.2} C");
+    assert!(
+        (coarse / default - 1.0).abs() < 0.25,
+        "lake warming drifted across sim resolutions: 90x45={coarse:.2} C, 180x90={default:.2} C"
+    );
+}
+
+#[test]
+fn a_second_lake_feedback_pass_changes_little() {
+    // `simulate_world` feeds lakes back once; that is only sound if iterating further converges.
+    let world = build_closed_basin_continent(256, 128);
+    let eff = world.effective_grid(0.0);
+    let params = PlanetParams {
+        moisture_factor: 1.5,
+        ..PlanetParams::default()
+    };
+    let sim_config = SimConfig::new(90, 45);
+    let lake_free = simulate_climate(&world, &params, &sim_config, &mut NoopObserver).unwrap();
+
+    let mut evap_m3ps = Vec::new();
+    let mut products = compute_edit_products(&lake_free, &eff, &params).unwrap();
+    for _ in 0..2 {
+        evap_m3ps.push(products.hydrology.stats.lake_evap_m3ps);
+        let lakes = products
+            .hydrology
+            .sim_lakes(&eff, (sim_config.sim_width, sim_config.sim_height))
+            .unwrap()
+            .expect("closed basin holds a lake");
+        let coupled = resolve_climate_with_lakes(
+            lake_free.clone(),
+            &lakes,
+            &world,
+            &Climate25dConfig::default(),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        products = compute_edit_products(&coupled, &eff, &params).unwrap();
+    }
+    evap_m3ps.push(products.hydrology.stats.lake_evap_m3ps);
+    let first = evap_m3ps[1] - evap_m3ps[0];
+    let second = evap_m3ps[2] - evap_m3ps[1];
+    assert!(
+        first > 0.0 && second.abs() < 0.4 * first,
+        "lake feedback should converge: evaporation {evap_m3ps:.0?} m3/s"
     );
 }

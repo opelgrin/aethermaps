@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Lake–Climate Feedback:** Lakes and inland seas now moderate nearby summers and winters, freeze over in cold climates, and add rainfall around them. Simulations of worlds with lakes take longer (roughly 1.5–2×); worlds without lakes are unchanged.
+
 ### Fixed
+- **Temperature over Lakes:** Temperature and rainfall over a lake are now computed at its water surface instead of the submerged terrain.
 - **Rivers Below Large Lakes:** Overflowing lakes now lose their full open-water evaporation at their outlets. Previously each lake cell could only evaporate the water routed through it, so rivers leaving large lakes ran too high.
 - **Deep Lake Evaporation:** Lake evaporation now uses the temperature at the water surface instead of the (lower, warmer) lake bed, which overstated evaporation from deep basins.
 

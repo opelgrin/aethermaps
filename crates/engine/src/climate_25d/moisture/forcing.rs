@@ -117,7 +117,7 @@ pub(super) fn budyko_recycle_fraction(
 /// Magnus–Tetens saturation vapor pressure `e_s(T)` in hPa.
 #[inline]
 #[must_use]
-pub(super) fn saturation_vapor_pressure_hpa(temp_c: f64) -> f64 {
+pub(crate) fn saturation_vapor_pressure_hpa(temp_c: f64) -> f64 {
     let t = temp_c.clamp(-65.0, 55.0);
     6.1094 * ((17.625 * t) / (t + 243.04)).exp()
 }
@@ -224,7 +224,8 @@ pub(super) struct MonthForcing {
     pub(super) q_sat_air: Vec<f64>,
     pub(super) rh_suppress_weight: Vec<f64>,
     pub(super) pet_land_mm: Vec<f64>,
-    pub(super) e_ocean: Vec<f64>,
+    /// Evaporation (`mm/s`) from open water: ocean, plus lakes once they are known.
+    pub(super) e_water: Vec<f64>,
 }
 
 /// Per-cell scalars for computing blended coastal ocean evaporation and stability.
@@ -357,7 +358,7 @@ pub(super) fn build_month_forcing(
     let mut q_sat_air = Vec::with_capacity(n);
     let mut rh_suppress_weight = Vec::with_capacity(n);
     let mut pet_land_mm = Vec::with_capacity(n);
-    let mut e_ocean = Vec::with_capacity(n);
+    let mut e_water = Vec::with_capacity(n);
 
     for (y, (&row_sst_mean, &regime)) in zonal_sst.iter().zip(inputs.row_regimes).enumerate() {
         let lat_rad = inputs.geom.lat_rad(y);
@@ -395,7 +396,7 @@ pub(super) fn build_month_forcing(
                 },
                 inputs.cfg,
             );
-            e_ocean.push(evap);
+            e_water.push(evap);
 
             let div = inputs.winds.wind_div[idx];
             let c_hard = (-div).max(0.0);
@@ -440,23 +441,23 @@ pub(super) fn build_month_forcing(
         q_sat_air,
         rh_suppress_weight,
         pet_land_mm,
-        e_ocean,
+        e_water,
     })
 }
 
 /// Initializes per-cell land evapotranspiration recycling fractions from monthly Oudin PET.
 pub(super) fn init_recycle_fraction(
-    land_frac_s: &[f32],
+    soil_frac_s: &[f32],
     pet_land_mm: &[f64],
     max_evap_recycle_fraction: f64,
 ) -> Vec<f64> {
-    let n = land_frac_s.len();
+    let n = soil_frac_s.len();
     let mut recycle_frac = vec![0.0_f64; n];
     for i in 0..n {
-        let f_land = f64::from(land_frac_s[i]).clamp(0.0, 1.0);
-        if f_land > 0.0 && pet_land_mm[i] > 0.0 {
+        let f_soil = f64::from(soil_frac_s[i]).clamp(0.0, 1.0);
+        if f_soil > 0.0 && pet_land_mm[i] > 0.0 {
             let pet = pet_land_mm[i];
-            let max_r = f_land * max_evap_recycle_fraction;
+            let max_r = f_soil * max_evap_recycle_fraction;
             recycle_frac[i] = (max_r * (pet / (pet + INIT_RECYCLE_PET_HALF_MM))).min(max_r);
         }
     }

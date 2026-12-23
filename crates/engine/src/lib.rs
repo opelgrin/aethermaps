@@ -5,6 +5,7 @@
 pub mod classification;
 pub mod climate;
 pub mod climate_25d;
+pub mod coupled;
 pub mod edit_products;
 pub mod elevation;
 pub mod erosion;
@@ -13,6 +14,7 @@ pub mod export;
 pub mod grid;
 pub mod hydrology;
 pub mod import;
+pub mod lakes;
 mod math;
 pub mod noise;
 pub mod palette;
@@ -37,9 +39,11 @@ pub use climate::{
     SimStage, TemperatureClimate,
 };
 pub use climate_25d::{
-    Atmosphere25dConfig, Climate25dConfig, Moisture25dConfig, Ocean25dConfig, SEA_ICE_THRESHOLD_C,
-    SEAWATER_FREEZING_C, Temperature25dConfig, simulate_climate, simulate_climate_with_config,
+    Atmosphere25dConfig, Climate25dConfig, Lake25dConfig, Moisture25dConfig, Ocean25dConfig,
+    SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C, Temperature25dConfig, resolve_climate_with_lakes,
+    simulate_climate, simulate_climate_with_config,
 };
+pub use coupled::{WorldSimOptions, WorldSimTimings, WorldSimulation, simulate_world};
 pub use edit_products::{
     DownscaledMonths, EditClimatePass, EditProducts, compute_edit_products,
     compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
@@ -64,6 +68,7 @@ pub use hydrology::{
     compute_hydrology_with_config,
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
+pub use lakes::SimLakes;
 pub use noise::SphericalNoise;
 pub use params::{BoundedParam, PlanetParams};
 pub use project::{

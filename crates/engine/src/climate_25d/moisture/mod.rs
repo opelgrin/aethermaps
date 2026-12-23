@@ -31,6 +31,7 @@ use crate::climate::{
     SimStage, TemperatureClimate, into_monthly,
 };
 use crate::climate_25d::atmosphere::Atmosphere25dConfig;
+use crate::climate_25d::lake_surface::LakeSurface;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
@@ -38,6 +39,7 @@ use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{CellKind, PdeSolverConfig, SphericalGeometry};
 
 pub use config::Moisture25dConfig;
+pub(crate) use forcing::saturation_vapor_pressure_hpa;
 pub(crate) use orography::{
     OrographicCellGeo, OrographicContext, OrographicFields, downscale_orographic_precip_month_mm,
     sample_orographic_precip_cell_mm, sample_orographic_precip_stencil_mm,
@@ -65,6 +67,8 @@ pub(crate) struct MoistureStageInputs<'a> {
     pub(crate) params: &'a PlanetParams,
     pub(crate) atm_cfg: &'a Atmosphere25dConfig,
     pub(crate) cfg: &'a Moisture25dConfig,
+    /// Lakes from a previous lake-free solution, if any.
+    pub(crate) lakes: Option<&'a LakeSurface>,
 }
 
 struct MoistureMonthOutput {
@@ -89,6 +93,7 @@ pub(crate) fn solve_moisture_stage(
     let all_active = Grid::new(w, h, CellKind::Active)?;
     let terrain = build_sim_terrain_forcing(inputs.geom, inputs.sim_elevation_m, inputs.cfg);
     let free_trop_kappa = build_free_trop_drag(inputs.geom);
+    let soil_frac = soil_fraction(inputs);
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
         absolute_tolerance: 1.0e-11,
@@ -110,12 +115,27 @@ pub(crate) fn solve_moisture_stage(
                 &all_active,
                 &terrain,
                 &free_trop_kappa,
+                &soil_frac,
                 solver_cfg,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
 
     assemble_moisture_climate(monthly_results, inputs.cfg)
+}
+
+/// Fraction of each cell that is soil recycling its own rain: land not covered by lakes, whose
+/// evaporation is prescribed instead.
+fn soil_fraction(inputs: &MoistureStageInputs<'_>) -> Vec<f32> {
+    let land = inputs.sim_land_fraction.as_slice();
+    match inputs.lakes {
+        Some(lakes) => land
+            .iter()
+            .zip(&lakes.fraction)
+            .map(|(&f_land, &f_lake)| (f_land - f_lake).max(0.0))
+            .collect(),
+        None => land.to_vec(),
+    }
 }
 
 /// Solves one calendar month's coupled moisture balance and packs strictly non-negative `q`, `E`,
@@ -126,6 +146,7 @@ fn solve_moisture_month(
     all_active: &Grid<CellKind>,
     terrain: &SimTerrainForcing,
     free_trop_kappa: &[f64],
+    soil_frac: &[f32],
     solver_cfg: PdeSolverConfig,
 ) -> Result<MoistureMonthOutput, EngineError> {
     let w = inputs.geom.width();
@@ -155,11 +176,10 @@ fn solve_moisture_month(
         cfg: inputs.cfg,
     })?;
 
-    let land_frac_s = inputs.sim_land_fraction.as_slice();
-    let forcing = build_month_forcing(&MonthForcingInputs {
+    let mut forcing = build_month_forcing(&MonthForcingInputs {
         geom: inputs.geom,
         mask_s: inputs.ocean_mask.as_slice(),
-        land_frac_s,
+        land_frac_s: inputs.sim_land_fraction.as_slice(),
         sst_s: inputs.ocean.sst_monthly_c[month].as_slice(),
         ice_s: inputs.ocean.sea_ice_fraction_monthly[month].as_slice(),
         p_s: inputs.atmosphere.pressure_monthly_pa[month].as_slice(),
@@ -173,12 +193,18 @@ fn solve_moisture_month(
         cfg: inputs.cfg,
     })?;
 
-    let e_ocean_grid = Grid::from_vec(w, h, forcing.e_ocean.iter().map(|&v| to_f32(v)).collect())?;
+    if let Some(lakes) = inputs.lakes {
+        for (evap, &lake_mm) in forcing.e_water.iter_mut().zip(&lakes.evap_mm[month]) {
+            *evap += f64::from(lake_mm) / SECONDS_PER_MONTH;
+        }
+    }
+
+    let e_water_grid = Grid::from_vec(w, h, forcing.e_water.iter().map(|&v| to_f32(v)).collect())?;
     let mut picard = PicardState {
         q_sol: None,
         rh_factor: vec![1.0_f64; n],
         recycle_frac: init_recycle_fraction(
-            land_frac_s,
+            soil_frac,
             &forcing.pet_land_mm,
             inputs.cfg.max_evap_recycle_fraction,
         ),
@@ -194,11 +220,11 @@ fn solve_moisture_month(
         &PicardSolveInputs {
             geom: inputs.geom,
             all_active,
-            land_frac_s,
+            soil_frac_s: soil_frac,
             u_q: &winds.u_q,
             v_q: &winds.v_q,
             forcing: &forcing,
-            src_grid: &e_ocean_grid,
+            src_grid: &e_water_grid,
             cfg: inputs.cfg,
         },
         pass_cfg,
@@ -217,7 +243,7 @@ fn solve_moisture_month(
         let g_rec = picard.gamma_rec[i];
         q_out.push(to_f32(q_mm));
         evap_out.push(to_f32(
-            (forcing.e_ocean[i] + q_mm * g_rec) * SECONDS_PER_MONTH,
+            (forcing.e_water[i] + q_mm * g_rec) * SECONDS_PER_MONTH,
         ));
         precip_out.push(to_f32(q_mm * (g_net + g_rec) * SECONDS_PER_MONTH));
     }

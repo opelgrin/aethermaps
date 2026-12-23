@@ -57,6 +57,14 @@ pub(crate) fn is_sea_ice(sst_c: f32) -> bool {
 #[must_use]
 fn sea_ice_fraction(unclamped_sst_c: f32, full_cover_deficit_c: f64) -> f64 {
     let deficit_c = f64::from(SEAWATER_FREEZING_C) - f64::from(unclamped_sst_c);
+    ice_cover_fraction(deficit_c, full_cover_deficit_c)
+}
+
+/// Ice cover fraction (`[0, 1]`) of water whose unclamped temperature lies `deficit_c` below its
+/// freezing point, reaching `1` at `full_cover_deficit_c`.
+#[inline]
+#[must_use]
+pub(crate) fn ice_cover_fraction(deficit_c: f64, full_cover_deficit_c: f64) -> f64 {
     smoothstep(0.0, full_cover_deficit_c.max(1.0e-3), deficit_c)
 }
 

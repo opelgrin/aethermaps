@@ -645,16 +645,22 @@ impl WorldState {
         let annual_runoff_mm = *cache.edit_products.hydrology.annual_runoff_mm.get(ex, ey);
         let mean_soil_moisture = *cache.edit_products.hydrology.mean_soil_moisture.get(ex, ey);
 
+        // Over a lake the air sits on the water surface, not on the submerged terrain.
+        let climate_elev_m = cache.climate_elev_m();
+        let lake_rise_m = climate_elev_m.get(ex, ey) - cache.effective_edit.get(ex, ey);
+        let air_elevation_m = elevation_m + lake_rise_m;
+
         let mut monthly_temp_c = [0.0_f32; MONTHS_PER_YEAR];
         let mut monthly_precip_mm = [0.0_f32; MONTHS_PER_YEAR];
         let mut temp_sum = 0.0_f64;
 
         for m in 0..MONTHS_PER_YEAR {
-            let t =
-                cache
-                    .climate
-                    .temperature
-                    .sample_point_c(m, clamped_lat, wrapped_lon, elevation_m);
+            let t = cache.climate.temperature.sample_point_c(
+                m,
+                clamped_lat,
+                wrapped_lon,
+                air_elevation_m,
+            );
             monthly_temp_c[m] = t;
             temp_sum += f64::from(t);
 
@@ -662,7 +668,7 @@ impl WorldState {
                 cache
                     .climate
                     .moisture
-                    .sample_precip_point_mm(m, ex, ey, &cache.effective_edit)?;
+                    .sample_precip_point_mm(m, ex, ey, climate_elev_m)?;
         }
 
         #[expect(
@@ -818,12 +824,17 @@ impl WorldState {
             Some(c) if owned_effective.is_none() => c.cached_edit_climate(),
             _ => CachedEditClimate::default(),
         };
+        let climate_elev_m = match self.cache.as_ref() {
+            Some(c) if owned_effective.is_none() => c.climate_elev_m(),
+            _ => effective_edit,
+        };
         let src = ExportSource {
             name: &self.name,
             engine_id: CLIMATE_ENGINE_25D_ID,
             engine_version: CLIMATE_ENGINE_25D_VERSION,
             params: self.params,
             effective_edit,
+            climate_elev_m,
             climate: self.cache.as_ref().map(|c| &c.climate),
             edit_products: self.cache.as_ref().map(|c| &c.edit_products),
             cached,
