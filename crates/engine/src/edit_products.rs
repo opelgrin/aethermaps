@@ -36,9 +36,7 @@ use crate::hydrology::{
     WaterBalanceGrids, WaterBalanceSpinup, route_hydrology_from_water_balance,
 };
 use crate::params::PlanetParams;
-use crate::water_balance::{
-    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
-};
+use crate::water_balance::{oudin_pet_month_mm, radiation_by_row_mj_m2_day, step_soil_bucket};
 
 /// Edit-grid classification and hydrology computed from one shared monthly downscale pass.
 #[derive(Debug, Clone, PartialEq)]
@@ -292,6 +290,8 @@ fn stream_edit_climate_fused(
         })
         .collect();
 
+    let radiation_by_row = radiation_by_row_mj_m2_day(h, &spinup.dec_by_month);
+
     let mut koppen_out = vec![0_u8; n];
     let mut zone_out = vec![0_u8; n];
     let mut biome_out = vec![0_u8; n];
@@ -317,9 +317,6 @@ fn stream_edit_climate_fused(
                 let dlon_per_m = deg_lat_per_m / cos_lat;
                 let sim_y = sim_ref.bilinear_y(lat_deg);
                 let elev_row = &elev_s[y * w..(y + 1) * w];
-                let re_by_month = std::array::from_fn(|m| {
-                    extraterrestrial_radiation_mj_m2_day(lat_rad, spinup.dec_by_month[m])
-                });
                 let summer_by_month = std::array::from_fn(|m| is_summer_month(m, lat_deg));
 
                 for x in 0..w {
@@ -347,7 +344,7 @@ fn stream_edit_climate_fused(
                         edit_effective_elev_m,
                         &spinup,
                         cell,
-                        &re_by_month,
+                        &radiation_by_row[y],
                         &summer_by_month,
                         (&orog_ctx, cfg, inv_soil_norm),
                     );
@@ -366,7 +363,7 @@ fn stream_edit_climate_fused(
             annual_pet_mm: Grid::from_vec(w, h, annual_pet_out)?,
             annual_runoff_mm: Grid::from_vec(w, h, annual_runoff_out)?,
             mean_soil_moisture: Grid::from_vec(w, h, mean_soil_out)?,
-            open_water: Some(OpenWaterClimate::new(climate, spinup.dec_by_month)),
+            open_water: Some(OpenWaterClimate::new(climate, radiation_by_row)),
         },
         cfg: *cfg,
         outlet_cuts: Vec::new(),

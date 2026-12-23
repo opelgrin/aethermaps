@@ -27,7 +27,8 @@ use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
 use crate::water_balance::{
     DEFAULT_DIRECT_STORMFLOW_FRACTION, DEFAULT_SOIL_CAPACITY_MM, SoilBucketParams,
-    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
+    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, radiation_by_row_mj_m2_day,
+    step_soil_bucket,
 };
 
 mod outlets;
@@ -495,31 +496,34 @@ pub(crate) struct WaterBalanceGrids {
 pub(crate) struct OpenWaterClimate {
     sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR],
     lapse_rate_c_per_m: f32,
-    dec_by_month: [f64; MONTHS_PER_YEAR],
+    /// Monthly extraterrestrial radiation (`MJ/m²/day`) of each edit-grid row.
+    radiation_by_row: Vec<[f64; MONTHS_PER_YEAR]>,
 }
 
 impl OpenWaterClimate {
-    pub(crate) fn new(climate: &SimClimate, dec_by_month: [f64; MONTHS_PER_YEAR]) -> Self {
+    /// `radiation_by_row` is [`radiation_by_row_mj_m2_day`] for the edit grid.
+    pub(crate) fn new(climate: &SimClimate, radiation_by_row: Vec<[f64; MONTHS_PER_YEAR]>) -> Self {
         Self {
             sealevel_temp_monthly_c: climate.temperature.sealevel_temp_monthly_c.clone(),
             lapse_rate_c_per_m: climate.temperature.lapse_rate_c_per_m,
-            dec_by_month,
+            radiation_by_row,
         }
     }
 
-    /// Annual Oudin PET (`mm/yr`) at `(lat_deg, lon_deg)` for a surface at `surface_elev_m`.
-    fn annual_pet_mm(&self, lat_deg: f64, lon_deg: f64, surface_elev_m: f32) -> f64 {
+    /// Annual Oudin PET (`mm/yr`) in edit-grid row `y` at `lon_deg`, for a surface at
+    /// `surface_elev_m`.
+    fn annual_pet_mm(&self, y: usize, lon_deg: f64, surface_elev_m: f32) -> f64 {
+        let lat_deg = lat_deg_for_row(y, self.radiation_by_row.len());
         let stencil = self.sealevel_temp_monthly_c[0].bilinear_stencil(lat_deg, lon_deg);
         self.sealevel_temp_monthly_c
             .iter()
-            .zip(&self.dec_by_month)
-            .map(|(sealevel_c, &dec_rad)| {
+            .zip(&self.radiation_by_row[y])
+            .map(|(sealevel_c, &re)| {
                 let temp_c = apply_lapse_rate_c(
                     sealevel_c.sample_stencil(stencil),
                     surface_elev_m,
                     self.lapse_rate_c_per_m,
                 );
-                let re = extraterrestrial_radiation_mj_m2_day(lat_deg.to_radians(), dec_rad);
                 oudin_pet_month_mm(f64::from(temp_c), re)
             })
             .sum()
@@ -719,7 +723,10 @@ impl WaterBalanceAccumulator {
             height: h,
             cfg: *cfg,
             dec_by_month: spinup.dec_by_month,
-            open_water: OpenWaterClimate::new(climate, spinup.dec_by_month),
+            open_water: OpenWaterClimate::new(
+                climate,
+                radiation_by_row_mj_m2_day(h, &spinup.dec_by_month),
+            ),
             cells,
         })
     }
@@ -1601,11 +1608,7 @@ impl LakeClimate<'_> {
                 let (x, y) = (c % grid.w, c / grid.w);
                 let pet_mm = self.open_water.map_or_else(
                     || f64::from(self.pet_s[c]),
-                    |climate| {
-                        let lat_deg = lat_deg_for_row(y, grid.h);
-                        let lon_deg = lon_deg_for_col(x, grid.w);
-                        climate.annual_pet_mm(lat_deg, lon_deg, surface_m)
-                    },
+                    |climate| climate.annual_pet_mm(y, lon_deg_for_col(x, grid.w), surface_m),
                 );
                 let net_evap_mm = cfg.open_water_evap_factor * pet_mm.max(0.0)
                     - f64::from(self.precip_s[c]).max(0.0);
@@ -2194,13 +2197,15 @@ mod tests {
         let climate = OpenWaterClimate {
             sealevel_temp_monthly_c: std::array::from_fn(|_| Grid::new(8, 4, 25.0_f32).unwrap()),
             lapse_rate_c_per_m: STANDARD_LAPSE_RATE_C_PER_M,
-            dec_by_month: std::array::from_fn(|m| solar_declination_rad(m, 23.44, 0.0)),
+            radiation_by_row: radiation_by_row_mj_m2_day(
+                h,
+                &std::array::from_fn(|m| solar_declination_rad(m, 23.44, 0.0)),
+            ),
         };
         let route = |pit_depth_m: f32| {
             let elev = sloping_plain_with_pit(w, h, pit_depth_m);
             let bed_pet_mm = Grid::from_fn(w, h, |x, y| {
-                let (lat, lon) = (elev.lat_deg(y), elev.lon_deg(x));
-                to_f32(climate.annual_pet_mm(lat, lon, *elev.get(x, y)))
+                to_f32(climate.annual_pet_mm(y, elev.lon_deg(x), *elev.get(x, y)))
             })
             .unwrap();
             route_hydrology_from_water_balance(
