@@ -13,12 +13,15 @@ use crate::error::EngineError;
 use crate::grid::{BilinearStencil, BilinearX, Grid, lat_deg_for_row, to_f32};
 use crate::hydrology::{
     DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, RiverNetwork, RiverPolyline,
-    WaterBalanceSpinup, extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
+    WaterBalanceSpinup,
 };
 use crate::palette::{biome_color, koppen_color, zone_color};
 use crate::params::PlanetParams;
 use crate::project::GeoCropBounds;
 use crate::solar::solar_declination_rad;
+use crate::water_balance::{
+    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
+};
 
 use super::sink::{
     OutputSink, build_river_mask_cropped, build_water_mask_cropped, encode_f32_as_png16,
@@ -842,7 +845,7 @@ fn spinup_soil_bucket_month(
                 }
                 let pet = oudin_pet_month_mm(f64::from(temp_slice[idx]), r_e);
                 let p = f64::from(precip_slice[idx]).max(0.0);
-                let _ = step_soil_bucket(slot, p, pet, cfg);
+                let _ = step_soil_bucket(slot, p, pet, cfg.soil_bucket_params());
             }
         });
 }
@@ -885,7 +888,8 @@ fn step_soil_bucket_month(
                 }
                 let pet = oudin_pet_month_mm(f64::from(temp_slice[idx]), r_e);
                 let p = f64::from(precip_slice[idx]).max(0.0);
-                let runoff = step_soil_bucket(&mut row_storage[x], p, pet, cfg);
+                let runoff =
+                    step_soil_bucket(&mut row_storage[x], p, pet, cfg.soil_bucket_params());
                 row_sm[x] = to_f32((row_storage[x] / cap).clamp(0.0, 1.0));
                 row_runoff[x] = to_f32(runoff.max(0.0));
             }

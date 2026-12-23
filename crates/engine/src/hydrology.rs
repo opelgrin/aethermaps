@@ -8,23 +8,23 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::f64::consts::PI;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::climate::{DAYS_PER_MONTH, DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate};
+use crate::climate::{DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate};
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, Grid, to_f32};
+use crate::math::cell_u32;
 use crate::params::PlanetParams;
-use crate::solar::{daily_insolation_geom, solar_declination_rad};
+use crate::solar::solar_declination_rad;
+use crate::water_balance::{
+    DEFAULT_DIRECT_STORMFLOW_FRACTION, DEFAULT_SOIL_CAPACITY_MM, SoilBucketParams,
+    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
+};
 
 /// Seconds per year (`365 × 86,400`).
 const SECONDS_PER_YEAR: f64 = DAYS_PER_YEAR * SECONDS_PER_DAY;
-/// Solar constant in `MJ / (m² · min)` for Oudin (2005) extraterrestrial radiation `R_e`.
-const SOLAR_CONST_MJ_M2_MIN: f64 = 0.0820;
-/// Latent heat × water density `λ ρ_w` (`MJ / (m² · mm)`).
-const LATENT_HEAT_MJ_M2_MM: f64 = 2.45;
 
 /// Default minimum river discharge (`m³/s`) for extracted river networks, masks, and renders.
 pub const DEFAULT_RIVER_MIN_DISCHARGE_M3PS: f32 = 600.0;
@@ -36,17 +36,6 @@ pub const FLOW_DIR_SINK: u8 = 255;
 const NO_DOWNSTREAM: u32 = u32::MAX;
 /// Temporary unvisited marker used inside `reroute_endorheic_basin_inward`.
 const BASIN_UNVISITED: u32 = u32::MAX - 1;
-
-/// Narrows a grid cell index (`usize`) to compact `u32` storage (valid up to `4.29e9` cells).
-#[inline]
-const fn cell_u32(idx: usize) -> u32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "edit grid cell indices fit in u32"
-    )]
-    let v = idx as u32;
-    v
-}
 
 /// 8-connected D8 neighbor offsets `(dx, dy)` in clockwise order starting from North.
 ///
@@ -112,11 +101,23 @@ pub struct HydrologyConfig {
 impl Default for HydrologyConfig {
     fn default() -> Self {
         Self {
-            soil_capacity_mm: 150.0,
-            direct_stormflow_fraction: 0.12,
+            soil_capacity_mm: DEFAULT_SOIL_CAPACITY_MM,
+            direct_stormflow_fraction: DEFAULT_DIRECT_STORMFLOW_FRACTION,
             open_water_evap_factor: 1.15,
             min_lake_depth_m: 25.0,
             min_lake_area_km2: 8_000.0,
+        }
+    }
+}
+
+impl HydrologyConfig {
+    /// Extracts the shared root-zone soil-bucket parameters from this hydrology config.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn soil_bucket_params(&self) -> SoilBucketParams {
+        SoilBucketParams {
+            soil_capacity_mm: self.soil_capacity_mm,
+            direct_stormflow_fraction: self.direct_stormflow_fraction,
         }
     }
 }
@@ -422,55 +423,6 @@ pub(crate) struct WaterBalanceGrids {
     pub(crate) mean_soil_moisture: Grid<f32>,
 }
 
-/// Evaluates daily-mean extraterrestrial solar radiation `R_e` (`MJ / (m² · day)`) for
-/// latitude `lat_rad` and solar declination `dec_rad` (FAO-56 / Oudin 2005).
-#[inline]
-#[must_use]
-pub(crate) fn extraterrestrial_radiation_mj_m2_day(lat_rad: f64, dec_rad: f64) -> f64 {
-    let geom_term = daily_insolation_geom(lat_rad, dec_rad);
-    (24.0 * 60.0 / PI) * SOLAR_CONST_MJ_M2_MIN * geom_term
-}
-
-/// Oudin et al. (2005) monthly potential evapotranspiration (`mm/month`).
-#[inline]
-#[must_use]
-pub(crate) fn oudin_pet_month_mm(temp_c: f64, re_mj_m2_day: f64) -> f64 {
-    if temp_c <= -5.0 || re_mj_m2_day <= 0.0 {
-        return 0.0;
-    }
-    let pet_day = (re_mj_m2_day / LATENT_HEAT_MJ_M2_MM) * ((temp_c + 5.0) / 100.0);
-    (pet_day * DAYS_PER_MONTH).max(0.0)
-}
-
-/// Advances one month of the root-zone soil moisture bucket (`W` in `mm`), returning monthly
-/// runoff (`mm/month`).
-#[inline]
-pub(crate) fn step_soil_bucket(
-    storage_mm: &mut f64,
-    precip_mm: f64,
-    pet_mm: f64,
-    cfg: &HydrologyConfig,
-) -> f64 {
-    let p = precip_mm.max(0.0);
-    let pet = pet_mm.max(0.0);
-    let cap = cfg.soil_capacity_mm.max(1.0);
-
-    if p >= pet {
-        let surplus = p - pet;
-        let direct_runoff = surplus * cfg.direct_stormflow_fraction;
-        let infil = surplus - direct_runoff;
-        let w_new = *storage_mm + infil;
-        let overflow = (w_new - cap).max(0.0);
-        *storage_mm = w_new.min(cap);
-        direct_runoff + overflow
-    } else {
-        let deficit = pet - p;
-        let draw = (deficit * (*storage_mm / cap)).min(*storage_mm);
-        *storage_mm = (*storage_mm - draw).max(0.0);
-        0.0
-    }
-}
-
 /// Per-cell root-zone soil bucket state and running annual water-balance sums (`mm`).
 #[derive(Debug, Clone, Copy, Default)]
 #[expect(
@@ -586,7 +538,7 @@ impl WaterBalanceSpinup {
                                 &mut sim_storage[idx],
                                 f64::from(p_s[idx]),
                                 pet,
-                                cfg,
+                                cfg.soil_bucket_params(),
                             );
                         } else {
                             sim_storage[idx] = 0.0;
@@ -750,7 +702,12 @@ impl WaterBalanceMonth {
                 continue;
             }
             let pet_mm = oudin_pet_month_mm(f64::from(t_c), re);
-            let ro_mm = step_soil_bucket(&mut cell.storage_mm, p_mm, pet_mm, &self.cfg);
+            let ro_mm = step_soil_bucket(
+                &mut cell.storage_mm,
+                p_mm,
+                pet_mm,
+                self.cfg.soil_bucket_params(),
+            );
             cell.sum_pet_mm += pet_mm;
             cell.sum_runoff_mm += ro_mm;
             cell.sum_storage_mm += cell.storage_mm;

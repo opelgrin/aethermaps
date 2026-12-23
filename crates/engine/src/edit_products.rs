@@ -26,15 +26,19 @@ use crate::classification::{
     classify_koppen_from_stats, is_summer_month,
 };
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
-use crate::climate_25d::moisture::{OrographicContext, sample_orographic_precip_stencil_mm};
+use crate::climate_25d::moisture::{
+    OrographicCellGeo, OrographicContext, OrographicFields, sample_orographic_precip_stencil_mm,
+};
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
 use crate::hydrology::{
     HydrologyConfig, HydrologyMaps, WaterBalanceAccumulator, WaterBalanceGrids, WaterBalanceSpinup,
-    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, route_hydrology_from_water_balance,
-    step_soil_bucket,
+    route_hydrology_from_water_balance,
 };
 use crate::params::PlanetParams;
+use crate::water_balance::{
+    extraterrestrial_radiation_mj_m2_day, oudin_pet_month_mm, step_soil_bucket,
+};
 
 /// Edit-grid classification and hydrology computed from one shared monthly downscale pass.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,16 +273,20 @@ fn stream_edit_climate_fused(
                                 .temperature
                                 .sample_point_stencil_c(m, sim_stencil, elev_m);
                         let p_f32 = sample_orographic_precip_stencil_mm(
-                            &climate.moisture.precip_synoptic_monthly_mm[m],
-                            &climate.moisture.transport_wind_u_monthly_mps[m],
-                            &climate.moisture.transport_wind_v_monthly_mps[m],
-                            edit_effective_elev_m,
-                            sim_stencil,
-                            lat_deg,
-                            lon_deg,
-                            cos_lat,
-                            dlon_per_m,
-                            elev_f64,
+                            &OrographicFields {
+                                precip_synoptic_mm: &climate.moisture.precip_synoptic_monthly_mm[m],
+                                wind_u_mps: &climate.moisture.transport_wind_u_monthly_mps[m],
+                                wind_v_mps: &climate.moisture.transport_wind_v_monthly_mps[m],
+                                edit_effective_elev_m,
+                            },
+                            OrographicCellGeo {
+                                sim_stencil,
+                                lat_deg,
+                                lon_deg,
+                                cos_lat,
+                                dlon_per_m,
+                                elev_m: elev_f64,
+                            },
                             &orog_ctx,
                         );
                         stats.push_month(t_c, p_f32, summer_by_month[m]);
@@ -286,7 +294,12 @@ fn stream_edit_climate_fused(
                         let p_mm = f64::from(p_f32).max(0.0);
                         sum_precip_mm += p_mm;
                         let pet_mm = oudin_pet_month_mm(f64::from(t_c), re_by_month[m]);
-                        let ro_mm = step_soil_bucket(&mut storage_mm, p_mm, pet_mm, cfg);
+                        let ro_mm = step_soil_bucket(
+                            &mut storage_mm,
+                            p_mm,
+                            pet_mm,
+                            cfg.soil_bucket_params(),
+                        );
                         sum_pet_mm += pet_mm;
                         sum_runoff_mm += ro_mm;
                         sum_storage_mm += storage_mm;
