@@ -134,7 +134,7 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 - Shared `WorldSession`, typed `{ code, message }` error boundary, single-source palette (`palette.rs` → `palette.generated.ts`), and WebGL2 uniform caching + `texSubImage2D` dirty-rect updates.
 
 ### 3.1 Scale & `4096×2048` Performance
-- Profile and record a `4096×2048` (plus `2048×1024` reference) baseline covering brush sculpting latency, Priority-Flood hydrology time & peak RSS, `stream_edit_climate` peak RSS (including the fused-pass accumulator trade-off noted in `crates/engine/src/edit_products.rs`), 33 MB binary IPC transfer time, and `.aether` save/load + export throughput.
+- Profile and record a `4096×2048` (plus `2048×1024` reference) baseline covering brush sculpting latency, Priority-Flood hydrology time & peak RSS, `stream_edit_climate` peak RSS, 33 MB binary IPC transfer time, and `.aether` save/load + export throughput.
 - Optimize measured bottlenecks only (e.g., sequential classify-then-hydrology fallback above a cell threshold if fused peak RSS hurts, Priority-Flood memory/latency tuning, or dirty-patch / undo memory tuning at 4K).
 - Guard WebGL2 texture allocation against `MAX_TEXTURE_SIZE` (and handle missing `OES_texture_float_linear` cleanly) so large grids degrade gracefully on lower-end GPUs.
 - Add a repeatable high-res benchmark/profiling command (e.g. `just` recipe or `aether-cli` option) for regression checks.

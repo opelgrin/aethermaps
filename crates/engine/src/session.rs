@@ -261,7 +261,7 @@ mod tests {
             )
             .expect("initial simulation");
         let elev_before = session
-            .with_world(|w| w.layer_binary(crate::LayerId::Elevation, None))
+            .with_world(|w| w.layer_wire_bytes(crate::LayerId::Elevation, None))
             .expect("elev before");
 
         let mut progress_count = 0_usize;
@@ -280,9 +280,9 @@ mod tests {
         assert!(res.meta.simulation_stale);
 
         let elev_after = session
-            .with_world(|w| w.layer_binary(crate::LayerId::Elevation, None))
+            .with_world(|w| w.layer_wire_bytes(crate::LayerId::Elevation, None))
             .expect("elev after");
-        assert_ne!(elev_before.bytes, elev_after.bytes);
+        assert_ne!(elev_before, elev_after);
 
         // Single undo restores the exact pre-erosion elevation buffer.
         session
@@ -290,8 +290,8 @@ mod tests {
             .expect("undo")
             .expect("patch returned");
         let elev_undone = session
-            .with_world(|w| w.layer_binary(crate::LayerId::Elevation, None))
+            .with_world(|w| w.layer_wire_bytes(crate::LayerId::Elevation, None))
             .expect("elev undone");
-        assert_eq!(elev_before.bytes, elev_undone.bytes);
+        assert_eq!(elev_before, elev_undone);
     }
 }

@@ -2,18 +2,22 @@
 //! filling, emergent endorheic vs. freshwater lakes, and spherical D8 river discharge routing.
 //!
 //! Consumes only the solver-agnostic [`SimClimate`] output contract, [`PlanetParams`], and an
-//! edit-grid effective elevation raster (`>= 0.0 m` land, `< 0.0 m` ocean). Streams monthly
-//! temperature and Smith–Barstad precipitation one month at a time so peak memory stays bounded
-//! even at `4096×2048`.
+//! edit-grid effective elevation raster (`>= 0.0 m` land, `< 0.0 m` ocean). The
+//! monthly soil bucket itself runs cell by cell in [`edit_products`](crate::edit_products); this
+//! module seeds it and routes the resulting annual water balance.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::climate::{
     DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate, apply_lapse_rate_c,
+};
+use crate::d8::{
+    D8_OFFSETS, FloodQueue, d8_dir_code, d8_neighbor, d8_neighbor_indices, d8_neighbor_indices_xy,
+    precompute_row_d8_distances,
 };
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
@@ -44,20 +48,6 @@ pub const FLOW_DIR_SINK: u8 = 255;
 const NO_DOWNSTREAM: u32 = u32::MAX;
 /// Temporary unvisited marker used inside `reroute_endorheic_basin_inward`.
 const BASIN_UNVISITED: u32 = u32::MAX - 1;
-
-/// 8-connected D8 neighbor offsets `(dx, dy)` in clockwise order starting from North.
-///
-/// Remember universal grid orientation: `y = 0` is North (`+90°`), `y = height - 1` is South.
-pub const D8_OFFSETS: [(isize, isize); 8] = [
-    (0, -1),  // 0: N
-    (1, -1),  // 1: NE
-    (1, 0),   // 2: E
-    (1, 1),   // 3: SE
-    (0, 1),   // 4: S
-    (-1, 1),  // 5: SW
-    (-1, 0),  // 6: W
-    (-1, -1), // 7: NW
-];
 
 /// Lake classification per cell (`0 = None`, `1 = Freshwater`, `2 = Endorheic`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,7 +127,7 @@ impl HydrologyConfig {
     }
 }
 
-/// Summary diagnostics emitted by [`compute_hydrology`] for validation and UI inspection.
+/// Summary diagnostics emitted by hydrology routing for validation and UI inspection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HydrologyStats {
     /// Number of exorheic freshwater lakes.
@@ -448,44 +438,6 @@ fn push_smoothed_polyline(out: &mut Vec<RiverPolyline>, mut vertices: Vec<[f32; 
     out.push(RiverPolyline { vertices });
 }
 
-/// Computes full edit-grid hydrology (soil moisture bucket, Priority-Flood depression filling,
-/// emergent endorheic & freshwater lakes, and spherical D8 river discharge) using default settings.
-pub fn compute_hydrology(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-    params: &PlanetParams,
-) -> Result<HydrologyMaps, EngineError> {
-    compute_hydrology_with_config(
-        climate,
-        edit_effective_elev_m,
-        params,
-        &HydrologyConfig::default(),
-    )
-}
-
-/// Computes full edit-grid hydrology with explicit [`HydrologyConfig`].
-///
-/// When edit-grid classification is also needed, prefer
-/// [`compute_edit_products_with_config`](crate::compute_edit_products_with_config), which shares
-/// a single monthly downscale pass between both products.
-pub fn compute_hydrology_with_config(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-    params: &PlanetParams,
-    cfg: &HydrologyConfig,
-) -> Result<HydrologyMaps, EngineError> {
-    let mut water = WaterBalanceAccumulator::new(climate, edit_effective_elev_m, params, cfg)?;
-    crate::edit_products::stream_downscaled_months(
-        climate,
-        edit_effective_elev_m,
-        false,
-        |month, t, p| {
-            water.push_month(month, edit_effective_elev_m, t, p);
-        },
-    )?;
-    route_hydrology_from_water_balance(edit_effective_elev_m, water.finish()?, cfg, Vec::new())
-}
-
 /// Intermediate edit-grid annual water-balance outputs before D8 routing.
 #[derive(Debug)]
 pub(crate) struct WaterBalanceGrids {
@@ -505,60 +457,38 @@ pub(crate) struct WaterBalanceGrids {
 pub(crate) struct OpenWaterClimate {
     sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR],
     lapse_rate_c_per_m: f32,
-    dec_by_month: [f64; MONTHS_PER_YEAR],
+    /// Monthly extraterrestrial radiation (`MJ/m²/day`) of each edit-grid row.
+    radiation_by_row: Vec<[f64; MONTHS_PER_YEAR]>,
 }
 
 impl OpenWaterClimate {
-    pub(crate) fn new(climate: &SimClimate, dec_by_month: [f64; MONTHS_PER_YEAR]) -> Self {
+    /// `radiation_by_row` is [`radiation_by_row_mj_m2_day`] for the edit grid.
+    pub(crate) fn new(climate: &SimClimate, radiation_by_row: Vec<[f64; MONTHS_PER_YEAR]>) -> Self {
         Self {
             sealevel_temp_monthly_c: climate.temperature.sealevel_temp_monthly_c.clone(),
             lapse_rate_c_per_m: climate.temperature.lapse_rate_c_per_m,
-            dec_by_month,
+            radiation_by_row,
         }
     }
 
-    /// Annual Oudin PET (`mm/yr`) at `(lat_deg, lon_deg)` for a surface at `surface_elev_m`.
-    fn annual_pet_mm(&self, lat_deg: f64, lon_deg: f64, surface_elev_m: f32) -> f64 {
+    /// Annual Oudin PET (`mm/yr`) in edit-grid row `y` at `lon_deg`, for a surface at
+    /// `surface_elev_m`.
+    fn annual_pet_mm(&self, y: usize, lon_deg: f64, surface_elev_m: f32) -> f64 {
+        let lat_deg = lat_deg_for_row(y, self.radiation_by_row.len());
         let stencil = self.sealevel_temp_monthly_c[0].bilinear_stencil(lat_deg, lon_deg);
         self.sealevel_temp_monthly_c
             .iter()
-            .zip(&self.dec_by_month)
-            .map(|(sealevel_c, &dec_rad)| {
+            .zip(&self.radiation_by_row[y])
+            .map(|(sealevel_c, &re)| {
                 let temp_c = apply_lapse_rate_c(
                     sealevel_c.sample_stencil(stencil),
                     surface_elev_m,
                     self.lapse_rate_c_per_m,
                 );
-                let re = extraterrestrial_radiation_mj_m2_day(lat_deg.to_radians(), dec_rad);
                 oudin_pet_month_mm(f64::from(temp_c), re)
             })
             .sum()
     }
-}
-
-/// Per-cell root-zone soil bucket state and running annual water-balance sums (`mm`).
-#[derive(Debug, Clone, Copy, Default)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "explicit physical unit suffix (_mm) per repo convention"
-)]
-pub(crate) struct WaterBalanceCell {
-    storage_mm: f64,
-    sum_precip_mm: f64,
-    sum_pet_mm: f64,
-    sum_runoff_mm: f64,
-    sum_storage_mm: f64,
-}
-
-/// Edit-grid soil-moisture bucket and annual water-balance sums, fed one downscaled month at a
-/// time (avoids holding 12 full-res grids in RAM).
-pub(crate) struct WaterBalanceAccumulator {
-    width: usize,
-    height: usize,
-    cfg: HydrologyConfig,
-    dec_by_month: [f64; MONTHS_PER_YEAR],
-    open_water: OpenWaterClimate,
-    cells: Vec<WaterBalanceCell>,
 }
 
 /// Land-weighted bilinear sample of sim-grid soil storage (`mm`) using a precomputed stencil.
@@ -596,13 +526,6 @@ fn land_weighted_storage_mm(
         storage_mm.bilinear_stencil(lat_deg, lon_deg),
         fallback_mm,
     )
-}
-
-/// Per-month constants needed to advance one row of [`WaterBalanceCell`]s.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WaterBalanceMonth {
-    dec_rad: f64,
-    cfg: HydrologyConfig,
 }
 
 /// Compact sim-grid soil-storage spinup state (`< 0.3 ms`, `< 200 KB`) used to seed edit-grid
@@ -686,267 +609,6 @@ impl WaterBalanceSpinup {
         )
         .clamp(0.0, self.soil_capacity_mm)
     }
-
-    /// Seeds one edit-grid land cell's Jan-1 soil water storage (`mm`) by land-weighted bilinear
-    /// interpolation of the spun-up sim grid.
-    #[inline]
-    #[must_use]
-    pub(crate) fn seed_land_storage_mm(&self, lat_deg: f64, lon_deg: f64) -> f64 {
-        self.seed_land_storage_stencil(self.sim_init_grid.bilinear_stencil(lat_deg, lon_deg))
-    }
-}
-
-impl WaterBalanceAccumulator {
-    /// Runs a 2-year periodic soil-moisture spin-up on the tiny simulation grid (`< 0.3 ms`) to
-    /// obtain accurate Jan-1 initial soil storage, then seeds every edit-grid land cell from it.
-    pub(crate) fn new(
-        climate: &SimClimate,
-        edit_effective_elev_m: &Grid<f32>,
-        params: &PlanetParams,
-        cfg: &HydrologyConfig,
-    ) -> Result<Self, EngineError> {
-        let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
-        let w = edit_effective_elev_m.width();
-        let h = edit_effective_elev_m.height();
-        let elev_s = edit_effective_elev_m.as_slice();
-        let mut cells = vec![WaterBalanceCell::default(); w * h];
-        cells
-            .par_chunks_exact_mut(w)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let lat = edit_effective_elev_m.lat_deg(y);
-                let elev_row = &elev_s[y * w..(y + 1) * w];
-                for (x, (cell, &elev_m)) in row.iter_mut().zip(elev_row).enumerate() {
-                    if elev_m >= 0.0 {
-                        let lon = edit_effective_elev_m.lon_deg(x);
-                        cell.storage_mm = spinup.seed_land_storage_mm(lat, lon);
-                    }
-                }
-            });
-
-        Ok(Self {
-            width: w,
-            height: h,
-            cfg: *cfg,
-            dec_by_month: spinup.dec_by_month,
-            open_water: OpenWaterClimate::new(climate, spinup.dec_by_month),
-            cells,
-        })
-    }
-
-    /// Splits out month `month`'s row-update constants and the mutable per-cell state (row-major),
-    /// for fused multi-product streaming passes.
-    pub(crate) fn month_cells_mut(
-        &mut self,
-        month: usize,
-    ) -> (WaterBalanceMonth, &mut [WaterBalanceCell]) {
-        let ctx = WaterBalanceMonth {
-            dec_rad: self.dec_by_month[month],
-            cfg: self.cfg,
-        };
-        (ctx, &mut self.cells)
-    }
-
-    /// Advances every cell by month `month` from full-grid downscaled temperature (`°C`) and
-    /// precipitation (`mm/month`) slices.
-    pub(crate) fn push_month(
-        &mut self,
-        month: usize,
-        edit_effective_elev_m: &Grid<f32>,
-        temp_c: &[f32],
-        precip_mm: &[f32],
-    ) {
-        let w = self.width;
-        let elev_s = edit_effective_elev_m.as_slice();
-        let (ctx, cells) = self.month_cells_mut(month);
-        cells.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            let span = y * w..(y + 1) * w;
-            ctx.push_row(
-                edit_effective_elev_m.lat_deg(y),
-                row,
-                &elev_s[span.clone()],
-                &temp_c[span.clone()],
-                &precip_mm[span],
-            );
-        });
-    }
-
-    /// Converts the 12-month sums into annual water-balance rasters.
-    pub(crate) fn finish(self) -> Result<WaterBalanceGrids, EngineError> {
-        let (w, h) = (self.width, self.height);
-        let inv_soil_norm = 1.0 / (MONTHS_PER_YEAR as f64 * self.cfg.soil_capacity_mm.max(1.0));
-        let cells = &self.cells;
-        let collect = |f: &(dyn Fn(&WaterBalanceCell) -> f32 + Sync)| -> Vec<f32> {
-            cells.par_iter().map(f).collect()
-        };
-        Ok(WaterBalanceGrids {
-            annual_precip_mm: Grid::from_vec(w, h, collect(&|c| to_f32(c.sum_precip_mm)))?,
-            annual_pet_mm: Grid::from_vec(w, h, collect(&|c| to_f32(c.sum_pet_mm)))?,
-            annual_runoff_mm: Grid::from_vec(w, h, collect(&|c| to_f32(c.sum_runoff_mm)))?,
-            mean_soil_moisture: Grid::from_vec(
-                w,
-                h,
-                collect(&|c| to_f32((c.sum_storage_mm * inv_soil_norm).clamp(0.0, 1.0))),
-            )?,
-            open_water: Some(self.open_water),
-        })
-    }
-}
-
-impl WaterBalanceMonth {
-    /// Advances one row at latitude `lat_deg`: precipitation sums on every cell (ocean
-    /// included), soil bucket, PET, runoff, and storage sums on land only.
-    #[inline]
-    pub(crate) fn push_row(
-        &self,
-        lat_deg: f64,
-        cells_row: &mut [WaterBalanceCell],
-        elev_row_m: &[f32],
-        temp_row_c: &[f32],
-        precip_row_mm: &[f32],
-    ) {
-        let re = extraterrestrial_radiation_mj_m2_day(lat_deg.to_radians(), self.dec_rad);
-        for (((cell, &elev_m), &t_c), &p) in cells_row
-            .iter_mut()
-            .zip(elev_row_m)
-            .zip(temp_row_c)
-            .zip(precip_row_mm)
-        {
-            let p_mm = f64::from(p).max(0.0);
-            cell.sum_precip_mm += p_mm;
-            if elev_m < 0.0 {
-                continue;
-            }
-            let pet_mm = oudin_pet_month_mm(f64::from(t_c), re);
-            let ro_mm = step_soil_bucket(
-                &mut cell.storage_mm,
-                p_mm,
-                pet_mm,
-                self.cfg.soil_bucket_params(),
-            );
-            cell.sum_pet_mm += pet_mm;
-            cell.sum_runoff_mm += ro_mm;
-            cell.sum_storage_mm += cell.storage_mm;
-        }
-    }
-}
-
-/// Priority-Flood heap entry ordered by ascending filled elevation, then cell index for exact
-/// determinism across ties (`8` bytes per entry for cache-friendly heaps at 4K).
-#[derive(Debug, Clone, Copy)]
-struct FloodEntry {
-    elev_m: f32,
-    idx: u32,
-}
-
-impl PartialEq for FloodEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.elev_m.to_bits() == other.elev_m.to_bits() && self.idx == other.idx
-    }
-}
-
-impl Eq for FloodEntry {}
-
-impl PartialOrd for FloodEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for FloodEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.elev_m
-            .total_cmp(&other.elev_m)
-            .then_with(|| self.idx.cmp(&other.idx))
-    }
-}
-
-/// Precomputed spherical step distances (`m`) to each of the 8 D8 neighbors from row `y`.
-fn precompute_row_d8_distances(grid: &Grid<f32>) -> Vec<[f64; 8]> {
-    let h = grid.height();
-    let dy_m = grid.dy_m();
-    (0..h)
-        .map(|y| {
-            let dx_row = grid.dx_m(y).max(1.0);
-            let dx_n = if y > 0 {
-                f64::midpoint(dx_row, grid.dx_m(y - 1).max(1.0))
-            } else {
-                dx_row
-            };
-            let dx_s = if y + 1 < h {
-                f64::midpoint(dx_row, grid.dx_m(y + 1).max(1.0))
-            } else {
-                dx_row
-            };
-            let diag_n = dx_n.hypot(dy_m);
-            let diag_s = dx_s.hypot(dy_m);
-            [
-                dy_m,   // 0: N
-                diag_n, // 1: NE
-                dx_row, // 2: E
-                diag_s, // 3: SE
-                dy_m,   // 4: S
-                diag_s, // 5: SW
-                dx_row, // 6: W
-                diag_n, // 7: NW
-            ]
-        })
-        .collect()
-}
-
-/// Resolves wrapped D8 neighbor `(nx, ny)` for `(x, y)` and direction `dir in 0..8`.
-#[inline]
-const fn d8_neighbor(x: usize, y: usize, dir: usize, w: usize, h: usize) -> Option<(usize, usize)> {
-    let (dx, dy) = D8_OFFSETS[dir];
-    let ny_i = y.cast_signed() + dy;
-    if ny_i < 0 || ny_i >= h.cast_signed() {
-        return None;
-    }
-    let ny = ny_i.cast_unsigned();
-    let nx = match dx {
-        ..0 => {
-            if x == 0 {
-                w - 1
-            } else {
-                x - 1
-            }
-        }
-        1.. => {
-            if x + 1 == w {
-                0
-            } else {
-                x + 1
-            }
-        }
-        0 => x,
-    };
-    Some((nx, ny))
-}
-
-/// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `(x, y)`, in direction order.
-#[inline]
-fn d8_neighbor_indices_xy(
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-) -> impl Iterator<Item = (usize, usize)> {
-    (0..8).filter_map(move |dir| d8_neighbor(x, y, dir, w, h).map(|(nx, ny)| (dir, ny * w + nx)))
-}
-
-/// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `idx`, in direction order.
-#[inline]
-fn d8_neighbor_indices(idx: usize, w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
-    d8_neighbor_indices_xy(idx % w, idx / w, w, h)
-}
-
-/// Narrows a D8 direction index (`0..8`) to its `u8` flow-direction code.
-#[inline]
-const fn d8_dir_code(dir: usize) -> u8 {
-    debug_assert!(dir < 8);
-    #[expect(clippy::cast_possible_truncation, reason = "D8 direction is in 0..8")]
-    let code = dir as u8;
-    code
 }
 
 /// Read-only edit-grid geometry shared by every hydrology routing stage.
@@ -999,7 +661,7 @@ impl<'a> RoutingGrid<'a> {
 
 /// Core Barnes (2014) Priority-Flood + emergent endorheic lake equilibrium + spherical D8 routing.
 ///
-/// Factored separately from [`WaterBalanceAccumulator`] so unit tests can directly verify
+/// Takes a finished [`WaterBalanceGrids`] so unit tests can directly verify
 /// depression equilibrium, antimeridian river wrapping, and exact water mass conservation on
 /// synthetic elevation + runoff + PET rasters. Each numbered stage is its own helper below;
 /// transient buffers are dropped as soon as their last consumer finishes to keep `4096×2048` peak
@@ -1196,7 +858,7 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
     let mut visited = vec![false; n];
     let mut filled_m = elev_s.to_vec();
     let mut flat_step = vec![0_u32; n];
-    let mut open: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
+    let mut open = FloodQueue::default();
     let mut pit_queue: VecDeque<u32> = VecDeque::new();
 
     let mut ocean_count = 0_usize;
@@ -1210,10 +872,7 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
                 ocean_count += 1;
                 // Only push coastal ocean cells (adjacent to land) to keep the min-heap compact.
                 if grid.neighbors_xy(x, y).any(|(_, nb)| elev_s[nb] >= 0.0) {
-                    open.push(Reverse(FloodEntry {
-                        elev_m: e,
-                        idx: cell_u32(idx),
-                    }));
+                    open.push(e, cell_u32(idx));
                 }
             }
         }
@@ -1230,17 +889,14 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
             }
         }
         visited[min_idx] = true;
-        open.push(Reverse(FloodEntry {
-            elev_m: min_e,
-            idx: cell_u32(min_idx),
-        }));
+        open.push(min_e, cell_u32(min_idx));
     }
 
     while !open.is_empty() || !pit_queue.is_empty() {
         let c_idx = if let Some(p_idx) = pit_queue.pop_front() {
             p_idx as usize
-        } else if let Some(Reverse(entry)) = open.pop() {
-            entry.idx as usize
+        } else if let Some((_, idx)) = open.pop() {
+            idx as usize
         } else {
             break;
         };
@@ -1260,10 +916,7 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
             } else {
                 filled_m[n_idx] = ne;
                 flat_step[n_idx] = 0;
-                open.push(Reverse(FloodEntry {
-                    elev_m: ne,
-                    idx: cell_u32(n_idx),
-                }));
+                open.push(ne, cell_u32(n_idx));
             }
         }
     }
@@ -1706,6 +1359,10 @@ fn endorheic_equilibrium_cell_count(cell_evap_m3ps: &[f64], inflow_m3ps: f64) ->
     eq_count
 }
 
+/// Fewest lake cells worth handing to another thread. Most basins are far smaller, and waking the
+/// thread pool costs more than evaluating their evaporation.
+const MIN_LAKE_CELLS_PER_TASK: usize = 1024;
+
 /// Annual climate inputs for a depression's open-water balance on the edit grid.
 struct LakeClimate<'a> {
     precip_s: &'a [f32],
@@ -1728,16 +1385,13 @@ impl LakeClimate<'_> {
     ) -> Vec<f64> {
         cells
             .par_iter()
+            .with_min_len(MIN_LAKE_CELLS_PER_TASK)
             .map(|&c_u32| {
                 let c = c_u32 as usize;
                 let (x, y) = (c % grid.w, c / grid.w);
                 let pet_mm = self.open_water.map_or_else(
                     || f64::from(self.pet_s[c]),
-                    |climate| {
-                        let lat_deg = lat_deg_for_row(y, grid.h);
-                        let lon_deg = lon_deg_for_col(x, grid.w);
-                        climate.annual_pet_mm(lat_deg, lon_deg, surface_m)
-                    },
+                    |climate| climate.annual_pet_mm(y, lon_deg_for_col(x, grid.w), surface_m),
                 );
                 let net_evap_mm = cfg.open_water_evap_factor * pet_mm.max(0.0)
                     - f64::from(self.precip_s[c]).max(0.0);
@@ -2109,29 +1763,22 @@ fn reroute_endorheic_basin_inward(
 
     // BFS outward from the deepest sink cell inside the basin using a min-heap by elevation
     // so water routes strictly downhill toward the lake bottom with zero cycles.
-    let mut heap: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
+    let mut heap = FloodQueue::default();
     // Mark unvisited basin cells with a temporary sentinel (`BASIN_UNVISITED`), leaving `sink` as
     // `NO_DOWNSTREAM` (visited root).
     for &c_u32 in &sorted_cells[1..] {
         downstream_idx[c_u32 as usize] = BASIN_UNVISITED;
     }
-    heap.push(Reverse(FloodEntry {
-        elev_m: elev_s[sink as usize],
-        idx: sink,
-    }));
+    heap.push(elev_s[sink as usize], sink);
 
-    while let Some(Reverse(entry)) = heap.pop() {
-        let c_u32 = entry.idx;
+    while let Some((_, c_u32)) = heap.pop() {
         let c = c_u32 as usize;
         for (dir, n_idx) in d8_neighbor_indices(c, w, h) {
             if basin_id[n_idx] == bid && downstream_idx[n_idx] == BASIN_UNVISITED {
                 // Reverse direction points from neighbor `n_idx` back to `c`.
                 flow_dir[n_idx] = d8_dir_code((dir + 4) % 8);
                 downstream_idx[n_idx] = c_u32;
-                heap.push(Reverse(FloodEntry {
-                    elev_m: elev_s[n_idx],
-                    idx: cell_u32(n_idx),
-                }));
+                heap.push(elev_s[n_idx], cell_u32(n_idx));
             }
         }
     }
@@ -2151,7 +1798,9 @@ mod tests {
     use super::*;
     use crate::climate::{NoopObserver, STANDARD_LAPSE_RATE_C_PER_M, SimConfig};
     use crate::climate_25d::simulate_climate;
+    use crate::compute_edit_products;
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
+    use crate::water_balance::radiation_by_row_mj_m2_day;
 
     /// Builds a synthetic continent surrounded by ocean containing a deep central bowl depression.
     fn synthetic_bowl_continent(w: usize, h: usize) -> Grid<f32> {
@@ -2333,13 +1982,15 @@ mod tests {
         let climate = OpenWaterClimate {
             sealevel_temp_monthly_c: std::array::from_fn(|_| Grid::new(8, 4, 25.0_f32).unwrap()),
             lapse_rate_c_per_m: STANDARD_LAPSE_RATE_C_PER_M,
-            dec_by_month: std::array::from_fn(|m| solar_declination_rad(m, 23.44, 0.0)),
+            radiation_by_row: radiation_by_row_mj_m2_day(
+                h,
+                &std::array::from_fn(|m| solar_declination_rad(m, 23.44, 0.0)),
+            ),
         };
         let route = |pit_depth_m: f32| {
             let elev = sloping_plain_with_pit(w, h, pit_depth_m);
             let bed_pet_mm = Grid::from_fn(w, h, |x, y| {
-                let (lat, lon) = (elev.lat_deg(y), elev.lon_deg(x));
-                to_f32(climate.annual_pet_mm(lat, lon, *elev.get(x, y)))
+                to_f32(climate.annual_pet_mm(y, elev.lon_deg(x), *elev.get(x, y)))
             })
             .unwrap();
             route_hydrology_from_water_balance(
@@ -2551,8 +2202,13 @@ mod tests {
         let dry_sim = simulate_climate(&world, &dry_params, &sim_cfg, &mut NoopObserver).unwrap();
         let wet_sim = simulate_climate(&world, &wet_params, &sim_cfg, &mut NoopObserver).unwrap();
 
-        let dry_h = compute_hydrology(&dry_sim, &edit_elev, &dry_params).unwrap();
-        let wet_h = compute_hydrology(&wet_sim, &edit_elev, &wet_params).unwrap();
+        let hydrology = |sim, params| {
+            compute_edit_products(sim, &edit_elev, params)
+                .unwrap()
+                .hydrology
+        };
+        let dry_h = hydrology(&dry_sim, &dry_params);
+        let wet_h = hydrology(&wet_sim, &wet_params);
 
         assert!(dry_h.is_valid_for(128, 64));
         assert!(wet_h.is_valid_for(128, 64));

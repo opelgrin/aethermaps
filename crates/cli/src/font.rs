@@ -3,7 +3,6 @@
 use image::{Rgba, RgbaImage};
 
 const GLYPH_W: u32 = 5;
-const GLYPH_H: u32 = 7;
 const ADVANCE_X: u32 = 6;
 
 /// Returns pixel width of `text` rendered at integer `scale`.
@@ -83,13 +82,6 @@ fn draw_text_signed(img: &mut RgbaImage, x: i64, y: i64, text: &str, scale: u32,
         }
         cursor_x += i64::from(ADVANCE_X) * scale_i;
     }
-}
-
-/// Height in pixels of one text line at `scale`.
-#[expect(dead_code, reason = "helper for multi-line bitmap text layouts")]
-#[must_use]
-pub(crate) const fn line_height(scale: u32) -> u32 {
-    GLYPH_H * scale
 }
 
 const fn glyph_5x7(ch: char) -> [u8; 7] {

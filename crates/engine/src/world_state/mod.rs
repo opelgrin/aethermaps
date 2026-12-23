@@ -50,17 +50,15 @@ pub use runner::{
     execute_global_erosion, execute_simulation,
 };
 pub use types::{
-    CellClimateReport, LayerBinary, LayerDtype, LayerGridKind, LayerId, NewWorldSpec,
-    NewWorldTerrain, SimProgressEvent, SimSummary, TerrainPreviewRequest, WorldMeta,
-    generate_terrain_preview_wire,
+    CellClimateReport, LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary,
+    TerrainPreviewRequest, WorldMeta, generate_terrain_preview_wire,
 };
+
+pub use wire::LAYER_WIRE_HEADER_BYTES;
 
 use cache::SimulationCache;
 use types::build_terrain_elevation;
-use wire::{
-    elevation_stats, encode_cached_layer_binary, encode_effective_f32_grid,
-    encode_effective_f32_wire, encode_f32_wire, encode_u8_wire,
-};
+use wire::{elevation_stats, encode_effective_f32_wire, encode_f32_wire, encode_u8_wire};
 
 /// Authoritative in-memory world session state owned by `src-tauri` or `aether-cli serve-dev`.
 #[derive(Debug)]
@@ -456,11 +454,11 @@ impl WorldState {
         Ok(self.commit_simulation(output))
     }
 
-    /// Encodes a raster layer directly into the `[width:u32, height:u32, raster bytes...]` binary
-    /// IPC frame in a single allocation (eliminating the second 33.5 MB copy at `4096×2048` that
-    /// `layer_binary(...).to_wire_bytes()` performs).
+    /// Encodes a raster layer into the binary IPC frame `[width:u32, height:u32, raster bytes...]`
+    /// (little-endian `f32` or `u8` cells, see [`LAYER_WIRE_HEADER_BYTES`]).
     ///
-    /// Output bytes are guaranteed to be bit-identical to `self.layer_binary(layer, month)?.to_wire_bytes()`.
+    /// Monthly edit-grid temperature/precipitation downscales come from the simulation's cache
+    /// (pre-filled up to `1024×512`); larger grids compute and cache them on first access.
     pub fn layer_wire_bytes(
         &mut self,
         layer: LayerId,
@@ -528,36 +526,6 @@ impl WorldState {
             }
         };
         Ok(bytes)
-    }
-
-    /// Extracts a raster layer encoded as raw little-endian bytes (`f32` or `u8`) for binary IPC.
-    ///
-    /// Monthly edit-grid temperature/precipitation downscales come from the simulation's cache
-    /// (pre-filled up to `1024×512`); larger grids compute and cache them on first access.
-    pub fn layer_binary(
-        &mut self,
-        layer: LayerId,
-        month: Option<usize>,
-    ) -> Result<LayerBinary, EngineError> {
-        if let Some(m) = month {
-            check_month(m)?;
-        }
-
-        if layer == LayerId::Elevation {
-            let sculpted = self.elevation.sculpted_grid();
-            return Ok(LayerBinary {
-                layer,
-                width: sculpted.width(),
-                height: sculpted.height(),
-                dtype: LayerDtype::F32,
-                grid: LayerGridKind::Edit,
-                month: None,
-                bytes: encode_effective_f32_grid(sculpted, self.params.sea_level_offset_m),
-            });
-        }
-
-        let cache = self.cache.as_mut().ok_or(EngineError::SimulationRequired)?;
-        encode_cached_layer_binary(cache, layer, month)
     }
 
     /// Extracts vector river polylines above `min_discharge_m3ps` (`m³/s`, default [`DEFAULT_RIVER_MIN_DISCHARGE_M3PS`]).
@@ -746,7 +714,7 @@ impl WorldState {
     }
 
     /// Applies a terrain sculpting brush stroke and encodes its [`DirtyPatch`] wire frame directly
-    /// in a single allocation (bit-identical to `apply_brush_patch(stroke)?.to_wire_bytes()`).
+    /// in a single allocation.
     pub fn apply_brush_wire_bytes(&mut self, stroke: BrushStroke) -> Result<Vec<u8>, EngineError> {
         let sea_offset = self.params.sea_level_offset_m;
         let bounds = apply_brush_to_grid(

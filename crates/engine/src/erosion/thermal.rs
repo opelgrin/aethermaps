@@ -2,10 +2,11 @@
 
 use rayon::prelude::*;
 
+use crate::d8::d8_neighbor;
 use crate::grid::to_f32;
 
 use super::config::MAX_THERMAL_RATE;
-use super::global::{SphericalD8Geometry, d8_neighbor};
+use super::global::SphericalD8Geometry;
 
 /// One symmetric, spherically volume-conserving parallel thermal talus-creep pass.
 ///

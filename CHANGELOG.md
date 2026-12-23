@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Fewer Oversized Lakes:** Overflowing lakes now cut down their outlets, so terrain pits that a river would have drained become river valleys instead of large lakes. Closed salt lakes and basins deeper than their surroundings remain. Your terrain is not modified.
-- **Simulation Time:** Worlds with lakes take longer to simulate because of the two lake changes above: about 2× at the default resolution and 3× at `4096×2048` (still under 2 s on a modern laptop).
+- **Simulation Time:** Worlds with lakes take longer to simulate because of the two lake changes above: about 1.6–1.9× at the default resolution and 2.6–2.9× at `4096×2048` (still under 2 s on a modern laptop).
 
 ### Fixed
 - **Temperature over Lakes:** Temperature and rainfall over a lake are now computed at its water surface instead of the submerged terrain.

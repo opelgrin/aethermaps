@@ -1038,113 +1038,6 @@ pub fn classify_sim_grid(climate: &SimClimate) -> Result<ClassificationMaps, Eng
     })
 }
 
-/// Classifies a high-resolution edit grid (`512×256` .. `4096×2048`) into Köppen-Geiger,
-/// simplified zones, and ecological biomes using downscaled lapse-rate temperatures and
-/// Smith & Barstad (2004) orographic precipitation.
-///
-/// Streams one month at a time into compact per-cell seasonal accumulators so memory stays
-/// bounded even at `4096×2048`. When hydrology is also needed, prefer
-/// [`compute_edit_products`](crate::compute_edit_products), which shares a single monthly
-/// downscale pass between both products.
-pub fn classify_edit_grid(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-) -> Result<ClassificationMaps, EngineError> {
-    let mut seasonal = EditSeasonalAccumulator::new(edit_effective_elev_m);
-    crate::edit_products::stream_downscaled_months(
-        climate,
-        edit_effective_elev_m,
-        false,
-        |month, t, p| {
-            seasonal.push_month(month, edit_effective_elev_m, t, p);
-        },
-    )?;
-    seasonal.finish(edit_effective_elev_m)
-}
-
-/// Per-cell edit-grid [`SeasonalStats`] accumulated one downscaled month at a time.
-pub(crate) struct EditSeasonalAccumulator {
-    stats: Vec<SeasonalStats>,
-}
-
-impl EditSeasonalAccumulator {
-    /// Allocates empty seasonal accumulators for every cell of `edit_effective_elev_m`.
-    pub(crate) fn new(edit_effective_elev_m: &Grid<f32>) -> Self {
-        Self {
-            stats: vec![SeasonalStats::default(); edit_effective_elev_m.as_slice().len()],
-        }
-    }
-
-    /// Accumulates month `month` from full-grid downscaled temperature (`°C`) and precipitation
-    /// (`mm/month`) slices.
-    pub(crate) fn push_month(
-        &mut self,
-        month: usize,
-        edit_effective_elev_m: &Grid<f32>,
-        temp_c: &[f32],
-        precip_mm: &[f32],
-    ) {
-        let w = edit_effective_elev_m.width();
-        let elev_s = edit_effective_elev_m.as_slice();
-        self.stats
-            .par_chunks_mut(w)
-            .enumerate()
-            .for_each(|(y, stats_row)| {
-                let row = y * w..(y + 1) * w;
-                Self::push_month_row(
-                    month,
-                    edit_effective_elev_m.lat_deg(y),
-                    stats_row,
-                    &elev_s[row.clone()],
-                    &temp_c[row.clone()],
-                    &precip_mm[row],
-                );
-            });
-    }
-
-    /// Accumulates one row of month `month` at latitude `lat_deg` (land cells only).
-    #[inline]
-    pub(crate) fn push_month_row(
-        month: usize,
-        lat_deg: f64,
-        stats_row: &mut [SeasonalStats],
-        elev_row_m: &[f32],
-        temp_row_c: &[f32],
-        precip_row_mm: &[f32],
-    ) {
-        let is_summer = is_summer_month(month, lat_deg);
-        for (((stats, &elev_m), &t_c), &p_mm) in stats_row
-            .iter_mut()
-            .zip(elev_row_m)
-            .zip(temp_row_c)
-            .zip(precip_row_mm)
-        {
-            if elev_m >= 0.0 {
-                stats.push_month(t_c, p_mm, is_summer);
-            }
-        }
-    }
-
-    /// Mutable per-cell accumulators (row-major), for fused multi-product streaming passes.
-    pub(crate) fn stats_mut(&mut self) -> &mut [SeasonalStats] {
-        &mut self.stats
-    }
-
-    /// Classifies every land cell from its 12 accumulated months.
-    pub(crate) fn finish(
-        self,
-        edit_effective_elev_m: &Grid<f32>,
-    ) -> Result<ClassificationMaps, EngineError> {
-        let w = edit_effective_elev_m.width();
-        let h = edit_effective_elev_m.height();
-        let elev_s = edit_effective_elev_m.as_slice();
-        let stats = self.stats;
-        emit_classification_maps(w, h, elev_s, |_, idx| {
-            (elev_s[idx] >= 0.0).then_some(stats[idx])
-        })
-    }
-}
-
 /// Computes exact, zone-level, and tolerant Köppen-Geiger agreement between two identically-sized
 /// categorical `Grid<u8>` rasters across all overlapping land cells (`!= 0` in both grids).
 pub fn koppen_agreement(
@@ -1227,6 +1120,7 @@ pub fn koppen_agreement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute_edit_products;
 
     #[test]
     fn display_labels_agree_with_canonical_codes() {
@@ -1379,7 +1273,9 @@ mod tests {
         assert!(sim_maps.is_valid_for(72, 36));
 
         let edit_elev = world.effective_grid(0.0);
-        let edit_maps = classify_edit_grid(&baseline_sim, &edit_elev).unwrap();
+        let edit_maps = compute_edit_products(&baseline_sim, &edit_elev, &PlanetParams::default())
+            .unwrap()
+            .classification;
         assert!(edit_maps.is_valid_for(128, 64));
 
         // Self-agreement must be exactly 1.0 on non-empty land

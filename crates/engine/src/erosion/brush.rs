@@ -1,7 +1,7 @@
 //! Interactive spherical erosion brush: local hydraulic droplet incision and thermal talus creep.
 
+use crate::d8::D8_OFFSETS;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
-use crate::hydrology::D8_OFFSETS;
 use crate::sculpt::{BrushLock, MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
 use super::config::{

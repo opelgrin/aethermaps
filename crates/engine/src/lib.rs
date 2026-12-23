@@ -6,6 +6,7 @@ pub mod classification;
 pub mod climate;
 pub mod climate_25d;
 pub mod coupled;
+mod d8;
 pub mod edit_products;
 pub mod elevation;
 pub mod erosion;
@@ -30,7 +31,7 @@ pub mod world_state;
 
 pub use classification::{
     Biome, ClassificationMaps, ClimateZone, KoppenAgreement, KoppenClass, classify_biome,
-    classify_edit_grid, classify_koppen, classify_sim_grid, koppen_agreement,
+    classify_koppen, classify_sim_grid, koppen_agreement,
 };
 pub use climate::{
     AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
@@ -44,6 +45,7 @@ pub use climate_25d::{
     simulate_climate, simulate_climate_with_config,
 };
 pub use coupled::{WorldSimOptions, WorldSimTimings, WorldSimulation, simulate_world};
+pub use d8::D8_OFFSETS;
 pub use edit_products::{
     DownscaledMonths, EditClimatePass, EditProducts, compute_edit_products,
     compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
@@ -63,9 +65,8 @@ pub use grid::{
     EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,
 };
 pub use hydrology::{
-    D8_OFFSETS, DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
-    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, compute_hydrology,
-    compute_hydrology_with_config,
+    DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
+    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline,
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use lakes::SimLakes;
@@ -88,10 +89,10 @@ pub use terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
 pub use world_state::{
-    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LayerBinary, LayerDtype,
-    LayerGridKind, LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary,
-    SimulationOutput, SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState,
-    execute_global_erosion, execute_simulation, generate_terrain_preview_wire,
+    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LAYER_WIRE_HEADER_BYTES,
+    LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput,
+    SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState, execute_global_erosion,
+    execute_simulation, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

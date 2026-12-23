@@ -6,7 +6,8 @@
 
 use std::f64::consts::PI;
 
-use crate::climate::DAYS_PER_MONTH;
+use crate::climate::{DAYS_PER_MONTH, MONTHS_PER_YEAR};
+use crate::grid::lat_deg_for_row;
 use crate::solar::daily_insolation_geom;
 
 /// Solar constant in `MJ / (m² · min)` for Oudin (2005) extraterrestrial radiation `R_e`.
@@ -44,6 +45,19 @@ impl Default for SoilBucketParams {
 pub(crate) fn extraterrestrial_radiation_mj_m2_day(lat_rad: f64, dec_rad: f64) -> f64 {
     let geom_term = daily_insolation_geom(lat_rad, dec_rad);
     (24.0 * 60.0 / PI) * SOLAR_CONST_MJ_M2_MIN * geom_term
+}
+
+/// Monthly [`extraterrestrial_radiation_mj_m2_day`] of every row of a grid `height` rows tall.
+pub(crate) fn radiation_by_row_mj_m2_day(
+    height: usize,
+    dec_by_month: &[f64; MONTHS_PER_YEAR],
+) -> Vec<[f64; MONTHS_PER_YEAR]> {
+    (0..height)
+        .map(|y| {
+            let lat_rad = lat_deg_for_row(y, height).to_radians();
+            dec_by_month.map(|dec_rad| extraterrestrial_radiation_mj_m2_day(lat_rad, dec_rad))
+        })
+        .collect()
 }
 
 /// Oudin et al. (2005) monthly potential evapotranspiration (`mm/month`).

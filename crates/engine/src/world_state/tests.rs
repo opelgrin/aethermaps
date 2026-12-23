@@ -21,55 +21,51 @@ fn layer_wire_frame_reports_cached_grid_not_configured_sim_grid() {
     assert_eq!((meta.sim_width, meta.sim_height), (72, 36));
 
     let wire = state
-        .layer_binary(LayerId::WindU, Some(0))
-        .expect("wind layer")
-        .to_wire_bytes();
-    let dim =
-        |at: usize| u32::from_le_bytes(wire[at..at + 4].try_into().expect("u32 header field"));
-    assert_eq!(
-        (dim(0), dim(4)),
-        (36, 18),
-        "dims must describe the cached raster"
-    );
-    assert_eq!(
-        wire.len(),
-        LayerBinary::WIRE_HEADER_BYTES + 36 * 18 * size_of::<f32>()
-    );
-    // Single-allocation `layer_wire_bytes` must match `layer_binary(...).to_wire_bytes()`
-    // byte-for-byte across f32, u8, sim, and sea-level-shifted elevation layers.
-    for (layer, month) in [
-        (LayerId::Elevation, None),
-        (LayerId::Biome, None),
-        (LayerId::Temperature, Some(0)),
-        (LayerId::WindU, Some(0)),
-    ] {
-        let via_binary = state
-            .layer_binary(layer, month)
-            .expect("layer_binary")
-            .to_wire_bytes();
-        let direct = state
-            .layer_wire_bytes(layer, month)
-            .expect("layer_wire_bytes");
-        assert_eq!(direct, via_binary, "wire mismatch for {layer:?}");
-    }
-    state
-        .set_planet_params(
-            PlanetParams {
-                sea_level_offset_m: 75.0,
-                ..PlanetParams::default()
-            },
-            None,
-        )
-        .expect("sea level shift");
-    assert_eq!(
-        state
+        .layer_wire_bytes(LayerId::WindU, Some(0))
+        .expect("wind layer");
+    let (dims, wind) = split_f32_wire(&wire);
+    assert_eq!(dims, (36, 18), "dims must describe the cached raster");
+    assert_eq!(wind.len(), 36 * 18);
+}
+
+/// Splits an `f32` layer frame into its `(width, height)` header and cells.
+fn split_f32_wire(wire: &[u8]) -> ((usize, usize), Vec<f32>) {
+    let (dims, cells) = split_wire(wire);
+    let (chunks, rest) = cells.as_chunks::<4>();
+    assert!(rest.is_empty(), "f32 layers hold 4 bytes per cell");
+    (
+        dims,
+        chunks.iter().copied().map(f32::from_le_bytes).collect(),
+    )
+}
+
+/// Splits a layer frame into its `(width, height)` header and raster bytes.
+fn split_wire(wire: &[u8]) -> ((usize, usize), &[u8]) {
+    let (header, cells) = wire.split_at(LAYER_WIRE_HEADER_BYTES);
+    let dim = |at: usize| {
+        u32::from_le_bytes(header[at..at + 4].try_into().expect("u32 header field")) as usize
+    };
+    ((dim(0), dim(4)), cells)
+}
+
+#[test]
+fn elevation_wire_applies_the_sea_level_offset() {
+    let mut state = WorldState::new_procedural("Wire", 32, 16, 3).expect("world");
+    for sea_level_offset_m in [0.0, 75.0] {
+        let params = PlanetParams {
+            sea_level_offset_m,
+            ..PlanetParams::default()
+        };
+        state.set_planet_params(params, None).expect("sea level");
+        let wire = state
             .layer_wire_bytes(LayerId::Elevation, None)
-            .expect("shifted wire"),
-        state
-            .layer_binary(LayerId::Elevation, None)
-            .expect("shifted bin")
-            .to_wire_bytes()
-    );
+            .expect("elevation wire");
+        let expected = state.elevation.effective_grid(sea_level_offset_m);
+        assert_eq!(
+            split_f32_wire(&wire),
+            ((32, 16), expected.as_slice().to_vec())
+        );
+    }
 }
 
 fn bits(g: &Grid<f32>) -> Vec<u32> {
@@ -312,23 +308,16 @@ fn world_state_elevation_binary_round_trips_and_requires_sim_for_climate() {
     assert!(!meta.has_simulation);
     assert!(meta.simulation_stale);
 
-    let elev_bin = state
-        .layer_binary(LayerId::Elevation, None)
-        .expect("elevation binary should be available before simulation");
-    assert_eq!(elev_bin.width, 64);
-    assert_eq!(elev_bin.height, 32);
-    assert_eq!(elev_bin.dtype, LayerDtype::F32);
-    assert_eq!(elev_bin.bytes.len(), 64 * 32 * 4);
-
-    let first_val = f32::from_le_bytes(
-        elev_bin.bytes[0..4]
-            .try_into()
-            .expect("4 bytes per f32 cell"),
-    );
-    assert!(first_val.is_finite());
+    let elev_wire = state
+        .layer_wire_bytes(LayerId::Elevation, None)
+        .expect("elevation should be available before simulation");
+    let (dims, elev) = split_f32_wire(&elev_wire);
+    assert_eq!(dims, (64, 32));
+    assert_eq!(elev.len(), 64 * 32);
+    assert!(elev.iter().all(|v| v.is_finite()));
 
     assert!(matches!(
-        state.layer_binary(LayerId::Biome, None),
+        state.layer_wire_bytes(LayerId::Biome, None),
         Err(EngineError::SimulationRequired)
     ));
 
@@ -370,24 +359,25 @@ fn world_state_simulation_populates_binary_layers_and_point_inspection() {
     assert!(!meta.simulation_stale);
 
     let biome = state
-        .layer_binary(LayerId::Biome, None)
+        .layer_wire_bytes(LayerId::Biome, None)
         .expect("biome layer should be available");
-    assert_eq!(biome.dtype, LayerDtype::U8);
-    assert_eq!(biome.bytes.len(), 64 * 32);
+    let (dims, biome) = split_wire(&biome);
+    assert_eq!(dims, (64, 32));
+    assert_eq!(biome.len(), 64 * 32, "u8 layers hold 1 byte per cell");
 
     let temp_jul = state
-        .layer_binary(LayerId::Temperature, Some(6))
+        .layer_wire_bytes(LayerId::Temperature, Some(6))
         .expect("monthly temperature should downscale cleanly");
-    assert_eq!(temp_jul.dtype, LayerDtype::F32);
-    assert_eq!(temp_jul.bytes.len(), 64 * 32 * 4);
+    let (dims, temp_jul) = split_f32_wire(&temp_jul);
+    assert_eq!(dims, (64, 32));
+    assert_eq!(temp_jul.len(), 64 * 32);
 
     let sst = state
-        .layer_binary(LayerId::Sst, Some(0))
+        .layer_wire_bytes(LayerId::Sst, Some(0))
         .expect("sim-grid SST should serialize cleanly");
-    assert_eq!(sst.grid, LayerGridKind::Sim);
-    assert_eq!(sst.width, 36);
-    assert_eq!(sst.height, 18);
-    assert_eq!(sst.bytes.len(), 36 * 18 * 4);
+    let (dims, sst) = split_f32_wire(&sst);
+    assert_eq!(dims, (36, 18), "SST lives on the sim grid");
+    assert_eq!(sst.len(), 36 * 18);
 
     let report = state
         .inspect_point(10.0, 0.0)
@@ -398,7 +388,7 @@ fn world_state_simulation_populates_binary_layers_and_point_inspection() {
     assert!(report.monthly_precip_mm.is_some());
 
     assert!(matches!(
-        state.layer_binary(LayerId::Temperature, Some(12)),
+        state.layer_wire_bytes(LayerId::Temperature, Some(12)),
         Err(EngineError::InvalidParameter { name: "month", .. })
     ));
 }
@@ -434,7 +424,7 @@ fn brush_undo_redo_and_new_world_work_end_to_end() {
     ));
 
     let before = state
-        .layer_binary(LayerId::Elevation, None)
+        .layer_wire_bytes(LayerId::Elevation, None)
         .expect("elevation before");
 
     let patch = state
@@ -463,9 +453,9 @@ fn brush_undo_redo_and_new_world_work_end_to_end() {
     assert!(!undone.can_undo);
     assert!(undone.can_redo);
     let after_undo = state
-        .layer_binary(LayerId::Elevation, None)
+        .layer_wire_bytes(LayerId::Elevation, None)
         .expect("elevation after undo");
-    assert_eq!(before.bytes, after_undo.bytes);
+    assert_eq!(before, after_undo);
 
     let redone = state.redo_patch().expect("redo returns dirty patch");
     assert!(redone.can_undo);
@@ -558,14 +548,9 @@ fn set_planet_params_persists_without_sim_and_inspect_matches_full_downscale() {
         .nearest_cell(report.lat_deg, report.lon_deg);
     for (m, &sampled_p) in monthly_p.iter().enumerate() {
         let layer = state
-            .layer_binary(LayerId::Precipitation, Some(m))
+            .layer_wire_bytes(LayerId::Precipitation, Some(m))
             .expect("monthly precip binary");
-        let idx = (ey * 64 + ex) * 4;
-        let full_p = f32::from_le_bytes(
-            layer.bytes[idx..idx + 4]
-                .try_into()
-                .expect("4 bytes per f32"),
-        );
+        let full_p = split_f32_wire(&layer).1[ey * 64 + ex];
         assert!(
             (sampled_p - full_p).abs() < 1e-4,
             "month {m}: sampled {sampled_p} != full {full_p}"

@@ -47,7 +47,7 @@ describe("HttpDevBridge", () => {
         });
       }
       if (url.endsWith("/api/world/layer/elevation")) {
-        // `[width:u32, height:u32]` header + raster, as emitted by `LayerBinary::to_wire_bytes`.
+        // `[width:u32, height:u32]` header + raster, as emitted by `WorldState::layer_wire_bytes`.
         const frame = new Uint8Array(8 + rawElev.byteLength);
         const header = new DataView(frame.buffer);
         header.setUint32(0, 4, true);
