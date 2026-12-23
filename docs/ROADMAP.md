@@ -1,4 +1,4 @@
-# AetherMaps (`aethermaps-next`) — Phased Roadmap & Kickstart Plan
+# AetherMaps (`aethermaps`) — Phased Roadmap & Kickstart Plan
 
 This roadmap sequences work to de-risk both halves of the project early:
 1. Prove the **fast 2.5D physics engine** (interactive default mode, convincing Earth + fantasy maps) in a time-boxed Phase 1 via a headless Rust CLI with visual PNG atlases.

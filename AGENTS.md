@@ -1,4 +1,4 @@
-# AGENTS.md — AetherMaps (`aethermaps-next`)
+# AGENTS.md — AetherMaps (`aethermaps`)
 
 Essential rules for agents working in this repo. Read the detailed docs before making changes:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — design, coordinate system, physics stages, performance targets, IPC.

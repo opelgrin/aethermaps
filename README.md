@@ -1,20 +1,32 @@
+<div align="center">
+
+<img src="src-tauri/icons/icon.svg" alt="AetherMaps logo" width="128" height="128">
+
 # AetherMaps
 
-An interactive, physically grounded worldbuilding map editor for RPG campaigns, video games, and fiction.
+**An interactive, physically grounded worldbuilding map editor for RPG campaigns, video games, and fiction.**
+
+[![Latest release](https://img.shields.io/github/v/release/opelgrin/aethermaps)](https://github.com/opelgrin/aethermaps/releases/latest)
+[![CI](https://github.com/opelgrin/aethermaps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/opelgrin/aethermaps/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[Download](#download) · [Docs](#documentation--roadmap) · [Changelog](CHANGELOG.md)
+
+</div>
 
 Sculpt continents and mountain chains directly on a seamless-wrap world map, tweak four planetary knobs, and let a fast pure-Rust 2.5D physics engine derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, endorheic lakes, biomes, and Köppen-Geiger climates** in seconds.
 
-![AetherMaps 2D editor showing simulated biomes, rivers, wind and ocean current streamlines, and a pinned annual climograph](docs/images/hero-biomes.png)
+![AetherMaps 2D editor showing simulated biomes, rivers, wind and ocean current streamlines, and a pinned annual climograph](docs/images/hero-biomes.webp)
 
 | 3D Globe Preview | Seasonal Temperature, Winds & Planetary Knobs |
 |---|---|
-| ![AetherMaps 3D globe preview with biomes, rivers, and streamlines](docs/images/3d-globe.png) | ![AetherMaps July temperature layer with wind and current overlays and planetary knob sliders](docs/images/temperature-winds.png) |
+| ![AetherMaps 3D globe preview with biomes, rivers, and streamlines](docs/images/3d-globe.webp) | ![AetherMaps July temperature layer with wind and current overlays and planetary knob sliders](docs/images/temperature-winds.webp) |
 
 ## Download
 
 AetherMaps is an actively developed **pre-1.0** desktop app for macOS, Windows, and Linux.
 
-Download the latest installer from [GitHub Releases](https://github.com/opelgrin/aethermaps-next/releases):
+Download the latest installer from [GitHub Releases](https://github.com/opelgrin/aethermaps/releases):
 
 | Platform | Installer Formats |
 |---|---|
@@ -111,7 +123,7 @@ just desktop-build      # release binary (--no-bundle)
 ### Repository Layout
 
 ```text
-aethermaps-next/
+aethermaps/
 ├── crates/
 │   ├── engine/     # Pure Rust: grid math, terrain, 2.5D climate, hydrology, biomes, .aether & exports
 │   └── cli/        # Headless CLI: validate, diff, bench, export, serve-dev, palette-ts, PNG atlases

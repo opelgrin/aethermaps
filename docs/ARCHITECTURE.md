@@ -1,6 +1,6 @@
 # AetherMaps — Architecture & Technical Charter
 
-> **Status:** Reboot foundation (`aethermaps-next`).
+> **Status:** Reboot foundation (`aethermaps`).
 > **Product name:** AetherMaps — an interactive, physically grounded worldbuilding map editor for RPG campaigns, video games, and fiction.
 
 ---
@@ -29,7 +29,7 @@ To avoid repeating the failure modes of the previous prototype:
 **Core stack:** Rust compute workspace + **Tauri v2** desktop shell + **React / TypeScript / WebGL2** editor frontend.
 
 ```text
-aethermaps-next/
+aethermaps/
 ├── AGENTS.md                  # Engineering rules & agent workflow guardrails
 ├── Cargo.toml                 # Cargo workspace root
 ├── docs/
