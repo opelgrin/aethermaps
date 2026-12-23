@@ -30,7 +30,7 @@ INSTALL_NOTES = """\
 - **Windows (x64):** `.msi` or `.exe` (NSIS)
 - **Linux (x86_64):** `.AppImage`, `.deb`, or `.rpm`
 
-Intel Macs are not officially supported or tested, but you can try [building from source](https://github.com/opelgrin/aethermaps-next#building-from-source).
+Intel Macs are not officially supported or tested, but you can try [building from source](https://github.com/opelgrin/aethermaps#building-from-source).
 
 > **First launch:** Pre-1.0 installers are not signed with a verified developer certificate, so your system may block them once.
 > - **macOS:** Try to open the app, then go to *System Settings → Privacy & Security* and click **Open Anyway**.
