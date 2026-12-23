@@ -4,6 +4,10 @@
 //! slab continent, single N–S ridge, resolution-invariance pair, and closed inland basin) so
 //! regressions in circulation, moisture reach, rain shadows, or hydrology show up directly
 //! without Earth geographic confounding.
+//!
+//! This suite is intended to grow alongside the engine: when fixing a cross-stage physics bug
+//! or adding a new physical mechanism, extend an existing world or add a new minimal procedural
+//! world following the guidelines in `docs/TESTING.md`.
 
 use aether_engine::{
     Grid, LakeKind, NoopObserver, PlanetParams, SimConfig, WorldElevation, compute_edit_products,
