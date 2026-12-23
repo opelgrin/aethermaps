@@ -354,342 +354,15 @@ pub(super) fn write_game_data_bundle(
     let climate = src.climate.ok_or(EngineError::SimulationRequired)?;
     let products = src.edit_products.ok_or(EngineError::SimulationRequired)?;
     let elev = src.effective_edit;
-    let (ew, eh) = (elev.width(), elev.height());
-    let (sw, sh) = (
+    let (bounds, edit_crop) = resolve_crop(req, elev.width(), elev.height())?;
+    let sim_crop = bounds.to_pixels(
         climate.sim_elevation_m.width(),
         climate.sim_elevation_m.height(),
-    );
-
-    let (bounds, edit_crop) = resolve_crop(req, ew, eh)?;
-    let sim_crop = bounds.to_pixels(sw, sh)?;
-    let edit_dims = (edit_crop.width, edit_crop.height);
+    )?;
 
     let mut writer = BundleWriter::new(sink, req.bundle_encoding);
-
-    // 1. Static edit-grid layers — each buffer scoped so memory is released immediately.
-    {
-        let (elev_data, min_m, max_m) = extract_cropped_f32(elev, edit_crop);
-        writer.write_f32(
-            "static/elevation",
-            "elevation",
-            "m",
-            edit_dims,
-            None,
-            (&elev_data, min_m, max_m),
-        )?;
-    }
-    {
-        let water_mask = build_water_mask_cropped(elev, &products.hydrology.lake_mask, edit_crop);
-        writer.write_u8(
-            "static/land_ocean_lake_mask",
-            "land_ocean_lake_mask",
-            "id",
-            edit_dims,
-            None,
-            &water_mask,
-        )?;
-    }
-    {
-        let biome = extract_cropped_u8(&products.classification.biome, edit_crop);
-        writer.write_u8("static/biome", "biome", "id", edit_dims, None, &biome)?;
-    }
-    {
-        let koppen = extract_cropped_u8(&products.classification.koppen, edit_crop);
-        writer.write_u8("static/koppen", "koppen", "id", edit_dims, None, &koppen)?;
-    }
-    {
-        let zone = extract_cropped_u8(&products.classification.zone, edit_crop);
-        writer.write_u8("static/zone", "zone", "id", edit_dims, None, &zone)?;
-    }
-    {
-        let (q_data, q_min, q_max) =
-            extract_cropped_f32(&products.hydrology.discharge_m3ps, edit_crop);
-        writer.write_f32(
-            "static/discharge",
-            "discharge",
-            "m3/s",
-            edit_dims,
-            None,
-            (&q_data, q_min, q_max),
-        )?;
-    }
-    {
-        let flow_dir = extract_cropped_u8(&products.hydrology.flow_dir, edit_crop);
-        writer.write_u8(
-            "static/flow_dir",
-            "flow_dir",
-            "d8_id",
-            edit_dims,
-            None,
-            &flow_dir,
-        )?;
-    }
-
-    if req.include_rivers_json {
-        let raw_network = products
-            .hydrology
-            .extract_river_polylines(DEFAULT_RIVER_MIN_DISCHARGE_M3PS);
-        let network = if req.crop.is_some() {
-            clip_river_network_to_crop(&raw_network, bounds)
-        } else {
-            raw_network
-        };
-        let rivers_bytes =
-            serde_json::to_vec_pretty(&network).map_err(|err| EngineError::ExportFailed {
-                detail: format!("failed to serialize rivers.json: {err}"),
-            })?;
-        writer
-            .sink
-            .write_entry("static/rivers.json", &rivers_bytes, false)?;
-        writer.files.push(BundleFileEntry {
-            path: "static/rivers.json".to_string(),
-            layer: "rivers".to_string(),
-            dtype: "json_polylines",
-            units: "deg_m3ps",
-            width: edit_crop.width,
-            height: edit_crop.height,
-            min: network.min_discharge_m3ps,
-            max: network.max_discharge_m3ps,
-            month: None,
-        });
-    }
-
-    // 2. User-selectable 12-month layers streamed month-by-month to bound peak RAM.
-    if !req.monthly_layers.is_empty() {
-        let wants = |layer: ExportMonthlyLayer| req.monthly_layers.contains(&layer);
-        let needs_soil_or_runoff =
-            wants(ExportMonthlyLayer::SoilMoisture) || wants(ExportMonthlyLayer::Runoff);
-
-        let target_grid: &Grid<f32> = match req.bundle_resolution {
-            BundleResolution::EditGrid => elev,
-            BundleResolution::SimGrid => &climate.sim_elevation_m,
-        };
-        let target_crop = match req.bundle_resolution {
-            BundleResolution::EditGrid => edit_crop,
-            BundleResolution::SimGrid => sim_crop,
-        };
-        let target_dims = (target_crop.width, target_crop.height);
-        let hydro_cfg = HydrologyConfig::default();
-
-        // Spin up the Oudin soil bucket in-place (zero monthly grid allocations during year 1).
-        let mut soil_storage = if needs_soil_or_runoff {
-            Some(spinup_soil_bucket(src, climate, target_grid, &hydro_cfg)?)
-        } else {
-            None
-        };
-
-        // Ocean currents are steady-state; resample once rather than 12× inside the monthly loop.
-        let static_curr_u = wants(ExportMonthlyLayer::OceanCurrentU).then(|| {
-            sample_sim_field_to_target(
-                &climate.ocean.current_u_mps,
-                target_grid,
-                target_crop,
-                req.bundle_resolution,
-            )
-        });
-        let static_curr_v = wants(ExportMonthlyLayer::OceanCurrentV).then(|| {
-            sample_sim_field_to_target(
-                &climate.ocean.current_v_mps,
-                target_grid,
-                target_crop,
-                req.bundle_resolution,
-            )
-        });
-
-        for (m, num) in MONTH_NUMS.iter().enumerate() {
-            let need_temp = wants(ExportMonthlyLayer::Temperature) || needs_soil_or_runoff;
-            let need_precip = wants(ExportMonthlyLayer::Precipitation) || needs_soil_or_runoff;
-
-            // Edit-grid months are borrowed from the editor's cache when it holds them.
-            let month_temp: Option<Cow<'_, Grid<f32>>> = if need_temp {
-                Some(match req.bundle_resolution {
-                    BundleResolution::EditGrid => src.edit_temp_month_c(m)?,
-                    BundleResolution::SimGrid => {
-                        Cow::Borrowed(&climate.temperature.surface_temp_monthly_c[m])
-                    }
-                })
-            } else {
-                None
-            };
-            let month_temp_ref = month_temp.as_deref();
-
-            let month_precip: Option<Cow<'_, Grid<f32>>> = if need_precip {
-                Some(match req.bundle_resolution {
-                    BundleResolution::EditGrid => src.edit_precip_month_mm(m)?,
-                    BundleResolution::SimGrid => {
-                        Cow::Borrowed(&climate.moisture.precip_synoptic_monthly_mm[m])
-                    }
-                })
-            } else {
-                None
-            };
-            let month_precip_ref = month_precip.as_deref();
-
-            if wants(ExportMonthlyLayer::Temperature)
-                && let Some(tg) = month_temp_ref
-            {
-                let (data, min_v, max_v) = extract_cropped_f32(tg, target_crop);
-                writer.write_f32(
-                    &format!("monthly/{num}/temperature"),
-                    "temperature",
-                    "degC",
-                    target_dims,
-                    Some(m),
-                    (&data, min_v, max_v),
-                )?;
-            }
-
-            if wants(ExportMonthlyLayer::Precipitation)
-                && let Some(pg) = month_precip_ref
-            {
-                let (data, min_v, max_v) = extract_cropped_f32(pg, target_crop);
-                writer.write_f32(
-                    &format!("monthly/{num}/precipitation"),
-                    "precipitation",
-                    "mm/month",
-                    target_dims,
-                    Some(m),
-                    (&data, min_v, max_v),
-                )?;
-            }
-
-            if let (Some(storage), Some(tg), Some(pg)) =
-                (soil_storage.as_mut(), month_temp_ref, month_precip_ref)
-            {
-                let (sm_grid, runoff_grid) = step_soil_bucket_month(
-                    storage,
-                    target_grid,
-                    tg,
-                    pg,
-                    m,
-                    src.params,
-                    &hydro_cfg,
-                )?;
-                if wants(ExportMonthlyLayer::SoilMoisture) {
-                    let (data, min_v, max_v) = extract_cropped_f32(&sm_grid, target_crop);
-                    writer.write_f32(
-                        &format!("monthly/{num}/soil_moisture"),
-                        "soil_moisture",
-                        "0..1",
-                        target_dims,
-                        Some(m),
-                        (&data, min_v, max_v),
-                    )?;
-                }
-                if wants(ExportMonthlyLayer::Runoff) {
-                    let (data, min_v, max_v) = extract_cropped_f32(&runoff_grid, target_crop);
-                    writer.write_f32(
-                        &format!("monthly/{num}/runoff"),
-                        "runoff",
-                        "mm/month",
-                        target_dims,
-                        Some(m),
-                        (&data, min_v, max_v),
-                    )?;
-                }
-            }
-
-            if wants(ExportMonthlyLayer::WindU) {
-                let (data, min_v, max_v) = sample_sim_field_to_target(
-                    &climate.atmosphere.wind_u_monthly_mps[m],
-                    target_grid,
-                    target_crop,
-                    req.bundle_resolution,
-                );
-                writer.write_f32(
-                    &format!("monthly/{num}/wind_u"),
-                    "wind_u",
-                    "m/s",
-                    target_dims,
-                    Some(m),
-                    (&data, min_v, max_v),
-                )?;
-            }
-
-            if wants(ExportMonthlyLayer::WindV) {
-                let (data, min_v, max_v) = sample_sim_field_to_target(
-                    &climate.atmosphere.wind_v_monthly_mps[m],
-                    target_grid,
-                    target_crop,
-                    req.bundle_resolution,
-                );
-                writer.write_f32(
-                    &format!("monthly/{num}/wind_v"),
-                    "wind_v",
-                    "m/s",
-                    target_dims,
-                    Some(m),
-                    (&data, min_v, max_v),
-                )?;
-            }
-
-            if wants(ExportMonthlyLayer::Sst) || wants(ExportMonthlyLayer::SeaIceMask) {
-                let (sst_data, min_v, max_v) = sample_sim_field_to_target(
-                    &climate.ocean.sst_monthly_c[m],
-                    target_grid,
-                    target_crop,
-                    req.bundle_resolution,
-                );
-                if wants(ExportMonthlyLayer::Sst) {
-                    writer.write_f32(
-                        &format!("monthly/{num}/sst"),
-                        "sst",
-                        "degC",
-                        target_dims,
-                        Some(m),
-                        (&sst_data, min_v, max_v),
-                    )?;
-                }
-                if wants(ExportMonthlyLayer::SeaIceMask) {
-                    let tw = target_grid.width();
-                    let elev_slice = target_grid.as_slice();
-                    let sst_slice = sst_data.as_ref();
-                    let mut ice = vec![0_u8; target_crop.width * target_crop.height];
-                    ice.par_chunks_exact_mut(target_crop.width)
-                        .enumerate()
-                        .for_each(|(dy, dst_row)| {
-                            let elev_row = (target_crop.y0 + dy) * tw;
-                            let sst_row = dy * target_crop.width;
-                            for (dx, dst) in dst_row.iter_mut().enumerate() {
-                                let x = (target_crop.x0 + dx) % tw;
-                                let is_ocean = elev_slice[elev_row + x] < 0.0;
-                                *dst = u8::from(is_ocean && is_sea_ice(sst_slice[sst_row + dx]));
-                            }
-                        });
-                    writer.write_u8(
-                        &format!("monthly/{num}/sea_ice_mask"),
-                        "sea_ice_mask",
-                        "bool_u8",
-                        target_dims,
-                        Some(m),
-                        &ice,
-                    )?;
-                }
-            }
-
-            if let Some((ref data, min_v, max_v)) = static_curr_u {
-                writer.write_f32(
-                    &format!("monthly/{num}/ocean_current_u"),
-                    "ocean_current_u",
-                    "m/s",
-                    target_dims,
-                    Some(m),
-                    (data, min_v, max_v),
-                )?;
-            }
-
-            if let Some((ref data, min_v, max_v)) = static_curr_v {
-                writer.write_f32(
-                    &format!("monthly/{num}/ocean_current_v"),
-                    "ocean_current_v",
-                    "m/s",
-                    target_dims,
-                    Some(m),
-                    (data, min_v, max_v),
-                )?;
-            }
-        }
-    }
+    write_bundle_static_layers(elev, products, edit_crop, bounds, req, &mut writer)?;
+    write_bundle_monthly_layers(src, climate, elev, edit_crop, sim_crop, req, &mut writer)?;
 
     let manifest = GameBundleManifest {
         schema_version: 1,
@@ -716,6 +389,412 @@ pub(super) fn write_game_data_bundle(
         .sink
         .write_entry("manifest.json", &manifest_bytes, false)?;
     Ok(())
+}
+
+fn write_bundle_static_layers(
+    elev: &Grid<f32>,
+    products: &crate::EditProducts,
+    edit_crop: crate::project::CropPixels,
+    bounds: GeoCropBounds,
+    req: &ExportRequest,
+    writer: &mut BundleWriter<'_>,
+) -> Result<(), EngineError> {
+    let edit_dims = (edit_crop.width, edit_crop.height);
+    let (elev_data, min_m, max_m) = extract_cropped_f32(elev, edit_crop);
+    writer.write_f32(
+        "static/elevation",
+        "elevation",
+        "m",
+        edit_dims,
+        None,
+        (&elev_data, min_m, max_m),
+    )?;
+    drop(elev_data);
+
+    let water_mask = build_water_mask_cropped(elev, &products.hydrology.lake_mask, edit_crop);
+    writer.write_u8(
+        "static/land_ocean_lake_mask",
+        "land_ocean_lake_mask",
+        "id",
+        edit_dims,
+        None,
+        &water_mask,
+    )?;
+    drop(water_mask);
+
+    for (path, layer, grid) in [
+        ("static/biome", "biome", &products.classification.biome),
+        ("static/koppen", "koppen", &products.classification.koppen),
+        ("static/zone", "zone", &products.classification.zone),
+    ] {
+        let data = extract_cropped_u8(grid, edit_crop);
+        writer.write_u8(path, layer, "id", edit_dims, None, &data)?;
+    }
+
+    let (q_data, q_min, q_max) = extract_cropped_f32(&products.hydrology.discharge_m3ps, edit_crop);
+    writer.write_f32(
+        "static/discharge",
+        "discharge",
+        "m3/s",
+        edit_dims,
+        None,
+        (&q_data, q_min, q_max),
+    )?;
+    drop(q_data);
+
+    let flow_dir = extract_cropped_u8(&products.hydrology.flow_dir, edit_crop);
+    writer.write_u8(
+        "static/flow_dir",
+        "flow_dir",
+        "d8_id",
+        edit_dims,
+        None,
+        &flow_dir,
+    )?;
+
+    if req.include_rivers_json {
+        write_bundle_rivers_json(products, edit_crop, bounds, req.crop.is_some(), writer)?;
+    }
+    Ok(())
+}
+
+fn write_bundle_rivers_json(
+    products: &crate::EditProducts,
+    edit_crop: crate::project::CropPixels,
+    bounds: GeoCropBounds,
+    has_crop: bool,
+    writer: &mut BundleWriter<'_>,
+) -> Result<(), EngineError> {
+    let raw_network = products
+        .hydrology
+        .extract_river_polylines(DEFAULT_RIVER_MIN_DISCHARGE_M3PS);
+    let network = if has_crop {
+        clip_river_network_to_crop(&raw_network, bounds)
+    } else {
+        raw_network
+    };
+    let rivers_bytes =
+        serde_json::to_vec_pretty(&network).map_err(|err| EngineError::ExportFailed {
+            detail: format!("failed to serialize rivers.json: {err}"),
+        })?;
+    writer
+        .sink
+        .write_entry("static/rivers.json", &rivers_bytes, false)?;
+    writer.files.push(BundleFileEntry {
+        path: "static/rivers.json".to_string(),
+        layer: "rivers".to_string(),
+        dtype: "json_polylines",
+        units: "deg_m3ps",
+        width: edit_crop.width,
+        height: edit_crop.height,
+        min: network.min_discharge_m3ps,
+        max: network.max_discharge_m3ps,
+        month: None,
+    });
+    Ok(())
+}
+
+struct MonthlyBundleCtx<'a> {
+    src: &'a ExportSource<'a>,
+    climate: &'a SimClimate,
+    target_grid: &'a Grid<f32>,
+    target_crop: crate::project::CropPixels,
+    req: &'a ExportRequest,
+    hydro_cfg: HydrologyConfig,
+}
+
+fn write_bundle_monthly_layers(
+    src: &ExportSource<'_>,
+    climate: &SimClimate,
+    elev: &Grid<f32>,
+    edit_crop: crate::project::CropPixels,
+    sim_crop: crate::project::CropPixels,
+    req: &ExportRequest,
+    writer: &mut BundleWriter<'_>,
+) -> Result<(), EngineError> {
+    if req.monthly_layers.is_empty() {
+        return Ok(());
+    }
+    let wants = |layer: ExportMonthlyLayer| req.monthly_layers.contains(&layer);
+    let needs_soil_or_runoff =
+        wants(ExportMonthlyLayer::SoilMoisture) || wants(ExportMonthlyLayer::Runoff);
+
+    let (target_grid, target_crop) = match req.bundle_resolution {
+        BundleResolution::EditGrid => (elev, edit_crop),
+        BundleResolution::SimGrid => (&climate.sim_elevation_m, sim_crop),
+    };
+    let hydro_cfg = HydrologyConfig::default();
+    let mut soil_storage = if needs_soil_or_runoff {
+        Some(spinup_soil_bucket(src, climate, target_grid, &hydro_cfg)?)
+    } else {
+        None
+    };
+
+    let static_curr_u = wants(ExportMonthlyLayer::OceanCurrentU).then(|| {
+        sample_sim_field_to_target(
+            &climate.ocean.current_u_mps,
+            target_grid,
+            target_crop,
+            req.bundle_resolution,
+        )
+    });
+    let static_curr_v = wants(ExportMonthlyLayer::OceanCurrentV).then(|| {
+        sample_sim_field_to_target(
+            &climate.ocean.current_v_mps,
+            target_grid,
+            target_crop,
+            req.bundle_resolution,
+        )
+    });
+
+    let ctx = MonthlyBundleCtx {
+        src,
+        climate,
+        target_grid,
+        target_crop,
+        req,
+        hydro_cfg,
+    };
+    for (m, num) in MONTH_NUMS.iter().enumerate() {
+        write_bundle_single_month(
+            &ctx,
+            m,
+            num,
+            soil_storage.as_deref_mut(),
+            static_curr_u.as_ref(),
+            static_curr_v.as_ref(),
+            writer,
+        )?;
+    }
+    Ok(())
+}
+
+type SampledField<'a> = (Cow<'a, [f32]>, f32, f32);
+
+fn write_bundle_single_month(
+    ctx: &MonthlyBundleCtx<'_>,
+    m: usize,
+    num: &str,
+    soil_storage: Option<&mut [f64]>,
+    static_curr_u: Option<&SampledField<'_>>,
+    static_curr_v: Option<&SampledField<'_>>,
+    writer: &mut BundleWriter<'_>,
+) -> Result<(), EngineError> {
+    let wants = |layer: ExportMonthlyLayer| ctx.req.monthly_layers.contains(&layer);
+    let needs_soil_or_runoff =
+        wants(ExportMonthlyLayer::SoilMoisture) || wants(ExportMonthlyLayer::Runoff);
+    let target_dims = (ctx.target_crop.width, ctx.target_crop.height);
+
+    let month_temp = if wants(ExportMonthlyLayer::Temperature) || needs_soil_or_runoff {
+        Some(match ctx.req.bundle_resolution {
+            BundleResolution::EditGrid => ctx.src.edit_temp_month_c(m)?,
+            BundleResolution::SimGrid => {
+                Cow::Borrowed(&ctx.climate.temperature.surface_temp_monthly_c[m])
+            }
+        })
+    } else {
+        None
+    };
+    let month_precip = if wants(ExportMonthlyLayer::Precipitation) || needs_soil_or_runoff {
+        Some(match ctx.req.bundle_resolution {
+            BundleResolution::EditGrid => ctx.src.edit_precip_month_mm(m)?,
+            BundleResolution::SimGrid => {
+                Cow::Borrowed(&ctx.climate.moisture.precip_synoptic_monthly_mm[m])
+            }
+        })
+    } else {
+        None
+    };
+
+    if wants(ExportMonthlyLayer::Temperature)
+        && let Some(tg) = month_temp.as_deref()
+    {
+        let (data, min_v, max_v) = extract_cropped_f32(tg, ctx.target_crop);
+        writer.write_f32(
+            &format!("monthly/{num}/temperature"),
+            "temperature",
+            "degC",
+            target_dims,
+            Some(m),
+            (&data, min_v, max_v),
+        )?;
+    }
+    if wants(ExportMonthlyLayer::Precipitation)
+        && let Some(pg) = month_precip.as_deref()
+    {
+        let (data, min_v, max_v) = extract_cropped_f32(pg, ctx.target_crop);
+        writer.write_f32(
+            &format!("monthly/{num}/precipitation"),
+            "precipitation",
+            "mm/month",
+            target_dims,
+            Some(m),
+            (&data, min_v, max_v),
+        )?;
+    }
+    if let (Some(storage), Some(tg), Some(pg)) =
+        (soil_storage, month_temp.as_deref(), month_precip.as_deref())
+    {
+        write_bundle_month_soil(ctx, m, num, storage, tg, pg, writer)?;
+    }
+    write_bundle_month_atmosphere_ocean(ctx, m, num, static_curr_u, static_curr_v, writer)
+}
+
+fn write_bundle_month_soil(
+    ctx: &MonthlyBundleCtx<'_>,
+    m: usize,
+    num: &str,
+    storage: &mut [f64],
+    tg: &Grid<f32>,
+    pg: &Grid<f32>,
+    writer: &mut BundleWriter<'_>,
+) -> Result<(), EngineError> {
+    let wants = |layer: ExportMonthlyLayer| ctx.req.monthly_layers.contains(&layer);
+    let target_dims = (ctx.target_crop.width, ctx.target_crop.height);
+    let (sm_grid, runoff_grid) = step_soil_bucket_month(
+        storage,
+        ctx.target_grid,
+        tg,
+        pg,
+        m,
+        ctx.src.params,
+        &ctx.hydro_cfg,
+    )?;
+    if wants(ExportMonthlyLayer::SoilMoisture) {
+        let (data, min_v, max_v) = extract_cropped_f32(&sm_grid, ctx.target_crop);
+        writer.write_f32(
+            &format!("monthly/{num}/soil_moisture"),
+            "soil_moisture",
+            "0..1",
+            target_dims,
+            Some(m),
+            (&data, min_v, max_v),
+        )?;
+    }
+    if wants(ExportMonthlyLayer::Runoff) {
+        let (data, min_v, max_v) = extract_cropped_f32(&runoff_grid, ctx.target_crop);
+        writer.write_f32(
+            &format!("monthly/{num}/runoff"),
+            "runoff",
+            "mm/month",
+            target_dims,
+            Some(m),
+            (&data, min_v, max_v),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_bundle_month_atmosphere_ocean(
+    ctx: &MonthlyBundleCtx<'_>,
+    m: usize,
+    num: &str,
+    static_curr_u: Option<&SampledField<'_>>,
+    static_curr_v: Option<&SampledField<'_>>,
+    writer: &mut BundleWriter<'_>,
+) -> Result<(), EngineError> {
+    let wants = |layer: ExportMonthlyLayer| ctx.req.monthly_layers.contains(&layer);
+    let target_dims = (ctx.target_crop.width, ctx.target_crop.height);
+
+    for (layer_enum, name, field) in [
+        (
+            ExportMonthlyLayer::WindU,
+            "wind_u",
+            &ctx.climate.atmosphere.wind_u_monthly_mps[m],
+        ),
+        (
+            ExportMonthlyLayer::WindV,
+            "wind_v",
+            &ctx.climate.atmosphere.wind_v_monthly_mps[m],
+        ),
+    ] {
+        if wants(layer_enum) {
+            let (data, min_v, max_v) = sample_sim_field_to_target(
+                field,
+                ctx.target_grid,
+                ctx.target_crop,
+                ctx.req.bundle_resolution,
+            );
+            writer.write_f32(
+                &format!("monthly/{num}/{name}"),
+                name,
+                "m/s",
+                target_dims,
+                Some(m),
+                (&data, min_v, max_v),
+            )?;
+        }
+    }
+
+    if wants(ExportMonthlyLayer::Sst) || wants(ExportMonthlyLayer::SeaIceMask) {
+        let (sst_data, min_v, max_v) = sample_sim_field_to_target(
+            &ctx.climate.ocean.sst_monthly_c[m],
+            ctx.target_grid,
+            ctx.target_crop,
+            ctx.req.bundle_resolution,
+        );
+        if wants(ExportMonthlyLayer::Sst) {
+            writer.write_f32(
+                &format!("monthly/{num}/sst"),
+                "sst",
+                "degC",
+                target_dims,
+                Some(m),
+                (&sst_data, min_v, max_v),
+            )?;
+        }
+        if wants(ExportMonthlyLayer::SeaIceMask) {
+            let ice =
+                build_sea_ice_mask_cropped(ctx.target_grid, ctx.target_crop, sst_data.as_ref());
+            writer.write_u8(
+                &format!("monthly/{num}/sea_ice_mask"),
+                "sea_ice_mask",
+                "bool_u8",
+                target_dims,
+                Some(m),
+                &ice,
+            )?;
+        }
+    }
+
+    for (name, sampled) in [
+        ("ocean_current_u", static_curr_u),
+        ("ocean_current_v", static_curr_v),
+    ] {
+        if let Some((data, min_v, max_v)) = sampled {
+            writer.write_f32(
+                &format!("monthly/{num}/{name}"),
+                name,
+                "m/s",
+                target_dims,
+                Some(m),
+                (data, *min_v, *max_v),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn build_sea_ice_mask_cropped(
+    target_grid: &Grid<f32>,
+    crop: crate::project::CropPixels,
+    sst_slice: &[f32],
+) -> Vec<u8> {
+    let tw = target_grid.width();
+    let elev_slice = target_grid.as_slice();
+    let mut ice = vec![0_u8; crop.width * crop.height];
+    ice.par_chunks_exact_mut(crop.width)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let elev_row = (crop.y0 + dy) * tw;
+            let sst_row = dy * crop.width;
+            for (dx, dst) in dst_row.iter_mut().enumerate() {
+                let x = (crop.x0 + dx) % tw;
+                let is_ocean = elev_slice[elev_row + x] < 0.0;
+                *dst = u8::from(is_ocean && is_sea_ice(sst_slice[sst_row + dx]));
+            }
+        });
+    ice
 }
 
 /// Clips river polylines to `bounds`, splitting into contiguous sub-polylines inside the crop
@@ -901,6 +980,25 @@ fn step_soil_bucket_month(
     ))
 }
 
+const D8_TABLE: [(u8, &str, isize, isize); 9] = [
+    (0, "N", 0, -1),
+    (1, "NE", 1, -1),
+    (2, "E", 1, 0),
+    (3, "SE", 1, 1),
+    (4, "S", 0, 1),
+    (5, "SW", -1, 1),
+    (6, "W", -1, 0),
+    (7, "NW", -1, -1),
+    (255, "SINK_OR_OCEAN", 0, 0),
+];
+
+const WATER_MASK_TABLE: [(u8, &str, [u8; 3]); 4] = [
+    (0, "OCEAN", [18, 52, 102]),
+    (1, "LAND", [120, 166, 92]),
+    (2, "FRESHWATER_LAKE", [42, 138, 212]),
+    (3, "ENDORHEIC_LAKE", [54, 174, 178]),
+];
+
 fn build_lookup_tables() -> BundleLookupTables {
     let biomes = (0..=Biome::MAX_ID)
         .filter_map(|id| {
@@ -911,7 +1009,6 @@ fn build_lookup_tables() -> BundleLookupTables {
             })
         })
         .collect();
-
     let koppen = (0..=KoppenClass::MAX_ID)
         .filter_map(|id| {
             KoppenClass::from_id(id).map(|k| LookupEntry {
@@ -921,7 +1018,6 @@ fn build_lookup_tables() -> BundleLookupTables {
             })
         })
         .collect();
-
     let zones = (0..=ClimateZone::MAX_ID)
         .filter_map(|id| {
             ClimateZone::from_id(id).map(|z| LookupEntry {
@@ -931,86 +1027,23 @@ fn build_lookup_tables() -> BundleLookupTables {
             })
         })
         .collect();
-
-    let water_mask = vec![
-        LookupEntry {
-            id: 0,
-            code: "OCEAN".to_string(),
-            rgb: [18, 52, 102],
-        },
-        LookupEntry {
-            id: 1,
-            code: "LAND".to_string(),
-            rgb: [120, 166, 92],
-        },
-        LookupEntry {
-            id: 2,
-            code: "FRESHWATER_LAKE".to_string(),
-            rgb: [42, 138, 212],
-        },
-        LookupEntry {
-            id: 3,
-            code: "ENDORHEIC_LAKE".to_string(),
-            rgb: [54, 174, 178],
-        },
-    ];
-
-    let d8_flow_dir = vec![
-        D8Entry {
-            id: 0,
-            direction: "N",
-            dx: 0,
-            dy: -1,
-        },
-        D8Entry {
-            id: 1,
-            direction: "NE",
-            dx: 1,
-            dy: -1,
-        },
-        D8Entry {
-            id: 2,
-            direction: "E",
-            dx: 1,
-            dy: 0,
-        },
-        D8Entry {
-            id: 3,
-            direction: "SE",
-            dx: 1,
-            dy: 1,
-        },
-        D8Entry {
-            id: 4,
-            direction: "S",
-            dx: 0,
-            dy: 1,
-        },
-        D8Entry {
-            id: 5,
-            direction: "SW",
-            dx: -1,
-            dy: 1,
-        },
-        D8Entry {
-            id: 6,
-            direction: "W",
-            dx: -1,
-            dy: 0,
-        },
-        D8Entry {
-            id: 7,
-            direction: "NW",
-            dx: -1,
-            dy: -1,
-        },
-        D8Entry {
-            id: 255,
-            direction: "SINK_OR_OCEAN",
-            dx: 0,
-            dy: 0,
-        },
-    ];
+    let water_mask = WATER_MASK_TABLE
+        .into_iter()
+        .map(|(id, code, rgb)| LookupEntry {
+            id,
+            code: code.to_string(),
+            rgb,
+        })
+        .collect();
+    let d8_flow_dir = D8_TABLE
+        .into_iter()
+        .map(|(id, direction, dx, dy)| D8Entry {
+            id,
+            direction,
+            dx,
+            dy,
+        })
+        .collect();
 
     BundleLookupTables {
         biomes,

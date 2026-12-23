@@ -85,6 +85,168 @@ pub(crate) struct ImageDiffMetrics {
     pub changed_pixel_fraction: f64,
 }
 
+/// Annual Smith-Barstad precipitation panel shared by Earth and fantasy atlases.
+fn draw_precip_panel(
+    img: &mut RgbaImage,
+    run: &WorldRun,
+    col: u32,
+    row: u32,
+    n: u32,
+) -> (u32, u32) {
+    let (edit_w, edit_h) = (run.edit.width(), run.edit.height());
+    let title = format!("{n}. ANNUAL PRECIPITATION ({edit_w}X{edit_h} SMITH-BARSTAD)");
+    let (ox, oy) = open_panel(img, col, row, &title);
+    render_scalar_on_land_map(
+        img,
+        (ox, oy),
+        &run.hydro.annual_precip_mm,
+        &run.edit,
+        precip_annual_color,
+        0.88,
+    );
+    draw_precip_annual_colorbar(img, ox, oy + MAP_H + 6, MAP_W);
+    (ox, oy)
+}
+
+/// Hillshaded biomes + rivers & lakes panel shared by Earth and fantasy atlases.
+fn draw_biome_panel(
+    img: &mut RgbaImage,
+    run: &WorldRun,
+    report: &WorldReport,
+    col: u32,
+    row: u32,
+    n: u32,
+) {
+    let (edit_w, edit_h) = (run.edit.width(), run.edit.height());
+    let title = format!("{n}. BIOMES + RIVERS & LAKES ({edit_w}X{edit_h})");
+    let (ox, oy) = open_panel(img, col, row, &title);
+    render_shaded_biome_with_lakes(
+        img,
+        ox,
+        oy,
+        &run.edit_classes.biome,
+        &run.hydro.lake_mask,
+        &run.edit,
+    );
+    draw_river_network(img, ox, oy, &run.hydro);
+    draw_caption(
+        img,
+        ox,
+        oy,
+        &format!(
+            "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
+            report.biome_class_count,
+            report.freshwater_lake_count,
+            report.endorheic_lake_count,
+            report.max_discharge_m3ps
+        ),
+    );
+}
+
+fn draw_earth_atlas_panels(
+    img: &mut RgbaImage,
+    run: &WorldRun,
+    report: &WorldReport,
+    refs: EarthOverlayRefs<'_>,
+) {
+    // Panel (2, 0): Annual Precipitation (Smith-Barstad Downscaled) + Landmarks
+    let (ox, oy) = draw_precip_panel(img, run, 2, 0, 3);
+    draw_landmarks(img, ox, oy, refs.landmarks);
+
+    // Panel (0, 1): Modeled Ecological Biomes + Rivers & Lakes (High-Res Hillshaded)
+    draw_biome_panel(img, run, report, 0, 1, 4);
+
+    // Panel (1, 1): Modeled Köppen-Geiger (Sim Grid) + Landmarks
+    let mod_k_title = format!(
+        "5. MODELED KOPPEN-GEIGER ({}X{})",
+        run.sim_classes.koppen.width(),
+        run.sim_classes.koppen.height()
+    );
+    let (ox, oy) = open_panel(img, 1, 1, &mod_k_title);
+    render_categorical_map(img, ox, oy, &run.sim_classes.koppen, koppen_color);
+    draw_landmarks(img, ox, oy, refs.landmarks);
+    let score_caption = if let Some(score) = refs.koppen_score {
+        format!(
+            "VS REF: TOLERANT {:.1}% | ZONE {:.1}% | EXACT {:.1}% ({} CLASSES)",
+            score.tolerant_koppen_area_pct,
+            score.exact_zone_area_pct,
+            score.exact_koppen_area_pct,
+            report.koppen_class_count
+        )
+    } else {
+        format!(
+            "{}/30 LAND CLASSES (NON-180X90 SIM GRID; REF SCORE COMPUTED AT 180X90)",
+            report.koppen_class_count
+        )
+    };
+    draw_caption(img, ox, oy, &score_caption);
+
+    // Panel (2, 1): Earth Reference Köppen-Geiger (180x90) + Landmarks
+    let ref_title = format!(
+        "6. REF KOPPEN-GEIGER ({}X{}) + {} LANDMARKS",
+        refs.koppen.width(),
+        refs.koppen.height(),
+        refs.landmarks.len()
+    );
+    let (ox, oy) = open_panel(img, 2, 1, &ref_title);
+    render_categorical_map(img, ox, oy, refs.koppen, koppen_color);
+    draw_landmarks(img, ox, oy, refs.landmarks);
+    draw_caption(
+        img,
+        ox,
+        oy,
+        &format!(
+            "{} REF LAND CLASSES + OCEAN (YELLOW DOTS = MACRO LANDMARKS)",
+            refs.koppen_class_count
+        ),
+    );
+}
+
+fn draw_fantasy_atlas_panels(
+    img: &mut RgbaImage,
+    run: &WorldRun,
+    report: &WorldReport,
+) -> Result<()> {
+    let temp_jul_edit = run.climate.temperature.downscale_month_c(6, &run.edit)?;
+    let jul_title = format!(
+        "3. JULY SURFACE TEMP ({}X{} DOWNSCALED)",
+        run.edit.width(),
+        run.edit.height()
+    );
+    let (ox, oy) = open_panel(img, 2, 0, &jul_title);
+    render_scalar_on_land_map(
+        img,
+        (ox, oy),
+        &temp_jul_edit,
+        &run.edit,
+        temperature_color,
+        0.85,
+    );
+    draw_temperature_colorbar(img, ox, oy + MAP_H + 6, MAP_W);
+
+    draw_precip_panel(img, run, 0, 1, 4);
+
+    let koppen_title = format!(
+        "5. MODELED KOPPEN-GEIGER ({}X{})",
+        run.edit.width(),
+        run.edit.height()
+    );
+    let (ox, oy) = open_panel(img, 1, 1, &koppen_title);
+    render_categorical_map(img, ox, oy, &run.edit_classes.koppen, koppen_color);
+    draw_caption(
+        img,
+        ox,
+        oy,
+        &format!(
+            "{}/30 KOPPEN-GEIGER LAND CLASSES (PEEL/BECK RULES ON DOWNSCALED T & P)",
+            report.koppen_class_count
+        ),
+    );
+
+    draw_biome_panel(img, run, report, 2, 1, 6);
+    Ok(())
+}
+
 /// Renders a 2x3 multi-panel Stage 1.5 visual atlas and saves it to `out_path`.
 pub(crate) fn render_world_atlas(
     run: &WorldRun,
@@ -92,14 +254,6 @@ pub(crate) fn render_world_atlas(
     earth_refs: Option<EarthOverlayRefs<'_>>,
     out_path: &Path,
 ) -> Result<()> {
-    let WorldRun {
-        edit: edit_elev,
-        climate,
-        sim_classes,
-        edit_classes,
-        hydro: hydrology,
-        ..
-    } = run;
     let canvas_w = MARGIN * 2 + PANEL_W * 3 + GUTTER * 2;
     let canvas_h = MARGIN * 2 + HEADER_H + PANEL_H * 2 + GUTTER;
     let mut img = RgbaImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
@@ -115,7 +269,6 @@ pub(crate) fn render_world_atlas(
         1,
         TEXT_MUTED,
     );
-
     let stats_line = format!(
         "LAND: {:.1}% | TEMP: {:.1}C | PRECIP: {:.0} MM/YR | BIOMES: {}/14",
         report.land_fraction * 100.0,
@@ -132,69 +285,28 @@ pub(crate) fn render_world_atlas(
         TEXT_ACCENT,
     );
 
-    let annual_sst = climate.ocean.annual_mean_sst_c();
-    let (edit_w, edit_h) = (edit_elev.width(), edit_elev.height());
-
-    // Annual Smith-Barstad precipitation panel (shared by Earth and fantasy layouts).
-    let draw_precip_panel = |img: &mut RgbaImage, col: u32, row: u32, n: u32| {
-        let title = format!("{n}. ANNUAL PRECIPITATION ({edit_w}X{edit_h} SMITH-BARSTAD)");
-        let (ox, oy) = open_panel(img, col, row, &title);
-        render_scalar_on_land_map(
-            img,
-            (ox, oy),
-            &hydrology.annual_precip_mm,
-            edit_elev,
-            precip_annual_color,
-            0.88,
-        );
-        draw_precip_annual_colorbar(img, ox, oy + MAP_H + 6, MAP_W);
-        (ox, oy)
-    };
-    // Hillshaded biomes + rivers & lakes panel (shared by Earth and fantasy layouts).
-    let draw_biome_panel = |img: &mut RgbaImage, col: u32, row: u32, n: u32| {
-        let title = format!("{n}. BIOMES + RIVERS & LAKES ({edit_w}X{edit_h})");
-        let (ox, oy) = open_panel(img, col, row, &title);
-        render_shaded_biome_with_lakes(
-            img,
-            ox,
-            oy,
-            &edit_classes.biome,
-            &hydrology.lake_mask,
-            edit_elev,
-        );
-        draw_river_network(img, ox, oy, hydrology);
-        draw_caption(
-            img,
-            ox,
-            oy,
-            &format!(
-                "{}/14 BIOMES | LAKES: {} FRESH, {} ENDORHEIC | MAX Q: {:.0} M3/S",
-                report.biome_class_count,
-                report.freshwater_lake_count,
-                report.endorheic_lake_count,
-                report.max_discharge_m3ps
-            ),
-        );
-    };
-
     // Panel (0, 0): Full-resolution elevation + hillshade
     let edit_title = format!(
         "1. ELEVATION + HILLSHADE ({}X{})",
-        edit_elev.width(),
-        edit_elev.height()
+        run.edit.width(),
+        run.edit.height()
     );
     let (ox, oy) = open_panel(&mut img, 0, 0, &edit_title);
-    render_elevation_map(&mut img, ox, oy, edit_elev);
+    render_elevation_map(&mut img, ox, oy, &run.edit);
     draw_elevation_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
     // Panel (1, 0): Annual Mean SST + Surface Ocean Currents
+    let annual_sst = run.climate.ocean.annual_mean_sst_c();
     let (ox, oy) = open_panel(&mut img, 1, 0, "2. ANNUAL MEAN SST + OCEAN CURRENTS");
-    render_sst_map(&mut img, ox, oy, &annual_sst, &climate.ocean_mask);
+    render_sst_map(&mut img, ox, oy, &annual_sst, &run.climate.ocean_mask);
     draw_vector_field(
         &mut img,
         (ox, oy),
-        (&climate.ocean.current_u_mps, &climate.ocean.current_v_mps),
-        Some(&climate.ocean_mask),
+        (
+            &run.climate.ocean.current_u_mps,
+            &run.climate.ocean.current_v_mps,
+        ),
+        Some(&run.climate.ocean_mask),
         (0.015, 0.35),
         VECTOR_COLOR,
     );
@@ -204,96 +316,9 @@ pub(crate) fn render_world_atlas(
     draw_sst_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
 
     if let Some(refs) = earth_refs {
-        // Panel (2, 0): Annual Precipitation (Smith-Barstad Downscaled) + Landmarks
-        let (ox, oy) = draw_precip_panel(&mut img, 2, 0, 3);
-        draw_landmarks(&mut img, ox, oy, refs.landmarks);
-
-        // Panel (0, 1): Modeled Ecological Biomes + Rivers & Lakes (High-Res Hillshaded)
-        draw_biome_panel(&mut img, 0, 1, 4);
-
-        // Panel (1, 1): Modeled Köppen-Geiger (Sim Grid) + Landmarks
-        let mod_k_title = format!(
-            "5. MODELED KOPPEN-GEIGER ({}X{})",
-            sim_classes.koppen.width(),
-            sim_classes.koppen.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 1, 1, &mod_k_title);
-        render_categorical_map(&mut img, ox, oy, &sim_classes.koppen, koppen_color);
-        draw_landmarks(&mut img, ox, oy, refs.landmarks);
-        let score_caption = if let Some(score) = refs.koppen_score {
-            format!(
-                "VS REF: TOLERANT {:.1}% | ZONE {:.1}% | EXACT {:.1}% ({} CLASSES)",
-                score.tolerant_koppen_area_pct,
-                score.exact_zone_area_pct,
-                score.exact_koppen_area_pct,
-                report.koppen_class_count
-            )
-        } else {
-            format!(
-                "{}/30 LAND CLASSES (NON-180X90 SIM GRID; REF SCORE COMPUTED AT 180X90)",
-                report.koppen_class_count
-            )
-        };
-        draw_caption(&mut img, ox, oy, &score_caption);
-
-        // Panel (2, 1): Earth Reference Köppen-Geiger (180x90) + Landmarks
-        let ref_title = format!(
-            "6. REF KOPPEN-GEIGER ({}X{}) + {} LANDMARKS",
-            refs.koppen.width(),
-            refs.koppen.height(),
-            refs.landmarks.len()
-        );
-        let (ox, oy) = open_panel(&mut img, 2, 1, &ref_title);
-        render_categorical_map(&mut img, ox, oy, refs.koppen, koppen_color);
-        draw_landmarks(&mut img, ox, oy, refs.landmarks);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            &format!(
-                "{} REF LAND CLASSES + OCEAN (YELLOW DOTS = MACRO LANDMARKS)",
-                refs.koppen_class_count
-            ),
-        );
+        draw_earth_atlas_panels(&mut img, run, report, refs);
     } else {
-        // Fantasy worlds: Temp, Precip, Köppen, Biomes (all high-res 512x256)
-        let temp_jul_edit = climate.temperature.downscale_month_c(6, edit_elev)?;
-        let jul_title = format!(
-            "3. JULY SURFACE TEMP ({}X{} DOWNSCALED)",
-            edit_elev.width(),
-            edit_elev.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 2, 0, &jul_title);
-        render_scalar_on_land_map(
-            &mut img,
-            (ox, oy),
-            &temp_jul_edit,
-            edit_elev,
-            temperature_color,
-            0.85,
-        );
-        draw_temperature_colorbar(&mut img, ox, oy + MAP_H + 6, MAP_W);
-
-        draw_precip_panel(&mut img, 0, 1, 4);
-
-        let koppen_title = format!(
-            "5. MODELED KOPPEN-GEIGER ({}X{})",
-            edit_elev.width(),
-            edit_elev.height()
-        );
-        let (ox, oy) = open_panel(&mut img, 1, 1, &koppen_title);
-        render_categorical_map(&mut img, ox, oy, &edit_classes.koppen, koppen_color);
-        draw_caption(
-            &mut img,
-            ox,
-            oy,
-            &format!(
-                "{}/30 KOPPEN-GEIGER LAND CLASSES (PEEL/BECK RULES ON DOWNSCALED T & P)",
-                report.koppen_class_count
-            ),
-        );
-
-        draw_biome_panel(&mut img, 2, 1, 6);
+        draw_fantasy_atlas_panels(&mut img, run, report)?;
     }
 
     img.save(out_path)
@@ -407,66 +432,31 @@ pub(crate) fn render_diff_png(
     })
 }
 
-/// Renders a 2x2 visual before/after comparison plate for hydraulic & thermal erosion:
-/// 1. Before elevation + Stage 5 rivers
-/// 2. After erosion + re-simulated Stage 5 rivers
-/// 3. Elevation delta heatmap (red = incised valleys, blue = deposited fans / uplift)
-/// 4. 1:1 native-resolution zoomed mountain crop (left = before, right = after)
-pub(crate) fn render_erosion_comparison_png(
+fn draw_erosion_overview_panel(
+    img: &mut RgbaImage,
+    col: u32,
     title: &str,
-    subtitle: &str,
-    before_elev: &Grid<f32>,
-    before_hydro: &HydrologyMaps,
-    after_elev: &Grid<f32>,
-    after_hydro: &HydrologyMaps,
-    out_path: &Path,
-) -> Result<()> {
-    let canvas_w = MARGIN * 2 + PANEL_W * 2 + GUTTER;
-    let canvas_h = MARGIN * 2 + HEADER_H + PANEL_H * 2 + GUTTER;
-    let mut img = RgbaImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
-
-    draw_text(&mut img, MARGIN, MARGIN, title, 2, TEXT_PRIMARY);
-    draw_text(&mut img, MARGIN, MARGIN + 24, subtitle, 1, TEXT_MUTED);
-
-    // Panel (0, 0): Before elevation + rivers
-    let (ox, oy) = open_panel(&mut img, 0, 0, "1. BEFORE EROSION (HILLSHADE + RIVERS)");
-    render_elevation_map(&mut img, ox, oy, before_elev);
-    draw_river_network(&mut img, ox, oy, before_hydro);
+    elev: &Grid<f32>,
+    hydro: &HydrologyMaps,
+) {
+    let (ox, oy) = open_panel(img, col, 0, title);
+    render_elevation_map(img, ox, oy, elev);
+    draw_river_network(img, ox, oy, hydro);
     draw_caption(
-        &mut img,
+        img,
         ox,
         oy,
         &format!(
             "LAKES: {} FRESH / {} ENDORHEIC | MAX Q: {:.0} M3/S",
-            before_hydro.stats.freshwater_lake_count,
-            before_hydro.stats.endorheic_lake_count,
-            before_hydro.stats.max_discharge_m3ps
+            hydro.stats.freshwater_lake_count,
+            hydro.stats.endorheic_lake_count,
+            hydro.stats.max_discharge_m3ps
         ),
     );
+}
 
-    // Panel (1, 0): After elevation + rivers
-    let (ox, oy) = open_panel(&mut img, 1, 0, "2. AFTER EROSION (HILLSHADE + RIVERS)");
-    render_elevation_map(&mut img, ox, oy, after_elev);
-    draw_river_network(&mut img, ox, oy, after_hydro);
-    draw_caption(
-        &mut img,
-        ox,
-        oy,
-        &format!(
-            "LAKES: {} FRESH / {} ENDORHEIC | MAX Q: {:.0} M3/S",
-            after_hydro.stats.freshwater_lake_count,
-            after_hydro.stats.endorheic_lake_count,
-            after_hydro.stats.max_discharge_m3ps
-        ),
-    );
-
-    // Panel (0, 1): Signed elevation delta (red = incision, blue = deposition/rebound)
-    let (ox, oy) = open_panel(
-        &mut img,
-        0,
-        1,
-        "3. ELEVATION DELTA (RED = CUT, BLUE = DEPOSIT)",
-    );
+fn draw_erosion_delta_panel(img: &mut RgbaImage, before_elev: &Grid<f32>, after_elev: &Grid<f32>) {
+    let (ox, oy) = open_panel(img, 0, 1, "3. ELEVATION DELTA (RED = CUT, BLUE = DEPOSIT)");
     let (gw, gh) = (before_elev.width(), before_elev.height());
     let mut max_abs_delta = 1.0_f32;
     for (&b, &a) in before_elev.as_slice().iter().zip(after_elev.as_slice()) {
@@ -479,7 +469,7 @@ pub(crate) fn render_erosion_comparison_png(
         reason = "channel values are clamped in 0..=255"
     )]
     let chan = |v: f32| v.clamp(0.0, 255.0) as u8;
-    render_map(&mut img, ox, oy, (gw, gh), |px, py, sx, sy| {
+    render_map(img, ox, oy, (gw, gh), |px, py, sx, sy| {
         let b = *before_elev.get(sx, sy);
         let a = *after_elev.get(sx, sy);
         let pixel = if b < 0.0 && a < 0.0 {
@@ -513,19 +503,21 @@ pub(crate) fn render_erosion_comparison_png(
         )
     });
     draw_caption(
-        &mut img,
+        img,
         ox,
         oy,
         &format!("PEAK ABS DELTA: {max_abs_delta:.0} M (COLOR SCALE +/-{scale:.0} M)"),
     );
+}
 
-    // Panel (1, 1): 1:1 native zoom around the highest-relief mountain region (left=before, right=after)
+fn draw_erosion_zoom_panel(img: &mut RgbaImage, before_elev: &Grid<f32>, after_elev: &Grid<f32>) {
     let (ox, oy) = open_panel(
-        &mut img,
+        img,
         1,
         1,
         "4. NATIVE 1:1 ZOOM (LEFT = BEFORE | RIGHT = AFTER)",
     );
+    let (gw, gh) = (before_elev.width(), before_elev.height());
     // Locate the peak cell on `before_elev` so the zoom always frames an interesting mountain range.
     let mut peak_x = gw / 2;
     let mut peak_y = gh / 2;
@@ -586,19 +578,57 @@ pub(crate) fn render_erosion_comparison_png(
             img.put_pixel(ox + px, oy + py, pixel);
         }
     }
-    // Draw vertical split divider down center of Panel 4.
     for py in 0..MAP_H {
         img.put_pixel(ox + MAP_W / 2, oy + py, Rgba([255, 224, 120, 255]));
     }
-    stroke_rect(&mut img, ox, oy, MAP_W, MAP_H, BORDER_COLOR);
+    stroke_rect(img, ox, oy, MAP_W, MAP_H, BORDER_COLOR);
     draw_caption(
-        &mut img,
+        img,
         ox,
         oy,
         &format!(
             "CENTERED ON PEAK ({peak_h:.0} M) AT ({peak_x}, {peak_y}) | NATIVE {gw}X{gh} CELLS"
         ),
     );
+}
+
+/// Renders a 2x2 visual before/after comparison plate for hydraulic & thermal erosion:
+/// 1. Before elevation + Stage 5 rivers
+/// 2. After erosion + re-simulated Stage 5 rivers
+/// 3. Elevation delta heatmap (red = incised valleys, blue = deposited fans / uplift)
+/// 4. 1:1 native-resolution zoomed mountain crop (left = before, right = after)
+pub(crate) fn render_erosion_comparison_png(
+    title: &str,
+    subtitle: &str,
+    before_elev: &Grid<f32>,
+    before_hydro: &HydrologyMaps,
+    after_elev: &Grid<f32>,
+    after_hydro: &HydrologyMaps,
+    out_path: &Path,
+) -> Result<()> {
+    let canvas_w = MARGIN * 2 + PANEL_W * 2 + GUTTER;
+    let canvas_h = MARGIN * 2 + HEADER_H + PANEL_H * 2 + GUTTER;
+    let mut img = RgbaImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
+
+    draw_text(&mut img, MARGIN, MARGIN, title, 2, TEXT_PRIMARY);
+    draw_text(&mut img, MARGIN, MARGIN + 24, subtitle, 1, TEXT_MUTED);
+
+    draw_erosion_overview_panel(
+        &mut img,
+        0,
+        "1. BEFORE EROSION (HILLSHADE + RIVERS)",
+        before_elev,
+        before_hydro,
+    );
+    draw_erosion_overview_panel(
+        &mut img,
+        1,
+        "2. AFTER EROSION (HILLSHADE + RIVERS)",
+        after_elev,
+        after_hydro,
+    );
+    draw_erosion_delta_panel(&mut img, before_elev, after_elev);
+    draw_erosion_zoom_panel(&mut img, before_elev, after_elev);
 
     img.save(out_path)
         .with_context(|| format!("failed to write erosion comparison {}", out_path.display()))?;

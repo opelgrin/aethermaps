@@ -947,34 +947,15 @@ pub(crate) fn classify_biome_from_stats(
                 Biome::Savanna
             }
         }
-        KoppenClass::Csa | KoppenClass::Csb | KoppenClass::Csc => {
-            if elev_m >= 2_800.0 && t_hot < 14.0 {
-                Biome::Alpine
-            } else if matches!(koppen, KoppenClass::Csb | KoppenClass::Csc)
-                && map >= 1_400.0
-                && t_hot < 22.0
-            {
-                Biome::TemperateRainforest
-            } else {
-                Biome::Mediterranean
-            }
-        }
-        KoppenClass::Cfa
+        KoppenClass::Csa
+        | KoppenClass::Csb
+        | KoppenClass::Csc
+        | KoppenClass::Cfa
         | KoppenClass::Cfb
         | KoppenClass::Cfc
         | KoppenClass::Cwa
         | KoppenClass::Cwb
-        | KoppenClass::Cwc => {
-            if elev_m >= 2_800.0 && t_hot < 14.0 {
-                Biome::Alpine
-            } else if map >= 1_500.0 && t_hot < 24.0 {
-                Biome::TemperateRainforest
-            } else if matches!(koppen, KoppenClass::Cfc | KoppenClass::Cwc) {
-                Biome::BorealForest
-            } else {
-                Biome::TemperateDeciduousForest
-            }
-        }
+        | KoppenClass::Cwc => classify_temperate_biome(koppen, map, t_hot, elev_m),
         KoppenClass::Dsc
         | KoppenClass::Dsd
         | KoppenClass::Dwc
@@ -992,20 +973,44 @@ pub(crate) fn classify_biome_from_stats(
         | KoppenClass::Dwa
         | KoppenClass::Dwb
         | KoppenClass::Dfa
-        | KoppenClass::Dfb => {
-            let mat = s.mean_annual_temp_c();
-            if elev_m >= 2_800.0 && t_hot < 14.0 {
-                Biome::Alpine
-            } else if map >= 1_500.0 && t_hot < 24.0 && mat >= 4.0 {
-                Biome::TemperateRainforest
-            } else if mat < 2.0 {
-                Biome::BorealForest
-            } else if map < 520.0 {
-                Biome::TemperateGrassland
-            } else {
-                Biome::TemperateDeciduousForest
-            }
+        | KoppenClass::Dfb => classify_continental_biome(s, map, t_hot, elev_m),
+    }
+}
+
+fn classify_temperate_biome(koppen: KoppenClass, map: f32, t_hot: f32, elev_m: f32) -> Biome {
+    if elev_m >= 2_800.0 && t_hot < 14.0 {
+        return Biome::Alpine;
+    }
+    if matches!(
+        koppen,
+        KoppenClass::Csa | KoppenClass::Csb | KoppenClass::Csc
+    ) {
+        if matches!(koppen, KoppenClass::Csb | KoppenClass::Csc) && map >= 1_400.0 && t_hot < 22.0 {
+            Biome::TemperateRainforest
+        } else {
+            Biome::Mediterranean
         }
+    } else if map >= 1_500.0 && t_hot < 24.0 {
+        Biome::TemperateRainforest
+    } else if matches!(koppen, KoppenClass::Cfc | KoppenClass::Cwc) {
+        Biome::BorealForest
+    } else {
+        Biome::TemperateDeciduousForest
+    }
+}
+
+fn classify_continental_biome(s: &SeasonalStats, map: f32, t_hot: f32, elev_m: f32) -> Biome {
+    let mat = s.mean_annual_temp_c();
+    if elev_m >= 2_800.0 && t_hot < 14.0 {
+        Biome::Alpine
+    } else if map >= 1_500.0 && t_hot < 24.0 && mat >= 4.0 {
+        Biome::TemperateRainforest
+    } else if mat < 2.0 {
+        Biome::BorealForest
+    } else if map < 520.0 {
+        Biome::TemperateGrassland
+    } else {
+        Biome::TemperateDeciduousForest
     }
 }
 

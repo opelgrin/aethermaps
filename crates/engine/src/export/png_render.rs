@@ -1,6 +1,8 @@
 //! High-resolution visual PNG renderer (`ExportFormat::PngRender`) with parallel row shading,
 //! cartographic overlays (hillshade, coastlines, lakes, rivers), and legend bar.
 
+use std::borrow::Cow;
+
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 
@@ -34,6 +36,119 @@ pub(super) fn write_monthly_png_sequence(
     Ok(())
 }
 
+struct RenderLayerGrids<'a> {
+    temp: Option<Cow<'a, Grid<f32>>>,
+    precip: Option<Cow<'a, Grid<f32>>>,
+    sst: Option<Grid<f32>>,
+}
+
+fn prepare_render_grids<'a>(
+    src: &'a ExportSource<'_>,
+    layer: LayerId,
+    month: Option<usize>,
+) -> Result<RenderLayerGrids<'a>, EngineError> {
+    if !matches!(layer, LayerId::Elevation | LayerId::Sst) && src.edit_products.is_none() {
+        return Err(EngineError::SimulationRequired);
+    }
+    let temp = if layer == LayerId::Temperature {
+        Some(match month {
+            Some(m) => src.edit_temp_month_c(m)?,
+            None => src.edit_annual_temp_c()?,
+        })
+    } else {
+        None
+    };
+    let precip = match month {
+        Some(m) if layer == LayerId::Precipitation => Some(src.edit_precip_month_mm(m)?),
+        _ => None,
+    };
+    let sst = if layer == LayerId::Sst {
+        let climate = src.climate.ok_or(EngineError::SimulationRequired)?;
+        Some(match month {
+            Some(m) => climate.ocean.sst_monthly_c[m].clone(),
+            None => climate.ocean.annual_mean_sst_c(),
+        })
+    } else {
+        None
+    };
+    Ok(RenderLayerGrids { temp, precip, sst })
+}
+
+#[inline]
+fn sample_base_layer_rgb(
+    layer: LayerId,
+    elev: &Grid<f32>,
+    products: Option<&crate::EditProducts>,
+    grids: &RenderLayerGrids<'_>,
+    x: usize,
+    y: usize,
+    e: f32,
+) -> [u8; 3] {
+    let is_land = e >= 0.0;
+    match layer {
+        LayerId::Elevation => elevation_color(e),
+        LayerId::Biome => {
+            let id = products.map_or(0, |p| *p.classification.biome.get(x, y));
+            if id == 0 {
+                ocean_tint(e)
+            } else {
+                biome_color(id)
+            }
+        }
+        LayerId::Koppen => {
+            let id = products.map_or(0, |p| *p.classification.koppen.get(x, y));
+            if id == 0 {
+                ocean_tint(e)
+            } else {
+                koppen_color(id)
+            }
+        }
+        LayerId::Zone => {
+            let id = products.map_or(0, |p| *p.classification.zone.get(x, y));
+            if id == 0 {
+                ocean_tint(e)
+            } else {
+                zone_color(id)
+            }
+        }
+        LayerId::Temperature => {
+            temperature_color(grids.temp.as_ref().map_or(0.0, |g| *g.get(x, y)))
+        }
+        LayerId::Precipitation => {
+            if let Some(pg) = grids.precip.as_ref() {
+                precip_monthly_color(*pg.get(x, y))
+            } else {
+                precip_annual_color(
+                    products.map_or(0.0, |pr| *pr.hydrology.annual_precip_mm.get(x, y)),
+                )
+            }
+        }
+        LayerId::SoilMoisture if is_land => {
+            soil_moisture_color(products.map_or(0.0, |p| *p.hydrology.mean_soil_moisture.get(x, y)))
+        }
+        LayerId::Runoff if is_land => {
+            runoff_color(products.map_or(0.0, |p| *p.hydrology.annual_runoff_mm.get(x, y)))
+        }
+        LayerId::Discharge if is_land => {
+            discharge_color(products.map_or(0.0, |p| *p.hydrology.discharge_m3ps.get(x, y)))
+        }
+        LayerId::SoilMoisture | LayerId::Runoff | LayerId::Discharge => ocean_tint(e),
+        LayerId::Sst if is_land => [52, 58, 66],
+        LayerId::Sst => {
+            let sst = grids.sst.as_ref().map_or(15.0, |g| {
+                g.sample_bilinear(elev.lat_deg(y), elev.lon_deg(x))
+            });
+            sst_color(sst)
+        }
+        LayerId::Pressure
+        | LayerId::WindU
+        | LayerId::WindV
+        | LayerId::OceanCurrentU
+        | LayerId::OceanCurrentV
+        | LayerId::LakeMask => unreachable!("rejected before render loop"),
+    }
+}
+
 pub(super) fn render_single_png(
     src: &ExportSource<'_>,
     req: &ExportRequest,
@@ -64,34 +179,7 @@ pub(super) fn render_single_png(
     let elev = src.effective_edit;
     let (ew, eh) = (elev.width(), elev.height());
     let (_, crop) = resolve_crop(req, ew, eh)?;
-
-    let temp_grid = if layer == LayerId::Temperature {
-        Some(match month {
-            Some(m) => src.edit_temp_month_c(m)?,
-            None => src.edit_annual_temp_c()?,
-        })
-    } else {
-        None
-    };
-
-    let precip_grid = match month {
-        Some(m) if layer == LayerId::Precipitation => Some(src.edit_precip_month_mm(m)?),
-        _ => None,
-    };
-
-    let sst_grid = if layer == LayerId::Sst {
-        let climate = src.climate.ok_or(EngineError::SimulationRequired)?;
-        Some(match month {
-            Some(m) => climate.ocean.sst_monthly_c[m].clone(),
-            None => climate.ocean.annual_mean_sst_c(),
-        })
-    } else {
-        None
-    };
-
-    if !matches!(layer, LayerId::Elevation | LayerId::Sst) && src.edit_products.is_none() {
-        return Err(EngineError::SimulationRequired);
-    }
+    let grids = prepare_render_grids(src, layer, month)?;
 
     let legend_h = if req.overlays.include_legend { 24 } else { 0 };
     let total_h = crop.height + legend_h;
@@ -111,101 +199,15 @@ pub(super) fn render_single_png(
         .enumerate()
         .for_each(|(dy, row_buf)| {
             let y = crop.y0 + dy;
-            let lat_deg = elev.lat_deg(y);
             for dx in 0..crop.width {
                 let x = (crop.x0 + dx) % ew;
                 let e = *elev.get(x, y);
                 let is_land = e >= 0.0;
-
-                let mut rgb = match layer {
-                    LayerId::Elevation => elevation_color(e),
-                    LayerId::Biome => {
-                        let id = products.map_or(0, |p| *p.classification.biome.get(x, y));
-                        if id == 0 {
-                            ocean_tint(e)
-                        } else {
-                            biome_color(id)
-                        }
-                    }
-                    LayerId::Koppen => {
-                        let id = products.map_or(0, |p| *p.classification.koppen.get(x, y));
-                        if id == 0 {
-                            ocean_tint(e)
-                        } else {
-                            koppen_color(id)
-                        }
-                    }
-                    LayerId::Zone => {
-                        let id = products.map_or(0, |p| *p.classification.zone.get(x, y));
-                        if id == 0 {
-                            ocean_tint(e)
-                        } else {
-                            zone_color(id)
-                        }
-                    }
-                    LayerId::Temperature => {
-                        let t = temp_grid.as_ref().map_or(0.0, |g| *g.get(x, y));
-                        temperature_color(t)
-                    }
-                    LayerId::Precipitation => {
-                        if let Some(pg) = precip_grid.as_ref() {
-                            precip_monthly_color(*pg.get(x, y))
-                        } else {
-                            let p =
-                                products.map_or(0.0, |pr| *pr.hydrology.annual_precip_mm.get(x, y));
-                            precip_annual_color(p)
-                        }
-                    }
-                    LayerId::SoilMoisture => {
-                        if is_land {
-                            let sm =
-                                products.map_or(0.0, |p| *p.hydrology.mean_soil_moisture.get(x, y));
-                            soil_moisture_color(sm)
-                        } else {
-                            ocean_tint(e)
-                        }
-                    }
-                    LayerId::Runoff => {
-                        if is_land {
-                            let r =
-                                products.map_or(0.0, |p| *p.hydrology.annual_runoff_mm.get(x, y));
-                            runoff_color(r)
-                        } else {
-                            ocean_tint(e)
-                        }
-                    }
-                    LayerId::Discharge => {
-                        if is_land {
-                            let q = products.map_or(0.0, |p| *p.hydrology.discharge_m3ps.get(x, y));
-                            discharge_color(q)
-                        } else {
-                            ocean_tint(e)
-                        }
-                    }
-                    LayerId::Sst => {
-                        if is_land {
-                            [52, 58, 66]
-                        } else {
-                            let lon_deg = elev.lon_deg(x);
-                            let sst = sst_grid
-                                .as_ref()
-                                .map_or(15.0, |g| g.sample_bilinear(lat_deg, lon_deg));
-                            sst_color(sst)
-                        }
-                    }
-                    LayerId::Pressure
-                    | LayerId::WindU
-                    | LayerId::WindV
-                    | LayerId::OceanCurrentU
-                    | LayerId::OceanCurrentV
-                    | LayerId::LakeMask => unreachable!("rejected before render loop"),
-                };
+                let mut rgb = sample_base_layer_rgb(layer, elev, products, &grids, x, y, e);
 
                 if overlays.hillshade && is_land {
-                    let shade = compute_hillshade(elev, x, y);
-                    rgb = scale_rgb(rgb, shade);
+                    rgb = scale_rgb(rgb, compute_hillshade(elev, x, y));
                 }
-
                 if overlays.lakes
                     && let Some(p) = products
                 {
@@ -215,7 +217,6 @@ pub(super) fn render_single_png(
                         _ => {}
                     }
                 }
-
                 if overlays.rivers
                     && is_land
                     && let Some(p) = products
@@ -226,15 +227,12 @@ pub(super) fn render_single_png(
                         rgb = blend_rgb(rgb, [56, 189, 248], 0.45 + 0.5 * frac);
                     }
                 }
-
                 if overlays.coastlines && is_land && touches_ocean(elev, x, y) {
                     rgb = blend_rgb(rgb, [14, 22, 34], 0.65);
                 }
 
                 let off = dx * 3;
-                row_buf[off] = rgb[0];
-                row_buf[off + 1] = rgb[1];
-                row_buf[off + 2] = rgb[2];
+                row_buf[off..off + 3].copy_from_slice(&rgb);
             }
         });
 

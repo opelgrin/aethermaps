@@ -123,6 +123,92 @@ fn ocean_surface_target_c(
     sst_c + ice_fraction * (ice_skin_c - sst_c)
 }
 
+struct TemperatureMonthCtx<'a> {
+    geom: &'a SphericalGeometry,
+    cells: &'a Grid<CellKind>,
+    k_air: &'a Grid<f32>,
+    restoring_inv_s: &'a Grid<f32>,
+    mask_s: &'a [u8],
+    elev_s: &'a [f32],
+    ocean: &'a OceanClimate,
+    atmosphere: &'a AtmosphereClimate,
+    annual_insol_by_row: &'a [f64],
+    dec_months: [f64; MONTHS_PER_YEAR],
+    temp_offset_c: f64,
+    inv_tau_land: f64,
+    inv_tau_marine: f64,
+    cfg: &'a Temperature25dConfig,
+    solver_cfg: PdeSolverConfig,
+}
+
+fn solve_temperature_month(
+    month: usize,
+    ctx: &TemperatureMonthCtx<'_>,
+) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+    let (w, h) = (ctx.geom.width(), ctx.geom.height());
+    let n = w * h;
+    let dec_rad = ctx.dec_months[month];
+    let sst_s = ctx.ocean.sst_monthly_c[month].as_slice();
+    let ice_s = ctx.ocean.sea_ice_fraction_monthly[month].as_slice();
+
+    let mut source_data = Vec::with_capacity(n);
+    let mut guess_data = Vec::with_capacity(n);
+
+    for (y, &ann_insol) in ctx.annual_insol_by_row.iter().enumerate() {
+        let lat_rad = ctx.geom.lat_rad(y);
+        let t_rad =
+            radiative_land_equilibrium_c(lat_rad, dec_rad, ann_insol, ctx.temp_offset_c, ctx.cfg);
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let (target_c, inv_tau) = if ctx.mask_s[idx] == 0 {
+                (t_rad, ctx.inv_tau_land)
+            } else {
+                (
+                    ocean_surface_target_c(
+                        f64::from(sst_s[idx]),
+                        f64::from(ice_s[idx]),
+                        t_rad,
+                        ctx.cfg,
+                    ),
+                    ctx.inv_tau_marine,
+                )
+            };
+            source_data.push(to_f32(target_c * inv_tau));
+            guess_data.push(to_f32(target_c));
+        }
+    }
+
+    let source = Grid::from_vec(w, h, source_data)?;
+    let guess = Grid::from_vec(w, h, guess_data)?;
+
+    let sol = solve_spherical_pde_sequential(
+        ctx.geom,
+        &SphericalPdeSpec {
+            advection_form: AdvectionForm::Advective,
+            cells: ctx.cells,
+            u_mps: &ctx.atmosphere.wind_u_monthly_mps[month],
+            v_mps: &ctx.atmosphere.wind_v_monthly_mps[month],
+            diffusivity_m2ps: ctx.k_air,
+            reaction_inv_s: ctx.restoring_inv_s,
+            source_per_s: &source,
+            initial_guess: Some(&guess),
+        },
+        ctx.solver_cfg,
+    )?;
+
+    let sealevel_grid = sol.into_converged_field("temperature.air_advection")?;
+    let lapse = ctx.cfg.lapse_rate_c_per_m;
+    let surface_data: Vec<f32> = sealevel_grid
+        .as_slice()
+        .iter()
+        .zip(ctx.elev_s)
+        .map(|(&t_sl, &elev_m)| apply_lapse_rate_c(t_sl, elev_m, lapse))
+        .collect();
+    let surface_grid = Grid::from_vec(w, h, surface_data)?;
+    Ok((sealevel_grid, surface_grid))
+}
+
 /// Runs Stage 1.3: computes 12 monthly sea-level and surface air temperature grids on `geom`.
 #[expect(
     clippy::too_many_arguments,
@@ -142,34 +228,24 @@ pub(crate) fn solve_temperature_stage(
         return Err(EngineError::Cancelled);
     }
 
-    let w = geom.width();
-    let h = geom.height();
-    let n = w * h;
-
+    let (w, h) = (geom.width(), geom.height());
     let cells = Grid::new(w, h, CellKind::Active)?;
     let k_air = Grid::new(w, h, to_f32(cfg.air_diffusivity_m2ps))?;
     let inv_tau_land = 1.0 / cfg.land_restoring_time_s;
     let inv_tau_marine = 1.0 / cfg.marine_restoring_time_s;
-    let inv_tau_for = |is_ocean: u8| {
-        if is_ocean == 0 {
+    let restoring_inv_s = ocean_mask.map(|&is_ocean| {
+        to_f32(if is_ocean == 0 {
             inv_tau_land
         } else {
             inv_tau_marine
-        }
-    };
-    let restoring_inv_s = ocean_mask.map(|&is_ocean| to_f32(inv_tau_for(is_ocean)));
+        })
+    });
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
         absolute_tolerance: 1.0e-10,
         max_iterations: 300,
     };
 
-    let temp_offset_c = f64::from(params.global_temp_offset_c);
-    let mask_s = ocean_mask.as_slice();
-    let elev_s = sim_elevation_m.as_slice();
-    let lapse = cfg.lapse_rate_c_per_m;
-
-    // Precompute annual-mean absorbed insolation per latitude row for thermal buffering.
     let dec_months: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
         solar_declination_rad(m, params.axial_tilt_deg, cfg.seasonal_lag_days)
     });
@@ -190,84 +266,34 @@ pub(crate) fn solve_temperature_stage(
         message: "Solving seasonal surface temperature & maritime advection",
     });
 
-    // All 12 months are physically independent; solve concurrently across CPU cores using
-    // sequential inner loops (eliminating fine-grained rayon synchronization overhead).
+    let ctx = TemperatureMonthCtx {
+        geom,
+        cells: &cells,
+        k_air: &k_air,
+        restoring_inv_s: &restoring_inv_s,
+        mask_s: ocean_mask.as_slice(),
+        elev_s: sim_elevation_m.as_slice(),
+        ocean,
+        atmosphere,
+        annual_insol_by_row: &annual_insol_by_row,
+        dec_months,
+        temp_offset_c: f64::from(params.global_temp_offset_c),
+        inv_tau_land,
+        inv_tau_marine,
+        cfg,
+        solver_cfg,
+    };
+
     let monthly_results: Vec<(Grid<f32>, Grid<f32>)> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
-        .map(|month| -> Result<(Grid<f32>, Grid<f32>), EngineError> {
-            let dec_rad = dec_months[month];
-            let sst_s = ocean.sst_monthly_c[month].as_slice();
-            let ice_s = ocean.sea_ice_fraction_monthly[month].as_slice();
-
-            let mut source_data = Vec::with_capacity(n);
-            let mut guess_data = Vec::with_capacity(n);
-
-            for (y, &ann_insol) in annual_insol_by_row.iter().enumerate() {
-                let lat_rad = geom.lat_rad(y);
-                let t_rad =
-                    radiative_land_equilibrium_c(lat_rad, dec_rad, ann_insol, temp_offset_c, cfg);
-                let row_off = y * w;
-                for x in 0..w {
-                    let idx = row_off + x;
-                    let target_c = if mask_s[idx] == 0 {
-                        t_rad
-                    } else {
-                        ocean_surface_target_c(
-                            f64::from(sst_s[idx]),
-                            f64::from(ice_s[idx]),
-                            t_rad,
-                            cfg,
-                        )
-                    };
-                    source_data.push(to_f32(target_c * inv_tau_for(mask_s[idx])));
-                    guess_data.push(to_f32(target_c));
-                }
-            }
-
-            let source = Grid::from_vec(w, h, source_data)?;
-            let guess = Grid::from_vec(w, h, guess_data)?;
-
-            let sol = solve_spherical_pde_sequential(
-                geom,
-                &SphericalPdeSpec {
-                    advection_form: AdvectionForm::Advective,
-                    cells: &cells,
-                    u_mps: &atmosphere.wind_u_monthly_mps[month],
-                    v_mps: &atmosphere.wind_v_monthly_mps[month],
-                    diffusivity_m2ps: &k_air,
-                    reaction_inv_s: &restoring_inv_s,
-                    source_per_s: &source,
-                    initial_guess: Some(&guess),
-                },
-                solver_cfg,
-            )?;
-
-            let sealevel_grid = sol.into_converged_field("temperature.air_advection")?;
-            let surface_data: Vec<f32> = sealevel_grid
-                .as_slice()
-                .iter()
-                .zip(elev_s)
-                .map(|(&t_sl, &elev_m)| apply_lapse_rate_c(t_sl, elev_m, lapse))
-                .collect();
-            let surface_grid = Grid::from_vec(w, h, surface_data)?;
-            Ok((sealevel_grid, surface_grid))
-        })
+        .map(|month| solve_temperature_month(month, &ctx))
         .collect::<Result<Vec<_>, _>>()?;
-
-    let mut sealevel_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
-    let mut surface_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
-    for (sealevel_grid, surface_grid) in monthly_results {
-        sealevel_months.push(sealevel_grid);
-        surface_months.push(surface_grid);
-    }
-
-    let sealevel_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(sealevel_months)?;
-    let surface_temp_monthly_c: [Grid<f32>; MONTHS_PER_YEAR] = into_monthly(surface_months)?;
+    let (sealevel_months, surface_months): (Vec<_>, Vec<_>) = monthly_results.into_iter().unzip();
 
     Ok(TemperatureClimate {
-        sealevel_temp_monthly_c,
-        surface_temp_monthly_c,
-        lapse_rate_c_per_m: lapse,
+        sealevel_temp_monthly_c: into_monthly(sealevel_months)?,
+        surface_temp_monthly_c: into_monthly(surface_months)?,
+        lapse_rate_c_per_m: cfg.lapse_rate_c_per_m,
     })
 }
 

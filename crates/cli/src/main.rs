@@ -613,78 +613,22 @@ fn run_cli_export(args: &CliExportArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_validate(
-    out_dir: &Path,
-    fixtures_dir: &Path,
-    sim_width: usize,
-    sim_height: usize,
-    edit_width: usize,
-    edit_height: usize,
-) -> Result<()> {
-    let total_start = Instant::now();
-    fs::create_dir_all(out_dir)
-        .with_context(|| format!("failed to create output dir {}", out_dir.display()))?;
+struct EarthValidationOutput {
+    world_report: WorldReport,
+    landmarks: Vec<LandmarkClimateReport>,
+    sst_contrasts: Vec<OceanSstContrastReport>,
+    monsoon_checks: Vec<MonsoonCheckReport>,
+    koppen_score: Option<KoppenAgreementReport>,
+}
 
-    let params = PlanetParams::default();
-    params.validate()?;
-    let sim_config = SimConfig::new(sim_width, sim_height);
-    sim_config.validate()?;
-
-    let mut worlds = Vec::with_capacity(4);
-
-    // 1. Earth fixture world
-    let earth_start = Instant::now();
-    let earth = EarthFixtures::load(fixtures_dir)?;
-    let earth_run = run_world(earth_start, &earth.elevation, &params, &sim_config)?;
+fn evaluate_earth_landmarks(
+    earth: &EarthFixtures,
+    earth_run: &WorldRun,
+) -> Result<Vec<LandmarkClimateReport>> {
     let earth_climate = &earth_run.climate;
     let earth_edit = &earth_run.edit;
     let earth_edit_classes = &earth_run.edit_classes;
-
-    let at_reference_grid =
-        sim_width == earth.koppen.width() && sim_height == earth.koppen.height();
-    let earth_koppen_score = if at_reference_grid {
-        let agree = koppen_agreement(&earth_run.sim_classes.koppen, &earth.koppen)?;
-        Some(KoppenAgreementReport {
-            compared_land_cells: agree.compared_land_cells,
-            exact_koppen_area_pct: agree.exact_koppen_area_frac * 100.0,
-            exact_zone_area_pct: agree.exact_zone_area_frac * 100.0,
-            tolerant_koppen_area_pct: agree.tolerant_koppen_area_frac * 100.0,
-            exact_koppen_cell_pct: agree.exact_koppen_cell_frac * 100.0,
-            tolerant_koppen_cell_pct: agree.tolerant_koppen_cell_frac * 100.0,
-            passes_freeze_gate: agree.tolerant_koppen_area_frac >= 0.70,
-        })
-    } else {
-        None
-    };
-
-    let earth_report = summarize_world("earth", "fixture", None, &earth_run, "earth_atlas.png");
-
-    let earth_title = format!(
-        "EARTH REFERENCE (FIXTURE {}X{}, SIM {}X{})",
-        earth.elevation.width(),
-        earth.elevation.height(),
-        sim_width,
-        sim_height
-    );
-    let land_ids = |ids: &BTreeMap<String, u8>| ids.values().filter(|&&id| id != 0).count();
     let encoding = &earth.reference.koppen_encoding;
-    render_world_atlas(
-        &earth_run,
-        &AtlasSummary {
-            title: &earth_title,
-            subtitle: "STAGE 1.5: OCEAN + WINDS + TEMP + PRECIP + BIOMES + PRIORITY-FLOOD HYDROLOGY",
-            report: &earth_report,
-        },
-        Some(EarthOverlayRefs {
-            koppen: &earth.koppen,
-            koppen_class_count: land_ids(&encoding.class_ids),
-            landmarks: &earth.reference.landmarks,
-            sst_contrasts: &earth.reference.ocean_sst_contrasts,
-            koppen_score: earth_koppen_score.as_ref(),
-        }),
-        &out_dir.join(&earth_report.atlas_file),
-    )?;
-
     let earth_precip_annual_edit = &earth_run.hydro.annual_precip_mm;
     let earth_precip_jan_edit = earth_climate
         .moisture
@@ -693,7 +637,7 @@ fn run_validate(
         .moisture
         .downscale_precip_month_mm(6, earth_edit)?;
 
-    let earth_landmarks: Vec<LandmarkClimateReport> = earth
+    Ok(earth
         .reference
         .landmarks
         .iter()
@@ -769,70 +713,82 @@ fn run_validate(
                 koppen_tolerant_match: mod_k.is_tolerant_match(ref_k),
             }
         })
-        .collect();
+        .collect())
+}
 
-    let earth_ocean_sst_contrasts =
-        evaluate_sst_contrasts(earth_climate, &earth.reference.ocean_sst_contrasts);
-    let earth_monsoon_checks = evaluate_monsoon_checks(earth_climate);
+fn validate_earth_world(
+    fixtures_dir: &Path,
+    out_dir: &Path,
+    params: &PlanetParams,
+    sim_config: &SimConfig,
+) -> Result<EarthValidationOutput> {
+    let earth_start = Instant::now();
+    let earth = EarthFixtures::load(fixtures_dir)?;
+    let earth_run = run_world(earth_start, &earth.elevation, params, sim_config)?;
 
-    worlds.push(earth_report);
-
-    // 2. Three synthetic fantasy worlds
-    for kind in SyntheticWorldKind::ALL {
-        let seed = kind.default_seed();
-        let w_start = Instant::now();
-        let world = generate_synthetic_world(kind, edit_width, edit_height, seed)?;
-        let run = run_world(w_start, &world, &params, &sim_config)?;
-
-        let slug = kind.slug();
-        let atlas_file = format!("fantasy_{slug}_atlas.png");
-        let report = summarize_world(slug, "synthetic", Some(seed), &run, &atlas_file);
-
-        let subtitle = format!(
-            "STAGE 1.5 BIOMES + PRIORITY-FLOOD HYDROLOGY (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
-        );
-        render_world_atlas(
-            &run,
-            &AtlasSummary {
-                title: kind.display_name(),
-                subtitle: &subtitle,
-                report: &report,
-            },
-            None,
-            &out_dir.join(&atlas_file),
-        )?;
-
-        worlds.push(report);
-    }
-
-    let total_elapsed_ms = total_start.elapsed().as_secs_f64() * 1_000.0;
-    let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
-
-    let report = ValidationReport {
-        schema_version: 9,
-        phase: "phase-1.5".to_string(),
-        sim_width,
-        sim_height,
-        synthetic_edit_width: edit_width,
-        synthetic_edit_height: edit_height,
-        total_elapsed_ms,
-        all_invariants_passed,
-        worlds,
-        earth_landmarks,
-        earth_ocean_sst_contrasts,
-        earth_monsoon_checks,
-        earth_koppen_score,
+    let at_reference_grid = sim_config.sim_width == earth.koppen.width()
+        && sim_config.sim_height == earth.koppen.height();
+    let koppen_score = if at_reference_grid {
+        let agree = koppen_agreement(&earth_run.sim_classes.koppen, &earth.koppen)?;
+        Some(KoppenAgreementReport {
+            compared_land_cells: agree.compared_land_cells,
+            exact_koppen_area_pct: agree.exact_koppen_area_frac * 100.0,
+            exact_zone_area_pct: agree.exact_zone_area_frac * 100.0,
+            tolerant_koppen_area_pct: agree.tolerant_koppen_area_frac * 100.0,
+            exact_koppen_cell_pct: agree.exact_koppen_cell_frac * 100.0,
+            tolerant_koppen_cell_pct: agree.tolerant_koppen_cell_frac * 100.0,
+            passes_freeze_gate: agree.tolerant_koppen_area_frac >= 0.70,
+        })
+    } else {
+        None
     };
 
-    let report_path = out_dir.join("report.json");
-    let json = serde_json::to_string_pretty(&report)?;
-    fs::write(&report_path, json)
-        .with_context(|| format!("failed to write {}", report_path.display()))?;
+    let world_report = summarize_world("earth", "fixture", None, &earth_run, "earth_atlas.png");
+    let earth_title = format!(
+        "EARTH REFERENCE (FIXTURE {}X{}, SIM {}X{})",
+        earth.elevation.width(),
+        earth.elevation.height(),
+        sim_config.sim_width,
+        sim_config.sim_height
+    );
+    let land_ids = |ids: &BTreeMap<String, u8>| ids.values().filter(|&&id| id != 0).count();
+    let encoding = &earth.reference.koppen_encoding;
+    render_world_atlas(
+        &earth_run,
+        &AtlasSummary {
+            title: &earth_title,
+            subtitle: "STAGE 1.5: OCEAN + WINDS + TEMP + PRECIP + BIOMES + PRIORITY-FLOOD HYDROLOGY",
+            report: &world_report,
+        },
+        Some(EarthOverlayRefs {
+            koppen: &earth.koppen,
+            koppen_class_count: land_ids(&encoding.class_ids),
+            landmarks: &earth.reference.landmarks,
+            sst_contrasts: &earth.reference.ocean_sst_contrasts,
+            koppen_score: koppen_score.as_ref(),
+        }),
+        &out_dir.join(&world_report.atlas_file),
+    )?;
 
+    let landmarks = evaluate_earth_landmarks(&earth, &earth_run)?;
+    let sst_contrasts =
+        evaluate_sst_contrasts(&earth_run.climate, &earth.reference.ocean_sst_contrasts);
+    let monsoon_checks = evaluate_monsoon_checks(&earth_run.climate);
+
+    Ok(EarthValidationOutput {
+        world_report,
+        landmarks,
+        sst_contrasts,
+        monsoon_checks,
+        koppen_score,
+    })
+}
+
+fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
     println!(
         "validate complete in {:.1} ms (invariants_passed={}) -> {}",
-        total_elapsed_ms,
-        all_invariants_passed,
+        report.total_elapsed_ms,
+        report.all_invariants_passed,
         out_dir.display()
     );
     for w in &report.worlds {
@@ -892,6 +848,81 @@ fn run_validate(
             lm.biome_modeled
         );
     }
+}
+
+fn run_validate(
+    out_dir: &Path,
+    fixtures_dir: &Path,
+    sim_width: usize,
+    sim_height: usize,
+    edit_width: usize,
+    edit_height: usize,
+) -> Result<()> {
+    let total_start = Instant::now();
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed to create output dir {}", out_dir.display()))?;
+
+    let params = PlanetParams::default();
+    params.validate()?;
+    let sim_config = SimConfig::new(sim_width, sim_height);
+    sim_config.validate()?;
+
+    let mut worlds = Vec::with_capacity(4);
+    let earth_out = validate_earth_world(fixtures_dir, out_dir, &params, &sim_config)?;
+    worlds.push(earth_out.world_report);
+
+    for kind in SyntheticWorldKind::ALL {
+        let seed = kind.default_seed();
+        let w_start = Instant::now();
+        let world = generate_synthetic_world(kind, edit_width, edit_height, seed)?;
+        let run = run_world(w_start, &world, &params, &sim_config)?;
+
+        let slug = kind.slug();
+        let atlas_file = format!("fantasy_{slug}_atlas.png");
+        let report = summarize_world(slug, "synthetic", Some(seed), &run, &atlas_file);
+
+        let subtitle = format!(
+            "STAGE 1.5 BIOMES + PRIORITY-FLOOD HYDROLOGY (SEED={seed}) | EDIT={edit_width}X{edit_height} | SIM={sim_width}X{sim_height}"
+        );
+        render_world_atlas(
+            &run,
+            &AtlasSummary {
+                title: kind.display_name(),
+                subtitle: &subtitle,
+                report: &report,
+            },
+            None,
+            &out_dir.join(&atlas_file),
+        )?;
+
+        worlds.push(report);
+    }
+
+    let total_elapsed_ms = total_start.elapsed().as_secs_f64() * 1_000.0;
+    let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
+
+    let report = ValidationReport {
+        schema_version: 9,
+        phase: "phase-1.5".to_string(),
+        sim_width,
+        sim_height,
+        synthetic_edit_width: edit_width,
+        synthetic_edit_height: edit_height,
+        total_elapsed_ms,
+        all_invariants_passed,
+        worlds,
+        earth_landmarks: earth_out.landmarks,
+        earth_ocean_sst_contrasts: earth_out.sst_contrasts,
+        earth_monsoon_checks: earth_out.monsoon_checks,
+        earth_koppen_score: earth_out.koppen_score,
+    };
+
+    let report_path = out_dir.join("report.json");
+    let json = serde_json::to_string_pretty(&report)?;
+    fs::write(&report_path, json)
+        .with_context(|| format!("failed to write {}", report_path.display()))?;
+
+    print_validation_summary(&report, out_dir);
 
     if !all_invariants_passed {
         bail!(
@@ -1008,31 +1039,15 @@ fn evaluate_monsoon_checks(climate: &SimClimate) -> Vec<MonsoonCheckReport> {
         .collect()
 }
 
-/// Summarizes one world from its effective edit grid and simulated climate state.
-fn summarize_world(
-    name: &str,
-    kind: &str,
-    seed: Option<u64>,
-    run: &WorldRun,
-    atlas_file: &str,
-) -> WorldReport {
-    let WorldRun {
-        edit: edit_grid,
-        climate,
-        sim_classes,
-        edit_classes,
-        hydro: hydrology,
-        timings,
-        ..
-    } = run;
-    let sim_grid = &climate.sim_elevation_m;
-    let (min_elevation_m, max_elevation_m) = edit_grid.min_max();
-    let mean_elevation_m = edit_grid.area_weighted_mean();
-    let sim_mean_elevation_m = sim_grid.area_weighted_mean();
-    let land_fraction = edit_grid.area_weighted_fraction(|v| v >= 0.0);
-    let sim_land_fraction = sim_grid.area_weighted_fraction(|v| v >= 0.0);
+struct OceanSummaryStats {
+    sst_min_c: f32,
+    sst_max_c: f32,
+    sst_mean_c: f64,
+    max_ocean_speed_mps: f32,
+    sst_above_freeze: bool,
+}
 
-    // Ocean SST & current speed statistics over ocean cells (`ocean_mask == 1`)
+fn compute_ocean_stats(climate: &SimClimate) -> OceanSummaryStats {
     let annual_sst = climate.ocean.annual_mean_sst_c();
     let mut sst_min_c = f32::INFINITY;
     let mut sst_max_c = f32::NEG_INFINITY;
@@ -1077,8 +1092,25 @@ fn summarize_world(
         sst_min_c = 0.0;
         sst_max_c = 0.0;
     }
+    OceanSummaryStats {
+        sst_min_c,
+        sst_max_c,
+        sst_mean_c,
+        max_ocean_speed_mps,
+        sst_above_freeze,
+    }
+}
 
-    // Atmosphere pressure & near-surface wind statistics across all 12 months
+struct AtmosphereTempStats {
+    pressure_min_hpa: f32,
+    pressure_max_hpa: f32,
+    max_wind_speed_mps: f32,
+    temp_min_c: f32,
+    temp_max_c: f32,
+    temp_mean_c: f64,
+}
+
+fn compute_atmosphere_temp_stats(climate: &SimClimate) -> AtmosphereTempStats {
     let mut pressure_min_hpa = f32::INFINITY;
     let mut pressure_max_hpa = f32::NEG_INFINITY;
     let mut max_wind_speed_mps = 0.0_f32;
@@ -1095,7 +1127,6 @@ fn summarize_world(
         }
     }
 
-    // Surface temperature statistics across all 12 months
     let mut temp_min_c = f32::INFINITY;
     let mut temp_max_c = f32::NEG_INFINITY;
     for month in &climate.temperature.surface_temp_monthly_c {
@@ -1108,7 +1139,43 @@ fn summarize_world(
         .annual_mean_surface_temp_c()
         .area_weighted_mean();
 
-    // Annual synoptic precipitation statistics on sim grid (global, land-only, ocean-only)
+    AtmosphereTempStats {
+        pressure_min_hpa,
+        pressure_max_hpa,
+        max_wind_speed_mps,
+        temp_min_c,
+        temp_max_c,
+        temp_mean_c,
+    }
+}
+
+/// Summarizes one world from its effective edit grid and simulated climate state.
+fn summarize_world(
+    name: &str,
+    kind: &str,
+    seed: Option<u64>,
+    run: &WorldRun,
+    atlas_file: &str,
+) -> WorldReport {
+    let WorldRun {
+        edit: edit_grid,
+        climate,
+        sim_classes,
+        edit_classes,
+        hydro: hydrology,
+        timings,
+        ..
+    } = run;
+    let sim_grid = &climate.sim_elevation_m;
+    let (min_elevation_m, max_elevation_m) = edit_grid.min_max();
+    let mean_elevation_m = edit_grid.area_weighted_mean();
+    let sim_mean_elevation_m = sim_grid.area_weighted_mean();
+    let land_fraction = edit_grid.area_weighted_fraction(|v| v >= 0.0);
+    let sim_land_fraction = sim_grid.area_weighted_fraction(|v| v >= 0.0);
+
+    let ocean = compute_ocean_stats(climate);
+    let atm = compute_atmosphere_temp_stats(climate);
+
     let annual_precip = climate.moisture.annual_precip_synoptic_mm();
     let global_mean_precip_mm_yr = annual_precip.area_weighted_mean();
     let (land_mean_precip_mm_yr, ocean_mean_precip_mm_yr) =
@@ -1122,25 +1189,24 @@ fn summarize_world(
     let hydro_valid = hydrology.is_valid_for(edit_grid.width(), edit_grid.height());
 
     let all_finite = edit_grid.is_all_finite() && climate.is_valid();
-    let land_fraction_conserved = (land_fraction - sim_land_fraction).abs() < 0.03;
-    let bounded = min_elevation_m >= -12_000.0 && max_elevation_m <= 12_000.0;
-    let has_both = land_fraction > 0.01 && land_fraction < 0.99;
-    let sst_bounded = sst_above_freeze && sst_max_c <= 45.0 && max_ocean_speed_mps < 5.0;
-    let atm_bounded =
-        pressure_min_hpa >= 880.0 && pressure_max_hpa <= 1_100.0 && max_wind_speed_mps < 40.0;
-    let temp_bounded = temp_min_c >= -90.0 && temp_max_c <= 60.0;
-    let precip_bounded =
-        precip_min_mm_yr >= 0.0 && (600.0..=1_400.0).contains(&global_mean_precip_mm_yr);
     let invariants_passed = all_finite
         && classes_valid
         && hydro_valid
-        && land_fraction_conserved
-        && bounded
-        && has_both
-        && sst_bounded
-        && atm_bounded
-        && temp_bounded
-        && precip_bounded;
+        && (land_fraction - sim_land_fraction).abs() < 0.03
+        && min_elevation_m >= -12_000.0
+        && max_elevation_m <= 12_000.0
+        && land_fraction > 0.01
+        && land_fraction < 0.99
+        && ocean.sst_above_freeze
+        && ocean.sst_max_c <= 45.0
+        && ocean.max_ocean_speed_mps < 5.0
+        && atm.pressure_min_hpa >= 880.0
+        && atm.pressure_max_hpa <= 1_100.0
+        && atm.max_wind_speed_mps < 40.0
+        && atm.temp_min_c >= -90.0
+        && atm.temp_max_c <= 60.0
+        && precip_min_mm_yr >= 0.0
+        && (600.0..=1_400.0).contains(&global_mean_precip_mm_yr);
 
     WorldReport {
         name: name.to_string(),
@@ -1163,16 +1229,16 @@ fn summarize_world(
         sim_mean_elevation_m,
         land_fraction,
         sim_land_fraction,
-        sst_min_c,
-        sst_max_c,
-        sst_mean_c,
-        max_ocean_speed_mps,
-        pressure_min_hpa,
-        pressure_max_hpa,
-        max_wind_speed_mps,
-        temp_min_c,
-        temp_max_c,
-        temp_mean_c,
+        sst_min_c: ocean.sst_min_c,
+        sst_max_c: ocean.sst_max_c,
+        sst_mean_c: ocean.sst_mean_c,
+        max_ocean_speed_mps: ocean.max_ocean_speed_mps,
+        pressure_min_hpa: atm.pressure_min_hpa,
+        pressure_max_hpa: atm.pressure_max_hpa,
+        max_wind_speed_mps: atm.max_wind_speed_mps,
+        temp_min_c: atm.temp_min_c,
+        temp_max_c: atm.temp_max_c,
+        temp_mean_c: atm.temp_mean_c,
         global_mean_precip_mm_yr,
         land_mean_precip_mm_yr,
         ocean_mean_precip_mm_yr,
@@ -1239,6 +1305,52 @@ fn load_report(dir: &Path) -> Result<ValidationReport> {
     serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
+fn build_world_diff(wa: &WorldReport, wb: &WorldReport) -> WorldDiff {
+    WorldDiff {
+        name: wb.name.clone(),
+        elapsed_ms_a: wa.elapsed_ms,
+        elapsed_ms_b: wb.elapsed_ms,
+        elapsed_delta_ms: wb.elapsed_ms - wa.elapsed_ms,
+        ocean_elapsed_delta_ms: wb.ocean_elapsed_ms - wa.ocean_elapsed_ms,
+        atmosphere_elapsed_delta_ms: wb.atmosphere_elapsed_ms - wa.atmosphere_elapsed_ms,
+        temperature_elapsed_delta_ms: wb.temperature_elapsed_ms - wa.temperature_elapsed_ms,
+        moisture_elapsed_delta_ms: wb.moisture_elapsed_ms - wa.moisture_elapsed_ms,
+        classification_elapsed_delta_ms: wb.classification_elapsed_ms
+            - wa.classification_elapsed_ms,
+        hydrology_elapsed_delta_ms: wb.hydrology_elapsed_ms - wa.hydrology_elapsed_ms,
+        land_fraction_delta: wb.land_fraction - wa.land_fraction,
+        mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
+        max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
+        min_elevation_delta_m: wb.min_elevation_m - wa.min_elevation_m,
+        sst_mean_delta_c: wb.sst_mean_c - wa.sst_mean_c,
+        max_wind_speed_delta_mps: wb.max_wind_speed_mps - wa.max_wind_speed_mps,
+        temp_mean_delta_c: wb.temp_mean_c - wa.temp_mean_c,
+        global_mean_precip_delta_mm_yr: wb.global_mean_precip_mm_yr - wa.global_mean_precip_mm_yr,
+        max_discharge_delta_m3ps: wb.max_discharge_m3ps - wa.max_discharge_m3ps,
+        invariants_passed_a: wa.invariants_passed,
+        invariants_passed_b: wb.invariants_passed,
+    }
+}
+
+fn print_diff_summary(diff_report: &DiffReport, out_dir: &Path) {
+    println!(
+        "diff complete -> {} (total {:+.1} ms / {:+.1}%)",
+        out_dir.display(),
+        diff_report.total_elapsed_delta_ms,
+        diff_report.total_elapsed_delta_pct
+    );
+    for img in &diff_report.images {
+        println!(
+            "  - {:<34} mean_rgb_diff={:.3}, max_diff={}, changed={:.2}% -> {}",
+            img.atlas_file,
+            img.mean_abs_rgb_diff,
+            img.max_abs_rgb_diff,
+            img.changed_pixel_fraction * 100.0,
+            img.diff_png_file
+        );
+    }
+}
+
 fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
     let report_a = load_report(dir_a)?;
     let report_b = load_report(dir_b)?;
@@ -1251,7 +1363,6 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
         .iter()
         .map(|w| (w.name.as_str(), w))
         .collect();
-
     let names_b: BTreeSet<&str> = report_b.worlds.iter().map(|w| w.name.as_str()).collect();
     let worlds_only_in_a: Vec<String> = map_a
         .keys()
@@ -1269,34 +1380,9 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
             worlds_only_in_b.push(wb.name.clone());
             continue;
         };
-        world_diffs.push(WorldDiff {
-            name: wb.name.clone(),
-            elapsed_ms_a: wa.elapsed_ms,
-            elapsed_ms_b: wb.elapsed_ms,
-            elapsed_delta_ms: wb.elapsed_ms - wa.elapsed_ms,
-            ocean_elapsed_delta_ms: wb.ocean_elapsed_ms - wa.ocean_elapsed_ms,
-            atmosphere_elapsed_delta_ms: wb.atmosphere_elapsed_ms - wa.atmosphere_elapsed_ms,
-            temperature_elapsed_delta_ms: wb.temperature_elapsed_ms - wa.temperature_elapsed_ms,
-            moisture_elapsed_delta_ms: wb.moisture_elapsed_ms - wa.moisture_elapsed_ms,
-            classification_elapsed_delta_ms: wb.classification_elapsed_ms
-                - wa.classification_elapsed_ms,
-            hydrology_elapsed_delta_ms: wb.hydrology_elapsed_ms - wa.hydrology_elapsed_ms,
-            land_fraction_delta: wb.land_fraction - wa.land_fraction,
-            mean_elevation_delta_m: wb.mean_elevation_m - wa.mean_elevation_m,
-            max_elevation_delta_m: wb.max_elevation_m - wa.max_elevation_m,
-            min_elevation_delta_m: wb.min_elevation_m - wa.min_elevation_m,
-            sst_mean_delta_c: wb.sst_mean_c - wa.sst_mean_c,
-            max_wind_speed_delta_mps: wb.max_wind_speed_mps - wa.max_wind_speed_mps,
-            temp_mean_delta_c: wb.temp_mean_c - wa.temp_mean_c,
-            global_mean_precip_delta_mm_yr: wb.global_mean_precip_mm_yr
-                - wa.global_mean_precip_mm_yr,
-            max_discharge_delta_m3ps: wb.max_discharge_m3ps - wa.max_discharge_m3ps,
-            invariants_passed_a: wa.invariants_passed,
-            invariants_passed_b: wb.invariants_passed,
-        });
+        world_diffs.push(build_world_diff(wa, wb));
 
-        let img_a = dir_a.join(&wa.atlas_file);
-        let img_b = dir_b.join(&wb.atlas_file);
+        let (img_a, img_b) = (dir_a.join(&wa.atlas_file), dir_b.join(&wb.atlas_file));
         let mut atlases_present = true;
         for img in [&img_a, &img_b] {
             if !img.exists() {
@@ -1323,7 +1409,6 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
     } else {
         0.0
     };
-
     let diff_report = DiffReport {
         dir_a: dir_a.display().to_string(),
         dir_b: dir_b.display().to_string(),
@@ -1344,22 +1429,7 @@ fn run_diff(dir_a: &Path, dir_b: &Path, out_dir: &Path) -> Result<()> {
     fs::write(&diff_json_path, serde_json::to_string_pretty(&diff_report)?)
         .with_context(|| format!("failed to write {}", diff_json_path.display()))?;
 
-    println!(
-        "diff complete -> {} (total {:+.1} ms / {:+.1}%)",
-        out_dir.display(),
-        delta_ms,
-        delta_pct
-    );
-    for img in &diff_report.images {
-        println!(
-            "  - {:<34} mean_rgb_diff={:.3}, max_diff={}, changed={:.2}% -> {}",
-            img.atlas_file,
-            img.mean_abs_rgb_diff,
-            img.max_abs_rgb_diff,
-            img.changed_pixel_fraction * 100.0,
-            img.diff_png_file
-        );
-    }
+    print_diff_summary(&diff_report, out_dir);
 
     if !diff_report.is_complete() {
         for name in &diff_report.worlds_only_in_a {

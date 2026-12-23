@@ -709,164 +709,172 @@ fn advection_weights(form: AdvectionForm, u_out: f64, alpha: f64) -> (f64, f64) 
     }
 }
 
-fn assemble_system(geom: &SphericalGeometry, spec: &SphericalPdeSpec<'_>) -> FivePointSystem {
-    let w = geom.width;
-    let h = geom.height;
-    let n = w * h;
+#[derive(Clone, Copy)]
+struct FaceFlux {
+    form: AdvectionForm,
+    nb_kind: CellKind,
+    k_i: f64,
+    k_nb: f64,
+    geom_diff: f64,
+    outward_vel: f64,
+    alpha: f64,
+}
 
-    let cells = spec.cells.as_slice();
-    let u_s = spec.u_mps.as_slice();
-    let v_s = spec.v_mps.as_slice();
-    let k_s = spec.diffusivity_m2ps.as_slice();
-    let r_s = spec.reaction_inv_s.as_slice();
-    let src_s = spec.source_per_s.as_slice();
+#[inline]
+fn accumulate_face(flux: FaceFlux, a_c: &mut f64, b: &mut f64, off_diag: &mut f64) {
+    if flux.nb_kind == CellKind::NeumannWall {
+        return;
+    }
+    let d_f = face_diffusivity(flux.k_i, flux.k_nb, flux.nb_kind) * flux.geom_diff;
+    let (adv_c, adv_nb) = advection_weights(flux.form, flux.outward_vel, flux.alpha);
+    *a_c += d_f + adv_c;
+    let coeff = d_f + adv_nb;
+    match flux.nb_kind {
+        CellKind::Active => *off_diag = -coeff,
+        CellKind::Dirichlet(val) => *b += coeff * val,
+        CellKind::NeumannWall => {}
+    }
+}
+
+struct RowMetrics {
+    ew_geom_diff: f64,
+    ew_alpha: f64,
+    n_geom_diff: f64,
+    s_geom_diff: f64,
+    n_alpha: f64,
+    s_alpha: f64,
+}
+
+impl RowMetrics {
+    fn for_row(geom: &SphericalGeometry, y: usize, form: AdvectionForm) -> Self {
+        let inv_dx = 1.0 / geom.dx_m[y];
+        let inv_dy = 1.0 / geom.dy_m;
+        let inv_area = 1.0 / geom.cell_area_m2[y];
+        let ew_len = geom.east_west_face_len_m;
+        let (n_len, s_len) = (geom.north_face_len_m[y], geom.south_face_len_m[y]);
+        let (ew_alpha, n_alpha, s_alpha) = match form {
+            AdvectionForm::Advective => (inv_dx, inv_dy, inv_dy),
+            AdvectionForm::Conservative => (ew_len * inv_area, n_len * inv_area, s_len * inv_area),
+        };
+        Self {
+            ew_geom_diff: ew_len * inv_area * inv_dx,
+            ew_alpha,
+            n_geom_diff: n_len * inv_area * inv_dy,
+            s_geom_diff: s_len * inv_area * inv_dy,
+            n_alpha,
+            s_alpha,
+        }
+    }
+}
+
+fn assemble_system(geom: &SphericalGeometry, spec: &SphericalPdeSpec<'_>) -> FivePointSystem {
+    let (w, h) = (geom.width, geom.height);
+    let n = w * h;
+    let (cells, u_s, v_s) = (
+        spec.cells.as_slice(),
+        spec.u_mps.as_slice(),
+        spec.v_mps.as_slice(),
+    );
+    let (k_s, r_s, src_s) = (
+        spec.diffusivity_m2ps.as_slice(),
+        spec.reaction_inv_s.as_slice(),
+        spec.source_per_s.as_slice(),
+    );
     let form = spec.advection_form;
 
-    let mut active = vec![false; n];
-    let mut diag = vec![1.0_f64; n];
-    let mut east = vec![0.0_f64; n];
-    let mut west = vec![0.0_f64; n];
-    let mut north = vec![0.0_f64; n];
-    let mut south = vec![0.0_f64; n];
-    let mut rhs = vec![0.0_f64; n];
-
-    let dy = geom.dy_m;
-    let inv_dy = 1.0 / dy;
-    let ew_len = geom.east_west_face_len_m;
+    let mut sys = FivePointSystem {
+        width: w,
+        height: h,
+        active: vec![false; n],
+        diag: vec![1.0_f64; n],
+        east: vec![0.0_f64; n],
+        west: vec![0.0_f64; n],
+        north: vec![0.0_f64; n],
+        south: vec![0.0_f64; n],
+        rhs: vec![0.0_f64; n],
+    };
 
     for y in 0..h {
         let row_off = y * w;
-        let dx = geom.dx_m[y];
-        let inv_dx = 1.0 / dx;
-        let area = geom.cell_area_m2[y];
-        let inv_area = 1.0 / area;
-        let ew_geom_diff = ew_len * inv_area * inv_dx;
-        let ew_alpha = match form {
-            AdvectionForm::Advective => inv_dx,
-            AdvectionForm::Conservative => ew_len * inv_area,
-        };
-
-        let n_len = geom.north_face_len_m[y];
-        let s_len = geom.south_face_len_m[y];
-        let n_geom_diff = n_len * inv_area * inv_dy;
-        let s_geom_diff = s_len * inv_area * inv_dy;
-        let n_alpha = match form {
-            AdvectionForm::Advective => inv_dy,
-            AdvectionForm::Conservative => n_len * inv_area,
-        };
-        let s_alpha = match form {
-            AdvectionForm::Advective => inv_dy,
-            AdvectionForm::Conservative => s_len * inv_area,
-        };
+        let rm = RowMetrics::for_row(geom, y, form);
 
         for x in 0..w {
             let i = row_off + x;
             if cells[i] != CellKind::Active {
                 continue;
             }
-            active[i] = true;
+            sys.active[i] = true;
+            let (u_i, v_i, k_i) = (f64::from(u_s[i]), f64::from(v_s[i]), f64::from(k_s[i]));
+            let (mut a_c, mut b) = (f64::from(r_s[i]), f64::from(src_s[i]));
 
-            let u_i = f64::from(u_s[i]);
-            let v_i = f64::from(v_s[i]);
-            let k_i = f64::from(k_s[i]);
+            let mut add = |nb: usize, gd: f64, vel: f64, alpha: f64, off: &mut f64| {
+                let f = FaceFlux {
+                    form,
+                    nb_kind: cells[nb],
+                    k_i,
+                    k_nb: f64::from(k_s[nb]),
+                    geom_diff: gd,
+                    outward_vel: vel,
+                    alpha,
+                };
+                accumulate_face(f, &mut a_c, &mut b, off);
+            };
 
-            let mut a_c = f64::from(r_s[i]);
-            let mut b = f64::from(src_s[i]);
+            let ie = row_off + if x + 1 == w { 0 } else { x + 1 };
+            add(
+                ie,
+                rm.ew_geom_diff,
+                f64::midpoint(u_i, f64::from(u_s[ie])),
+                rm.ew_alpha,
+                &mut sys.east[i],
+            );
 
-            // East neighbor (periodic wrap)
-            let x_e = if x + 1 == w { 0 } else { x + 1 };
-            let ie = row_off + x_e;
-            if cells[ie] != CellKind::NeumannWall {
-                let d_f = face_diffusivity(k_i, f64::from(k_s[ie]), cells[ie]) * ew_geom_diff;
-                let u_f = f64::midpoint(u_i, f64::from(u_s[ie]));
-                let (adv_c, adv_nb) = advection_weights(form, u_f, ew_alpha);
-                a_c += d_f + adv_c;
-                let coeff = d_f + adv_nb;
-                match cells[ie] {
-                    CellKind::Active => east[i] = -coeff,
-                    CellKind::Dirichlet(val) => b += coeff * val,
-                    CellKind::NeumannWall => {}
-                }
-            }
+            let iw = row_off + if x == 0 { w - 1 } else { x - 1 };
+            add(
+                iw,
+                rm.ew_geom_diff,
+                -f64::midpoint(u_i, f64::from(u_s[iw])),
+                rm.ew_alpha,
+                &mut sys.west[i],
+            );
 
-            // West neighbor (periodic wrap)
-            let x_w = if x == 0 { w - 1 } else { x - 1 };
-            let iw = row_off + x_w;
-            if cells[iw] != CellKind::NeumannWall {
-                let d_f = face_diffusivity(k_i, f64::from(k_s[iw]), cells[iw]) * ew_geom_diff;
-                let u_f = f64::midpoint(u_i, f64::from(u_s[iw]));
-                let (adv_c, adv_nb) = advection_weights(form, -u_f, ew_alpha);
-                a_c += d_f + adv_c;
-                let coeff = d_f + adv_nb;
-                match cells[iw] {
-                    CellKind::Active => west[i] = -coeff,
-                    CellKind::Dirichlet(val) => b += coeff * val,
-                    CellKind::NeumannWall => {}
-                }
-            }
-
-            // North neighbor (`y - 1`, outward normal is `+v` because `+v` points North)
             if y > 0 {
                 let inorth = (y - 1) * w + x;
-                if cells[inorth] != CellKind::NeumannWall {
-                    let d_f =
-                        face_diffusivity(k_i, f64::from(k_s[inorth]), cells[inorth]) * n_geom_diff;
-                    let v_f = f64::midpoint(v_i, f64::from(v_s[inorth]));
-                    let (adv_c, adv_nb) = advection_weights(form, v_f, n_alpha);
-                    a_c += d_f + adv_c;
-                    let coeff = d_f + adv_nb;
-                    match cells[inorth] {
-                        CellKind::Active => north[i] = -coeff,
-                        CellKind::Dirichlet(val) => b += coeff * val,
-                        CellKind::NeumannWall => {}
-                    }
-                }
+                add(
+                    inorth,
+                    rm.n_geom_diff,
+                    f64::midpoint(v_i, f64::from(v_s[inorth])),
+                    rm.n_alpha,
+                    &mut sys.north[i],
+                );
             }
-
-            // South neighbor (`y + 1`, outward normal is `-v` because `-v` points South)
             if y + 1 < h {
                 let isouth = (y + 1) * w + x;
-                if cells[isouth] != CellKind::NeumannWall {
-                    let d_f =
-                        face_diffusivity(k_i, f64::from(k_s[isouth]), cells[isouth]) * s_geom_diff;
-                    let v_f = f64::midpoint(v_i, f64::from(v_s[isouth]));
-                    let (adv_c, adv_nb) = advection_weights(form, -v_f, s_alpha);
-                    a_c += d_f + adv_c;
-                    let coeff = d_f + adv_nb;
-                    match cells[isouth] {
-                        CellKind::Active => south[i] = -coeff,
-                        CellKind::Dirichlet(val) => b += coeff * val,
-                        CellKind::NeumannWall => {}
-                    }
-                }
+                add(
+                    isouth,
+                    rm.s_geom_diff,
+                    -f64::midpoint(v_i, f64::from(v_s[isouth])),
+                    rm.s_alpha,
+                    &mut sys.south[i],
+                );
             }
 
-            // Guard isolated active cells with zero reaction and zero connected fluxes.
             if a_c.abs() < 1.0e-30 {
-                diag[i] = 1.0;
-                east[i] = 0.0;
-                west[i] = 0.0;
-                north[i] = 0.0;
-                south[i] = 0.0;
-                rhs[i] = 0.0;
+                (
+                    sys.diag[i],
+                    sys.east[i],
+                    sys.west[i],
+                    sys.north[i],
+                    sys.south[i],
+                    sys.rhs[i],
+                ) = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
             } else {
-                diag[i] = a_c;
-                rhs[i] = b;
+                (sys.diag[i], sys.rhs[i]) = (a_c, b);
             }
         }
     }
 
-    FivePointSystem {
-        width: w,
-        height: h,
-        active,
-        diag,
-        east,
-        west,
-        north,
-        south,
-        rhs,
-    }
+    sys
 }
 
 /// Pre-factored longitude-line preconditioner for one latitude row.
@@ -1133,6 +1141,34 @@ fn deterministic_norm2(a: &[f64], width: usize, row_sums: &mut [f64], use_inner_
     deterministic_dot(a, a, width, row_sums, use_inner_par).sqrt()
 }
 
+struct BicgstabWork {
+    r: Vec<f64>,
+    r_hat: Vec<f64>,
+    p: Vec<f64>,
+    v: Vec<f64>,
+    y: Vec<f64>,
+    s: Vec<f64>,
+    z: Vec<f64>,
+    t: Vec<f64>,
+}
+
+impl BicgstabWork {
+    fn from_initial_residual(r: Vec<f64>) -> Self {
+        let n = r.len();
+        let r_hat = r.clone();
+        Self {
+            r,
+            r_hat,
+            p: vec![0.0_f64; n],
+            v: vec![0.0_f64; n],
+            y: vec![0.0_f64; n],
+            s: vec![0.0_f64; n],
+            z: vec![0.0_f64; n],
+            t: vec![0.0_f64; n],
+        }
+    }
+}
+
 fn solve_bicgstab(
     sys: &FivePointSystem,
     precond: &LinePreconditioner,
@@ -1141,8 +1177,7 @@ fn solve_bicgstab(
     config: PdeSolverConfig,
     use_inner_par: bool,
 ) -> PdeSolveStats {
-    let n = rhs.len();
-    let w = sys.width;
+    let (n, w) = (rhs.len(), sys.width);
     let mut row_sums = if use_inner_par {
         vec![0.0_f64; sys.height]
     } else {
@@ -1150,8 +1185,6 @@ fn solve_bicgstab(
     };
 
     let b_norm = deterministic_norm2(rhs, w, &mut row_sums, use_inner_par);
-    // With `b = 0` the relative term vanishes and `absolute_tolerance` alone decides convergence,
-    // so a non-zero initial guess is still driven to the true (zero) solution.
     let tol = (config.relative_tolerance * b_norm).max(config.absolute_tolerance);
     let reported_residual = |r_norm: f64| {
         if b_norm > 0.0 {
@@ -1163,11 +1196,9 @@ fn solve_bicgstab(
 
     let mut ax = vec![0.0_f64; n];
     sys.matvec(x, &mut ax, use_inner_par);
-
-    let mut r = vec![0.0_f64; n];
-    for i in 0..n {
-        r[i] = if sys.active[i] { rhs[i] - ax[i] } else { 0.0 };
-    }
+    let r: Vec<f64> = (0..n)
+        .map(|i| if sys.active[i] { rhs[i] - ax[i] } else { 0.0 })
+        .collect();
 
     let mut r_norm = deterministic_norm2(&r, w, &mut row_sums, use_inner_par);
     if r_norm <= tol {
@@ -1178,61 +1209,45 @@ fn solve_bicgstab(
         };
     }
 
-    let mut r_hat = r.clone();
-    let mut p = vec![0.0_f64; n];
-    let mut v = vec![0.0_f64; n];
-    let mut y = vec![0.0_f64; n];
-    let mut s = vec![0.0_f64; n];
-    let mut z = vec![0.0_f64; n];
-    let mut t = vec![0.0_f64; n];
-
-    let mut rho_prev = 1.0_f64;
-    let mut alpha = 1.0_f64;
-    let mut omega = 1.0_f64;
-    let mut iterations = 0;
+    let mut wk = BicgstabWork::from_initial_residual(r);
+    let (mut rho_prev, mut alpha, mut omega, mut iterations) = (1.0_f64, 1.0_f64, 1.0_f64, 0);
 
     for iter in 1..=config.max_iterations {
         iterations = iter;
-        let mut rho = deterministic_dot(&r_hat, &r, w, &mut row_sums, use_inner_par);
-
-        // Breakdown recovery: restart shadow residual once from current residual.
+        let mut rho = deterministic_dot(&wk.r_hat, &wk.r, w, &mut row_sums, use_inner_par);
         if rho.abs() < 1.0e-300 || omega.abs() < 1.0e-300 {
-            r_hat.copy_from_slice(&r);
-            p.copy_from_slice(&r);
-            rho = deterministic_dot(&r_hat, &r, w, &mut row_sums, use_inner_par);
+            wk.r_hat.copy_from_slice(&wk.r);
+            wk.p.copy_from_slice(&wk.r);
+            rho = deterministic_dot(&wk.r_hat, &wk.r, w, &mut row_sums, use_inner_par);
             if rho.abs() < 1.0e-300 {
                 break;
             }
         } else if iter == 1 {
-            p.copy_from_slice(&r);
+            wk.p.copy_from_slice(&wk.r);
         } else {
             let beta = (rho / rho_prev) * (alpha / omega);
             for i in 0..n {
-                p[i] = r[i] + beta * (p[i] - omega * v[i]);
+                wk.p[i] = wk.r[i] + beta * (wk.p[i] - omega * wk.v[i]);
             }
         }
 
-        precond.apply(&p, &mut y, use_inner_par);
-        sys.matvec(&y, &mut v, use_inner_par);
-
-        let r_hat_dot_v = deterministic_dot(&r_hat, &v, w, &mut row_sums, use_inner_par);
+        precond.apply(&wk.p, &mut wk.y, use_inner_par);
+        sys.matvec(&wk.y, &mut wk.v, use_inner_par);
+        let r_hat_dot_v = deterministic_dot(&wk.r_hat, &wk.v, w, &mut row_sums, use_inner_par);
         if !r_hat_dot_v.is_finite() || r_hat_dot_v.abs() < 1.0e-300 {
-            r_hat.copy_from_slice(&r);
-            rho_prev = 1.0;
-            alpha = 1.0;
-            omega = 0.0;
+            wk.r_hat.copy_from_slice(&wk.r);
+            (rho_prev, alpha, omega) = (1.0, 1.0, 0.0);
             continue;
         }
 
         alpha = rho / r_hat_dot_v;
         for i in 0..n {
-            s[i] = r[i] - alpha * v[i];
+            wk.s[i] = wk.r[i] - alpha * wk.v[i];
         }
-
-        let s_norm = deterministic_norm2(&s, w, &mut row_sums, use_inner_par);
+        let s_norm = deterministic_norm2(&wk.s, w, &mut row_sums, use_inner_par);
         if s_norm <= tol {
             for i in 0..n {
-                x[i] += alpha * y[i];
+                x[i] += alpha * wk.y[i];
             }
             return PdeSolveStats {
                 iterations,
@@ -1241,22 +1256,19 @@ fn solve_bicgstab(
             };
         }
 
-        precond.apply(&s, &mut z, use_inner_par);
-        sys.matvec(&z, &mut t, use_inner_par);
-
-        let t_dot_t = deterministic_dot(&t, &t, w, &mut row_sums, use_inner_par);
+        precond.apply(&wk.s, &mut wk.z, use_inner_par);
+        sys.matvec(&wk.z, &mut wk.t, use_inner_par);
+        let t_dot_t = deterministic_dot(&wk.t, &wk.t, w, &mut row_sums, use_inner_par);
         omega = if t_dot_t > 1.0e-300 {
-            deterministic_dot(&t, &s, w, &mut row_sums, use_inner_par) / t_dot_t
+            deterministic_dot(&wk.t, &wk.s, w, &mut row_sums, use_inner_par) / t_dot_t
         } else {
             0.0
         };
-
         for i in 0..n {
-            x[i] += alpha * y[i] + omega * z[i];
-            r[i] = s[i] - omega * t[i];
+            x[i] += alpha * wk.y[i] + omega * wk.z[i];
+            wk.r[i] = wk.s[i] - omega * wk.t[i];
         }
-
-        r_norm = deterministic_norm2(&r, w, &mut row_sums, use_inner_par);
+        r_norm = deterministic_norm2(&wk.r, w, &mut row_sums, use_inner_par);
         if r_norm <= tol {
             return PdeSolveStats {
                 iterations,
@@ -1264,7 +1276,6 @@ fn solve_bicgstab(
                 converged: true,
             };
         }
-
         rho_prev = rho;
     }
 

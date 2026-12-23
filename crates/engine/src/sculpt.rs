@@ -401,28 +401,26 @@ impl TileUndoStack {
     }
 }
 
-/// Applies `stroke` directly to `sculpted_m`, recording undo tiles in `history` and returning
-/// the modified `(x, y, width, height)` bounding rectangle.
-pub fn apply_brush_to_grid(
-    sculpted_m: &mut Grid<f32>,
-    sea_level_offset_m: f32,
-    stroke: BrushStroke,
-    history: &mut TileUndoStack,
-) -> Result<(usize, usize, usize, usize), EngineError> {
-    stroke.validate()?;
+struct BrushFootprint {
+    y_min: usize,
+    y_max: usize,
+    col_list: Vec<usize>,
+    dirty_rect: (usize, usize, usize, usize),
+}
 
-    let w = sculpted_m.width();
-    let h = sculpted_m.height();
-    let lat_c = stroke.lat_deg.clamp(-90.0, 90.0);
-    let lon_c = wrap_lon_deg(stroke.lon_deg);
-    let radius_km = f64::from(stroke.radius_km);
-    let ang_radius_rad = (radius_km / EARTH_RADIUS_KM).min(std::f64::consts::PI);
-    let ang_radius_deg = ang_radius_rad.to_degrees();
-
+fn compute_brush_footprint(
+    sculpted_m: &Grid<f32>,
+    lat_c: f64,
+    lon_c: f64,
+    radius_km: f64,
+) -> BrushFootprint {
+    let (w, h) = (sculpted_m.width(), sculpted_m.height());
+    let ang_radius_deg = (radius_km / EARTH_RADIUS_KM)
+        .min(std::f64::consts::PI)
+        .to_degrees();
     let dlat_cell = 180.0 / h as f64;
     let dlon_cell = 360.0 / w as f64;
 
-    // Latitude row bounds (y=0 is +90°N, y=h-1 is -90°S)
     let lat_max = (lat_c + ang_radius_deg + dlat_cell).min(90.0);
     let lat_min = (lat_c - ang_radius_deg - dlat_cell).max(-90.0);
     #[expect(
@@ -438,12 +436,11 @@ pub fn apply_brush_to_grid(
     )]
     let y_max = (((90.0 - lat_min) / dlat_cell).ceil().max(0.0) as usize).min(h - 1);
 
-    // Longitude half-span widens near the poles; cap at full global wrap if touching a pole.
     let max_abs_lat = lat_max.abs().max(lat_min.abs());
     let cos_pole = max_abs_lat.to_radians().cos();
     let full_wrap = cos_pole < 0.08 || (ang_radius_deg / cos_pole) >= 175.0;
 
-    let (rect_x, rect_w, col_list): (usize, usize, Vec<usize>) = if full_wrap {
+    let (rect_x, rect_w, col_list) = if full_wrap {
         (0, w, (0..w).collect())
     } else {
         let half_lon_deg = (ang_radius_deg / cos_pole) + dlon_cell;
@@ -462,21 +459,130 @@ pub fn apply_brush_to_grid(
 
         let span = usize::try_from(ix1 - ix0 + 1).unwrap_or(w).min(w);
         if span >= w || ix0 < 0 || ix1 >= w.cast_signed() {
-            // Straddles ±180° antimeridian: mark full row band dirty so one texSubImage2D covers both edges.
-            let mut cols = Vec::with_capacity(span);
-            for dx in 0..span {
-                cols.push(sculpted_m.wrap_x(ix0 + dx.cast_signed()));
-            }
+            let cols = (0..span)
+                .map(|dx| sculpted_m.wrap_x(ix0 + dx.cast_signed()))
+                .collect();
             (0, w, cols)
         } else {
             let x0 = usize::try_from(ix0).unwrap_or(0);
-            let cols: Vec<usize> = (x0..(x0 + span)).collect();
-            (x0, span, cols)
+            (x0, span, (x0..(x0 + span)).collect())
         }
     };
 
-    let dirty_rect = (rect_x, y_min, rect_w, y_max - y_min + 1);
-    let touched_tiles = tiles_overlapping_band(y_min, y_max, &col_list);
+    BrushFootprint {
+        y_min,
+        y_max,
+        col_list,
+        dirty_rect: (rect_x, y_min, rect_w, y_max - y_min + 1),
+    }
+}
+
+struct SculptBrushEval<'a> {
+    w: usize,
+    h: usize,
+    sea_level_offset_m: f32,
+    stroke: BrushStroke,
+    radius_km: f64,
+    lon_c_rad: f64,
+    sin_lat_c: f64,
+    cos_lat_c: f64,
+    flatten_target_sculpted: f32,
+    smooth_snapshot: Option<Vec<f32>>,
+    snap_y0: usize,
+    ridge_noise: Option<SphericalNoise>,
+    col_list: &'a [usize],
+}
+
+impl SculptBrushEval<'_> {
+    fn eval_row(&self, y: usize, row: &mut [f32]) {
+        let lat_rad = lat_deg_for_row(y, self.h).to_radians();
+        let (sin_lat, cos_lat) = (lat_rad.sin(), lat_rad.cos());
+
+        for &x in self.col_list {
+            let lon_rad = lon_deg_for_col(x, self.w).to_radians();
+            let cos_angle = (self.sin_lat_c * sin_lat
+                + self.cos_lat_c * cos_lat * (lon_rad - self.lon_c_rad).cos())
+            .clamp(-1.0, 1.0);
+            let dist_km = EARTH_RADIUS_KM * cos_angle.acos();
+            if dist_km > self.radius_km {
+                continue;
+            }
+            let weight = self.stroke.falloff.weight(to_f32(dist_km / self.radius_km));
+            if weight <= 1.0e-5 {
+                continue;
+            }
+            let current = row[x];
+            let eff = current - self.sea_level_offset_m;
+            match self.stroke.lock {
+                BrushLock::LandOnly if eff < 0.0 => continue,
+                BrushLock::OceanOnly if eff >= 0.0 => continue,
+                BrushLock::None | BrushLock::LandOnly | BrushLock::OceanOnly => {}
+            }
+            row[x] = self
+                .apply_cell(current, weight, x, y, lat_rad, lon_rad)
+                .clamp(MIN_SCULPT_ELEVATION_M, MAX_SCULPT_ELEVATION_M);
+        }
+    }
+
+    #[inline]
+    fn apply_cell(
+        &self,
+        current: f32,
+        weight: f32,
+        x: usize,
+        y: usize,
+        lat_rad: f64,
+        lon_rad: f64,
+    ) -> f32 {
+        match self.stroke.kind {
+            BrushKind::Raise => current + self.stroke.strength * RAISE_LOWER_STEP_M * weight,
+            BrushKind::Lower => current - self.stroke.strength * RAISE_LOWER_STEP_M * weight,
+            BrushKind::SetAltitude => {
+                let target =
+                    self.stroke.target_elevation_m.unwrap_or(500.0) + self.sea_level_offset_m;
+                current + (target - current) * (self.stroke.strength * weight).clamp(0.0, 1.0)
+            }
+            BrushKind::Flatten => {
+                current
+                    + (self.flatten_target_sculpted - current)
+                        * (self.stroke.strength * weight).clamp(0.0, 1.0)
+            }
+            BrushKind::Smooth => {
+                let avg = self.smooth_snapshot.as_ref().map_or(current, |snap| {
+                    sample_gaussian_3x3(snap, self.w, self.h, self.snap_y0, x, y)
+                });
+                current + (avg - current) * (self.stroke.strength * weight).clamp(0.0, 1.0)
+            }
+            BrushKind::MountainRidge => {
+                let noise_val = self.ridge_noise.as_ref().map_or(0.5, |n| {
+                    let xyz = SphericalNoise::unit_sphere(lat_rad, lon_rad);
+                    let ridge = n.ridged_sphere(xyz, 7.5, 4, 2.15, 0.52);
+                    let detail = n.fbm_sphere(xyz, 16.0, 3, 2.0, 0.5) * 0.5 + 0.5;
+                    to_f32((0.75 * ridge + 0.25 * detail).clamp(0.0, 1.0))
+                });
+                current + self.stroke.strength * RIDGE_STEP_M * weight * (0.25 + 1.15 * noise_val)
+            }
+            BrushKind::Erode => current,
+        }
+    }
+}
+
+/// Applies `stroke` directly to `sculpted_m`, recording undo tiles in `history` and returning
+/// the modified `(x, y, width, height)` bounding rectangle.
+pub fn apply_brush_to_grid(
+    sculpted_m: &mut Grid<f32>,
+    sea_level_offset_m: f32,
+    stroke: BrushStroke,
+    history: &mut TileUndoStack,
+) -> Result<(usize, usize, usize, usize), EngineError> {
+    stroke.validate()?;
+
+    let (w, h) = (sculpted_m.width(), sculpted_m.height());
+    let lat_c = stroke.lat_deg.clamp(-90.0, 90.0);
+    let lon_c = wrap_lon_deg(stroke.lon_deg);
+    let radius_km = f64::from(stroke.radius_km);
+    let fp = compute_brush_footprint(sculpted_m, lat_c, lon_c, radius_km);
+    let touched_tiles = tiles_overlapping_band(fp.y_min, fp.y_max, &fp.col_list);
     history.capture_before(sculpted_m, &touched_tiles, stroke.stroke_id);
 
     if stroke.kind == BrushKind::Erode {
@@ -487,9 +593,9 @@ pub fn apply_brush_to_grid(
         apply_erosion_brush(
             sculpted_m,
             sea_level_offset_m,
-            y_min,
-            y_max,
-            &col_list,
+            fp.y_min,
+            fp.y_max,
+            &fp.col_list,
             ErosionBrushParams {
                 lat_deg: lat_c,
                 lon_deg: lon_c,
@@ -502,127 +608,55 @@ pub fn apply_brush_to_grid(
             },
         );
         history.capture_after(sculpted_m, &touched_tiles);
-        return Ok(dirty_rect);
+        return Ok(fp.dirty_rect);
     }
 
-    // Reference elevation for Flatten (explicit anchor or center cell)
     let flatten_target_sculpted = if let Some(target_eff) = stroke.target_elevation_m {
         target_eff + sea_level_offset_m
     } else {
         let (cx, cy) = sculpted_m.nearest_cell(lat_c, lon_c);
         *sculpted_m.get(cx, cy)
     };
-
-    // Snapshot of the vertical band for order-independent Smooth brush
-    let smooth_snapshot: Option<Vec<f32>> = if stroke.kind == BrushKind::Smooth {
-        let snap_y0 = y_min.saturating_sub(1);
-        let snap_y1 = (y_max + 1).min(h - 1);
-        let mut buf = Vec::with_capacity((snap_y1 - snap_y0 + 1) * w);
-        for y in snap_y0..=snap_y1 {
-            buf.extend_from_slice(&sculpted_m.as_slice()[y * w..(y + 1) * w]);
-        }
-        Some(buf)
-    } else {
-        None
-    };
-    let snap_y0 = y_min.saturating_sub(1);
-
+    let snap_y0 = fp.y_min.saturating_sub(1);
+    let smooth_snapshot = (stroke.kind == BrushKind::Smooth).then(|| {
+        let snap_y1 = (fp.y_max + 1).min(h - 1);
+        sculpted_m.as_slice()[snap_y0 * w..(snap_y1 + 1) * w].to_vec()
+    });
     let ridge_noise = (stroke.kind == BrushKind::MountainRidge)
         .then(|| SphericalNoise::new(stroke.seed.unwrap_or(0xA37E_5C01)));
 
     let lat_c_rad = lat_c.to_radians();
-    let lon_c_rad = lon_c.to_radians();
-    let sin_lat_c = lat_c_rad.sin();
-    let cos_lat_c = lat_c_rad.cos();
-
-    let eval_row = |y: usize, row: &mut [f32]| {
-        let lat = lat_deg_for_row(y, h);
-        let lat_rad = lat.to_radians();
-        let sin_lat = lat_rad.sin();
-        let cos_lat = lat_rad.cos();
-
-        for &x in &col_list {
-            let lon = lon_deg_for_col(x, w);
-            let dlon_rad = lon.to_radians() - lon_c_rad;
-            let cos_angle =
-                (sin_lat_c * sin_lat + cos_lat_c * cos_lat * dlon_rad.cos()).clamp(-1.0, 1.0);
-            let dist_km = EARTH_RADIUS_KM * cos_angle.acos();
-            if dist_km > radius_km {
-                continue;
-            }
-
-            let r_norm = to_f32(dist_km / radius_km);
-            let weight = stroke.falloff.weight(r_norm);
-            if weight <= 1.0e-5 {
-                continue;
-            }
-
-            let current_sculpted = row[x];
-            let current_eff = current_sculpted - sea_level_offset_m;
-            match stroke.lock {
-                BrushLock::LandOnly if current_eff < 0.0 => continue,
-                BrushLock::OceanOnly if current_eff >= 0.0 => continue,
-                BrushLock::None | BrushLock::LandOnly | BrushLock::OceanOnly => {}
-            }
-
-            let updated = match stroke.kind {
-                BrushKind::Raise => {
-                    current_sculpted + stroke.strength * RAISE_LOWER_STEP_M * weight
-                }
-                BrushKind::Lower => {
-                    current_sculpted - stroke.strength * RAISE_LOWER_STEP_M * weight
-                }
-                BrushKind::SetAltitude => {
-                    let target_sculpted =
-                        stroke.target_elevation_m.unwrap_or(500.0) + sea_level_offset_m;
-                    let blend = (stroke.strength * weight).clamp(0.0, 1.0);
-                    current_sculpted + (target_sculpted - current_sculpted) * blend
-                }
-                BrushKind::Flatten => {
-                    let blend = (stroke.strength * weight).clamp(0.0, 1.0);
-                    current_sculpted + (flatten_target_sculpted - current_sculpted) * blend
-                }
-                BrushKind::Smooth => {
-                    let avg = if let Some(ref snap) = smooth_snapshot {
-                        sample_gaussian_3x3(snap, w, h, snap_y0, x, y)
-                    } else {
-                        current_sculpted
-                    };
-                    let blend = (stroke.strength * weight).clamp(0.0, 1.0);
-                    current_sculpted + (avg - current_sculpted) * blend
-                }
-                BrushKind::MountainRidge => {
-                    let noise_val = ridge_noise.as_ref().map_or(0.5, |n| {
-                        let xyz = SphericalNoise::unit_sphere(lat_rad, lon.to_radians());
-                        let ridge = n.ridged_sphere(xyz, 7.5, 4, 2.15, 0.52);
-                        let detail = n.fbm_sphere(xyz, 16.0, 3, 2.0, 0.5) * 0.5 + 0.5;
-                        to_f32((0.75 * ridge + 0.25 * detail).clamp(0.0, 1.0))
-                    });
-                    current_sculpted
-                        + stroke.strength * RIDGE_STEP_M * weight * (0.25 + 1.15 * noise_val)
-                }
-                BrushKind::Erode => current_sculpted,
-            };
-
-            row[x] = updated.clamp(MIN_SCULPT_ELEVATION_M, MAX_SCULPT_ELEVATION_M);
-        }
+    let eval = SculptBrushEval {
+        w,
+        h,
+        sea_level_offset_m,
+        stroke,
+        radius_km,
+        lon_c_rad: lon_c.to_radians(),
+        sin_lat_c: lat_c_rad.sin(),
+        cos_lat_c: lat_c_rad.cos(),
+        flatten_target_sculpted,
+        smooth_snapshot,
+        snap_y0,
+        ridge_noise,
+        col_list: &fp.col_list,
     };
 
-    let row_count = y_max - y_min + 1;
-    let band_slice = &mut sculpted_m.as_mut_slice()[y_min * w..(y_max + 1) * w];
-    if row_count.saturating_mul(col_list.len()) >= PARALLEL_BRUSH_CELL_THRESHOLD {
+    let row_count = fp.y_max - fp.y_min + 1;
+    let band_slice = &mut sculpted_m.as_mut_slice()[fp.y_min * w..(fp.y_max + 1) * w];
+    if row_count.saturating_mul(fp.col_list.len()) >= PARALLEL_BRUSH_CELL_THRESHOLD {
         band_slice
             .par_chunks_exact_mut(w)
             .enumerate()
-            .for_each(|(dy, row)| eval_row(y_min + dy, row));
+            .for_each(|(dy, row)| eval.eval_row(fp.y_min + dy, row));
     } else {
         for (dy, row) in band_slice.chunks_exact_mut(w).enumerate() {
-            eval_row(y_min + dy, row);
+            eval.eval_row(fp.y_min + dy, row);
         }
     }
 
     history.capture_after(sculpted_m, &touched_tiles);
-    Ok(dirty_rect)
+    Ok(fp.dirty_rect)
 }
 
 /// Encodes effective elevation (`sculpted - sea_level_offset_m`) inside `rect` directly into
@@ -811,6 +845,22 @@ mod tests {
         Grid::new(w, h, val).expect("grid constructs")
     }
 
+    fn stroke(kind: BrushKind, radius_km: f32, strength: f32, stroke_id: u64) -> BrushStroke {
+        BrushStroke {
+            kind,
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+            radius_km,
+            strength,
+            falloff: BrushFalloff::Smooth,
+            target_elevation_m: None,
+            lock: BrushLock::None,
+            stroke_id: Some(stroke_id),
+            seed: None,
+            erosion_mode: ErosionBrushMode::Combined,
+        }
+    }
+
     #[test]
     fn raise_lower_set_flatten_smooth_and_ridge_behave_physically() {
         let mut g = flat_grid(128, 64, 0.0);
@@ -820,19 +870,7 @@ mod tests {
         apply_brush_to_grid(
             &mut g,
             0.0,
-            BrushStroke {
-                kind: BrushKind::Raise,
-                lat_deg: 0.0,
-                lon_deg: 0.0,
-                radius_km: 800.0,
-                strength: 1.0,
-                falloff: BrushFalloff::Smooth,
-                target_elevation_m: None,
-                lock: BrushLock::None,
-                stroke_id: Some(1),
-                seed: None,
-                erosion_mode: ErosionBrushMode::Combined,
-            },
+            stroke(BrushKind::Raise, 800.0, 1.0, 1),
             &mut hist,
         )
         .expect("raise succeeds");
@@ -844,19 +882,7 @@ mod tests {
         apply_brush_to_grid(
             &mut g,
             0.0,
-            BrushStroke {
-                kind: BrushKind::Lower,
-                lat_deg: 0.0,
-                lon_deg: 0.0,
-                radius_km: 800.0,
-                strength: 0.5,
-                falloff: BrushFalloff::Smooth,
-                target_elevation_m: None,
-                lock: BrushLock::None,
-                stroke_id: Some(2),
-                seed: None,
-                erosion_mode: ErosionBrushMode::Combined,
-            },
+            stroke(BrushKind::Lower, 800.0, 0.5, 2),
             &mut hist,
         )
         .expect("lower succeeds");
@@ -864,25 +890,14 @@ mod tests {
 
         // 3. SetAltitude at exact cell center hits target cleanly
         let (clat, clon) = (g.lat_deg(cy), g.lon_deg(cx));
-        apply_brush_to_grid(
-            &mut g,
-            0.0,
-            BrushStroke {
-                kind: BrushKind::SetAltitude,
-                lat_deg: clat,
-                lon_deg: clon,
-                radius_km: 800.0,
-                strength: 1.0,
-                falloff: BrushFalloff::Linear,
-                target_elevation_m: Some(2_000.0),
-                lock: BrushLock::None,
-                stroke_id: Some(3),
-                seed: None,
-                erosion_mode: ErosionBrushMode::Combined,
-            },
-            &mut hist,
-        )
-        .expect("set_altitude succeeds");
+        let set_alt = BrushStroke {
+            lat_deg: clat,
+            lon_deg: clon,
+            falloff: BrushFalloff::Linear,
+            target_elevation_m: Some(2_000.0),
+            ..stroke(BrushKind::SetAltitude, 800.0, 1.0, 3)
+        };
+        apply_brush_to_grid(&mut g, 0.0, set_alt, &mut hist).expect("set_altitude succeeds");
         assert!((*g.get(cx, cy) - 2_000.0).abs() < 1.0);
 
         // 4. Smooth reduces a sharp peak
@@ -890,19 +905,7 @@ mod tests {
         apply_brush_to_grid(
             &mut g,
             0.0,
-            BrushStroke {
-                kind: BrushKind::Smooth,
-                lat_deg: 0.0,
-                lon_deg: 0.0,
-                radius_km: 600.0,
-                strength: 1.0,
-                falloff: BrushFalloff::Smooth,
-                target_elevation_m: None,
-                lock: BrushLock::None,
-                stroke_id: Some(4),
-                seed: None,
-                erosion_mode: ErosionBrushMode::Combined,
-            },
+            stroke(BrushKind::Smooth, 600.0, 1.0, 4),
             &mut hist,
         )
         .expect("smooth succeeds");
@@ -910,25 +913,11 @@ mod tests {
 
         // 5. MountainRidge raises positive relief deterministically
         let before_ridge = *g.get(cx, cy);
-        apply_brush_to_grid(
-            &mut g,
-            0.0,
-            BrushStroke {
-                kind: BrushKind::MountainRidge,
-                lat_deg: 0.0,
-                lon_deg: 0.0,
-                radius_km: 700.0,
-                strength: 0.8,
-                falloff: BrushFalloff::Smooth,
-                target_elevation_m: None,
-                lock: BrushLock::None,
-                stroke_id: Some(5),
-                seed: Some(42),
-                erosion_mode: ErosionBrushMode::Combined,
-            },
-            &mut hist,
-        )
-        .expect("ridge succeeds");
+        let ridge = BrushStroke {
+            seed: Some(42),
+            ..stroke(BrushKind::MountainRidge, 700.0, 0.8, 5)
+        };
+        apply_brush_to_grid(&mut g, 0.0, ridge, &mut hist).expect("ridge succeeds");
         assert!(*g.get(cx, cy) > before_ridge);
         assert!(g.is_all_finite());
     }
