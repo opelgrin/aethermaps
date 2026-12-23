@@ -89,7 +89,7 @@ float sampleR32FBilinear(sampler2D tex, vec2 uv, ivec2 size) {
   float uWrapped = fract(uv.x);
   float vClamped = clamp(uv.y, 0.0, 1.0);
   if (u_floatLinear == 1) {
-    return texture(tex, vec2(uWrapped, vClamped)).r;
+    return textureLod(tex, vec2(uWrapped, vClamped), 0.0).r;
   }
 
   float w = float(size.x);
@@ -128,11 +128,11 @@ vec3 sampleElevationLut(float elevM) {
   if (elevM < 0.0) {
     float t = clamp((elevM + 6000.0) / 6000.0, 0.0, 1.0);
     float u = (0.5 + t * 127.0) / 256.0;
-    return texture(u_lutTex, vec2(u, 0.5)).rgb;
+    return textureLod(u_lutTex, vec2(u, 0.5), 0.0).rgb;
   }
   float t = clamp(elevM / 6500.0, 0.0, 1.0);
   float u = (128.5 + t * 127.0) / 256.0;
-  return texture(u_lutTex, vec2(u, 0.5)).rgb;
+  return textureLod(u_lutTex, vec2(u, 0.5), 0.0).rgb;
 }
 
 float computeHillshade(vec2 uv, float elevM) {
@@ -163,15 +163,64 @@ float computeHillshade(vec2 uv, float elevM) {
   return clamp(1.0 + (ndl - 0.52) * strength * 1.45, 0.62, 1.32);
 }
 
-vec3 evaluateSurface(vec2 uv) {
-  float elevM = sampleR32FBilinear(u_elevTex, uv, u_elevSize);
-  bool isLand = elevM >= 0.0;
+// A steep slope alone is not a coastline. Search one framebuffer pixel in
+// each direction and keep the nearest bracket of the zero-elevation contour.
+float elevationAt(vec2 uv) {
+  return sampleR32FBilinear(u_elevTex, uv, u_elevSize);
+}
 
+float shoreDistance(vec2 uv, float centerM, out vec2 acrossUv, out float acrossM) {
+  vec2 dx = dFdx(uv);
+  vec2 dy = dFdy(uv);
+  vec2 offsets[4] = vec2[4](dx, -dx, dy, -dy);
+  bool land = centerM >= 0.0;
+  acrossUv = uv;
+  acrossM = centerM;
+  float nearest = 1.0;
+  for (int i = 0; i < 4; ++i) {
+    vec2 otherUv = uv + offsets[i];
+    float otherM = elevationAt(otherUv);
+    if ((otherM >= 0.0) == land) continue;
+
+    // Refine only crossing pixels. A shallow shelf next to a cliff can
+    // otherwise pull the interpolated shoreline almost a full pixel inland.
+    vec2 midUv = uv + 0.5 * offsets[i];
+    float midM = elevationAt(midUv);
+    bool inner = (midM >= 0.0) != land;
+    float a = inner ? centerM : midM;
+    float b = inner ? midM : otherM;
+    float distancePx = 0.5 * (inner ? 0.0 : 1.0) + 0.5 * a / (a - b);
+    if (distancePx < nearest) {
+      nearest = distancePx;
+      acrossUv = inner ? midUv : otherUv;
+      acrossM = b;
+    }
+  }
+  return nearest;
+}
+
+// The nearest categorical cell can be ocean even where interpolated
+// elevation is land. Use the nearest nonzero class in the same footprint.
+uint landClass(vec2 uv) {
+  uint id = sampleR8UINearest(u_dataUintTex, uv, u_dataSize);
+  if (id != 0u) return id;
+  vec2 size = vec2(u_dataSize);
+  vec2 delta = (step(vec2(0.5), fract(uv * size)) * 2.0 - 1.0) / size;
+  bool xFirst = abs(fract(uv.x * size.x) - 0.5) > abs(fract(uv.y * size.y) - 0.5);
+  vec2 first = xFirst ? vec2(delta.x, 0.0) : vec2(0.0, delta.y);
+  id = sampleR8UINearest(u_dataUintTex, uv + first, u_dataSize);
+  if (id == 0u) id = sampleR8UINearest(u_dataUintTex, uv + delta - first, u_dataSize);
+  if (id == 0u) id = sampleR8UINearest(u_dataUintTex, uv + delta, u_dataSize);
+  return id;
+}
+
+vec3 layerColor(vec2 uv, float elevM) {
+  bool isLand = elevM >= 0.0;
   vec3 color;
   if (u_layerMode == 0) {
     color = sampleElevationLut(elevM);
   } else if (u_layerMode == 2) {
-    uint classId = sampleR8UINearest(u_dataUintTex, uv, u_dataSize);
+    uint classId = isLand ? landClass(uv) : 0u;
     if (!isLand || classId == 0u) {
       color = bathymetryTint(elevM);
     } else {
@@ -189,12 +238,27 @@ vec3 evaluateSurface(vec2 uv) {
       float mapped = u_logScale == 1 ? log(max(val, 1.0)) / log(10.0) : val;
       float t = clamp((mapped - u_minVal) / max(u_maxVal - u_minVal, 1e-6), 0.0, 1.0);
       float lutU = (0.5 + t * 255.0) / 256.0;
-      color = texture(u_lutTex, vec2(lutU, 0.5)).rgb;
+      color = textureLod(u_lutTex, vec2(lutU, 0.5), 0.0).rgb;
       if (!isLand && u_maskLand == 0) {
         // Blend subtle bathymetric depth cue into global continuous fields over ocean
         color = mix(color, bathymetryTint(elevM), 0.16);
       }
     }
+  }
+
+  return color;
+}
+
+vec3 evaluateSurface(vec2 uv) {
+  float elevM = elevationAt(uv);
+  bool isLand = elevM >= 0.0;
+  vec2 acrossUv;
+  float acrossM;
+  float shorePx = shoreDistance(uv, elevM, acrossUv, acrossM);
+  vec3 color = layerColor(uv, elevM);
+  // Approximate pixel coverage independently of the optional ink overlay.
+  if (shorePx < 0.5) {
+    color = mix(color, layerColor(acrossUv, acrossM), 0.5 - shorePx);
   }
 
   // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture
@@ -223,10 +287,9 @@ vec3 evaluateSurface(vec2 uv) {
     color = mix(color, vec3(0.08, 0.09, 0.11), minorLine * 0.24 + majorLine * 0.34);
   }
 
-  // Crisp 0 m coastline contour via screen-space derivative
+  // One-pixel antialiased stroke, independent of elevation gradient magnitude.
   if (u_showCoastlines == 1) {
-    float fwElev = max(fwidth(elevM), 1.0);
-    float coast = 1.0 - smoothstep(0.0, 1.3 * fwElev, abs(elevM));
+    float coast = 1.0 - smoothstep(0.0, 1.0, shorePx);
     color = mix(color, vec3(0.06, 0.11, 0.17), coast * 0.85);
   }
 
