@@ -225,20 +225,87 @@ uint landClass(vec2 uv) {
   return id;
 }
 
-vec3 layerColor(vec2 uv, float elevM, float dataLod) {
+vec3 classColor(uint id) {
+  return texelFetch(u_lutTex, ivec2(int(id), 0), 0).rgb;
+}
+
+#ifdef CARTOGRAPHIC
+// Quadratic B-spline weights for cell centers one step left, at and
+// one step right of the nearest cell. The center retains at least half
+// the weight on each axis, keeping even isolated classes visible.
+vec3 classWeights(float offset) {
+  vec2 sides = vec2(0.5 - offset, 0.5 + offset);
+  sides *= 0.5 * sides;
+  return vec3(sides.x, 1.0 - sides.x - sides.y, sides.y);
+}
+
+// Estimate coverage per class, never interpolate numeric IDs. Count all
+// cells of the same class together before deciding where two regions meet.
+vec3 cartographicColor(vec2 uv, float elevM, float span) {
+  vec2 grid = vec2(fract(uv.x), clamp(uv.y, 0.0, 1.0)) * vec2(u_dataSize);
+  ivec2 center = ivec2(floor(grid));
+  vec2 offset = fract(grid) - 0.5;
+  vec3 wx = classWeights(offset.x);
+  vec3 wy = classWeights(offset.y);
+  uint ids[9];
+  float weights[9];
+  int count = 0;
+  float total = 0.0;
+  float best = 0.0;
+  for (int y = 0; y < 3; ++y) {
+    int row = clamp(center.y + y - 1, 0, u_dataSize.y - 1);
+    for (int x = 0; x < 3; ++x) {
+      int col = (center.x + x - 1 + u_dataSize.x) % u_dataSize.x;
+      uint id = texelFetch(u_dataUintTex, ivec2(col, row), 0).r;
+      // Ocean coverage is already handled by the elevation contour.
+      if (id == 0u) continue;
+      float w = wx[x] * wy[y];
+      total += w;
+      int k = 0;
+      while (k < count && ids[k] != id) ++k;
+      if (k == count) {
+        ids[k] = id;
+        weights[k] = 0.0;
+        ++count;
+      }
+      weights[k] += w;
+      best = max(best, weights[k]);
+    }
+  }
+  if (total == 0.0) return bathymetryTint(elevM);
+  if (count == 1) return classColor(ids[0]);
+
+  // Blend only near ties at close zoom. Broaden the transition toward
+  // area-weighted colors when a pixel spans several cells.
+  float band = clamp(span, 0.06, 1.0) * total;
+  vec3 color = vec3(0.0);
+  float sum = 0.0;
+  for (int k = 0; k < count; ++k) {
+    float w = weights[k] * smoothstep(best - band, best, weights[k]);
+    if (w > 0.0) color += classColor(ids[k]) * w;
+    sum += w;
+  }
+  return color / sum;
+}
+
+#endif
+
+vec3 layerColor(vec2 uv, float elevM, vec2 footprint) {
   bool isLand = elevM >= 0.0;
   vec3 color;
   if (u_layerMode == 0) {
     color = sampleElevationLut(elevM);
   } else if (u_layerMode == 2) {
-    uint classId = isLand ? landClass(uv) : 0u;
-    if (!isLand || classId == 0u) {
-      color = bathymetryTint(elevM);
-    } else {
-      color = texelFetch(u_lutTex, ivec2(int(min(classId, 255u)), 0), 0).rgb;
-    }
+    if (!isLand) return bathymetryTint(elevM);
+#ifdef CARTOGRAPHIC
+    vec2 span = footprint * vec2(u_dataSize);
+    return cartographicColor(uv, elevM, max(span.x, span.y));
+#else
+    uint classId = landClass(uv);
+    return classId == 0u ? bathymetryTint(elevM) : classColor(classId);
+#endif
   } else {
-    float val = filteredFloat(u_dataFloatTex, uv, dataLod);
+    float val = filteredFloat(u_dataFloatTex, uv, rasterLod(footprint, u_dataSize));
     if (u_maskOcean == 1 && !isLand) {
       color = bathymetryTint(elevM);
     } else if (u_maskLand == 1 && isLand) {
@@ -263,7 +330,6 @@ vec3 layerColor(vec2 uv, float elevM, float dataLod) {
 vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
   vec2 footprint = sqrt(dx * dx + dy * dy);
   float elevLod = rasterLod(footprint, u_elevSize);
-  float dataLod = rasterLod(footprint, u_dataSize);
   float elevM = elevationAt(uv);
   bool isLand = elevM >= 0.0;
   vec2 acrossUv;
@@ -277,10 +343,10 @@ vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
   // average erase an island or invent a coastline in a shallow bay.
   float displayM = elevLod > 0.0 ? filteredFloat(u_elevTex, uv, elevLod) : elevM;
   if ((displayM >= 0.0) != isLand) displayM = elevM;
-  vec3 color = layerColor(uv, displayM, dataLod);
+  vec3 color = layerColor(uv, displayM, footprint);
   // Approximate pixel coverage independently of the optional ink overlay.
   if (shoreSamples < 0.5) {
-    color = mix(color, layerColor(acrossUv, acrossM, dataLod), 0.5 - shoreSamples);
+    color = mix(color, layerColor(acrossUv, acrossM, footprint), 0.5 - shoreSamples);
   }
 
   // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture

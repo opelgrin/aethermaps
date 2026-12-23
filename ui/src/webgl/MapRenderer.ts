@@ -26,12 +26,17 @@ import {
   downsampleUint8Raster,
 } from "./textureScale";
 import type { ResolvedTheme } from "../lib/theme";
-import type { Camera2D, Camera3D, OverlayOptions, ViewMode } from "./types";
+import type { Camera2D, Camera3D, ClassificationMode, OverlayOptions, ViewMode } from "./types";
 
 export interface GpuCapabilities {
   maxCanvasSize: number;
   maxTextureSize: number;
   floatLinearSupported: boolean;
+}
+
+interface SurfaceSampling {
+  supersampling?: number;
+  classification?: ClassificationMode;
 }
 
 interface OverlayBuffer {
@@ -102,8 +107,6 @@ type UniformLocations<Names extends readonly string[]> = Record<
   WebGLUniformLocation | null
 >;
 type SharedSurfaceUniforms = UniformLocations<typeof SHARED_SURFACE_UNIFORMS>;
-type Surface2DUniforms = UniformLocations<typeof SURFACE_2D_UNIFORMS>;
-type Globe3DUniforms = UniformLocations<typeof GLOBE_3D_UNIFORMS>;
 type Overlay2DUniforms = UniformLocations<typeof OVERLAY_2D_UNIFORMS>;
 type Overlay3DUniforms = UniformLocations<typeof OVERLAY_3D_UNIFORMS>;
 
@@ -118,6 +121,37 @@ function resolveUniforms<const Names extends readonly string[]>(
   ) as UniformLocations<Names>;
 }
 
+// Keep the neighborhood classifier out of the default shader. Even an inactive
+// uniform branch can cost registers and scratch memory on software renderers.
+function surfacePrograms<const Names extends readonly string[]>(
+  gl: WebGL2RenderingContext,
+  vertex: string,
+  fragment: string,
+  names: Names,
+) {
+  function compile(source: string) {
+    const program = compileProgram(gl, vertex, source);
+    return { program, locs: resolveUniforms(gl, program, names) };
+  }
+  const standard = compile(fragment);
+  let cartographic: typeof standard | undefined;
+  return {
+    use(mode: number, sampling: SurfaceSampling) {
+      let active = standard;
+      if (mode === 2 && sampling.classification === "cartographic") {
+        cartographic ??= compile(fragment.replace("#version 300 es", "$&\n#define CARTOGRAPHIC"));
+        active = cartographic;
+      }
+      gl.useProgram(active.program);
+      return active.locs;
+    },
+    dispose() {
+      gl.deleteProgram(standard.program);
+      if (cartographic) gl.deleteProgram(cartographic.program);
+    },
+  };
+}
+
 /**
  * Single-context WebGL2 renderer powering both the seamless-wrap 2D equirectangular editor
  * canvas and the read-only 3D WebGL Globe preview using the exact same GPU textures.
@@ -128,13 +162,11 @@ export class MapRenderer {
   private readonly maxTextureSize: number;
   private readonly maxCanvasSize: number;
 
-  private readonly surface2DProg: WebGLProgram;
-  private readonly globe3DProg: WebGLProgram;
+  private readonly surface2D;
+  private readonly globe3D;
   private readonly overlay2DProg: WebGLProgram;
   private readonly overlay3DProg: WebGLProgram;
 
-  private readonly surface2DLocs: Surface2DUniforms;
-  private readonly globe3DLocs: Globe3DUniforms;
   private readonly overlay2DLocs: Overlay2DUniforms;
   private readonly overlay3DLocs: Overlay3DUniforms;
 
@@ -193,13 +225,11 @@ export class MapRenderer {
       ...viewport,
     );
 
-    this.surface2DProg = compileProgram(gl, SURFACE_2D_VERT, SURFACE_2D_FRAG);
-    this.globe3DProg = compileProgram(gl, GLOBE_3D_VERT, GLOBE_3D_FRAG);
+    this.surface2D = surfacePrograms(gl, SURFACE_2D_VERT, SURFACE_2D_FRAG, SURFACE_2D_UNIFORMS);
+    this.globe3D = surfacePrograms(gl, GLOBE_3D_VERT, GLOBE_3D_FRAG, GLOBE_3D_UNIFORMS);
     this.overlay2DProg = compileProgram(gl, OVERLAY_2D_VERT, OVERLAY_FRAG);
     this.overlay3DProg = compileProgram(gl, OVERLAY_3D_VERT, OVERLAY_FRAG);
 
-    this.surface2DLocs = resolveUniforms(gl, this.surface2DProg, SURFACE_2D_UNIFORMS);
-    this.globe3DLocs = resolveUniforms(gl, this.globe3DProg, GLOBE_3D_UNIFORMS);
     this.overlay2DLocs = resolveUniforms(gl, this.overlay2DProg, OVERLAY_2D_UNIFORMS);
     this.overlay3DLocs = resolveUniforms(gl, this.overlay3DProg, OVERLAY_3D_UNIFORMS);
 
@@ -474,7 +504,7 @@ export class MapRenderer {
     cam3d: Camera3D,
     overlays: OverlayOptions,
     theme: ResolvedTheme = "dark",
-    supersampling = 1,
+    sampling: SurfaceSampling = {},
   ): void {
     const gl = this.gl;
     if (viewportWidth <= 0 || viewportHeight <= 0 || gl.isContextLost()) {
@@ -494,16 +524,16 @@ export class MapRenderer {
     this.bindSharedTextures();
 
     if (mode === "2d") {
-      this.render2D(aspect, cam2d, overlays, theme, supersampling);
+      this.render2D(aspect, cam2d, overlays, theme, sampling);
     } else {
-      this.render3D(aspect, cam3d, overlays, theme, supersampling);
+      this.render3D(aspect, cam3d, overlays, theme, sampling);
     }
   }
 
   dispose(): void {
     const gl = this.gl;
-    gl.deleteProgram(this.surface2DProg);
-    gl.deleteProgram(this.globe3DProg);
+    this.surface2D.dispose();
+    this.globe3D.dispose();
     gl.deleteProgram(this.overlay2DProg);
     gl.deleteProgram(this.overlay3DProg);
 
@@ -530,7 +560,7 @@ export class MapRenderer {
     cam: Camera2D,
     overlays: OverlayOptions,
     theme: ResolvedTheme,
-    supersampling: number,
+    sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam.zoom);
@@ -540,18 +570,18 @@ export class MapRenderer {
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
 
-    gl.useProgram(this.surface2DProg);
-    this.bindSharedSurfaceUniforms(this.surface2DLocs, overlays, supersampling);
-    gl.uniform2f(this.surface2DLocs.u_centerDeg, cam.centerLon, cam.centerLat);
-    gl.uniform2f(this.surface2DLocs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
+    const locs = this.surface2D.use(this.layerParams.mode, sampling);
+    this.bindSharedSurfaceUniforms(locs, overlays, sampling);
+    gl.uniform2f(locs.u_centerDeg, cam.centerLon, cam.centerLat);
+    gl.uniform2f(locs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
     gl.uniform3f(
-      this.surface2DLocs.u_backdropColor,
+      locs.u_backdropColor,
       palette.clear[0],
       palette.clear[1],
       palette.clear[2],
     );
     gl.uniform3f(
-      this.surface2DLocs.u_frameBorderColor,
+      locs.u_frameBorderColor,
       palette.frameBorder[0],
       palette.frameBorder[1],
       palette.frameBorder[2],
@@ -592,7 +622,7 @@ export class MapRenderer {
     cam: Camera3D,
     overlays: OverlayOptions,
     theme: ResolvedTheme,
-    supersampling: number,
+    sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
     const viewProj = buildViewProjMatrix3D(aspect, cam);
@@ -605,11 +635,11 @@ export class MapRenderer {
     gl.cullFace(gl.BACK);
     gl.disable(gl.BLEND);
 
-    gl.useProgram(this.globe3DProg);
-    this.bindSharedSurfaceUniforms(this.globe3DLocs, overlays, supersampling);
-    gl.uniformMatrix4fv(this.globe3DLocs.u_viewProj, false, viewProj);
-    gl.uniform3f(this.globe3DLocs.u_cameraPos, eye[0], eye[1], eye[2]);
-    gl.uniform1f(this.globe3DLocs.u_isLightTheme, theme === "light" ? 1.0 : 0.0);
+    const locs = this.globe3D.use(this.layerParams.mode, sampling);
+    this.bindSharedSurfaceUniforms(locs, overlays, sampling);
+    gl.uniformMatrix4fv(locs.u_viewProj, false, viewProj);
+    gl.uniform3f(locs.u_cameraPos, eye[0], eye[1], eye[2]);
+    gl.uniform1f(locs.u_isLightTheme, theme === "light" ? 1.0 : 0.0);
 
     gl.bindVertexArray(this.globeVao);
     gl.drawElements(gl.TRIANGLES, this.globeIndexCount, gl.UNSIGNED_INT, 0);
@@ -658,7 +688,7 @@ export class MapRenderer {
   private bindSharedSurfaceUniforms(
     locs: SharedSurfaceUniforms,
     overlays: OverlayOptions,
-    supersampling: number,
+    sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
     gl.uniform1i(locs.u_elevTex, 0);
@@ -684,7 +714,7 @@ export class MapRenderer {
     gl.uniform1i(locs.u_showIsolines, overlays.isolines ? 1 : 0);
     gl.uniform1i(locs.u_showLakes, overlays.lakes ? 1 : 0);
     gl.uniform1i(locs.u_showGraticule, overlays.graticule ? 1 : 0);
-    gl.uniform1f(locs.u_supersampling, supersampling);
+    gl.uniform1f(locs.u_supersampling, sampling.supersampling ?? 1);
     gl.uniform1i(locs.u_floatLinear, this.floatLinearSupported ? 1 : 0);
   }
 

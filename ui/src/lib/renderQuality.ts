@@ -1,21 +1,27 @@
 import type { GpuCapabilities } from "../webgl/MapRenderer";
+import type { ClassificationMode } from "../webgl/types";
 
 export type RenderQuality = "auto" | "performance" | "balanced" | "high";
 
 export interface RenderPreferences {
+  classification: ClassificationMode;
   quality: RenderQuality;
   adaptive: boolean;
 }
 
-export const DEFAULT_RENDER_PREFERENCES: RenderPreferences = { quality: "auto", adaptive: true };
+export const DEFAULT_RENDER_PREFERENCES: RenderPreferences = {
+  quality: "auto",
+  adaptive: true,
+  classification: "scientific",
+};
 const STORAGE_KEY = "aethermaps.rendering";
 
 export function readRenderPreferences(): RenderPreferences {
   try {
-    const { quality, adaptive }: { quality?: unknown; adaptive?: unknown } = JSON.parse(
-      localStorage.getItem(STORAGE_KEY) ?? "{}",
-    );
+    const { quality, adaptive, classification }: Partial<Record<keyof RenderPreferences, unknown>> =
+      JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
     return {
+      classification: classification === "cartographic" ? classification : "scientific",
       quality:
         quality === "performance" || quality === "balanced" || quality === "high"
           ? quality
@@ -43,7 +49,7 @@ const MAX_PIXELS = 3840 * 2160;
 export function mapResolution(
   viewport: { width: number; height: number; dpr: number },
   caps: GpuCapabilities,
-  preferences: RenderPreferences,
+  preferences: Pick<RenderPreferences, "quality" | "adaptive">,
   interacting: boolean,
 ) {
   const { width, height, dpr } = viewport;

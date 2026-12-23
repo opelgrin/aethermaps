@@ -1,5 +1,7 @@
 export type ViewMode = "2d" | "3d";
 
+export type ClassificationMode = "scientific" | "cartographic";
+
 export interface Camera2D {
   /** Viewport center longitude in degrees (`[-180, 180)`). */
   centerLon: number;

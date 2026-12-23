@@ -572,8 +572,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     // the larger WebGL backing buffer to the display's physical pixel grid.
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-    renderer.render(viewMode, pixelWidth, pixelHeight, cam2d, cam3d, overlays, theme, supersampling);
-  }, [viewMode, theme, pixelWidth, pixelHeight, supersampling, cam2d, cam3d, overlays]);
+    renderer.render(viewMode, pixelWidth, pixelHeight, cam2d, cam3d, overlays, theme, {
+      supersampling,
+      classification: rendering.classification,
+    });
+  }, [
+    viewMode, theme, pixelWidth, pixelHeight, supersampling,
+    rendering.classification, cam2d, cam3d, overlays,
+  ]);
 
   useEffect(() => {
     redrawRef.current = redraw;

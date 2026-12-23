@@ -108,7 +108,10 @@ const qualityHints = {
 
 function RenderingPanel({ rendering, onRendering, graphicsInfo }: PreferencesProps) {
   return (
-    <Tabs.Content value="Rendering" className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5">
+    <Tabs.Content
+      value="Rendering"
+      className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5"
+    >
       <Choices
         label="Rendering quality"
         options={[
@@ -135,6 +138,22 @@ function RenderingPanel({ rendering, onRendering, graphicsInfo }: PreferencesPro
           </span>
         </span>
       </label>
+      <div className="space-y-2 border-t border-line pt-4">
+        <Choices
+          label="Classification boundaries"
+          options={[
+            ["scientific", "Scientific"],
+            ["cartographic", "Cartographic"],
+          ]}
+          value={rendering.classification}
+          onChange={(classification) => onRendering({ ...rendering, classification })}
+        />
+        <p className="text-ink-muted">
+          {rendering.classification === "scientific"
+            ? "Show the original grid cells on biome and Köppen maps."
+            : "Smooth biome and Köppen boundaries. The inspector and exports still use the original cells."}
+        </p>
+      </div>
       <GraphicsDetails info={graphicsInfo} />
     </Tabs.Content>
   );
@@ -179,7 +198,7 @@ export function PreferencesModal(props: PreferencesProps) {
       <Tabs.Root
         defaultValue="General"
         orientation="vertical"
-        className="flex h-[min(17rem,60vh)] overflow-auto"
+        className="flex h-[min(25rem,70vh)] overflow-auto"
       >
         <Tabs.List
           aria-label="Preferences sections"
