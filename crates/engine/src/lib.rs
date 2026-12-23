@@ -6,6 +6,7 @@ pub mod classification;
 pub mod climate;
 pub mod climate_25d;
 pub mod coupled;
+mod d8;
 pub mod edit_products;
 pub mod elevation;
 pub mod erosion;
@@ -44,6 +45,7 @@ pub use climate_25d::{
     simulate_climate, simulate_climate_with_config,
 };
 pub use coupled::{WorldSimOptions, WorldSimTimings, WorldSimulation, simulate_world};
+pub use d8::D8_OFFSETS;
 pub use edit_products::{
     DownscaledMonths, EditClimatePass, EditProducts, compute_edit_products,
     compute_edit_products_with_config, stream_edit_climate, stream_edit_climate_keeping_months,
@@ -63,7 +65,7 @@ pub use grid::{
     EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,
 };
 pub use hydrology::{
-    D8_OFFSETS, DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
+    DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
     HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, compute_hydrology,
     compute_hydrology_with_config,
 };

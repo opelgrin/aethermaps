@@ -1,14 +1,12 @@
 //! Global planetary hydraulic (Braun & Willett 2013 Fastscape) + thermal erosion solver.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::d8::{FloodQueue, d8_neighbor, precompute_row_d8_distances};
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, to_f32};
-use crate::hydrology::D8_OFFSETS;
+use crate::grid::{Grid, to_f32};
 use crate::math::cell_u32;
 use crate::sculpt::{MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
@@ -31,7 +29,7 @@ pub(super) struct SphericalD8Geometry {
 impl SphericalD8Geometry {
     fn from_grid(grid: &Grid<f32>) -> Self {
         let (w, h) = (grid.width(), grid.height());
-        let row_d8_dist = precompute_row_d8_distances(w, h);
+        let row_d8_dist = precompute_row_d8_distances(grid);
         let row_area_m2 = (0..h).map(|y| grid.cell_area_m2(y)).collect();
         Self {
             w,
@@ -40,98 +38,6 @@ impl SphericalD8Geometry {
             row_area_m2,
         }
     }
-}
-
-/// Priority-Flood heap entry ordered by ascending filled elevation, then deterministic cell index.
-#[derive(Debug, Clone, Copy)]
-struct FloodEntry {
-    elev_m: f32,
-    idx: u32,
-}
-
-impl PartialEq for FloodEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.elev_m.to_bits() == other.elev_m.to_bits() && self.idx == other.idx
-    }
-}
-
-impl Eq for FloodEntry {}
-
-impl PartialOrd for FloodEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for FloodEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.elev_m
-            .total_cmp(&other.elev_m)
-            .then_with(|| self.idx.cmp(&other.idx))
-    }
-}
-
-/// Precomputed spherical step distances (`m`) to each of the 8 D8 neighbors from row `y`.
-pub(super) fn precompute_row_d8_distances(w: usize, h: usize) -> Vec<[f64; 8]> {
-    let dy_m = std::f64::consts::PI * EARTH_RADIUS_M / h as f64;
-    let dlon = 2.0 * std::f64::consts::PI / w as f64;
-    let dx_for = |y: usize| {
-        let lat_rad = lat_deg_for_row(y, h).to_radians();
-        (EARTH_RADIUS_M * lat_rad.cos().abs() * dlon).max(1.0)
-    };
-    (0..h)
-        .map(|y| {
-            let dx_row = dx_for(y);
-            let dx_n = if y > 0 {
-                f64::midpoint(dx_row, dx_for(y - 1))
-            } else {
-                dx_row
-            };
-            let dx_s = if y + 1 < h {
-                f64::midpoint(dx_row, dx_for(y + 1))
-            } else {
-                dx_row
-            };
-            let diag_n = dx_n.hypot(dy_m);
-            let diag_s = dx_s.hypot(dy_m);
-            [dy_m, diag_n, dx_row, diag_s, dy_m, diag_s, dx_row, diag_n]
-        })
-        .collect()
-}
-
-/// Resolves wrapped D8 neighbor `(nx, ny)` for `(x, y)` and direction `dir in 0..8`.
-#[inline]
-pub(super) const fn d8_neighbor(
-    x: usize,
-    y: usize,
-    dir: usize,
-    w: usize,
-    h: usize,
-) -> Option<(usize, usize)> {
-    let (dx, dy) = D8_OFFSETS[dir];
-    let ny_i = y.cast_signed() + dy;
-    if ny_i < 0 || ny_i >= h.cast_signed() {
-        return None;
-    }
-    let ny = ny_i.cast_unsigned();
-    let nx = match dx {
-        ..0 => {
-            if x == 0 {
-                w - 1
-            } else {
-                x - 1
-            }
-        }
-        1.. => {
-            if x + 1 == w {
-                0
-            } else {
-                x + 1
-            }
-        }
-        0 => x,
-    };
-    Some((nx, ny))
 }
 
 /// Computes normalized per-cell rainfall erosion weights (`[RAIN_WEIGHT_FLOOR, RAIN_WEIGHT_CAP]`).
@@ -221,8 +127,8 @@ fn seed_priority_flood(
     h: usize,
     protect_ocean: bool,
     scratch: &mut ErosionScratch,
-) -> BinaryHeap<Reverse<FloodEntry>> {
-    let mut heap = BinaryHeap::new();
+) -> FloodQueue {
+    let mut heap = FloodQueue::default();
     let mut has_ocean = false;
 
     if protect_ocean {
@@ -236,10 +142,7 @@ fn seed_priority_flood(
                     .filter_map(|dir| d8_neighbor(x, y, dir, w, h))
                     .any(|(nx, ny)| eff_m[ny * w + nx] >= 0.0);
                 if touches_land {
-                    heap.push(Reverse(FloodEntry {
-                        elev_m: 0.0,
-                        idx: cell_u32(idx),
-                    }));
+                    heap.push(0.0, cell_u32(idx));
                 }
             }
         }
@@ -256,10 +159,7 @@ fn seed_priority_flood(
         }
         scratch.visited[min_idx] = 1;
         scratch.flood_rank[min_idx] = 0;
-        heap.push(Reverse(FloodEntry {
-            elev_m: min_elev,
-            idx: cell_u32(min_idx),
-        }));
+        heap.push(min_elev, cell_u32(min_idx));
     }
 
     heap
@@ -280,10 +180,9 @@ fn priority_flood_order(
     let mut heap = seed_priority_flood(eff_m, w, h, protect_ocean, scratch);
     let mut rank_counter = 1_u32;
 
-    while let Some(Reverse(entry)) = heap.pop() {
-        let u = entry.idx as usize;
+    while let Some((u_fill, u_idx)) = heap.pop() {
+        let u = u_idx as usize;
         let (x, y) = (u % w, u / w);
-        let u_fill = entry.elev_m;
         for dir in 0..8 {
             let Some((nx, ny)) = d8_neighbor(x, y, dir, w, h) else {
                 continue;
@@ -297,10 +196,7 @@ fn priority_flood_order(
             scratch.filled_elev[v] = fill_v;
             scratch.flood_rank[v] = rank_counter;
             rank_counter = rank_counter.saturating_add(1);
-            heap.push(Reverse(FloodEntry {
-                elev_m: fill_v,
-                idx: cell_u32(v),
-            }));
+            heap.push(fill_v, cell_u32(v));
         }
     }
 

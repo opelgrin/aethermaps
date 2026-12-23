@@ -8,14 +8,15 @@
 //! Gorges exist only in the routing surface: they are narrower than a grid cell, so the edited
 //! terrain keeps its elevation.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use rayon::prelude::*;
 
+use crate::d8::FloodQueue;
+
 use super::{
-    DepressionBasin, DepressionBasins, FloodEntry, FlowRouting, HydrologyConfig, LakeKind,
-    LakeState, NO_DOWNSTREAM, RoutingGrid, SpillExit,
+    DepressionBasin, DepressionBasins, FlowRouting, HydrologyConfig, LakeKind, LakeState,
+    NO_DOWNSTREAM, RoutingGrid, SpillExit,
 };
 
 /// Discharge (`m³/s`) at which [`HydrologyConfig::outlet_retreat_km`] is quoted.
@@ -151,11 +152,9 @@ fn lakebed_path(
     let start = basin.cells[0];
     // Expanding the lowest cell first makes every parent chain a minimax (lowest-sill) path.
     let mut parent: HashMap<u32, (u32, usize)> = HashMap::from([(start, (start, 0))]);
-    let mut open = BinaryHeap::from([Reverse(FloodEntry {
-        elev_m: grid.elev_s[start as usize],
-        idx: start,
-    })]);
-    while let Some(Reverse(FloodEntry { idx, .. })) = open.pop() {
+    let mut open = FloodQueue::default();
+    open.push(grid.elev_s[start as usize], start);
+    while let Some((_, idx)) = open.pop() {
         if idx == exit {
             break;
         }
@@ -163,10 +162,7 @@ fn lakebed_path(
             let next = super::cell_u32(n_idx);
             if pass.depressions.basin_id[n_idx] == basin.id && !parent.contains_key(&next) {
                 parent.insert(next, (idx, dir));
-                open.push(Reverse(FloodEntry {
-                    elev_m: grid.elev_s[n_idx],
-                    idx: next,
-                }));
+                open.push(grid.elev_s[n_idx], next);
             }
         }
     }

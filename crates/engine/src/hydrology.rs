@@ -6,14 +6,18 @@
 //! temperature and Smith–Barstad precipitation one month at a time so peak memory stays bounded
 //! even at `4096×2048`.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::climate::{
     DAYS_PER_YEAR, MONTHS_PER_YEAR, SECONDS_PER_DAY, SimClimate, apply_lapse_rate_c,
+};
+use crate::d8::{
+    D8_OFFSETS, FloodQueue, d8_dir_code, d8_neighbor, d8_neighbor_indices, d8_neighbor_indices_xy,
+    precompute_row_d8_distances,
 };
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
@@ -44,20 +48,6 @@ pub const FLOW_DIR_SINK: u8 = 255;
 const NO_DOWNSTREAM: u32 = u32::MAX;
 /// Temporary unvisited marker used inside `reroute_endorheic_basin_inward`.
 const BASIN_UNVISITED: u32 = u32::MAX - 1;
-
-/// 8-connected D8 neighbor offsets `(dx, dy)` in clockwise order starting from North.
-///
-/// Remember universal grid orientation: `y = 0` is North (`+90°`), `y = height - 1` is South.
-pub const D8_OFFSETS: [(isize, isize); 8] = [
-    (0, -1),  // 0: N
-    (1, -1),  // 1: NE
-    (1, 0),   // 2: E
-    (1, 1),   // 3: SE
-    (0, 1),   // 4: S
-    (-1, 1),  // 5: SW
-    (-1, 0),  // 6: W
-    (-1, -1), // 7: NW
-];
 
 /// Lake classification per cell (`0 = None`, `1 = Freshwater`, `2 = Endorheic`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -831,124 +821,6 @@ impl WaterBalanceMonth {
     }
 }
 
-/// Priority-Flood heap entry ordered by ascending filled elevation, then cell index for exact
-/// determinism across ties (`8` bytes per entry for cache-friendly heaps at 4K).
-#[derive(Debug, Clone, Copy)]
-struct FloodEntry {
-    elev_m: f32,
-    idx: u32,
-}
-
-impl PartialEq for FloodEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.elev_m.to_bits() == other.elev_m.to_bits() && self.idx == other.idx
-    }
-}
-
-impl Eq for FloodEntry {}
-
-impl PartialOrd for FloodEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for FloodEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.elev_m
-            .total_cmp(&other.elev_m)
-            .then_with(|| self.idx.cmp(&other.idx))
-    }
-}
-
-/// Precomputed spherical step distances (`m`) to each of the 8 D8 neighbors from row `y`.
-fn precompute_row_d8_distances(grid: &Grid<f32>) -> Vec<[f64; 8]> {
-    let h = grid.height();
-    let dy_m = grid.dy_m();
-    (0..h)
-        .map(|y| {
-            let dx_row = grid.dx_m(y).max(1.0);
-            let dx_n = if y > 0 {
-                f64::midpoint(dx_row, grid.dx_m(y - 1).max(1.0))
-            } else {
-                dx_row
-            };
-            let dx_s = if y + 1 < h {
-                f64::midpoint(dx_row, grid.dx_m(y + 1).max(1.0))
-            } else {
-                dx_row
-            };
-            let diag_n = dx_n.hypot(dy_m);
-            let diag_s = dx_s.hypot(dy_m);
-            [
-                dy_m,   // 0: N
-                diag_n, // 1: NE
-                dx_row, // 2: E
-                diag_s, // 3: SE
-                dy_m,   // 4: S
-                diag_s, // 5: SW
-                dx_row, // 6: W
-                diag_n, // 7: NW
-            ]
-        })
-        .collect()
-}
-
-/// Resolves wrapped D8 neighbor `(nx, ny)` for `(x, y)` and direction `dir in 0..8`.
-#[inline]
-const fn d8_neighbor(x: usize, y: usize, dir: usize, w: usize, h: usize) -> Option<(usize, usize)> {
-    let (dx, dy) = D8_OFFSETS[dir];
-    let ny_i = y.cast_signed() + dy;
-    if ny_i < 0 || ny_i >= h.cast_signed() {
-        return None;
-    }
-    let ny = ny_i.cast_unsigned();
-    let nx = match dx {
-        ..0 => {
-            if x == 0 {
-                w - 1
-            } else {
-                x - 1
-            }
-        }
-        1.. => {
-            if x + 1 == w {
-                0
-            } else {
-                x + 1
-            }
-        }
-        0 => x,
-    };
-    Some((nx, ny))
-}
-
-/// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `(x, y)`, in direction order.
-#[inline]
-fn d8_neighbor_indices_xy(
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-) -> impl Iterator<Item = (usize, usize)> {
-    (0..8).filter_map(move |dir| d8_neighbor(x, y, dir, w, h).map(|(nx, ny)| (dir, ny * w + nx)))
-}
-
-/// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `idx`, in direction order.
-#[inline]
-fn d8_neighbor_indices(idx: usize, w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
-    d8_neighbor_indices_xy(idx % w, idx / w, w, h)
-}
-
-/// Narrows a D8 direction index (`0..8`) to its `u8` flow-direction code.
-#[inline]
-const fn d8_dir_code(dir: usize) -> u8 {
-    debug_assert!(dir < 8);
-    #[expect(clippy::cast_possible_truncation, reason = "D8 direction is in 0..8")]
-    let code = dir as u8;
-    code
-}
-
 /// Read-only edit-grid geometry shared by every hydrology routing stage.
 struct RoutingGrid<'a> {
     /// Effective elevation (`m`, `< 0.0` is ocean), row-major.
@@ -1196,7 +1068,7 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
     let mut visited = vec![false; n];
     let mut filled_m = elev_s.to_vec();
     let mut flat_step = vec![0_u32; n];
-    let mut open: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
+    let mut open = FloodQueue::default();
     let mut pit_queue: VecDeque<u32> = VecDeque::new();
 
     let mut ocean_count = 0_usize;
@@ -1210,10 +1082,7 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
                 ocean_count += 1;
                 // Only push coastal ocean cells (adjacent to land) to keep the min-heap compact.
                 if grid.neighbors_xy(x, y).any(|(_, nb)| elev_s[nb] >= 0.0) {
-                    open.push(Reverse(FloodEntry {
-                        elev_m: e,
-                        idx: cell_u32(idx),
-                    }));
+                    open.push(e, cell_u32(idx));
                 }
             }
         }
@@ -1230,17 +1099,14 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
             }
         }
         visited[min_idx] = true;
-        open.push(Reverse(FloodEntry {
-            elev_m: min_e,
-            idx: cell_u32(min_idx),
-        }));
+        open.push(min_e, cell_u32(min_idx));
     }
 
     while !open.is_empty() || !pit_queue.is_empty() {
         let c_idx = if let Some(p_idx) = pit_queue.pop_front() {
             p_idx as usize
-        } else if let Some(Reverse(entry)) = open.pop() {
-            entry.idx as usize
+        } else if let Some((_, idx)) = open.pop() {
+            idx as usize
         } else {
             break;
         };
@@ -1260,10 +1126,7 @@ fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
             } else {
                 filled_m[n_idx] = ne;
                 flat_step[n_idx] = 0;
-                open.push(Reverse(FloodEntry {
-                    elev_m: ne,
-                    idx: cell_u32(n_idx),
-                }));
+                open.push(ne, cell_u32(n_idx));
             }
         }
     }
@@ -2114,29 +1977,22 @@ fn reroute_endorheic_basin_inward(
 
     // BFS outward from the deepest sink cell inside the basin using a min-heap by elevation
     // so water routes strictly downhill toward the lake bottom with zero cycles.
-    let mut heap: BinaryHeap<Reverse<FloodEntry>> = BinaryHeap::new();
+    let mut heap = FloodQueue::default();
     // Mark unvisited basin cells with a temporary sentinel (`BASIN_UNVISITED`), leaving `sink` as
     // `NO_DOWNSTREAM` (visited root).
     for &c_u32 in &sorted_cells[1..] {
         downstream_idx[c_u32 as usize] = BASIN_UNVISITED;
     }
-    heap.push(Reverse(FloodEntry {
-        elev_m: elev_s[sink as usize],
-        idx: sink,
-    }));
+    heap.push(elev_s[sink as usize], sink);
 
-    while let Some(Reverse(entry)) = heap.pop() {
-        let c_u32 = entry.idx;
+    while let Some((_, c_u32)) = heap.pop() {
         let c = c_u32 as usize;
         for (dir, n_idx) in d8_neighbor_indices(c, w, h) {
             if basin_id[n_idx] == bid && downstream_idx[n_idx] == BASIN_UNVISITED {
                 // Reverse direction points from neighbor `n_idx` back to `c`.
                 flow_dir[n_idx] = d8_dir_code((dir + 4) % 8);
                 downstream_idx[n_idx] = c_u32;
-                heap.push(Reverse(FloodEntry {
-                    elev_m: elev_s[n_idx],
-                    idx: cell_u32(n_idx),
-                }));
+                heap.push(elev_s[n_idx], cell_u32(n_idx));
             }
         }
     }

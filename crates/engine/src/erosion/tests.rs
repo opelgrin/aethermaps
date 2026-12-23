@@ -1,10 +1,10 @@
 //! Unit and physical-invariant tests for spherical hydraulic & thermal erosion.
 
+use crate::d8::{d8_neighbor, precompute_row_d8_distances};
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
-use super::global::{d8_neighbor, precompute_row_d8_distances};
 use super::{
     ErosionObserver, ErosionPreset, GlobalErosionConfig, NoopErosionObserver, erode_global,
 };
@@ -26,7 +26,7 @@ fn total_spherical_volume(grid: &Grid<f32>) -> f64 {
 fn max_land_slope(grid: &Grid<f32>) -> f64 {
     let w = grid.width();
     let h = grid.height();
-    let dists = precompute_row_d8_distances(w, h);
+    let dists = precompute_row_d8_distances(grid);
     let s = grid.as_slice();
     let mut max_s = 0.0_f64;
     for y in 0..h {
