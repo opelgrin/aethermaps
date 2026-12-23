@@ -700,6 +700,8 @@ fn push_header(resp: &mut ResponseBox, name: &str, value: &str) {
 
 #[cfg(test)]
 mod tests {
+    use aether_engine::LAYER_WIRE_HEADER_BYTES;
+
     use super::*;
 
     /// Records the bytes delivered by each `flush`.
@@ -790,11 +792,11 @@ mod tests {
         );
 
         let elev = session
-            .with_world(|w| w.layer_binary(LayerId::Elevation, None))
+            .with_world(|w| w.layer_wire_bytes(LayerId::Elevation, None))
             .expect("elevation binary");
-        assert_eq!(elev.bytes.len(), 32 * 16 * 4);
+        assert_eq!(elev.len(), LAYER_WIRE_HEADER_BYTES + 32 * 16 * 4);
         assert!(matches!(
-            session.with_world(|w| w.layer_binary(LayerId::Biome, None)),
+            session.with_world(|w| w.layer_wire_bytes(LayerId::Biome, None)),
             Err(EngineError::SimulationRequired)
         ));
 
@@ -826,9 +828,9 @@ mod tests {
         );
 
         let biome = session
-            .with_world(|w| w.layer_binary(LayerId::Biome, None))
+            .with_world(|w| w.layer_wire_bytes(LayerId::Biome, None))
             .expect("biome available after sim");
-        assert_eq!(biome.bytes.len(), 32 * 16);
+        assert_eq!(biome.len(), LAYER_WIRE_HEADER_BYTES + 32 * 16);
     }
 
     #[test]

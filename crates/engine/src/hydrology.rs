@@ -2,9 +2,9 @@
 //! filling, emergent endorheic vs. freshwater lakes, and spherical D8 river discharge routing.
 //!
 //! Consumes only the solver-agnostic [`SimClimate`] output contract, [`PlanetParams`], and an
-//! edit-grid effective elevation raster (`>= 0.0 m` land, `< 0.0 m` ocean). Streams monthly
-//! temperature and Smith–Barstad precipitation one month at a time so peak memory stays bounded
-//! even at `4096×2048`.
+//! edit-grid effective elevation raster (`>= 0.0 m` land, `< 0.0 m` ocean). The
+//! monthly soil bucket itself runs cell by cell in [`edit_products`](crate::edit_products); this
+//! module seeds it and routes the resulting annual water balance.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};

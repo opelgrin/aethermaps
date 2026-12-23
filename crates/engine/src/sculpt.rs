@@ -212,28 +212,6 @@ pub struct DirtyPatch {
 impl DirtyPatch {
     /// Fixed little-endian binary header size (`28` bytes, 4-byte aligned for zero-copy `Float32Array`).
     pub const WIRE_HEADER_BYTES: usize = 28;
-
-    /// Packs metadata + raw little-endian `f32` elevation bytes into one contiguous binary frame:
-    /// `[x:u32, y:u32, width:u32, height:u32, revision:u64, flags:u32, f32_pixels...]`.
-    #[must_use]
-    pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::WIRE_HEADER_BYTES + self.elevation_bytes.len());
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "grid dimensions fit comfortably in u32"
-        )]
-        {
-            out.extend_from_slice(&(self.rect.x as u32).to_le_bytes());
-            out.extend_from_slice(&(self.rect.y as u32).to_le_bytes());
-            out.extend_from_slice(&(self.rect.width as u32).to_le_bytes());
-            out.extend_from_slice(&(self.rect.height as u32).to_le_bytes());
-        }
-        out.extend_from_slice(&self.rect.terrain_revision.to_le_bytes());
-        let flags: u32 = u32::from(self.can_undo) | (u32::from(self.can_redo) << 1);
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&self.elevation_bytes);
-        out
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -698,8 +676,10 @@ pub fn encode_effective_rect_f32(
     bytes
 }
 
-/// Packs a [`DirtyPatch`] header + effective elevation bytes directly into one contiguous wire
-/// frame without allocating an intermediate `elevation_bytes` buffer.
+/// Packs a [`DirtyPatch`] into one contiguous wire frame without allocating an intermediate
+/// `elevation_bytes` buffer:
+/// `[x:u32, y:u32, width:u32, height:u32, revision:u64, flags:u32, f32_pixels...]`, where `flags`
+/// holds `can_undo` in bit 0 and `can_redo` in bit 1.
 #[must_use]
 pub(crate) fn encode_dirty_patch_wire_bytes(
     sculpted_m: &Grid<f32>,

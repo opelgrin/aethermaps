@@ -89,10 +89,10 @@ pub use terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
 pub use world_state::{
-    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LayerBinary, LayerDtype,
-    LayerGridKind, LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary,
-    SimulationOutput, SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState,
-    execute_global_erosion, execute_simulation, generate_terrain_preview_wire,
+    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LAYER_WIRE_HEADER_BYTES,
+    LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput,
+    SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState, execute_global_erosion,
+    execute_simulation, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

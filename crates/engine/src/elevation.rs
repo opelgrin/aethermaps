@@ -1,6 +1,5 @@
 use crate::error::EngineError;
 use crate::grid::Grid;
-use crate::{DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH};
 
 /// Authoritative world elevation field in meters.
 ///
@@ -67,13 +66,6 @@ impl WorldElevation {
         self.sculpted_m.map(|&v| v - sea_level_offset_m)
     }
 
-    /// Computes a binary land mask (`1 = land`, `0 = ocean`) on the elevation grid.
-    #[must_use]
-    pub fn land_mask(&self, sea_level_offset_m: f32) -> Grid<u8> {
-        self.sculpted_m
-            .map(|&v| u8::from(v - sea_level_offset_m >= 0.0))
-    }
-
     /// Computes the spherical area-weighted global land fraction (`[0.0, 1.0]`).
     #[must_use]
     pub fn land_fraction_area_weighted(&self, sea_level_offset_m: f32) -> f64 {
@@ -107,14 +99,6 @@ impl WorldElevation {
                 sim_height,
                 sea_level_offset_m,
             )
-    }
-
-    /// Downsamples effective elevation onto the default `180×90` climate simulation grid.
-    pub fn downsample_default_sim(
-        &self,
-        sea_level_offset_m: f32,
-    ) -> Result<Grid<f32>, EngineError> {
-        self.downsample_for_sim(DEFAULT_SIM_WIDTH, DEFAULT_SIM_HEIGHT, sea_level_offset_m)
     }
 }
 

@@ -17,47 +17,6 @@ use crate::terrain::{
 
 use super::wire::encode_f32_wire;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerDtype {
-    /// 32-bit IEEE 754 little-endian floats (`4` bytes per cell).
-    F32,
-    /// Unsigned 8-bit categorical codes (`1` byte per cell).
-    U8,
-}
-
-impl LayerDtype {
-    /// Wire header string (`"f32"` or `"u8"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::F32 => "f32",
-            Self::U8 => "u8",
-        }
-    }
-}
-
-/// Which grid resolution a transferred raster lives on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerGridKind {
-    /// High-resolution edit/render grid (e.g. `1024×512`).
-    Edit,
-    /// Climate simulation grid (e.g. `180×90`).
-    Sim,
-}
-
-impl LayerGridKind {
-    /// Wire header string (`"edit"` or `"sim"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Edit => "edit",
-            Self::Sim => "sim",
-        }
-    }
-}
-
 /// Identifiers for all raster layers exposed over binary IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,49 +98,6 @@ impl LayerId {
             Self::Pressure => "pressure",
         }
     }
-
-    /// Data type of this raster layer.
-    #[must_use]
-    pub const fn dtype(self) -> LayerDtype {
-        match self {
-            Self::Biome | Self::Koppen | Self::Zone | Self::LakeMask => LayerDtype::U8,
-            Self::Elevation
-            | Self::Temperature
-            | Self::Precipitation
-            | Self::SoilMoisture
-            | Self::Runoff
-            | Self::Discharge
-            | Self::Sst
-            | Self::OceanCurrentU
-            | Self::OceanCurrentV
-            | Self::WindU
-            | Self::WindV
-            | Self::Pressure => LayerDtype::F32,
-        }
-    }
-
-    /// Whether this raster lives on the edit grid or the sim grid.
-    #[must_use]
-    pub const fn grid_kind(self) -> LayerGridKind {
-        match self {
-            Self::Sst
-            | Self::OceanCurrentU
-            | Self::OceanCurrentV
-            | Self::WindU
-            | Self::WindV
-            | Self::Pressure => LayerGridKind::Sim,
-            Self::Elevation
-            | Self::Biome
-            | Self::Koppen
-            | Self::Zone
-            | Self::Temperature
-            | Self::Precipitation
-            | Self::SoilMoisture
-            | Self::Runoff
-            | Self::Discharge
-            | Self::LakeMask => LayerGridKind::Edit,
-        }
-    }
 }
 
 impl fmt::Display for LayerId {
@@ -200,48 +116,6 @@ impl FromStr for LayerId {
             .ok_or_else(|| EngineError::UnknownLayer {
                 name: s.to_string(),
             })
-    }
-}
-
-/// Raw binary raster payload returned by [`WorldState::layer_binary`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayerBinary {
-    /// Requested layer identifier.
-    pub layer: LayerId,
-    /// Raster width in cells.
-    pub width: usize,
-    /// Raster height in cells.
-    pub height: usize,
-    /// Element storage format (`f32` little-endian or `u8`).
-    pub dtype: LayerDtype,
-    /// Resolution domain (`edit` or `sim`).
-    pub grid: LayerGridKind,
-    /// Optional month index (`0..12`) for seasonal layers.
-    pub month: Option<usize>,
-    /// Row-major flat little-endian bytes (`width * height * element_size`).
-    pub bytes: Vec<u8>,
-}
-
-impl LayerBinary {
-    /// Size of the little-endian `[width:u32, height:u32]` header prefixed by
-    /// [`Self::to_wire_bytes`].
-    pub const WIRE_HEADER_BYTES: usize = 8;
-
-    /// Binary IPC frame `[width:u32, height:u32, raster bytes...]` so receivers never have to infer
-    /// a raster's dimensions (e.g. sim-grid layers after the sim resolution setting changed).
-    #[must_use]
-    pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::WIRE_HEADER_BYTES + self.bytes.len());
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "grid dimensions fit comfortably in u32"
-        )]
-        {
-            out.extend_from_slice(&(self.width as u32).to_le_bytes());
-            out.extend_from_slice(&(self.height as u32).to_le_bytes());
-        }
-        out.extend_from_slice(&self.bytes);
-        out
     }
 }
 

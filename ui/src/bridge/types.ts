@@ -727,7 +727,7 @@ export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
 
 /**
  * Decodes the 28-byte little-endian binary header + zero-copy `Float32Array` elevation patch
- * emitted by `DirtyPatch::to_wire_bytes()` in Rust.
+ * emitted by `encode_dirty_patch_wire_bytes()` in Rust.
  */
 export function decodeDirtyPatchWire(buffer: ArrayBuffer): DirtyPatch {
   if (buffer.byteLength < DIRTY_PATCH_HEADER_BYTES) {

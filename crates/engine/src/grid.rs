@@ -221,12 +221,6 @@ impl<T> Grid<T> {
         &mut self.data
     }
 
-    /// Consumes the grid and returns the underlying flat buffer.
-    #[must_use]
-    pub fn into_vec(self) -> Vec<T> {
-        self.data
-    }
-
     /// Computes flat row-major index `y * width + x`.
     #[inline]
     #[must_use]
@@ -452,11 +446,6 @@ impl<T> Grid<T> {
     /// Iterator over rows as slices of length `width`.
     pub fn rows(&self) -> impl Iterator<Item = &[T]> {
         self.data.chunks_exact(self.width)
-    }
-
-    /// Mutable iterator over rows as slices of length `width`.
-    pub fn rows_mut(&mut self) -> impl Iterator<Item = &mut [T]> {
-        self.data.chunks_exact_mut(self.width)
     }
 }
 
