@@ -16,8 +16,8 @@ use aether_engine::{
     Biome, BundleEncoding, BundleResolution, ClassificationMaps, DEFAULT_EDIT_HEIGHT,
     DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, EditProducts, ErosionPreset,
     ExportFormat, ExportMonthlyLayer, ExportOverlayConfig, ExportRequest, GeoCropBounds, Grid,
-    HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver, NoopObserver, PlanetParams,
-    SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
+    HydrologyConfig, HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver, NoopObserver,
+    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
     SyntheticWorldKind, WorldElevation, WorldSimOptions, WorldSimulation, WorldState,
     classify_sim_grid, erode_global, generate_procedural_world, generate_synthetic_world,
     koppen_agreement, simulate_world,
@@ -195,6 +195,12 @@ enum Command {
         /// Skip feeding emergent lakes back into the climate (for before/after comparison).
         #[arg(long, default_value_t = false)]
         no_lake_feedback: bool,
+        /// Barrier length (km) that a 1000 m³/s lake outlet cuts through; 0 keeps every barrier.
+        #[arg(long, default_value_t = HydrologyConfig::default().outlet_retreat_km)]
+        outlet_retreat_km: f64,
+        /// Deepest gorge (m) a lake outlet can cut.
+        #[arg(long, default_value_t = HydrologyConfig::default().max_outlet_incision_m)]
+        max_outlet_incision_m: f32,
     },
     /// Compare two `validate` output directories (metrics + side-by-side PNG diff heatmaps).
     Diff {
@@ -375,15 +381,15 @@ fn main() -> Result<()> {
             edit_width,
             edit_height,
             no_lake_feedback,
-        } => run_validate(
-            &out,
-            &fixtures,
-            &WorldSimOptions {
-                lake_feedback: !no_lake_feedback,
-                ..WorldSimOptions::new(SimConfig::new(sim_width, sim_height))
-            },
-            (edit_width, edit_height),
-        ),
+            outlet_retreat_km,
+            max_outlet_incision_m,
+        } => {
+            let mut options = WorldSimOptions::new(SimConfig::new(sim_width, sim_height));
+            options.lake_feedback = !no_lake_feedback;
+            options.hydrology.outlet_retreat_km = outlet_retreat_km;
+            options.hydrology.max_outlet_incision_m = max_outlet_incision_m;
+            run_validate(&out, &fixtures, &options, (edit_width, edit_height))
+        }
         Command::Diff { dir_a, dir_b, out } => {
             let out_dir = out.unwrap_or_else(|| dir_b.join("diff"));
             run_diff(&dir_a, &dir_b, &out_dir)

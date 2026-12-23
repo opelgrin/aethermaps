@@ -32,8 +32,8 @@ use crate::climate_25d::moisture::{
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
 use crate::hydrology::{
-    HydrologyConfig, HydrologyMaps, OpenWaterClimate, WaterBalanceAccumulator, WaterBalanceGrids,
-    WaterBalanceSpinup, route_hydrology_from_water_balance,
+    HydrologyConfig, HydrologyMaps, OpenWaterClimate, OutletCut, WaterBalanceAccumulator,
+    WaterBalanceGrids, WaterBalanceSpinup, route_hydrology_from_water_balance,
 };
 use crate::params::PlanetParams;
 use crate::water_balance::{
@@ -59,6 +59,7 @@ pub struct EditClimatePass {
     classification: ClassificationMaps,
     water_balance: WaterBalanceGrids,
     cfg: HydrologyConfig,
+    outlet_cuts: Vec<OutletCut>,
     downscaled_months: Option<DownscaledMonths>,
 }
 
@@ -91,6 +92,12 @@ impl EditClimatePass {
         self.downscaled_months.take()
     }
 
+    /// Starts routing from the outlet `cuts` of an earlier routing over the same terrain, which
+    /// saves rediscovering them pass by pass.
+    pub(crate) fn set_outlet_cuts(&mut self, cuts: Vec<OutletCut>) {
+        self.outlet_cuts = cuts;
+    }
+
     /// Routes the accumulated annual water balance over `edit_effective_elev_m` (which must be the
     /// grid the pass streamed over) to finish lakes and rivers.
     pub fn route_hydrology(
@@ -117,6 +124,7 @@ impl EditClimatePass {
             edit_effective_elev_m,
             self.water_balance,
             &self.cfg,
+            self.outlet_cuts,
         )?;
         Ok(EditProducts {
             classification: self.classification,
@@ -361,6 +369,7 @@ fn stream_edit_climate_fused(
             open_water: Some(OpenWaterClimate::new(climate, spinup.dec_by_month)),
         },
         cfg: *cfg,
+        outlet_cuts: Vec::new(),
         downscaled_months: None,
     })
 }
@@ -411,6 +420,7 @@ fn stream_edit_climate_month_by_month(
         classification,
         water_balance,
         cfg: *cfg,
+        outlet_cuts: Vec::new(),
         downscaled_months,
     })
 }

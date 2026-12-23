@@ -56,7 +56,7 @@ When you click **Simulate**, the Rust engine (`crates/engine`) runs a determinis
 2. **Pressure & winds:** Seasonal zonal pressure belts and land–sea thermal contrasts producing trade winds, westerlies, and monsoons.
 3. **Temperature:** Radiative equilibrium and maritime heat transport, downscaled onto your terrain elevation using a `-6.5 °C/km` lapse rate.
 4. **Moisture & precipitation:** Evaporation from warm currents, storm-track moisture transport, and high-resolution orographic rain shadows across mountain ranges.
-5. **Hydrology & biomes:** Monthly soil-moisture bucket, depression filling, emergent endorheic lakes, river discharge, 30-class Köppen-Geiger climates, 14 simplified zones, and 14 biomes. Lakes then feed back into temperature and rainfall.
+5. **Hydrology & biomes:** Monthly soil-moisture bucket, depression filling, lakes that cut down their outlets, emergent endorheic lakes, river discharge, 30-class Köppen-Geiger climates, 14 simplified zones, and 14 biomes. Lakes then feed back into temperature and rainfall.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the mathematical details, coordinate invariants, and performance targets.
 
@@ -66,7 +66,7 @@ AetherMaps prioritizes interactive speed (a full world simulation runs in ~0.1�
 
 - **Earth-like planet assumptions:** Circulation belts shift with axial tilt, but their baseline latitudes assume an Earth-like rotation rate and gravity (no retrograde spin or tidally locked worlds yet).
 - **Drier subtropical east coasts:** Because the 1-level atmosphere lacks stationary planetary waves that split subtropical highs into separate oceanic cells, humid subtropical east coasts (like the US Southeast or East Asia) tend to run drier than on Earth.
-- **Simplified lakes:** Lakes and inland seas moderate temperatures and add rainfall around them, but do not create lake breezes, and salt lakes freeze like fresh water. Lake-effect rain on shores narrower than a simulation cell (about 2° by default) is not resolved.
+- **Simplified lakes:** Lakes and inland seas moderate temperatures and add rainfall around them, but do not create lake breezes, and salt lakes freeze like fresh water. Lake-effect rain on shores narrower than a simulation cell (about 2° by default) is not resolved. Rivers can drain a lake held above its surroundings by a thin rim; to keep one, make its basin deeper than the land around it.
 - **No dynamic glaciation or snowpack albedo yet:** Sea ice is modeled, but continental ice sheets and seasonal snowpack/snowmelt feedback are not yet coupled into temperature and runoff *(planned)*.
 - **Slightly wet deep boreal interiors:** Broad mid-latitude storm-track mixing can leave very deep subarctic continental interiors somewhat wetter than Earth's driest subarctic basins.
 
