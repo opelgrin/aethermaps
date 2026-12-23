@@ -22,6 +22,8 @@ pub(super) const FREE_TROP_DRAG_INV_S: f64 = 3.6e-5;
 /// preventing continental cross-equatorial pressure gradients from driving unphysical `7+ m/s`
 /// dry-hemisphere gales across equatorial rainforests.
 pub(super) const EQUATORIAL_CUMULUS_DRAG_INV_S: f64 = 3.2e-5;
+/// Latitudinal Gaussian half-width (`deg`) of equatorial cumulus momentum damping.
+pub(super) const EQUATORIAL_DRAG_HALF_WIDTH_DEG: f64 = 12.0;
 /// Cross-isobar frictional fraction for column-moisture-weighted transport winds (`H_E / H_q`).
 ///
 /// Water vapor extends over a deeper scale height (`~2.2 km`) than the frictional Ekman layer
@@ -30,16 +32,8 @@ pub(super) const EQUATORIAL_CUMULUS_DRAG_INV_S: f64 = 3.2e-5;
 pub(super) const COLUMN_CROSS_ISOBAR_SCALE: f64 = 0.45;
 /// Speed cap (`m/s`) for the ~850 hPa moisture transport wind.
 pub(super) const FREE_TROP_MAX_WIND_MPS: f64 = 14.0;
-/// Number of Picard fixed-point passes in Pass 1 (before seasonal soil-moisture carryover).
-pub(super) const PASS1_PICARD_ITERS: usize = 3;
-/// Number of Picard fixed-point passes in Pass 2 (after seasonal soil-moisture carryover).
-pub(super) const PASS2_PICARD_ITERS: usize = 2;
-/// Annual spin-up cycles for the sim-grid root-zone soil bucket (starting from `0 mm` so
-/// permanently arid cold deserts never emit phantom initial-storage moisture).
-pub(super) const SOIL_CARRYOVER_SPINUP_CYCLES: usize = 3;
-/// Fraction of soil-bucket storage drawdown (`(W_before - W_after)+`) injected as seasonal
-/// carryover moisture source in Pass 2 (snowmelt & root-zone soil evaporation in dry/summer months).
-pub(super) const SOIL_CARRYOVER_WEIGHT: f64 = 0.65;
+/// Number of Picard fixed-point iterations per month for coupled RH & Budyko recycling convergence.
+pub(super) const PICARD_ITERS: usize = 3;
 /// Relaxation factor for Picard updates (`new = alpha * target + (1 - alpha) * prev`).
 pub(super) const PICARD_RELAXATION: f64 = 0.60;
 /// Equatorial tropical convective eddy moisture diffusivity (`m²/s`, e.g. easterly waves / MJO),
@@ -47,8 +41,14 @@ pub(super) const PICARD_RELAXATION: f64 = 0.60;
 pub(super) const EQUATORIAL_CONV_DIFF_M2PS: f64 = 2.2e6;
 /// Turc–Pike / Budyko shape exponent controlling energy- vs. water-limited land evapotranspiration.
 pub(super) const BUDYKO_SHAPE_OMEGA: f64 = 2.4;
-/// Softplus smoothing scale (`s⁻¹`) for separating convergence and divergence smoothly across `div = 0`.
+/// Half-saturation monthly PET scale (`mm/month`) for initializing land recycling before Picard.
+pub(super) const INIT_RECYCLE_PET_HALF_MM: f64 = 55.0;
+/// Softplus smoothing scale (`s⁻¹`) for separating convergence smoothly across `div = 0`.
 pub(super) const DIV_SMOOTH_EPS_INV_S: f64 = 2.5e-7;
+/// M-matrix positivity safety multiplier on hard convergence in `split_recycling_rates`.
+pub(super) const CONVERGENCE_MMATRIX_FLOOR_FACTOR: f64 = 1.05;
+/// Minimum net condensation sink floor (`s⁻¹`) guaranteeing strict diagonal dominance.
+pub(super) const MIN_NET_COND_RATE_INV_S: f64 = 1.0e-7;
 /// Gentle-plain vertical velocity deadzone (`m/s`) below which coarse sim-grid slopes do not
 /// trigger extra orographic rainout (prevents lowland hills and coastlines from draining vapor).
 pub(super) const COARSE_OROG_UPSLOPE_THRESHOLD_MPS: f64 = 0.008;
@@ -66,6 +66,38 @@ pub(super) const OROG_SHADOW_TAPER_END_M: f64 = 310_000.0;
 /// Radiative-energy saturation scale (`mm`) tempering pure Clausius–Clapeyron ocean evaporation
 /// at warm tropical SSTs (surface Bowen-ratio / energy limit).
 pub(super) const OCEAN_EVAP_ENERGY_CAP_MM: f64 = 110.0;
+/// Baseline bulk-aerodynamic ocean evaporation factor at calm winds (`dimensionless`).
+pub(super) const OCEAN_WIND_EVAP_BASE: f64 = 0.55;
+/// Linear wind-speed sensitivity of bulk ocean evaporation (`dimensionless` at `OCEAN_WIND_EVAP_REF_MPS`).
+pub(super) const OCEAN_WIND_EVAP_SLOPE: f64 = 0.45;
+/// Reference lower-tropospheric wind speed (`m/s`) for bulk ocean evaporation scaling.
+pub(super) const OCEAN_WIND_EVAP_REF_MPS: f64 = 6.0;
+/// Maximum normalized wind-speed ratio (`speed / ref`) in bulk ocean evaporation.
+pub(super) const OCEAN_WIND_EVAP_MAX_RATIO: f64 = 2.2;
+/// Marine boundary-layer condensation suppression per `°C` of cold-current SST anomaly (`°C⁻¹`).
+pub(super) const MARINE_COLD_STAB_PER_C: f64 = 0.10;
+/// Minimum/maximum SST anomaly bounds (`°C`) for cold/warm current evaporation & stability scaling.
+pub(super) const SST_ANOM_MIN_C: f64 = -8.0;
+pub(super) const SST_ANOM_MAX_C: f64 = 6.0;
+/// Reference meridional temperature gradient (`°C/m`) for baroclinic storm-track diffusivity scaling.
+pub(super) const BAROCLINIC_DTDY_REF_C_PER_M: f64 = 9.0e-6;
+/// Minimum/maximum pressure-anomaly condensation multiplier (`dimensionless`).
+pub(super) const MIN_PRESSURE_COND_FACTOR: f64 = 0.05;
+pub(super) const MAX_PRESSURE_COND_BOOST: f64 = 1.75;
+/// Reference column relative humidity (`q / q_sat`) where condensation efficiency equals `1.0`.
+pub(super) const RH_COND_REF_FRAC: f64 = 0.55;
+/// Power-law exponent for relative-humidity condensation efficiency.
+pub(super) const RH_COND_EXPONENT: f64 = 1.35;
+/// Lower/upper clamps for relative-humidity condensation efficiency.
+pub(super) const RH_COND_MIN_FACTOR: f64 = 0.12;
+pub(super) const RH_COND_MAX_FACTOR: f64 = 2.4;
+/// Minimum column saturation precipitable water floor (`mm`) in very cold polar air.
+pub(super) const MIN_Q_SAT_MM: f64 = 2.5;
+/// Warm equatorial land deep-convection condensation multiplier (`dimensionless`).
+pub(super) const EQ_CONV_LAND_BOOST: f64 = 1.25;
+/// Temperature ramp (`°C`) for equatorial land deep-convection onset (`smoothstep(min, full, T)`).
+pub(super) const EQ_CONV_TEMP_MIN_C: f64 = 18.0;
+pub(super) const EQ_CONV_TEMP_FULL_C: f64 = 26.0;
 /// Average seconds per calendar month (`365 / 12` days).
 pub(super) const SECONDS_PER_MONTH: f64 = DAYS_PER_MONTH * SECONDS_PER_DAY;
 
@@ -113,7 +145,7 @@ impl Default for Moisture25dConfig {
             warm_low_aloft_damping: 0.42,
             winter_westerly_trough_pa: 600.0,
             q_sat_mm_per_hpa: 1.45,
-            ocean_evap_time_s: 5.95 * 86_400.0,
+            ocean_evap_time_s: 5.80 * 86_400.0,
             cold_current_evap_sensitivity: 0.09,
             sea_ice_evap_suppression: 0.88,
             eddy_diff_base_m2ps: 4.0e5,
