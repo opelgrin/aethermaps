@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - **Hydraulic & Thermal Erosion:** Multi-threaded global erosion passes and interactive **Erode** sculpting brush (hydraulic, thermal, or combined mode with single-step undo, progress reporting, and custom UI icons) to carve realistic valleys, ridges, and talus slopes.
 - **Idealized Synthetic Physics Benchmark Suite:** Added procedural zero-fixture tests (`crates/engine/tests/synthetic_physics.rs`) covering aqua-planet symmetry, flat-slab continental regimes, single-ridge rain shadows, resolution invariance, and closed-basin lake/runoff conservation, plus universal land/ocean precipitation reporting in `aether-cli validate`.
