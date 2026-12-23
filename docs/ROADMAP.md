@@ -130,7 +130,7 @@ See [`ARCHITECTURE.md` §6](ARCHITECTURE.md#6-macro-plausibility-validation-crit
 
 **Already complete from Phase 2:**
 - Keyboard shortcuts (`ui/src/lib/hotkeys.ts`), `?` shortcuts guide, native menus/accelerators, and text-field Undo/Redo forwarding.
-- Baseline 2K/4K memory guardrails (`FULL_MONTHLY_CACHE_CELL_LIMIT` capping monthly LRU caches above `1024×512`, streaming monthly downscales in `edit_products.rs`, `u32::MAX` sentinels in `hydrology.rs`, and streaming exports).
+- Baseline 2K/4K memory guardrails (`FULL_MONTHLY_CACHE_CELL_LIMIT` capping monthly LRU caches above `1024×512`, streaming monthly downscales in `edit_products.rs`, `u32::MAX` sentinels in `hydrology/`, and streaming exports).
 - Shared `WorldSession`, typed `{ code, message }` error boundary, single-source palette (`palette.rs` → `palette.generated.ts`), and WebGL2 uniform caching + `texSubImage2D` dirty-rect updates.
 
 ### 3.1 Scale & `4096×2048` Performance

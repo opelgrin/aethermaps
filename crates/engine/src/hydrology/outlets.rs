@@ -13,11 +13,11 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::d8::FloodQueue;
+use crate::math::cell_u32;
 
-use super::{
-    DepressionBasin, DepressionBasins, FlowRouting, HydrologyConfig, LakeKind, LakeState,
-    NO_DOWNSTREAM, RoutingGrid, SpillExit,
-};
+use super::lakes::{DepressionBasin, DepressionBasins, LakeState, SpillExit};
+use super::routing::{FlowRouting, NO_DOWNSTREAM, RoutingGrid};
+use super::{HydrologyConfig, LakeKind};
 
 /// Discharge (`m³/s`) at which [`HydrologyConfig::outlet_retreat_km`] is quoted.
 const REFERENCE_DISCHARGE_M3PS: f64 = 1_000.0;
@@ -159,7 +159,7 @@ fn lakebed_path(
             break;
         }
         for (dir, n_idx) in grid.neighbors(idx as usize) {
-            let next = super::cell_u32(n_idx);
+            let next = cell_u32(n_idx);
             if pass.depressions.basin_id[n_idx] == basin.id && !parent.contains_key(&next) {
                 parent.insert(next, (idx, dir));
                 open.push(grid.elev_s[n_idx], next);
