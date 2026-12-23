@@ -114,8 +114,9 @@ just ui-dev             # or: pnpm --dir ui dev
 **Native Tauri v2 desktop app:**
 
 ```sh
-just desktop-dev        # dev with Vite hot-reload
-just desktop-build      # release binary (--no-bundle)
+just desktop-dev            # debug build with Vite hot-reload
+just desktop-dev --release  # same, with optimised Rust (full simulation speed)
+just desktop-build          # release binary with embedded UI (target/release/aether-desktop)
 ```
 
 ## Development
