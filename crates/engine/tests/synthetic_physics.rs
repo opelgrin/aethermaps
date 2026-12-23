@@ -1,0 +1,356 @@
+//! Idealized synthetic physics benchmark suite (zero binary fixtures).
+//!
+//! Each test isolates a single physical regime on a clean procedural world (aqua-planet, flat
+//! slab continent, single N–S ridge, resolution-invariance pair, and closed inland basin) so
+//! regressions in circulation, moisture reach, rain shadows, or hydrology show up directly
+//! without Earth geographic confounding.
+
+use aether_engine::{
+    Grid, LakeKind, NoopObserver, PlanetParams, SimConfig, WorldElevation, compute_edit_products,
+    lat_deg_for_row, lon_deg_for_col, simulate_climate,
+};
+
+fn build_aqua_planet(w: usize, h: usize) -> WorldElevation {
+    let grid = Grid::new(w, h, -3_500.0_f32).expect("valid aqua-planet dimensions");
+    WorldElevation::new(grid).expect("finite aqua-planet grid")
+}
+
+/// Flat `200 m` rectangular continent (`10°N..62°N`, `-45°..+45°` lon) in deep ocean.
+fn build_flat_slab_continent(w: usize, h: usize) -> WorldElevation {
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if (10.0..=62.0).contains(&lat) && (-45.0..=45.0).contains(&lon) {
+            200.0_f32
+        } else {
+            -3_500.0_f32
+        }
+    })
+    .expect("valid slab continent dimensions");
+    WorldElevation::new(grid).expect("finite slab continent grid")
+}
+
+/// Flat `200 m` continent (`15°N..60°N`, `-50°..+50°` lon) bisected by a `3200 m` N–S Gaussian ridge.
+fn build_single_ridge_continent(w: usize, h: usize) -> WorldElevation {
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if (15.0..=60.0).contains(&lat) && (-50.0..=50.0).contains(&lon) {
+            let ridge = 3_000.0 * (-(lon / 2.2).powi(2)).exp();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded synthetic elevation fits in f32"
+            )]
+            let elev = (200.0 + ridge) as f32;
+            elev
+        } else {
+            -3_500.0_f32
+        }
+    })
+    .expect("valid ridge continent dimensions");
+    WorldElevation::new(grid).expect("finite ridge continent grid")
+}
+
+/// Elevated continent (`18°N..62°N`, `-45°..+45°` lon) with a large rimmed closed basin at `(42°N, 0°)`.
+fn build_closed_basin_continent(w: usize, h: usize) -> WorldElevation {
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if !(18.0..=62.0).contains(&lat) || !(-45.0..=45.0).contains(&lon) {
+            return -3_500.0_f32;
+        }
+        let d_lat = lat - 42.0;
+        let d_lon = lon * 42.0_f64.to_radians().cos();
+        let r = d_lat.hypot(d_lon);
+        // Smooth circular mountain ring at radius ~12° enclosing a wide temperate bowl down to ~100 m.
+        let rim = 1_100.0 * (-((r - 12.0) / 3.5).powi(2)).exp();
+        let bowl = -450.0 * (-(r / 7.5).powi(2)).exp();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bounded synthetic elevation fits in f32"
+        )]
+        let elev = (550.0 + rim + bowl) as f32;
+        elev
+    })
+    .expect("valid closed-basin dimensions");
+    WorldElevation::new(grid).expect("finite closed-basin grid")
+}
+
+fn zonal_band_mean(grid: &Grid<f32>, abs_lat_min: f64, abs_lat_max: f64) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut area_sum = 0.0_f64;
+    for y in 0..grid.height() {
+        let abs_lat = grid.lat_deg(y).abs();
+        if (abs_lat_min..=abs_lat_max).contains(&abs_lat) {
+            let area = grid.cell_area_m2(y);
+            for x in 0..grid.width() {
+                sum += f64::from(*grid.get(x, y)) * area;
+                area_sum += area;
+            }
+        }
+    }
+    sum / area_sum
+}
+
+fn land_ocean_area_means(field: &Grid<f32>, ocean_mask: &Grid<u8>) -> (f64, f64) {
+    let (mut l_sum, mut l_area, mut o_sum, mut o_area) = (0.0, 0.0, 0.0, 0.0);
+    for y in 0..field.height() {
+        let area = field.cell_area_m2(y);
+        for x in 0..field.width() {
+            let v = f64::from(*field.get(x, y));
+            if *ocean_mask.get(x, y) == 0 {
+                l_sum += v * area;
+                l_area += area;
+            } else {
+                o_sum += v * area;
+                o_area += area;
+            }
+        }
+    }
+    (l_sum / l_area.max(1.0), o_sum / o_area.max(1.0))
+}
+
+#[test]
+fn aqua_planet_obeys_hemispheric_symmetry_and_zonal_precip_belts() {
+    let world = build_aqua_planet(128, 64);
+    let sim = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(90, 45),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    assert!(sim.is_valid());
+
+    let annual_sst = sim.ocean.annual_mean_sst_c();
+    let annual_t = sim.temperature.annual_mean_surface_temp_c();
+    let annual_p = sim.moisture.annual_precip_synoptic_mm();
+
+    // Annual fields on a symmetric aqua-planet must obey exact N/S hemispheric symmetry.
+    let h = annual_p.height();
+    let mut max_t_asym = 0.0_f32;
+    let mut max_p_asym = 0.0_f32;
+    for y in 0..h / 2 {
+        let y_s = h - 1 - y;
+        for x in 0..annual_p.width() {
+            max_t_asym = max_t_asym.max((*annual_t.get(x, y) - *annual_t.get(x, y_s)).abs());
+            max_p_asym = max_p_asym.max((*annual_p.get(x, y) - *annual_p.get(x, y_s)).abs());
+        }
+    }
+    assert!(
+        max_t_asym < 0.05,
+        "aqua-planet annual temperature broke N/S symmetry: max_diff={max_t_asym:.3} C"
+    );
+    assert!(
+        max_p_asym < 2.0,
+        "aqua-planet annual precip broke N/S symmetry: max_diff={max_p_asym:.2} mm/yr"
+    );
+    assert!(
+        annual_sst.area_weighted_mean() > 14.0,
+        "unexpectedly cold aqua-planet SST"
+    );
+
+    // Zonal precipitation structure: wet ITCZ > dry subtropics, and mid-latitude storm track > dry subtropics.
+    let p_itcz = zonal_band_mean(&annual_p, 0.0, 12.0);
+    let p_subtrop = zonal_band_mean(&annual_p, 20.0, 32.0);
+    let p_midlat = zonal_band_mean(&annual_p, 42.0, 58.0);
+    assert!(
+        p_itcz > p_subtrop * 1.5,
+        "expected wet ITCZ over dry subtropics: itcz={p_itcz:.0}, subtrop={p_subtrop:.0}"
+    );
+    assert!(
+        p_midlat > p_subtrop * 1.15,
+        "expected mid-latitude storm-track recovery above subtropics: midlat={p_midlat:.0}, subtrop={p_subtrop:.0}"
+    );
+
+    let global_p = annual_p.area_weighted_mean();
+    assert!(
+        (700.0..=1_450.0).contains(&global_p),
+        "aqua-planet global mean precip out of physical range: {global_p:.1} mm/yr"
+    );
+}
+
+#[test]
+fn flat_slab_continent_exhibits_coastal_interior_and_monsoon_regimes() {
+    let world = build_flat_slab_continent(180, 90);
+    let sim = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(90, 45),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    assert!(sim.is_valid());
+
+    // 1. Maritime west coast warmer in winter (Jan) than leeward east coast at 48°N.
+    let t_west_jan = sim.temperature.sample_point_c(0, 48.0, -40.0, 200.0);
+    let t_east_jan = sim.temperature.sample_point_c(0, 48.0, 40.0, 200.0);
+    assert!(
+        t_west_jan > t_east_jan + 5.0,
+        "expected warmer maritime west coast in Jan: west={t_west_jan:.1} C, east={t_east_jan:.1} C"
+    );
+
+    // 2. Subtropical west coast (24°N) drier than mid-latitude westerly west coast (48°N).
+    let ann_p = sim.moisture.annual_precip_synoptic_mm();
+    let p_subtrop_west = f64::from(ann_p.sample_bilinear(24.0, -40.0));
+    let p_midlat_west = f64::from(ann_p.sample_bilinear(48.0, -40.0));
+    let p_midlat_interior = f64::from(ann_p.sample_bilinear(48.0, 0.0));
+    assert!(
+        p_midlat_west > p_subtrop_west * 1.4,
+        "expected wetter mid-lat west coast than subtropical west coast: midlat={p_midlat_west:.0}, subtrop={p_subtrop_west:.0}"
+    );
+
+    // 3. Storm-track moisture reaches the continental interior without dumping everything on the coast.
+    assert!(
+        p_midlat_interior > 250.0 && p_midlat_west > p_midlat_interior,
+        "expected plausible coastal-to-interior decay at 48°N: west={p_midlat_west:.0}, interior={p_midlat_interior:.0}"
+    );
+
+    // 4. Subtropical south coast exhibits summer monsoon seasonality (Jul >> Jan).
+    let p_monsoon_jan =
+        f64::from(sim.moisture.precip_synoptic_monthly_mm[0].sample_bilinear(16.0, 0.0));
+    let p_monsoon_jul =
+        f64::from(sim.moisture.precip_synoptic_monthly_mm[6].sample_bilinear(16.0, 0.0));
+    assert!(
+        p_monsoon_jul > p_monsoon_jan * 1.5 && p_monsoon_jul > 80.0,
+        "expected summer monsoon on subtropical south coast: jan={p_monsoon_jan:.1}, jul={p_monsoon_jul:.1}"
+    );
+
+    // 5. Land-vs-ocean precipitation ratio stays physically plausible (no dry-continent / wet-ocean collapse).
+    let (land_p, ocean_p) = land_ocean_area_means(&ann_p, &sim.ocean_mask);
+    let ratio = land_p / ocean_p;
+    assert!(
+        (0.40..=1.35).contains(&ratio),
+        "unphysical land/ocean precip ratio on slab continent: land={land_p:.0}, ocean={ocean_p:.0} (ratio={ratio:.2})"
+    );
+}
+
+#[test]
+fn single_ridge_continent_produces_crisp_westerly_rain_shadow() {
+    let world = build_single_ridge_continent(256, 128);
+    let sim = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(90, 45),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    let eff = world.effective_grid(0.0);
+    let ann_edit = sim.moisture.downscale_annual_precip_mm(&eff).unwrap();
+    assert!(
+        ann_edit
+            .as_slice()
+            .iter()
+            .all(|&p| p.is_finite() && p >= 0.0)
+    );
+
+    // At 45°N under westerlies, the western windward flank must be substantially wetter than the eastern lee.
+    let windward = f64::from(ann_edit.sample_bilinear(45.0, -4.0));
+    let leeward = f64::from(ann_edit.sample_bilinear(45.0, 6.0));
+    assert!(
+        windward > leeward * 1.4,
+        "expected crisp rain shadow across single N-S ridge at 45°N: windward={windward:.0}, leeward={leeward:.0}"
+    );
+}
+
+#[test]
+fn simulation_is_resolution_consistent_between_coarse_and_default_sim_grids() {
+    let world = build_flat_slab_continent(180, 90);
+    let coarse = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(90, 45),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    let default = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(180, 90),
+        &mut NoopObserver,
+    )
+    .unwrap();
+
+    let t_coarse = coarse
+        .temperature
+        .annual_mean_surface_temp_c()
+        .area_weighted_mean();
+    let t_default = default
+        .temperature
+        .annual_mean_surface_temp_c()
+        .area_weighted_mean();
+    assert!(
+        (t_coarse - t_default).abs() < 1.5,
+        "mean temperature drifted across sim resolutions: 90x45={t_coarse:.2} C, 180x90={t_default:.2} C"
+    );
+
+    let p_coarse_grid = coarse.moisture.annual_precip_synoptic_mm();
+    let p_default_grid = default.moisture.annual_precip_synoptic_mm();
+    let p_coarse = p_coarse_grid.area_weighted_mean();
+    let p_default = p_default_grid.area_weighted_mean();
+    let global_rel_diff = (p_coarse - p_default).abs() / p_default;
+    assert!(
+        global_rel_diff < 0.12,
+        "global precip drifted across sim resolutions: 90x45={p_coarse:.1}, 180x90={p_default:.1}"
+    );
+
+    let (land_coarse, _) = land_ocean_area_means(&p_coarse_grid, &coarse.ocean_mask);
+    let (land_default, _) = land_ocean_area_means(&p_default_grid, &default.ocean_mask);
+    let land_rel_diff = (land_coarse - land_default).abs() / land_default;
+    assert!(
+        land_rel_diff < 0.18,
+        "land precip drifted across sim resolutions: 90x45={land_coarse:.1}, 180x90={land_default:.1}"
+    );
+}
+
+#[test]
+fn closed_inland_basin_conserves_runoff_and_shifts_endorheic_vs_exorheic() {
+    let world = build_closed_basin_continent(256, 128);
+    let eff = world.effective_grid(0.0);
+    let sim_cfg = SimConfig::new(90, 45);
+
+    let arid_params = PlanetParams {
+        moisture_factor: 0.7,
+        ..PlanetParams::default()
+    };
+    let wet_params = PlanetParams {
+        moisture_factor: 1.5,
+        ..PlanetParams::default()
+    };
+
+    let arid_sim = simulate_climate(&world, &arid_params, &sim_cfg, &mut NoopObserver).unwrap();
+    let wet_sim = simulate_climate(&world, &wet_params, &sim_cfg, &mut NoopObserver).unwrap();
+
+    let arid_products = compute_edit_products(&arid_sim, &eff, &arid_params).unwrap();
+    let wet_products = compute_edit_products(&wet_sim, &eff, &wet_params).unwrap();
+
+    for (label, hydro) in [
+        ("arid", &arid_products.hydrology),
+        ("wet", &wet_products.hydrology),
+    ] {
+        let s = &hydro.stats;
+        let balance_err = (s.total_runoff_m3ps - (s.ocean_outflow_m3ps + s.lake_evap_m3ps)).abs()
+            / s.total_runoff_m3ps.max(1.0);
+        assert!(
+            balance_err < 0.02,
+            "{label} closed-basin hydrology broke water conservation: err={balance_err:.4}"
+        );
+    }
+
+    // Center of the closed basin at (42°N, 0°) must develop an emergent endorheic lake under semi-arid forcing.
+    let (cx, cy) = eff.nearest_cell(42.0, 0.0);
+    assert_eq!(
+        *arid_products.hydrology.lake_mask.get(cx, cy),
+        LakeKind::Endorheic.id(),
+        "expected emergent endorheic lake in closed basin under semi-arid forcing"
+    );
+    assert!(
+        arid_products.hydrology.stats.lake_evap_m3ps > 0.0,
+        "expected positive evaporative loss from closed-basin lake"
+    );
+    assert!(
+        wet_products.hydrology.stats.total_runoff_m3ps
+            > arid_products.hydrology.stats.total_runoff_m3ps * 1.8,
+        "expected wet forcing to drive substantially higher runoff than semi-arid forcing"
+    );
+}

@@ -1,6 +1,5 @@
 mod atlas;
 mod bench;
-mod era5;
 mod fixtures;
 mod font;
 mod palette;
@@ -26,11 +25,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::atlas::{AtlasSummary, EarthOverlayRefs, render_diff_png, render_world_atlas};
-use crate::era5::evaluate_era5_bias;
 use crate::fixtures::{EarthFixtures, OceanSstContrast};
 use crate::report::{
-    DiffReport, Era5BiasReport, ImageDiffReport, KoppenAgreementReport, LandmarkClimateReport,
-    MonsoonCheckReport, OceanSstContrastReport, ValidationReport, WorldDiff, WorldReport,
+    DiffReport, ImageDiffReport, KoppenAgreementReport, LandmarkClimateReport, MonsoonCheckReport,
+    OceanSstContrastReport, ValidationReport, WorldDiff, WorldReport,
 };
 use crate::serve_dev::{DevWorldPreset, ServeDevConfig, run_serve_dev};
 
@@ -664,16 +662,6 @@ fn run_validate(
     let earth_ocean_sst_contrasts =
         evaluate_sst_contrasts(earth_climate, &earth.reference.ocean_sst_contrasts);
     let earth_monsoon_checks = evaluate_monsoon_checks(earth_climate);
-    let earth_era5_bias = at_reference_grid
-        .then(|| {
-            evaluate_era5_bias(
-                earth_climate,
-                earth_precip_annual_edit,
-                &earth.era5,
-                &earth.koppen,
-            )
-        })
-        .transpose()?;
 
     worlds.push(earth_report);
 
@@ -709,7 +697,7 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 8,
+        schema_version: 9,
         phase: "phase-1.5".to_string(),
         sim_width,
         sim_height,
@@ -722,7 +710,6 @@ fn run_validate(
         earth_ocean_sst_contrasts,
         earth_monsoon_checks,
         earth_koppen_score,
-        earth_era5_bias,
     };
 
     let report_path = out_dir.join("report.json");
@@ -738,7 +725,7 @@ fn run_validate(
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} | Qmax={:>7.0} m3/s | L={}/{} | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}) | Qmax={:>7.0} m3/s | L={}/{} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
@@ -749,6 +736,8 @@ fn run_validate(
             w.hydrology_elapsed_ms,
             w.temp_mean_c,
             w.global_mean_precip_mm_yr,
+            w.land_mean_precip_mm_yr,
+            w.ocean_mean_precip_mm_yr,
             w.max_discharge_m3ps,
             w.freshwater_lake_count,
             w.endorheic_lake_count,
@@ -770,9 +759,6 @@ fn run_validate(
             score.exact_koppen_area_pct,
             score.tolerant_koppen_cell_pct
         );
-    }
-    if let Some(bias) = &report.earth_era5_bias {
-        print_era5_bias(bias);
     }
     println!("  Earth landmark climate (modeled vs ref):");
     for lm in &report.earth_landmarks {
@@ -802,35 +788,6 @@ fn run_validate(
         );
     }
     Ok(())
-}
-
-/// Prints the regional ERA5 comparison (`modeled (reference)`).
-fn print_era5_bias(bias: &Era5BiasReport) {
-    println!(
-        "  Earth vs ERA5 1991-2020 (modeled (ref), diagnostic only): {} of {} land cells modeled as sea | SST bias {:+.1}C, RMSE {:.1}C | sea ice {:.1}({:.1}) M km2",
-        bias.reference_land_cells_modeled_as_ocean,
-        bias.reference_land_cells,
-        bias.sst_bias_c,
-        bias.sst_rmse_c,
-        bias.sea_ice_mean_area_million_km2,
-        bias.ref_sea_ice_mean_area_million_km2
-    );
-    for r in &bias.regions {
-        println!(
-            "    - {:<22} P={:>4.0}({:>4.0}) mm = {:.2}x | E={:>4.0}({:>4.0}) mm | T={:>5.1}({:>5.1})C | PW={:>4.1}({:>4.1}) mm | {} cells",
-            r.region,
-            r.precip_mm,
-            r.ref_precip_mm,
-            r.precip_ratio,
-            r.evap_mm,
-            r.ref_evap_mm,
-            r.temp_mean_c,
-            r.ref_temp_mean_c,
-            r.precipitable_water_mm,
-            r.ref_precipitable_water_mm,
-            r.cells
-        );
-    }
 }
 
 /// Evaluates all Earth cross-ocean SST contrast pairs against modeled annual mean SST.
@@ -1039,9 +996,11 @@ fn summarize_world(
         .annual_mean_surface_temp_c()
         .area_weighted_mean();
 
-    // Annual synoptic precipitation statistics on sim grid
+    // Annual synoptic precipitation statistics on sim grid (global, land-only, ocean-only)
     let annual_precip = climate.moisture.annual_precip_synoptic_mm();
     let global_mean_precip_mm_yr = annual_precip.area_weighted_mean();
+    let (land_mean_precip_mm_yr, ocean_mean_precip_mm_yr) =
+        split_land_ocean_area_mean(&annual_precip, &climate.ocean_mask);
     let (precip_min_mm_yr, precip_max_mm_yr) = annual_precip.min_max();
 
     let koppen_class_count = count_distinct_land_ids(&edit_classes.koppen);
@@ -1103,6 +1062,8 @@ fn summarize_world(
         temp_max_c,
         temp_mean_c,
         global_mean_precip_mm_yr,
+        land_mean_precip_mm_yr,
+        ocean_mean_precip_mm_yr,
         precip_max_mm_yr,
         koppen_class_count,
         biome_class_count,
@@ -1116,6 +1077,37 @@ fn summarize_world(
         invariants_passed,
         atlas_file: atlas_file.to_string(),
     }
+}
+
+fn split_land_ocean_area_mean(field: &Grid<f32>, ocean_mask: &Grid<u8>) -> (f64, f64) {
+    let mut land_sum = 0.0_f64;
+    let mut land_area = 0.0_f64;
+    let mut ocean_sum = 0.0_f64;
+    let mut ocean_area = 0.0_f64;
+    for y in 0..field.height() {
+        let area = field.cell_area_m2(y);
+        for x in 0..field.width() {
+            let val = f64::from(*field.get(x, y));
+            if *ocean_mask.get(x, y) == 0 {
+                land_sum += val * area;
+                land_area += area;
+            } else {
+                ocean_sum += val * area;
+                ocean_area += area;
+            }
+        }
+    }
+    let land_mean = if land_area > 0.0 {
+        land_sum / land_area
+    } else {
+        0.0
+    };
+    let ocean_mean = if ocean_area > 0.0 {
+        ocean_sum / ocean_area
+    } else {
+        0.0
+    };
+    (land_mean, ocean_mean)
 }
 
 fn count_distinct_land_ids(grid: &Grid<u8>) -> usize {

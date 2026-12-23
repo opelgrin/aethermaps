@@ -7,8 +7,6 @@ use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageReader};
 use serde::{Deserialize, Serialize};
 
-use crate::era5::{Era5Climatology, Era5Encoding};
-
 /// Parsed contents of `fixtures/earth_reference.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EarthReference {
@@ -17,7 +15,6 @@ pub(crate) struct EarthReference {
     pub koppen_file: String,
     pub zone_file: String,
     pub koppen_encoding: KoppenEncoding,
-    pub era5_climatology: Era5Encoding,
     pub landmarks: Vec<LandmarkRef>,
     pub ocean_sst_contrasts: Vec<OceanSstContrast>,
 }
@@ -95,7 +92,6 @@ pub(crate) struct EarthFixtures {
         )
     )]
     pub zone: Grid<u8>,
-    pub era5: Era5Climatology,
 }
 
 impl EarthFixtures {
@@ -124,14 +120,11 @@ impl EarthFixtures {
             &enc.zone_ids,
         )?;
 
-        let era5 = Era5Climatology::load(fixtures_dir, &reference.era5_climatology)?;
-
         Ok(Self {
             reference,
             elevation,
             koppen,
             zone,
-            era5,
         })
     }
 }
