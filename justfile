@@ -42,9 +42,13 @@ desktop-build:
 desktop-bundle:
     ./ui/node_modules/.bin/tauri build
 
-# Prepare a release on main: bump version, update Cargo.lock, roll CHANGELOG, commit, and tag v<version>
+# Prepare a release PR: bump version, update Cargo.lock, roll CHANGELOG, and commit on release/v<version>
 release version:
     python3 scripts/release.py prepare {{version}}
+
+# Tag main as v<version> after the release PR is merged
+release-tag version:
+    python3 scripts/release.py tag {{version}}
 
 # Regenerate ui/src/lib/palette.generated.ts from crates/engine/src/palette.rs (run after editing a colour)
 palette-ts:

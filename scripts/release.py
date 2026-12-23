@@ -115,37 +115,68 @@ def cmd_notes(args: argparse.Namespace) -> None:
     print(body)
 
 
-def cmd_prepare(args: argparse.Namespace) -> None:
-    version = validate_version(args.version)
-    tag = f"v{version}"
-
-    status = run(["git", "status", "--porcelain"], capture=True).stdout.strip()
-    if status:
-        raise SystemExit("Working tree is not clean. Commit or stash changes before running release.")
+def require_synced_main() -> None:
+    """Require a clean checkout of main that matches origin/main exactly."""
+    if run(["git", "status", "--porcelain"], capture=True).stdout.strip():
+        raise SystemExit("Working tree is not clean. Commit or stash changes first.")
 
     branch = run(["git", "branch", "--show-current"], capture=True).stdout.strip()
     if branch != "main":
-        raise SystemExit(f"Releases must be cut from 'main' (currently on {branch!r}).")
+        raise SystemExit(f"Run this from 'main' (currently on {branch!r}).")
 
-    existing = run(["git", "tag", "--list", tag], capture=True).stdout.strip()
-    if existing:
+    run(["git", "fetch", "--tags", "origin", "main"])
+    head = run(["git", "rev-parse", "HEAD"], capture=True).stdout.strip()
+    upstream = run(["git", "rev-parse", "origin/main"], capture=True).stdout.strip()
+    if head != upstream:
+        raise SystemExit("Local main does not match origin/main. Run: git pull --ff-only")
+
+
+def require_new_tag(tag: str) -> None:
+    if run(["git", "tag", "--list", tag], capture=True).stdout.strip():
         raise SystemExit(f"Tag {tag} already exists.")
 
+
+def cmd_prepare(args: argparse.Namespace) -> None:
+    version = validate_version(args.version)
+    tag = f"v{version}"
+    branch = f"release/{tag}"
+
+    require_synced_main()
+    require_new_tag(tag)
     extract_changelog_section("Unreleased")  # Fail before editing anything if there are no notes.
 
-    today = dt.date.today().isoformat()
+    run(["git", "switch", "-c", branch])
     update_version(version)
-    roll_changelog(version, today)
+    roll_changelog(version, dt.date.today().isoformat())
 
     # Refresh Cargo.lock for workspace crates only (offline-friendly).
     run(["cargo", "update", "--workspace", "--offline"])
 
     run(["git", "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])
     run(["git", "commit", "-m", f"chore(release): {tag}"])
+
+    print(f"Prepared release {tag} on {branch}. Review the commit, then open a PR:")
+    print(f"  git push -u origin {branch}")
+    print("  gh pr create --fill")
+    print(f"After it is merged: git switch main && git pull --ff-only && just release-tag {version}")
+
+
+def cmd_tag(args: argparse.Namespace) -> None:
+    version = validate_version(args.version)
+    tag = f"v{version}"
+
+    require_synced_main()
+    require_new_tag(tag)
+    actual = read_version()
+    if actual != version:
+        raise SystemExit(f"Cargo.toml on main has {actual}, not {version}. Is the release PR merged?")
+    extract_changelog_section(version)
+
     run(["git", "tag", "-a", tag, "-m", f"AetherMaps {tag}"])
 
-    print(f"Prepared release {tag} on main.")
-    print(f"Review the commit, then push with: git push origin main {tag}")
+    commit = run(["git", "log", "-1", "--format=%h %s"], capture=True).stdout.strip()
+    print(f"Tagged {commit} as {tag}.")
+    print(f"Publish it with: git push origin {tag}")
 
 
 def main() -> None:
@@ -165,9 +196,13 @@ def main() -> None:
     )
     p_notes.set_defaults(func=cmd_notes)
 
-    p_prepare = sub.add_parser("prepare", help="Bump version, roll CHANGELOG, commit, and tag")
+    p_prepare = sub.add_parser("prepare", help="Bump version, roll CHANGELOG, and commit on a release branch")
     p_prepare.add_argument("version", help="SemVer version (e.g. 0.1.0)")
     p_prepare.set_defaults(func=cmd_prepare)
+
+    p_tag = sub.add_parser("tag", help="Tag main after the release PR is merged")
+    p_tag.add_argument("version", help="SemVer version (e.g. 0.1.0)")
+    p_tag.set_defaults(func=cmd_tag)
 
     args = parser.parse_args()
     args.func(args)
