@@ -83,18 +83,14 @@ uniform int u_floatLinear;
 const float PI = 3.14159265359;
 const float EARTH_RADIUS_M = 6371000.0;
 
-// Bilinear sampling of R32F rasters with seamless longitude wrap-around modulo width and clamped
-// poles. Uses hardware OES_texture_float_linear when available (1 tap instead of 4 texelFetch).
-float sampleR32FBilinear(sampler2D tex, vec2 uv, ivec2 size) {
+// Manual bilinear sampling on devices without OES_texture_float_linear.
+// Each mip has its own longitude wrap and clamped north/south edges.
+float bilinearLevel(sampler2D tex, vec2 uv, int level) {
+  ivec2 size = textureSize(tex, level);
   float uWrapped = fract(uv.x);
   float vClamped = clamp(uv.y, 0.0, 1.0);
-  if (u_floatLinear == 1) {
-    return textureLod(tex, vec2(uWrapped, vClamped), 0.0).r;
-  }
-
   float w = float(size.x);
   float h = float(size.y);
-
   float fx = uWrapped * w - 0.5;
   float fy = clamp(vClamped * h - 0.5, 0.0, h - 1.0);
 
@@ -108,12 +104,28 @@ float sampleR32FBilinear(sampler2D tex, vec2 uv, ivec2 size) {
   int cy0 = clamp(y0, 0, size.y - 1);
   int cy1 = clamp(y0 + 1, 0, size.y - 1);
 
-  float v00 = texelFetch(tex, ivec2(wx0, cy0), 0).r;
-  float v10 = texelFetch(tex, ivec2(wx1, cy0), 0).r;
-  float v01 = texelFetch(tex, ivec2(wx0, cy1), 0).r;
-  float v11 = texelFetch(tex, ivec2(wx1, cy1), 0).r;
+  float v00 = texelFetch(tex, ivec2(wx0, cy0), level).r;
+  float v10 = texelFetch(tex, ivec2(wx1, cy0), level).r;
+  float v01 = texelFetch(tex, ivec2(wx0, cy1), level).r;
+  float v11 = texelFetch(tex, ivec2(wx1, cy1), level).r;
 
   return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+}
+
+float filteredFloat(sampler2D tex, vec2 uv, float lod) {
+  if (u_floatLinear == 1) return textureLod(tex, uv, lod).r;
+  int level = int(floor(lod));
+  float a = bilinearLevel(tex, uv, level);
+  if (fract(lod) == 0.0) return a;
+  return mix(a, bilinearLevel(tex, uv, level + 1), fract(lod));
+}
+
+// Convert a framebuffer pixel footprint in UV space to a fractional mip level.
+// Compute before wrapping longitude or branching on land, lakes or layer masks.
+float rasterLod(vec2 footprint, ivec2 size) {
+  vec2 span = footprint * vec2(size);
+  float last = floor(log2(float(max(size.x, size.y))));
+  return clamp(log2(max(1.0, max(span.x, span.y))), 0.0, last);
 }
 
 uint sampleR8UINearest(usampler2D tex, vec2 uv, ivec2 size) {
@@ -135,21 +147,21 @@ vec3 sampleElevationLut(float elevM) {
   return textureLod(u_lutTex, vec2(u, 0.5), 0.0).rgb;
 }
 
-float computeHillshade(vec2 uv, float elevM) {
-  float w = float(u_elevSize.x);
-  float h = float(u_elevSize.y);
-  float du = 1.0 / w;
-  float dv = 1.0 / h;
-
-  float eW = sampleR32FBilinear(u_elevTex, uv - vec2(du, 0.0), u_elevSize);
-  float eE = sampleR32FBilinear(u_elevTex, uv + vec2(du, 0.0), u_elevSize);
-  float eN = sampleR32FBilinear(u_elevTex, uv - vec2(0.0, dv), u_elevSize);
-  float eS = sampleR32FBilinear(u_elevTex, uv + vec2(0.0, dv), u_elevSize);
+float computeHillshade(vec2 uv, float elevM, float lod) {
+  // Difference over one visible texel on either side. Increase the physical
+  // baseline at the same rate so a broad planar slope keeps its brightness.
+  vec2 delta = exp2(lod) / vec2(u_elevSize);
+  vec2 east = vec2(delta.x, 0.0);
+  vec2 south = vec2(0.0, delta.y);
+  float eW = filteredFloat(u_elevTex, uv - east, lod);
+  float eE = filteredFloat(u_elevTex, uv + east, lod);
+  float eN = filteredFloat(u_elevTex, uv - south, lod);
+  float eS = filteredFloat(u_elevTex, uv + south, lod);
 
   float latRad = (0.5 - clamp(uv.y, 0.002, 0.998)) * PI;
   float cosLat = max(cos(latRad), 0.14);
-  float dxM = 2.0 * EARTH_RADIUS_M * cosLat * (2.0 * PI / w);
-  float dyM = 2.0 * EARTH_RADIUS_M * (PI / h);
+  float dxM = 2.0 * EARTH_RADIUS_M * cosLat * (2.0 * PI * delta.x);
+  float dyM = 2.0 * EARTH_RADIUS_M * (PI * delta.y);
 
   // Subtle vertical exaggeration tuned for global planetary relief legibility
   float exag = elevM >= 0.0 ? 22.0 : 9.0;
@@ -166,12 +178,10 @@ float computeHillshade(vec2 uv, float elevM) {
 // A steep slope alone is not a coastline. Search one framebuffer pixel in
 // each direction and keep the nearest bracket of the zero-elevation contour.
 float elevationAt(vec2 uv) {
-  return sampleR32FBilinear(u_elevTex, uv, u_elevSize);
+  return filteredFloat(u_elevTex, uv, 0.0);
 }
 
-float shoreDistance(vec2 uv, float centerM, out vec2 acrossUv, out float acrossM) {
-  vec2 dx = dFdx(uv);
-  vec2 dy = dFdy(uv);
+float shoreDistance(vec2 uv, vec2 dx, vec2 dy, float centerM, out vec2 acrossUv, out float acrossM) {
   vec2 offsets[4] = vec2[4](dx, -dx, dy, -dy);
   bool land = centerM >= 0.0;
   acrossUv = uv;
@@ -214,7 +224,7 @@ uint landClass(vec2 uv) {
   return id;
 }
 
-vec3 layerColor(vec2 uv, float elevM) {
+vec3 layerColor(vec2 uv, float elevM, float dataLod) {
   bool isLand = elevM >= 0.0;
   vec3 color;
   if (u_layerMode == 0) {
@@ -227,7 +237,7 @@ vec3 layerColor(vec2 uv, float elevM) {
       color = texelFetch(u_lutTex, ivec2(int(min(classId, 255u)), 0), 0).rgb;
     }
   } else {
-    float val = sampleR32FBilinear(u_dataFloatTex, uv, u_dataSize);
+    float val = filteredFloat(u_dataFloatTex, uv, dataLod);
     if (u_maskOcean == 1 && !isLand) {
       color = bathymetryTint(elevM);
     } else if (u_maskLand == 1 && isLand) {
@@ -249,16 +259,23 @@ vec3 layerColor(vec2 uv, float elevM) {
   return color;
 }
 
-vec3 evaluateSurface(vec2 uv) {
+vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
+  vec2 footprint = sqrt(dx * dx + dy * dy);
+  float elevLod = rasterLod(footprint, u_elevSize);
+  float dataLod = rasterLod(footprint, u_dataSize);
   float elevM = elevationAt(uv);
   bool isLand = elevM >= 0.0;
   vec2 acrossUv;
   float acrossM;
-  float shorePx = shoreDistance(uv, elevM, acrossUv, acrossM);
-  vec3 color = layerColor(uv, elevM);
+  float shorePx = shoreDistance(uv, dx, dy, elevM, acrossUv, acrossM);
+  // Only low-pass the display height. Never let a mixed land/ocean
+  // average erase an island or invent a coastline in a shallow bay.
+  float displayM = elevLod > 0.0 ? filteredFloat(u_elevTex, uv, elevLod) : elevM;
+  if ((displayM >= 0.0) != isLand) displayM = elevM;
+  vec3 color = layerColor(uv, displayM, dataLod);
   // Approximate pixel coverage independently of the optional ink overlay.
   if (shorePx < 0.5) {
-    color = mix(color, layerColor(acrossUv, acrossM), 0.5 - shorePx);
+    color = mix(color, layerColor(acrossUv, acrossM, dataLod), 0.5 - shorePx);
   }
 
   // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture
@@ -274,7 +291,7 @@ vec3 evaluateSurface(vec2 uv) {
 
   // GPU hillshading from R32F elevation gradient (skip standing lake water surface)
   if (u_showHillshade == 1 && lakeId == 0u) {
-    color *= computeHillshade(uv, elevM);
+    color *= computeHillshade(uv, elevM, elevLod);
   }
 
   // Elevation isolines over land (minor 500 m, major 1500 m), screen-space anti-aliased
@@ -339,6 +356,11 @@ void main() {
   float lonDeg = u_centerDeg.x + v_ndc.x * u_halfSpanDeg.x;
   float latDeg = u_centerDeg.y + v_ndc.y * u_halfSpanDeg.y;
 
+  // Take derivatives before any fragments leave at the polar frame.
+  vec2 uv = vec2((lonDeg + 180.0) / 360.0, (90.0 - latDeg) / 180.0);
+  vec2 dx = dFdx(uv);
+  vec2 dy = dFdy(uv);
+
   if (latDeg > 90.0 || latDeg < -90.0) {
     // Polar outer frame border & theme-matched canvas backdrop
     float dist = max(latDeg - 90.0, -90.0 - latDeg);
@@ -347,8 +369,7 @@ void main() {
     return;
   }
 
-  vec2 uv = vec2((lonDeg + 180.0) / 360.0, (90.0 - latDeg) / 180.0);
-  vec3 color = evaluateSurface(uv);
+  vec3 color = evaluateSurface(uv, dx, dy);
   fragColor = vec4(color, 1.0);
 }
 `;
@@ -384,7 +405,7 @@ in vec3 v_viewDir;
 out vec4 fragColor;
 
 void main() {
-  vec3 base = evaluateSurface(v_uv);
+  vec3 base = evaluateSurface(v_uv, dFdx(v_uv), dFdy(v_uv));
   vec3 N = normalize(v_normal);
   vec3 V = normalize(v_viewDir);
 

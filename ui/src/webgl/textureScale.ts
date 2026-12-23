@@ -1,5 +1,5 @@
 /**
- * CPU-side texture downsampling helpers used only when a world raster exceeds the active
+ * CPU-side texture downsampling for float mipmaps and rasters exceeding the active
  * GPU's `GL_MAX_TEXTURE_SIZE` (e.g. `4096×2048` on a `2048`-limited WebGL2 context).
  *
  * Simulation, brush sculpting, point inspection, and exports remain full-resolution in Rust;
@@ -125,6 +125,17 @@ function boxAverageRect(
   outH: number,
   out: Float32Array,
 ): void {
+  // Common 2:1 mip reduction, including partial brush updates.
+  if (srcW === 2 * dstW && srcH === 2 * dstH) {
+    for (let y = 0; y < outH; y++) {
+      let i = 2 * ((dy0 + y) * srcW + dx0);
+      for (let x = 0; x < outW; x++, i += 2) {
+        out[y * outW + x] = ((src[i] ?? 0) + (src[i + 1] ?? 0) +
+          (src[i + srcW] ?? 0) + (src[i + srcW + 1] ?? 0)) * 0.25;
+      }
+    }
+    return;
+  }
   const sxScale = srcW / dstW;
   const syScale = srcH / dstH;
   for (let ly = 0; ly < outH; ly++) {
@@ -137,15 +148,16 @@ function boxAverageRect(
       const sx0 = Math.floor(tx * sxScale);
       const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.ceil((tx + 1) * sxScale)));
       let sum = 0;
-      let count = 0;
+      // Odd mip sizes split boundary texels. Weight only the covered area.
       for (let sy = sy0; sy < sy1; sy++) {
         const rowOff = sy * srcW;
+        const dy = Math.min(sy + 1, (ty + 1) * syScale) - Math.max(sy, ty * syScale);
         for (let sx = sx0; sx < sx1; sx++) {
-          sum += src[rowOff + sx] ?? 0;
-          count += 1;
+          const dx = Math.min(sx + 1, (tx + 1) * sxScale) - Math.max(sx, tx * sxScale);
+          sum += (src[rowOff + sx] ?? 0) * dx * dy;
         }
       }
-      out[outRow + lx] = count > 0 ? sum / count : 0;
+      out[outRow + lx] = sum / (sxScale * syScale);
     }
   }
 }

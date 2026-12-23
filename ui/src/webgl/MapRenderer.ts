@@ -1,6 +1,7 @@
 import type { RiverNetwork } from "../bridge";
 import { rasterAsFloat32 } from "../bridge";
 import { buildViewProjMatrix3D, cameraPosition3D, worldHalfSpan2D } from "./camera";
+import { floatMipmaps, patchFloatMipmaps } from "./floatMipmaps";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
 import type { LayerShaderParams } from "./luts";
@@ -154,6 +155,7 @@ export class MapRenderer {
 
   private elevSrcSize: [number, number] = [1, 1];
   private elevSize: [number, number] = [1, 1];
+  private elevLevels: ReturnType<typeof floatMipmaps> = [];
   private elevDownscaled = false;
   private dataSize: [number, number] = [1, 1];
   private dataFloatAlloc: [number, number] = [1, 1];
@@ -236,8 +238,9 @@ export class MapRenderer {
 
     // Allocate shared GPU textures (initialized with 1x1 dummy texels until data arrives)
     const floatFilter = this.floatLinearSupported ? gl.LINEAR : gl.NEAREST;
-    this.elevTex = createRasterTexture(gl, floatFilter);
-    this.dataFloatTex = createRasterTexture(gl, floatFilter);
+    const floatMinFilter = this.floatLinearSupported ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_NEAREST;
+    this.elevTex = createRasterTexture(gl, floatFilter, floatMinFilter);
+    this.dataFloatTex = createRasterTexture(gl, floatFilter, floatMinFilter);
     this.dataUintTex = createRasterTexture(gl, gl.NEAREST);
     this.lakeTex = createRasterTexture(gl, gl.NEAREST);
     this.lutTex = createLutTexture(gl);
@@ -275,7 +278,7 @@ export class MapRenderer {
       this.hasElevation &&
       this.elevSize[0] === scale.texWidth &&
       this.elevSize[1] === scale.texHeight;
-    uploadR32F(this.gl, this.elevTex, upload, scale.texWidth, scale.texHeight, reuse);
+    this.elevLevels = uploadR32F(this.gl, this.elevTex, upload, scale.texWidth, scale.texHeight, reuse);
     this.elevSrcSize = [width, height];
     this.elevSize = [scale.texWidth, scale.texHeight];
     this.elevDownscaled = scale.downscaled;
@@ -298,6 +301,7 @@ export class MapRenderer {
       y < 0 ||
       x + width > this.elevSrcSize[0] ||
       y + height > this.elevSrcSize[1] ||
+      (fullSourceElevation && fullSourceElevation.length !== this.elevSrcSize[0] * this.elevSrcSize[1]) ||
       subData.length !== width * height
     ) {
       return;
@@ -305,35 +309,27 @@ export class MapRenderer {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.elevTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    if (!this.elevDownscaled) {
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RED, gl.FLOAT, subData);
-      return;
+    let patch = { x, y, width, height, data: subData };
+    if (this.elevDownscaled) {
+      if (!fullSourceElevation) return;
+      patch = downsampleFloat32SubRect(
+        fullSourceElevation, this.elevSrcSize[0], this.elevSrcSize[1],
+        this.elevSize[0], this.elevSize[1], x, y, width, height,
+      );
     }
-    if (!fullSourceElevation || fullSourceElevation.length !== this.elevSrcSize[0] * this.elevSrcSize[1]) {
-      return;
-    }
-    const patch = downsampleFloat32SubRect(
-      fullSourceElevation,
-      this.elevSrcSize[0],
-      this.elevSrcSize[1],
-      this.elevSize[0],
-      this.elevSize[1],
-      x,
-      y,
-      width,
-      height,
+    // Without an already-patched canvas buffer, detach the borrowed level zero
+    // before applying a standalone patch. Downscaled levels are already owned.
+    const base = this.elevLevels[0];
+    if (base && !this.elevDownscaled && !fullSourceElevation) base.data = base.data.slice();
+    const updates = patchFloatMipmaps(
+      this.elevLevels,
+      patch,
+      this.elevDownscaled ? undefined : fullSourceElevation,
     );
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
-      0,
-      patch.x,
-      patch.y,
-      patch.width,
-      patch.height,
-      gl.RED,
-      gl.FLOAT,
-      patch.data,
-    );
+    updates.forEach((rect, level) => {
+      gl.texSubImage2D(gl.TEXTURE_2D, level, rect.x, rect.y, rect.width, rect.height,
+        gl.RED, gl.FLOAT, rect.data);
+    });
   }
 
   setDataLayer(
@@ -506,6 +502,7 @@ export class MapRenderer {
     gl.deleteBuffer(this.globeVbo);
     gl.deleteBuffer(this.globeIbo);
 
+    this.elevLevels = [];
     gl.deleteTexture(this.elevTex);
     gl.deleteTexture(this.dataFloatTex);
     gl.deleteTexture(this.dataUintTex);
@@ -740,7 +737,7 @@ function compileShader(
   return shader;
 }
 
-function createRasterTexture(gl: WebGL2RenderingContext, filter: number): WebGLTexture {
+function createRasterTexture(gl: WebGL2RenderingContext, filter: number, minFilter = filter): WebGLTexture {
   const tex = gl.createTexture();
   if (!tex) {
     throw new Error("Failed to allocate WebGL2 texture");
@@ -748,7 +745,7 @@ function createRasterTexture(gl: WebGL2RenderingContext, filter: number): WebGLT
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   return tex;
 }
@@ -773,14 +770,18 @@ function uploadR32F(
   width: number,
   height: number,
   reuseExisting: boolean,
-): void {
+) {
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  if (reuseExisting) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.FLOAT, data);
-  } else {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, data);
-  }
+  const levels = floatMipmaps({ data, width, height });
+  levels.forEach(({ data, width, height }, level) => {
+    if (reuseExisting) {
+      gl.texSubImage2D(gl.TEXTURE_2D, level, 0, 0, width, height, gl.RED, gl.FLOAT, data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, level, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, data);
+    }
+  });
+  return levels;
 }
 
 function uploadR8UI(
