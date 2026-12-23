@@ -11,23 +11,41 @@ use crate::spherical_pde::SphericalGeometry;
 
 use super::config::{
     COLUMN_CROSS_ISOBAR_SCALE, EARTH_REF_TILT_DEG, EQUATORIAL_CUMULUS_DRAG_INV_S,
-    FREE_TROP_DRAG_INV_S, FREE_TROP_MAX_WIND_MPS, Moisture25dConfig,
-    THERMAL_EQUATOR_MIGRATION_FACTOR,
+    EQUATORIAL_DRAG_HALF_WIDTH_DEG, FREE_TROP_DRAG_INV_S, FREE_TROP_MAX_WIND_MPS,
+    Moisture25dConfig, THERMAL_EQUATOR_MIGRATION_FACTOR,
 };
+
+/// Mid-latitude transition center/width (`deg`) for aloft damping of shallow thermal systems.
+const MIDLAT_SHALLOW_CENTER_DEG: f64 = 30.0;
+const MIDLAT_SHALLOW_WIDTH_DEG: f64 = 5.5;
+/// Subpolar winter trough center/half-width (`deg`) for thermal-wind westerly deepening.
+const SUBPOLAR_TROUGH_LAT_DEG: f64 = 58.0;
+const SUBPOLAR_TROUGH_WIDTH_DEG: f64 = 13.0;
+/// Mid-latitude baroclinic storm-track center/half-width (`deg`) and seasonal winter boost.
+const STORM_TRACK_LAT_DEG: f64 = 42.0;
+const STORM_TRACK_WIDTH_DEG: f64 = 16.5;
+const STORM_TRACK_WINTER_AMP: f64 = 0.30;
+/// Hadley subsidence belt poleward/equatorial transition latitudes and widths (`deg`).
+const HADLEY_POLEWARD_LAT_DEG: f64 = 37.0;
+const HADLEY_POLEWARD_WIDTH_DEG: f64 = 5.5;
+const EQUATOR_BELT_LAT_DEG: f64 = 13.5;
+const EQUATOR_BELT_WIDTH_DEG: f64 = 4.5;
+/// Background subsidence weight outside the core Hadley belt (`dimensionless`).
+const HADLEY_SUB_FLOOR: f64 = 0.12;
+/// Equatorial convective eddy diffusivity Gaussian half-width (`deg`).
+const EQUATORIAL_DIFF_WIDTH_DEG: f64 = 10.5;
+/// Pressure anomaly smoothing scale (`Pa`) separating surface highs from surface lows aloft.
+const ALOFT_PRESSURE_ANOM_SCALE_PA: f64 = 140.0;
 
 /// Circulation-belt regime weights for a single latitude row and month.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ZonalRegimeWeights {
-    pub(super) cold_high_lat_w: f64,
-    pub(super) warm_low_lat_w: f64,
+    pub(super) midlat_shallow_w: f64,
     pub(super) thermal_wind_pa: f64,
     pub(super) storm_env: f64,
     pub(super) hadley_sub_weight: f64,
     pub(super) equator_taper: f64,
-    pub(super) equat_conv_gate: f64,
     pub(super) equat_diff_env: f64,
-    pub(super) thermal_lat_gate: f64,
-    pub(super) subpolar_land_w: f64,
 }
 
 impl ZonalRegimeWeights {
@@ -44,43 +62,47 @@ impl ZonalRegimeWeights {
 
         // Aloft damping of shallow mid-latitude continental thermal systems stays anchored to
         // mid-latitude `|lat|` so winter subtropical highs (~22°–28°) are not eroded.
-        let cold_high_lat_w = sigmoid_tanh(abs_lat, 28.0, 5.5);
-        let warm_low_lat_w = sigmoid_tanh(abs_lat, 32.0, 5.5);
+        let midlat_shallow_w =
+            sigmoid_tanh(abs_lat, MIDLAT_SHALLOW_CENTER_DEG, MIDLAT_SHALLOW_WIDTH_DEG);
 
         let nh_winter_trough = -cfg.winter_westerly_trough_pa
             * (-nh_summer)
-            * (-((lat_deg - 58.0) / 13.0).powi(2)).exp();
-        let sh_winter_trough =
-            -cfg.winter_westerly_trough_pa * nh_summer * (-((lat_deg + 58.0) / 13.0).powi(2)).exp();
+            * (-((lat_deg - SUBPOLAR_TROUGH_LAT_DEG) / SUBPOLAR_TROUGH_WIDTH_DEG).powi(2)).exp();
+        let sh_winter_trough = -cfg.winter_westerly_trough_pa
+            * nh_summer
+            * (-((lat_deg + SUBPOLAR_TROUGH_LAT_DEG) / SUBPOLAR_TROUGH_WIDTH_DEG).powi(2)).exp();
         let thermal_wind_pa = nh_winter_trough + sh_winter_trough;
 
-        let nh_winter_boost = 1.0 - 0.30 * nh_summer;
-        let sh_winter_boost = 1.0 + 0.30 * nh_summer;
-        let nh_track =
-            nh_winter_boost * (-((lat_deg - (42.0 + seasonal_shift)) / 16.5).powi(2)).exp();
-        let sh_track =
-            sh_winter_boost * (-((lat_deg - (-42.0 + seasonal_shift)) / 16.5).powi(2)).exp();
+        let nh_winter_boost = 1.0 - STORM_TRACK_WINTER_AMP * nh_summer;
+        let sh_winter_boost = 1.0 + STORM_TRACK_WINTER_AMP * nh_summer;
+        let nh_track = nh_winter_boost
+            * (-((lat_deg - (STORM_TRACK_LAT_DEG + seasonal_shift)) / STORM_TRACK_WIDTH_DEG)
+                .powi(2))
+            .exp();
+        let sh_track = sh_winter_boost
+            * (-((lat_deg - (-STORM_TRACK_LAT_DEG + seasonal_shift)) / STORM_TRACK_WIDTH_DEG)
+                .powi(2))
+            .exp();
         let storm_env = nh_track + sh_track;
 
-        let poleward_taper = 1.0 - sigmoid_tanh(abs_lat_eff, 37.0, 5.5);
-        let equator_taper = sigmoid_tanh(abs_lat_eff, 14.0, 4.5);
-        let hadley_sub_weight = 0.12 + 0.88 * poleward_taper * equator_taper;
-        let equat_conv_gate = 1.0 - sigmoid_tanh(abs_lat_eff, 12.0, 4.5);
-        let equat_diff_env = (-(abs_lat_eff / 10.5).powi(2)).exp();
-        let thermal_lat_gate = sigmoid_tanh(abs_lat_eff, 26.0, 3.5);
-        let subpolar_land_w = sigmoid_tanh(abs_lat, 48.0, 6.0);
+        let poleward_taper = 1.0
+            - sigmoid_tanh(
+                abs_lat_eff,
+                HADLEY_POLEWARD_LAT_DEG,
+                HADLEY_POLEWARD_WIDTH_DEG,
+            );
+        let equator_taper = sigmoid_tanh(abs_lat_eff, EQUATOR_BELT_LAT_DEG, EQUATOR_BELT_WIDTH_DEG);
+        let hadley_sub_weight =
+            HADLEY_SUB_FLOOR + (1.0 - HADLEY_SUB_FLOOR) * poleward_taper * equator_taper;
+        let equat_diff_env = (-(abs_lat_eff / EQUATORIAL_DIFF_WIDTH_DEG).powi(2)).exp();
 
         Self {
-            cold_high_lat_w,
-            warm_low_lat_w,
+            midlat_shallow_w,
             thermal_wind_pa,
             storm_env,
             hadley_sub_weight,
             equator_taper,
-            equat_conv_gate,
             equat_diff_env,
-            thermal_lat_gate,
-            subpolar_land_w,
         }
     }
 }
@@ -115,7 +137,8 @@ pub(super) fn build_free_trop_drag(geom: &SphericalGeometry) -> Vec<f64> {
     let mut kappa = Vec::with_capacity(w * h);
     for y in 0..h {
         let lat_deg = geom.lat_rad(y).to_degrees();
-        let eq_drag = EQUATORIAL_CUMULUS_DRAG_INV_S * (-(lat_deg / 12.0).powi(2)).exp();
+        let eq_drag = EQUATORIAL_CUMULUS_DRAG_INV_S
+            * (-(lat_deg / EQUATORIAL_DRAG_HALF_WIDTH_DEG).powi(2)).exp();
         let k_row = FREE_TROP_DRAG_INV_S + eq_drag;
         for _ in 0..w {
             kappa.push(k_row);
@@ -141,14 +164,14 @@ pub(super) fn compute_transport_winds(
     for (y, regime) in inputs.row_regimes.iter().enumerate() {
         let lat_rad = inputs.geom.lat_rad(y);
         let p_zonal = zonal_pressure_pa(lat_rad, inputs.dec_rad, inputs.atm_cfg);
-        let high_damp = inputs.cfg.cold_high_aloft_damping * regime.cold_high_lat_w;
-        let low_damp = inputs.cfg.warm_low_aloft_damping * regime.warm_low_lat_w;
+        let high_damp = inputs.cfg.cold_high_aloft_damping * regime.midlat_shallow_w;
+        let low_damp = inputs.cfg.warm_low_aloft_damping * regime.midlat_shallow_w;
 
         let row_off = y * w;
         for x in 0..w {
             let p_sfc = f64::from(inputs.p_sfc_pa[row_off + x]);
             let dp_anom = p_sfc - p_zonal;
-            let pos_weight = sigmoid_tanh(dp_anom, 0.0, 140.0);
+            let pos_weight = sigmoid_tanh(dp_anom, 0.0, ALOFT_PRESSURE_ANOM_SCALE_PA);
             let damp_frac = low_damp + (high_damp - low_damp) * pos_weight;
             let p_no_tw = p_zonal + dp_anom * (1.0 - damp_frac);
             p_trop_no_tw_pa.push(p_no_tw);
