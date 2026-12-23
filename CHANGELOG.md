@@ -7,16 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- `aether-cli validate` now compares simulated Earth with the ERA5 1991–2020 climatology by region (precipitation, evaporation, temperature, precipitable water, sea surface temperature, and sea ice).
+- **Hydraulic & Thermal Erosion:** Multi-threaded global erosion passes and interactive **Erode** sculpting brush (hydraulic, thermal, or combined mode with single-step undo, progress reporting, and custom UI icons) to carve realistic valleys, ridges, and talus slopes.
+- **Idealized Synthetic Physics Benchmark Suite:** Added procedural zero-fixture tests (`crates/engine/tests/synthetic_physics.rs`) covering aqua-planet symmetry, flat-slab continental regimes, single-ridge rain shadows, resolution invariance, and closed-basin lake/runoff conservation, plus universal land/ocean precipitation reporting in `aether-cli validate`.
+- **Documented Simulation Limits:** Added a plain-language *Current Simulation Limits* section to `README.md` and expanded `docs/ARCHITECTURE.md` scope boundaries.
 
 ### Changed
-- macOS builds are now ad-hoc signed. They are still not notarized, so macOS asks you to allow the app once in *System Settings → Privacy & Security*.
-- Clarified that macOS installers support Apple Silicon only. Intel Macs are not officially supported or tested, but can try building from source.
+- **Stage 4 Moisture Physics Overhaul & Speedup:** Simplified synoptic moisture transport by removing redundant divergence-suppression, subpolar-cap, mid-latitude heuristic, dead coarse-lee, and Pass 2 soil-carryover passes, unifying overlapping latitude regimes, and introducing smooth fractional coastal land/ocean blending (`f_land ∈ [0, 1]`). Stage 4 moisture runs ~30% faster while sharpening subtropical deserts, Mediterranean regimes, and cold-interior aridity, with `< 0.5%` global precipitation drift between `180×90` and `360×180`.
+- **Rust Workspace Maintainability:** Split large modules (`moisture/`, `erosion/`, `world_state/`), extracted shared `math` and `water_balance` modules, decomposed all oversized functions, and enabled `clippy::too_many_lines` workspace-wide in CI.
+- **Release Pipeline & macOS Signing:** Gated GitHub Releases on full CI + installer verification, added workflow dry runs, ad-hoc signed macOS Apple Silicon builds (still unnotarized, so macOS prompts once in *Privacy & Security*), and clarified that Intel Macs are not officially supported.
 
 ### Fixed
 - Fixed sim-grid elevation downsampling so mostly-land coastal and island cells (`>= 50%` land area) are no longer drowned into sea by adjacent deep bathymetry.
 - Rebalanced high-latitude ocean SST equilibrium to sustain realistic seasonal sea-ice cover in both hemispheres.
-- Reworked moisture transport, slope-rain thresholds, Budyko land evapotranspiration recycling with seasonal soil-moisture carryover, relative-humidity condensation gating, and equatorial convective physics so continental interiors, coasts, deserts, and year-round tropical rainforests (`Af`) distribute rainfall more realistically across Earth and procedural/fantasy worlds.
+- Eliminated calm-ITCZ wind-reversal cliffs and narrow-ridge discrete-ray echo stripes in Smith–Barstad edit-grid orographic downscaling, and fixed land/ocean recycling inflation across coastlines.
 
 ## [0.1.0] - 2026-12-22
 
