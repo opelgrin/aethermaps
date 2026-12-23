@@ -57,6 +57,18 @@ When you click **Simulate**, the Rust engine (`crates/engine`) runs a determinis
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the mathematical details, coordinate invariants, and performance targets.
 
+### Current Simulation Limits
+
+AetherMaps prioritizes interactive speed (a full world simulation runs in ~0.1–0.5 s at default resolution) using a steady-state 1-level 2.5D model rather than a multi-year 3D climate model. That brings a few known physical trade-offs:
+
+- **Earth-like planet assumptions:** Circulation belts shift with axial tilt, but their baseline latitudes assume an Earth-like rotation rate and gravity (no retrograde spin or tidally locked worlds yet).
+- **Drier subtropical east coasts:** Because the 1-level atmosphere lacks stationary planetary waves that split subtropical highs into separate oceanic cells, humid subtropical east coasts (like the US Southeast or East Asia) tend to run drier than on Earth.
+- **No lake–climate feedback yet:** Large inland seas and endorheic lakes emerge from hydrology, but do not yet feed moisture or thermal moderation back into nearby shores *(planned next)*.
+- **No dynamic glaciation or snowpack albedo yet:** Sea ice is modeled, but continental ice sheets and seasonal snowpack/snowmelt feedback are not yet coupled into temperature and runoff *(planned)*.
+- **Slightly wet deep boreal interiors:** Broad mid-latitude storm-track mixing can leave very deep subarctic continental interiors somewhat wetter than Earth's driest subarctic basins.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#known-1-level-25d-scope-boundaries) for technical scope boundaries and [`docs/ROADMAP.md`](docs/ROADMAP.md#post-mvp-horizon-aspirational--out-of-scope-for-phases-13) for planned extensions.
+
 ## Building from Source
 
 ### Prerequisites
