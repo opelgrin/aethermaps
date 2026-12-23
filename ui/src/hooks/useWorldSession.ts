@@ -520,22 +520,30 @@ export function useWorldSession({
     async (overrides?: SimulateOverrides) => {
       const baseMeta = overrides?.freshMeta ?? metaRef.current;
       if (simRunningRef.current || !baseMeta) return;
-      await flushPendingParams();
+      // The engine cancels an in-flight erosion pass when a simulation starts. Only a freshly
+      // replaced world may do that: its erosion pass belongs to the discarded world.
+      if (erodingRef.current && !overrides?.freshMeta) return;
 
-      const runParams = overrides?.params ?? paramsRef.current;
-      const runGrid = overrides?.simGrid ?? simGridRef.current;
-      const targetLayer = overrides?.activeLayer ?? activeLayerRef.current;
-      const targetMonth =
-        overrides?.selectedMonth !== undefined ? overrides.selectedMonth : selectedMonthRef.current;
-      const targetPin =
-        overrides?.pinnedPoint !== undefined ? overrides.pinnedPoint : pinnedPointRef.current;
+      // Claim the run before the first await, so a second trigger cannot pass the guards.
       const session = worldSessionRef.current;
-
       simRunningRef.current = true;
       setSimRunning(true);
       setSimProgress(null);
       setErrorMessage(null);
       try {
+        await flushPendingParams();
+        if (session !== worldSessionRef.current) return;
+
+        const runParams = overrides?.params ?? paramsRef.current;
+        const runGrid = overrides?.simGrid ?? simGridRef.current;
+        const targetLayer = overrides?.activeLayer ?? activeLayerRef.current;
+        const targetMonth =
+          overrides?.selectedMonth !== undefined
+            ? overrides.selectedMonth
+            : selectedMonthRef.current;
+        const targetPin =
+          overrides?.pinnedPoint !== undefined ? overrides.pinnedPoint : pinnedPointRef.current;
+
         const summary = await bridge.runSimulation(
           runParams,
           (progress) => {
@@ -958,14 +966,17 @@ export function useWorldSession({
   const handleRunGlobalErosion = useCallback(
     async (config: GlobalErosionConfig) => {
       if (erodingRef.current || simRunningRef.current || !metaRef.current) return;
-      await flushPendingParams();
 
+      // Claim the run before the first await, so a second trigger cannot pass the guards.
       const session = worldSessionRef.current;
       erodingRef.current = true;
       setEroding(true);
       setErosionProgress(null);
       setErrorMessage(null);
       try {
+        await flushPendingParams();
+        if (session !== worldSessionRef.current) return;
+
         const result = await bridge.runGlobalErosion(config, (progress) => {
           if (session === worldSessionRef.current) {
             setErosionProgress(progress);

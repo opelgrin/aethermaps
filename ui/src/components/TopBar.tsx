@@ -32,6 +32,7 @@ interface TopBarProps {
   viewMode: ViewMode;
   simGrid: { width: number; height: number };
   simRunning: boolean;
+  eroding: boolean;
   simStale: boolean;
   isZen: boolean;
   appMenuOpen: boolean;
@@ -108,6 +109,7 @@ export const TopBar = memo(function TopBar({
   viewMode,
   simGrid,
   simRunning,
+  eroding,
   simStale,
   isZen,
   appMenuOpen,
@@ -497,7 +499,7 @@ export const TopBar = memo(function TopBar({
             type="button"
             data-testid="simulate-button"
             title="Run climate & hydrology simulation (⌘↵)"
-            disabled={simRunning || !meta}
+            disabled={simRunning || eroding || !meta}
             onClick={onSimulate}
             className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
           >

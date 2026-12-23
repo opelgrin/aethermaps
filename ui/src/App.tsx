@@ -539,6 +539,7 @@ export function App() {
         viewMode={viewMode}
         simGrid={session.simGrid}
         simRunning={session.simRunning}
+        eroding={session.eroding}
         simStale={session.simStale}
         isZen={layout.isZen}
         onOpenPreferences={openPreferences}
