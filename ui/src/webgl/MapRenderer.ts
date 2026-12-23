@@ -1,6 +1,8 @@
 import type { RiverNetwork } from "../bridge";
 import { rasterAsFloat32 } from "../bridge";
 import { buildViewProjMatrix3D, cameraPosition3D, worldHalfSpan2D } from "./camera";
+import { classificationTexels } from "./classification";
+import { floatMipmaps, patchFloatMipmaps } from "./floatMipmaps";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
 import type { LayerShaderParams } from "./luts";
@@ -25,11 +27,18 @@ import {
   downsampleUint8Raster,
 } from "./textureScale";
 import type { ResolvedTheme } from "../lib/theme";
-import type { Camera2D, Camera3D, OverlayOptions, ViewMode } from "./types";
+import type { Camera2D, Camera3D, ClassificationMode, OverlayOptions, ViewMode } from "./types";
 
 export interface GpuCapabilities {
+  maxCanvasSize: number;
   maxTextureSize: number;
   floatLinearSupported: boolean;
+}
+
+interface SurfaceSampling {
+  supersampling?: number;
+  classification?: ClassificationMode;
+  interactive?: boolean;
 }
 
 interface OverlayBuffer {
@@ -61,6 +70,7 @@ const SHARED_SURFACE_UNIFORMS = [
   "u_showLakes",
   "u_showGraticule",
   "u_floatLinear",
+  "u_supersampling",
 ] as const;
 const SURFACE_2D_UNIFORMS = [
   ...SHARED_SURFACE_UNIFORMS,
@@ -99,8 +109,6 @@ type UniformLocations<Names extends readonly string[]> = Record<
   WebGLUniformLocation | null
 >;
 type SharedSurfaceUniforms = UniformLocations<typeof SHARED_SURFACE_UNIFORMS>;
-type Surface2DUniforms = UniformLocations<typeof SURFACE_2D_UNIFORMS>;
-type Globe3DUniforms = UniformLocations<typeof GLOBE_3D_UNIFORMS>;
 type Overlay2DUniforms = UniformLocations<typeof OVERLAY_2D_UNIFORMS>;
 type Overlay3DUniforms = UniformLocations<typeof OVERLAY_3D_UNIFORMS>;
 
@@ -115,6 +123,48 @@ function resolveUniforms<const Names extends readonly string[]>(
   ) as UniformLocations<Names>;
 }
 
+// Keep the neighborhood classifier out of the default shader. Even an inactive
+// uniform branch can cost registers and scratch memory on software renderers.
+function surfacePrograms<const Names extends readonly string[]>(
+  gl: WebGL2RenderingContext,
+  vertex: string,
+  fragment: string,
+  names: Names,
+) {
+  function compile(source: string) {
+    const program = compileProgram(gl, vertex, source);
+    return { program, locs: resolveUniforms(gl, program, names) };
+  }
+  const standard = compile(fragment);
+  let cartographic: typeof standard | undefined;
+  let interactive: typeof standard | undefined;
+  function compileCartographic(preview: boolean) {
+    const defines = preview ? "#define CARTOGRAPHIC\n#define INTERACTIVE" : "#define CARTOGRAPHIC";
+    return compile(fragment.replace("#version 300 es", `$&\n${defines}`));
+  }
+  return {
+    use(mode: number, sampling: SurfaceSampling) {
+      let active = standard;
+      if (mode === 2 && sampling.classification === "cartographic") {
+        if (sampling.interactive) {
+          interactive ??= compileCartographic(true);
+          active = interactive;
+        } else {
+          cartographic ??= compileCartographic(false);
+          active = cartographic;
+        }
+      }
+      gl.useProgram(active.program);
+      return active.locs;
+    },
+    dispose() {
+      gl.deleteProgram(standard.program);
+      if (cartographic) gl.deleteProgram(cartographic.program);
+      if (interactive) gl.deleteProgram(interactive.program);
+    },
+  };
+}
+
 /**
  * Single-context WebGL2 renderer powering both the seamless-wrap 2D equirectangular editor
  * canvas and the read-only 3D WebGL Globe preview using the exact same GPU textures.
@@ -123,14 +173,13 @@ export class MapRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly floatLinearSupported: boolean;
   private readonly maxTextureSize: number;
+  private readonly maxCanvasSize: number;
 
-  private readonly surface2DProg: WebGLProgram;
-  private readonly globe3DProg: WebGLProgram;
+  private readonly surface2D;
+  private readonly globe3D;
   private readonly overlay2DProg: WebGLProgram;
   private readonly overlay3DProg: WebGLProgram;
 
-  private readonly surface2DLocs: Surface2DUniforms;
-  private readonly globe3DLocs: Globe3DUniforms;
   private readonly overlay2DLocs: Overlay2DUniforms;
   private readonly overlay3DLocs: Overlay3DUniforms;
 
@@ -154,6 +203,7 @@ export class MapRenderer {
 
   private elevSrcSize: [number, number] = [1, 1];
   private elevSize: [number, number] = [1, 1];
+  private elevLevels: ReturnType<typeof floatMipmaps> = [];
   private elevDownscaled = false;
   private dataSize: [number, number] = [1, 1];
   private dataFloatAlloc: [number, number] = [1, 1];
@@ -181,14 +231,18 @@ export class MapRenderer {
     this.floatLinearSupported = gl.getExtension("OES_texture_float_linear") !== null;
     const rawMaxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE));
     this.maxTextureSize = Number.isFinite(rawMaxTex) && rawMaxTex >= 64 ? rawMaxTex : 2048;
+    const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
+    this.maxCanvasSize = Math.min(
+      this.maxTextureSize,
+      gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+      ...viewport,
+    );
 
-    this.surface2DProg = compileProgram(gl, SURFACE_2D_VERT, SURFACE_2D_FRAG);
-    this.globe3DProg = compileProgram(gl, GLOBE_3D_VERT, GLOBE_3D_FRAG);
+    this.surface2D = surfacePrograms(gl, SURFACE_2D_VERT, SURFACE_2D_FRAG, SURFACE_2D_UNIFORMS);
+    this.globe3D = surfacePrograms(gl, GLOBE_3D_VERT, GLOBE_3D_FRAG, GLOBE_3D_UNIFORMS);
     this.overlay2DProg = compileProgram(gl, OVERLAY_2D_VERT, OVERLAY_FRAG);
     this.overlay3DProg = compileProgram(gl, OVERLAY_3D_VERT, OVERLAY_FRAG);
 
-    this.surface2DLocs = resolveUniforms(gl, this.surface2DProg, SURFACE_2D_UNIFORMS);
-    this.globe3DLocs = resolveUniforms(gl, this.globe3DProg, GLOBE_3D_UNIFORMS);
     this.overlay2DLocs = resolveUniforms(gl, this.overlay2DProg, OVERLAY_2D_UNIFORMS);
     this.overlay3DLocs = resolveUniforms(gl, this.overlay3DProg, OVERLAY_3D_UNIFORMS);
 
@@ -236,16 +290,17 @@ export class MapRenderer {
 
     // Allocate shared GPU textures (initialized with 1x1 dummy texels until data arrives)
     const floatFilter = this.floatLinearSupported ? gl.LINEAR : gl.NEAREST;
-    this.elevTex = createRasterTexture(gl, floatFilter);
-    this.dataFloatTex = createRasterTexture(gl, floatFilter);
+    const floatMinFilter = this.floatLinearSupported ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_NEAREST;
+    this.elevTex = createRasterTexture(gl, floatFilter, floatMinFilter);
+    this.dataFloatTex = createRasterTexture(gl, floatFilter, floatMinFilter);
     this.dataUintTex = createRasterTexture(gl, gl.NEAREST);
     this.lakeTex = createRasterTexture(gl, gl.NEAREST);
     this.lutTex = createLutTexture(gl);
 
     uploadR32F(gl, this.elevTex, new Float32Array([0]), 1, 1, false);
     uploadR32F(gl, this.dataFloatTex, new Float32Array([0]), 1, 1, false);
-    uploadR8UI(gl, this.dataUintTex, new Uint8Array([0]), 1, 1, false);
-    uploadR8UI(gl, this.lakeTex, new Uint8Array([0]), 1, 1, false);
+    uploadUint8(gl, this.dataUintTex, new Uint8Array(2), 1, 1, false, 2);
+    uploadUint8(gl, this.lakeTex, new Uint8Array([0]), 1, 1, false);
 
     this.layerParams = buildLayerLut("elevation", false);
     this.uploadLut(this.layerParams);
@@ -257,6 +312,7 @@ export class MapRenderer {
 
   getGpuCapabilities(): GpuCapabilities {
     return {
+      maxCanvasSize: this.maxCanvasSize,
       maxTextureSize: this.maxTextureSize,
       floatLinearSupported: this.floatLinearSupported,
     };
@@ -275,7 +331,7 @@ export class MapRenderer {
       this.hasElevation &&
       this.elevSize[0] === scale.texWidth &&
       this.elevSize[1] === scale.texHeight;
-    uploadR32F(this.gl, this.elevTex, upload, scale.texWidth, scale.texHeight, reuse);
+    this.elevLevels = uploadR32F(this.gl, this.elevTex, upload, scale.texWidth, scale.texHeight, reuse);
     this.elevSrcSize = [width, height];
     this.elevSize = [scale.texWidth, scale.texHeight];
     this.elevDownscaled = scale.downscaled;
@@ -298,6 +354,7 @@ export class MapRenderer {
       y < 0 ||
       x + width > this.elevSrcSize[0] ||
       y + height > this.elevSrcSize[1] ||
+      (fullSourceElevation && fullSourceElevation.length !== this.elevSrcSize[0] * this.elevSrcSize[1]) ||
       subData.length !== width * height
     ) {
       return;
@@ -305,35 +362,27 @@ export class MapRenderer {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.elevTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    if (!this.elevDownscaled) {
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, gl.RED, gl.FLOAT, subData);
-      return;
+    let patch = { x, y, width, height, data: subData };
+    if (this.elevDownscaled) {
+      if (!fullSourceElevation) return;
+      patch = downsampleFloat32SubRect(
+        fullSourceElevation, this.elevSrcSize[0], this.elevSrcSize[1],
+        this.elevSize[0], this.elevSize[1], x, y, width, height,
+      );
     }
-    if (!fullSourceElevation || fullSourceElevation.length !== this.elevSrcSize[0] * this.elevSrcSize[1]) {
-      return;
-    }
-    const patch = downsampleFloat32SubRect(
-      fullSourceElevation,
-      this.elevSrcSize[0],
-      this.elevSrcSize[1],
-      this.elevSize[0],
-      this.elevSize[1],
-      x,
-      y,
-      width,
-      height,
+    // Without an already-patched canvas buffer, detach the borrowed level zero
+    // before applying a standalone patch. Downscaled levels are already owned.
+    const base = this.elevLevels[0];
+    if (base && !this.elevDownscaled && !fullSourceElevation) base.data = base.data.slice();
+    const updates = patchFloatMipmaps(
+      this.elevLevels,
+      patch,
+      this.elevDownscaled ? undefined : fullSourceElevation,
     );
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
-      0,
-      patch.x,
-      patch.y,
-      patch.width,
-      patch.height,
-      gl.RED,
-      gl.FLOAT,
-      patch.data,
-    );
+    updates.forEach((rect, level) => {
+      gl.texSubImage2D(gl.TEXTURE_2D, level, rect.x, rect.y, rect.width, rect.height,
+        gl.RED, gl.FLOAT, rect.data);
+    });
   }
 
   setDataLayer(
@@ -365,7 +414,8 @@ export class MapRenderer {
         : bytes;
       const reuse =
         this.dataUintAlloc[0] === scale.texWidth && this.dataUintAlloc[1] === scale.texHeight;
-      uploadR8UI(this.gl, this.dataUintTex, upload, scale.texWidth, scale.texHeight, reuse);
+      const packed = classificationTexels(upload, scale.texWidth, scale.texHeight);
+      uploadUint8(this.gl, this.dataUintTex, packed, scale.texWidth, scale.texHeight, reuse, 2);
       this.dataUintAlloc = [scale.texWidth, scale.texHeight];
       this.dataSize = [scale.texWidth, scale.texHeight];
     } else {
@@ -398,7 +448,7 @@ export class MapRenderer {
       this.hasLakes &&
       this.lakeAlloc[0] === scale.texWidth &&
       this.lakeAlloc[1] === scale.texHeight;
-    uploadR8UI(this.gl, this.lakeTex, upload, scale.texWidth, scale.texHeight, reuse);
+    uploadUint8(this.gl, this.lakeTex, upload, scale.texWidth, scale.texHeight, reuse);
     this.lakeAlloc = [scale.texWidth, scale.texHeight];
     this.lakeSize = [scale.texWidth, scale.texHeight];
     this.hasLakes = true;
@@ -468,6 +518,7 @@ export class MapRenderer {
     cam3d: Camera3D,
     overlays: OverlayOptions,
     theme: ResolvedTheme = "dark",
+    sampling: SurfaceSampling = {},
   ): void {
     const gl = this.gl;
     if (viewportWidth <= 0 || viewportHeight <= 0 || gl.isContextLost()) {
@@ -487,16 +538,16 @@ export class MapRenderer {
     this.bindSharedTextures();
 
     if (mode === "2d") {
-      this.render2D(aspect, cam2d, overlays, theme);
+      this.render2D(aspect, cam2d, overlays, theme, sampling);
     } else {
-      this.render3D(aspect, cam3d, overlays, theme);
+      this.render3D(aspect, cam3d, overlays, theme, sampling);
     }
   }
 
   dispose(): void {
     const gl = this.gl;
-    gl.deleteProgram(this.surface2DProg);
-    gl.deleteProgram(this.globe3DProg);
+    this.surface2D.dispose();
+    this.globe3D.dispose();
     gl.deleteProgram(this.overlay2DProg);
     gl.deleteProgram(this.overlay3DProg);
 
@@ -506,6 +557,7 @@ export class MapRenderer {
     gl.deleteBuffer(this.globeVbo);
     gl.deleteBuffer(this.globeIbo);
 
+    this.elevLevels = [];
     gl.deleteTexture(this.elevTex);
     gl.deleteTexture(this.dataFloatTex);
     gl.deleteTexture(this.dataUintTex);
@@ -522,6 +574,7 @@ export class MapRenderer {
     cam: Camera2D,
     overlays: OverlayOptions,
     theme: ResolvedTheme,
+    sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam.zoom);
@@ -531,18 +584,18 @@ export class MapRenderer {
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
 
-    gl.useProgram(this.surface2DProg);
-    this.bindSharedSurfaceUniforms(this.surface2DLocs, overlays);
-    gl.uniform2f(this.surface2DLocs.u_centerDeg, cam.centerLon, cam.centerLat);
-    gl.uniform2f(this.surface2DLocs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
+    const locs = this.surface2D.use(this.layerParams.mode, sampling);
+    this.bindSharedSurfaceUniforms(locs, overlays, sampling);
+    gl.uniform2f(locs.u_centerDeg, cam.centerLon, cam.centerLat);
+    gl.uniform2f(locs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
     gl.uniform3f(
-      this.surface2DLocs.u_backdropColor,
+      locs.u_backdropColor,
       palette.clear[0],
       palette.clear[1],
       palette.clear[2],
     );
     gl.uniform3f(
-      this.surface2DLocs.u_frameBorderColor,
+      locs.u_frameBorderColor,
       palette.frameBorder[0],
       palette.frameBorder[1],
       palette.frameBorder[2],
@@ -583,6 +636,7 @@ export class MapRenderer {
     cam: Camera3D,
     overlays: OverlayOptions,
     theme: ResolvedTheme,
+    sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
     const viewProj = buildViewProjMatrix3D(aspect, cam);
@@ -595,11 +649,11 @@ export class MapRenderer {
     gl.cullFace(gl.BACK);
     gl.disable(gl.BLEND);
 
-    gl.useProgram(this.globe3DProg);
-    this.bindSharedSurfaceUniforms(this.globe3DLocs, overlays);
-    gl.uniformMatrix4fv(this.globe3DLocs.u_viewProj, false, viewProj);
-    gl.uniform3f(this.globe3DLocs.u_cameraPos, eye[0], eye[1], eye[2]);
-    gl.uniform1f(this.globe3DLocs.u_isLightTheme, theme === "light" ? 1.0 : 0.0);
+    const locs = this.globe3D.use(this.layerParams.mode, sampling);
+    this.bindSharedSurfaceUniforms(locs, overlays, sampling);
+    gl.uniformMatrix4fv(locs.u_viewProj, false, viewProj);
+    gl.uniform3f(locs.u_cameraPos, eye[0], eye[1], eye[2]);
+    gl.uniform1f(locs.u_isLightTheme, theme === "light" ? 1.0 : 0.0);
 
     gl.bindVertexArray(this.globeVao);
     gl.drawElements(gl.TRIANGLES, this.globeIndexCount, gl.UNSIGNED_INT, 0);
@@ -648,6 +702,7 @@ export class MapRenderer {
   private bindSharedSurfaceUniforms(
     locs: SharedSurfaceUniforms,
     overlays: OverlayOptions,
+    sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
     gl.uniform1i(locs.u_elevTex, 0);
@@ -673,6 +728,7 @@ export class MapRenderer {
     gl.uniform1i(locs.u_showIsolines, overlays.isolines ? 1 : 0);
     gl.uniform1i(locs.u_showLakes, overlays.lakes ? 1 : 0);
     gl.uniform1i(locs.u_showGraticule, overlays.graticule ? 1 : 0);
+    gl.uniform1f(locs.u_supersampling, sampling.supersampling ?? 1);
     gl.uniform1i(locs.u_floatLinear, this.floatLinearSupported ? 1 : 0);
   }
 
@@ -740,7 +796,7 @@ function compileShader(
   return shader;
 }
 
-function createRasterTexture(gl: WebGL2RenderingContext, filter: number): WebGLTexture {
+function createRasterTexture(gl: WebGL2RenderingContext, filter: number, minFilter = filter): WebGLTexture {
   const tex = gl.createTexture();
   if (!tex) {
     throw new Error("Failed to allocate WebGL2 texture");
@@ -748,7 +804,7 @@ function createRasterTexture(gl: WebGL2RenderingContext, filter: number): WebGLT
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   return tex;
 }
@@ -773,30 +829,37 @@ function uploadR32F(
   width: number,
   height: number,
   reuseExisting: boolean,
-): void {
+) {
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  if (reuseExisting) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.FLOAT, data);
-  } else {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, data);
-  }
+  const levels = floatMipmaps({ data, width, height });
+  levels.forEach(({ data, width, height }, level) => {
+    if (reuseExisting) {
+      gl.texSubImage2D(gl.TEXTURE_2D, level, 0, 0, width, height, gl.RED, gl.FLOAT, data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, level, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, data);
+    }
+  });
+  return levels;
 }
 
-function uploadR8UI(
+function uploadUint8(
   gl: WebGL2RenderingContext,
   tex: WebGLTexture,
   data: Uint8Array,
   width: number,
   height: number,
   reuseExisting: boolean,
+  channels: 1 | 2 = 1,
 ): void {
+  const format = channels === 2 ? gl.RG_INTEGER : gl.RED_INTEGER;
+  const internalFormat = channels === 2 ? gl.RG8UI : gl.R8UI;
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   if (reuseExisting) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, format, gl.UNSIGNED_BYTE, data);
   } else {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8UI, width, height, 0, gl.RED_INTEGER, gl.UNSIGNED_BYTE, data);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, gl.UNSIGNED_BYTE, data);
   }
 }
 

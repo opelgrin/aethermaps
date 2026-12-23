@@ -7,10 +7,10 @@ import {
   readStoredThemePreference,
   subscribeSystemTheme,
 } from "../lib/theme";
-import type { ResolvedTheme, ThemePreference } from "../lib/theme";
+import type { ThemePreference } from "../lib/theme";
 
-/** The stored theme preference resolved against the live OS theme, plus a dark/light toggle. */
-export function useTheme(): { theme: ResolvedTheme; toggleTheme: () => void } {
+/** The stored theme preference resolved against the live OS theme, plus the explicit choice. */
+export function useTheme() {
   const [preference, setPreference] = useState<ThemePreference>(readStoredThemePreference);
   const systemTheme = useSyncExternalStore(subscribeSystemTheme, getSystemTheme);
   const theme = preference === "system" ? systemTheme : preference;
@@ -20,11 +20,10 @@ export function useTheme(): { theme: ResolvedTheme; toggleTheme: () => void } {
     applyThemePreference(preference);
   }, [preference, theme]);
 
-  const toggleTheme = useCallback(() => {
-    const next: ResolvedTheme = theme === "dark" ? "light" : "dark";
+  const changeTheme = useCallback((next: ThemePreference) => {
     persistThemePreference(next);
     setPreference(next);
-  }, [theme]);
+  }, []);
 
-  return { theme, toggleTheme };
+  return { theme, preference, changeTheme };
 }

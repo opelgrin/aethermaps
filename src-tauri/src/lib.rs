@@ -363,6 +363,12 @@ fn build_file_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri:
     file_builder.build()
 }
 
+fn preferences_item(app: &AppHandle) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+    MenuItemBuilder::with_id("app.preferences", "Preferences…")
+        .accelerator("CmdOrCtrl+Comma")
+        .build(app)
+}
+
 fn build_edit_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     // Windows users expect Ctrl+Y; macOS and GNOME/KDE use Shift+Cmd/Ctrl+Z.
     #[cfg(target_os = "windows")]
@@ -380,6 +386,9 @@ fn build_edit_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri:
     let edit_builder = SubmenuBuilder::new(app, "&Edit")
         .item(&undo_item)
         .item(&redo_item);
+
+    #[cfg(not(target_os = "macos"))]
+    let edit_builder = edit_builder.separator().item(&preferences_item(app)?);
 
     // WKWebView only receives ⌘X/⌘C/⌘V/⌘A when the menu routes them to the first responder.
     #[cfg(target_os = "macos")]
@@ -455,6 +464,8 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
     let menu = {
         let app_menu = SubmenuBuilder::new(app, "AetherMaps")
             .item(&PredefinedMenuItem::about(app, None, None)?)
+            .separator()
+            .item(&preferences_item(app)?)
             .separator()
             .item(&PredefinedMenuItem::hide(app, None)?)
             .item(&PredefinedMenuItem::hide_others(app, None)?)

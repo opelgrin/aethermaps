@@ -51,7 +51,7 @@ export function applyThemePreference(preference: ThemePreference): ResolvedTheme
   return resolved;
 }
 
-export function persistThemePreference(theme: ResolvedTheme): void {
+export function persistThemePreference(theme: ThemePreference): void {
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
   } catch {

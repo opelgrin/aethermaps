@@ -23,7 +23,11 @@ test.describe("Metric & Imperial Display Units", () => {
 
     // Launch & simulate sample world
     await expect(page.getByTestId("welcome-modal")).toBeVisible();
+    // The shared dev server may still have the previous test’s simulated timeline.
+    const created = page.waitForResponse("**/api/world/new");
     await page.getByTestId("welcome-sample-cordillera").click();
+    await created;
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "biome", { timeout: 30_000 });
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
 
     // Verify initial Zen/Panels state matches closed panels, then open on first click
@@ -49,7 +53,6 @@ test.describe("Metric & Imperial Display Units", () => {
     await expect(page.getByTestId("cell-climograph")).toBeVisible();
 
     // Verify metric baseline
-    await expect(page.getByTestId("unit-toggle-btn")).toHaveText("°C·m");
     await expect(page.getByTestId("map-legend")).toContainText("-45 °C");
     await expect(page.getByTestId("map-legend")).toContainText("+42 °C");
     await expect(page.getByTestId("cell-climograph")).toContainText("Temp (°C)");
@@ -60,9 +63,9 @@ test.describe("Metric & Imperial Display Units", () => {
     await expect(page.getByTestId("brush-options-bar")).toContainText("km");
     await expect(page.getByTestId("brush-options-bar")).toContainText(" m");
 
-    // Toggle to Imperial via toolbar button
-    await page.getByTestId("unit-toggle-btn").click();
-    await expect(page.getByTestId("unit-toggle-btn")).toHaveText("°F·ft");
+    await page.keyboard.press("Control+,");
+    await page.getByText("Imperial", { exact: true }).click();
+    await page.keyboard.press("Escape");
     await expect(page.getByTestId("map-legend")).toContainText("-49 °F");
     await expect(page.getByTestId("map-legend")).toContainText("+108 °F");
     await expect(page.getByTestId("cell-climograph")).toContainText("Temp (°F)");
@@ -93,7 +96,6 @@ test.describe("Metric & Imperial Display Units", () => {
 
     // Check persistence across reload
     await page.reload();
-    await expect(page.getByTestId("unit-toggle-btn")).toHaveText("°F·ft");
     await page.keyboard.press("Escape");
 
     // Check New World modal preset descriptions in Imperial
@@ -114,8 +116,9 @@ test.describe("Metric & Imperial Display Units", () => {
 
     // Toggle back to Metric via app menu
     await page.getByTestId("app-menu-btn").click();
-    await expect(page.getByTestId("menu-toggle-units")).toContainText("Switch to Metric");
-    await page.getByTestId("menu-toggle-units").click();
-    await expect(page.getByTestId("unit-toggle-btn")).toHaveText("°C·m");
+    await page.getByTestId("menu-preferences").click();
+    await expect(page.getByRole("radio", { name: "Imperial" })).toBeChecked();
+    await page.getByText("Metric", { exact: true }).click();
+    await expect(page.getByRole("radio", { name: "Metric" })).toBeChecked();
   });
 });

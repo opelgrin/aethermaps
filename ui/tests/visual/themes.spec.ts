@@ -87,7 +87,10 @@ test.describe("Phase 3.2 Cartographic Dual Themes & Key Editor States", () => {
     });
 
     // Toggle to Light theme ("Atlas Plate") and verify persistence + contrast shift
-    await page.getByTestId("theme-toggle-btn").click();
+    await page.keyboard.press("Control+,");
+    await page.getByRole("tab", { name: "Appearance" }).click();
+    await page.getByText("Light", { exact: true }).click();
+    await page.getByRole("button", { name: "Done" }).click();
     const lightMetrics = await readThemeMetrics(page);
     expect(lightMetrics.dataTheme).toBe("light");
     expect(lightMetrics.colorScheme).toBe("light");
@@ -135,7 +138,10 @@ test.describe("Phase 3.2 Cartographic Dual Themes & Key Editor States", () => {
     });
 
     // 3D Globe view toggled back to Dark chrome ("Obsidian Slate")
-    await page.getByTestId("theme-toggle-btn").click();
+    await page.keyboard.press("Control+,");
+    await page.getByRole("tab", { name: "Appearance" }).click();
+    await page.getByText("Dark", { exact: true }).click();
+    await page.getByRole("button", { name: "Done" }).click();
     const darkMetrics = await readThemeMetrics(page);
     expect(darkMetrics.dataTheme).toBe("dark");
     await page.waitForTimeout(100);

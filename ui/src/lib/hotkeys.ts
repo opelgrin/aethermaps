@@ -43,6 +43,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "⌘N / ⌘O / ⌘S", label: "New, Open, or Save .aether project", category: "Simulation & Timeline" },
   { keys: "⇧⌘E", label: "Open Creator & Game-Dev Export Pack", category: "Simulation & Timeline" },
   { keys: "P / , / .", label: "Play-pause / step 12-month timeline", category: "Simulation & Timeline" },
+  { keys: "Ctrl/⌘ + ,", label: "Preferences", category: "Navigation & Panels" },
   { keys: "?", label: "Show keyboard shortcuts", category: "Navigation & Panels" },
 ];
 
@@ -123,6 +124,7 @@ export interface HotkeyHandlers {
   stepMonth: (delta: -1 | 1) => void;
   toggleShortcutsHelp: () => void;
   closeModals: () => void;
+  preferences?: () => void;
   newProject?: () => void;
   openProject?: () => void;
   saveProject?: () => void;
@@ -194,6 +196,11 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     } else {
       handlers.undo();
     }
+    return true;
+  }
+
+  if (mod && key === "," && !event.altKey && !event.shiftKey && handlers.preferences) {
+    handlers.preferences();
     return true;
   }
 

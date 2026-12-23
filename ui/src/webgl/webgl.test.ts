@@ -9,6 +9,8 @@ import {
   screenToLatLon3D,
   wrapLonDeg,
 } from "./camera";
+import { classificationTexels } from "./classification";
+import { floatMipmaps, patchFloatMipmaps } from "./floatMipmaps";
 import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
 import { MapRenderer } from "./MapRenderer";
@@ -181,14 +183,20 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     CLAMP_TO_EDGE: 0x812f,
     LINEAR: 0x2601,
     NEAREST: 0x2600,
+    NEAREST_MIPMAP_NEAREST: 0x2700,
+    LINEAR_MIPMAP_LINEAR: 0x2703,
     UNPACK_ALIGNMENT: 0x0cf5,
     RGBA8: 0x8058,
     RGBA: 0x1908,
     R32F: 0x822e,
+    RG_INTEGER: 0x8228,
+    RG8UI: 0x8238,
     R8UI: 0x8232,
     RED: 0x1903,
     RED_INTEGER: 0x8d94,
     MAX_TEXTURE_SIZE: 0x0d33,
+    MAX_VIEWPORT_DIMS: 0x0d3a,
+    MAX_RENDERBUFFER_SIZE: 0x84e8,
     TEXTURE0: 0x84c0,
     TEXTURE1: 0x84c1,
     TEXTURE2: 0x84c2,
@@ -204,7 +212,7 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
     TRIANGLES: 0x0004,
     getExtension: (name: string) =>
       name === "OES_texture_float_linear" && opts.floatLinear ? {} : null,
-    getParameter: (pname: number) => (pname === 0x0d33 ? opts.maxTextureSize : 0),
+    getParameter: (pname: number) => pname === 0x0d3a ? new Int32Array([4096, 4096]) : opts.maxTextureSize,
     createShader: () => ({ id: nextId++ }),
     shaderSource: () => undefined,
     compileShader: () => undefined,
@@ -279,6 +287,22 @@ function createMockWebGL2(opts: { maxTextureSize: number; floatLinear: boolean }
   return { canvas, calls };
 }
 
+describe("continuous display mipmaps", () => {
+  it.each([[16, 8], [15, 7], [1, 9]])("matches a rebuild after brush patches on %ix%i", (width, height) => {
+    const data = Float32Array.from({ length: width * height }, (_, i) => i % 7);
+    const levels = floatMipmaps({ data: data.slice(), width, height });
+    for (const x of [0, width - 1, Math.floor(width / 2)]) {
+      const y = height - 2;
+      data[y * width + x] = 900;
+      data[(y + 1) * width + x] = -500;
+      patchFloatMipmaps(levels, { x, y, width: 1, height: 2, data: new Float32Array([900, -500]) });
+      expect(levels).toEqual(floatMipmaps({ data, width, height }));
+    }
+    const mean = data.reduce((a, b) => a + b, 0) / data.length;
+    expect(levels.at(-1)?.data[0]).toBeCloseTo(mean, 4);
+  });
+});
+
 describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
   it("clamps oversized rasters and preserves categorical IDs and dirty sub-rects", () => {
     expect(clampTextureDims(2048, 1024, 4096)).toEqual({
@@ -321,26 +345,26 @@ describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
     const { canvas, calls } = createMockWebGL2({ maxTextureSize: 128, floatLinear: false });
     const renderer = new MapRenderer(canvas);
     expect(renderer.getGpuCapabilities()).toEqual({
+      maxCanvasSize: 128,
       maxTextureSize: 128,
       floatLinearSupported: false,
     });
     // Initial R32F textures must use NEAREST when OES_texture_float_linear is absent.
-    expect(calls.texFilters.slice(0, 4)).toEqual([0x2600, 0x2600, 0x2600, 0x2600]);
+    expect(calls.texFilters.slice(0, 4)).toEqual([0x2700, 0x2600, 0x2700, 0x2600]);
 
     // Upload a 256x128 world onto a 128-limited GPU -> clamped to 128x64.
     const elev = new Float32Array(256 * 128).fill(500);
     renderer.setElevation(new Uint8Array(elev.buffer), 256, 128);
-    const lastElevUpload = calls.texImages[calls.texImages.length - 1];
-    expect(lastElevUpload?.width).toBe(128);
-    expect(lastElevUpload?.height).toBe(64);
+    expect(calls.texImages.slice(-8).map(({ width, height }) => [width, height])).toEqual([
+      [128, 64], [64, 32], [32, 16], [16, 8], [8, 4], [4, 2], [2, 1], [1, 1],
+    ]);
 
     // Dirty rect update maps cleanly into the clamped 128x64 texture without exceeding bounds.
     const patch = new Float32Array(16 * 16).fill(900);
     renderer.updateElevationRect(10, 12, 16, 16, patch, elev);
-    const lastSub = calls.texSubImages[calls.texSubImages.length - 1];
-    expect(lastSub).toBeDefined();
-    expect((lastSub?.x ?? 0) + (lastSub?.width ?? 0)).toBeLessThanOrEqual(128);
-    expect((lastSub?.y ?? 0) + (lastSub?.height ?? 0)).toBeLessThanOrEqual(64);
+    expect(calls.texSubImages).toHaveLength(8);
+    expect(calls.texSubImages[0]).toEqual({ x: 5, y: 6, width: 8, height: 8 });
+    expect(calls.texSubImages.at(-1)).toEqual({ x: 0, y: 0, width: 1, height: 1 });
 
     // Render sets u_floatLinear = 0 for manual shader bilinear fallback and respects theme backdrop.
     renderer.render("2d", 640, 320, DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D, DEFAULT_OVERLAY_OPTIONS);
@@ -358,5 +382,22 @@ describe("WebGL2 MAX_TEXTURE_SIZE guard and float-linear fallback", () => {
     );
     expect(calls.clearColors[calls.clearColors.length - 1]?.[0] ?? 0).toBeGreaterThan(0.8);
     renderer.dispose();
+  });
+});
+
+describe("classification neighbourhoods", () => {
+  it("preserves every ID, ignores ocean and wraps horizontally only", () => {
+    const ids = new Uint8Array([
+      255, 255, 0, 0, 1,
+      255, 0, 0, 0, 1,
+      2, 2, 2, 2, 2,
+    ]);
+    const texels = classificationTexels(ids, 5, 3);
+    expect(texels.filter((_, i) => i % 2 === 0)).toEqual(ids);
+    expect([...texels.filter((_, i) => i % 2 === 1)]).toEqual([
+      0, 1, 0, 0, 0,
+      0, 0, 0, 0, 0,
+      0, 0, 1, 0, 0,
+    ]);
   });
 });
