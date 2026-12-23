@@ -31,7 +31,7 @@ pub mod world_state;
 
 pub use classification::{
     Biome, ClassificationMaps, ClimateZone, KoppenAgreement, KoppenClass, classify_biome,
-    classify_edit_grid, classify_koppen, classify_sim_grid, koppen_agreement,
+    classify_koppen, classify_sim_grid, koppen_agreement,
 };
 pub use climate::{
     AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
@@ -66,8 +66,7 @@ pub use grid::{
 };
 pub use hydrology::{
     DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
-    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, compute_hydrology,
-    compute_hydrology_with_config,
+    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline,
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use lakes::SimLakes;

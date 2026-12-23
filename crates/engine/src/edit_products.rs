@@ -1,39 +1,31 @@
-//! Stage 1.5 — fused edit-grid products: Köppen/zone/biome classification and hydrology from a
-//! single 12-month streaming downscale pass.
+//! Stage 1.5 — edit-grid products: Köppen/zone/biome classification and hydrology from a single
+//! 12-month downscale pass.
 //!
 //! Downscaling monthly temperature and Smith–Barstad precipitation onto the edit grid is the most
-//! expensive edit-grid work in Stage 1.5. [`classify_edit_grid`](crate::classify_edit_grid) and
-//! [`compute_hydrology`](crate::compute_hydrology) each need all 12 months, so running them
-//! separately downscales every month twice. [`compute_edit_products`] downscales each month once
-//! and feeds both the per-cell seasonal classification accumulators and the soil-bucket /
-//! annual water-balance sums in one parallel row pass. By default only one month of downscaled
-//! `T`/`P` is alive at a time (never 12 full-resolution monthly rasters);
-//! [`stream_edit_climate_keeping_months`] instead hands the 12 owned month pairs back to callers
-//! that would otherwise downscale them again (the editor's per-month layer caches and exports).
+//! expensive edit-grid work in Stage 1.5, and classification and the soil-water balance both need
+//! all 12 months. [`stream_edit_climate`] therefore evaluates both cell by cell: a cell's 12 months
+//! stay in stack registers and only the finished products reach memory, which keeps peak RAM
+//! bounded to the output rasters even at `4096×2048`.
 //!
-//! [`stream_edit_climate`] evaluates all 12 months per cell in stack registers and writes directly
-//! into the final classification and annual water-balance rasters (zero full-grid accumulator or
-//! monthly raster allocations), keeping peak RAM bounded to the output rasters even at
-//! `4096×2048`. [`stream_edit_climate_keeping_months`] retains the 12 owned month pairs for small
-//! grids (`<= 1024×512`) whose callers cache all 12 months anyway.
-//!
-//! Outputs are bit-identical to calling the two standalone functions.
+//! [`stream_edit_climate_keeping_months`] also writes out the 12 downscaled month pairs, for
+//! callers that would otherwise downscale them again (the editor's per-month layer caches and
+//! exports at up to `1024×512`).
 
 use rayon::prelude::*;
 
 use crate::classification::{
-    ClassificationMaps, EditSeasonalAccumulator, SeasonalStats, classify_biome_from_stats,
-    classify_koppen_from_stats, is_summer_month,
+    ClassificationMaps, SeasonalStats, classify_biome_from_stats, classify_koppen_from_stats,
+    is_summer_month,
 };
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
 use crate::climate_25d::moisture::{
     OrographicCellGeo, OrographicContext, OrographicFields, sample_orographic_precip_stencil_mm,
 };
 use crate::error::EngineError;
-use crate::grid::{BilinearStencil, EARTH_RADIUS_M, Grid, to_f32};
+use crate::grid::{BilinearStencil, BilinearX, EARTH_RADIUS_M, Grid, to_f32};
 use crate::hydrology::{
-    HydrologyConfig, HydrologyMaps, OpenWaterClimate, OutletCut, WaterBalanceAccumulator,
-    WaterBalanceGrids, WaterBalanceSpinup, route_hydrology_from_water_balance,
+    HydrologyConfig, HydrologyMaps, OpenWaterClimate, OutletCut, WaterBalanceGrids,
+    WaterBalanceSpinup, route_hydrology_from_water_balance,
 };
 use crate::params::PlanetParams;
 use crate::water_balance::{oudin_pet_month_mm, radiation_by_row_mj_m2_day, step_soil_bucket};
@@ -158,22 +150,19 @@ pub fn compute_edit_products_with_config(
         .route_hydrology(edit_effective_elev_m)
 }
 
-/// Runs the shared 12-month streaming pass: downscales each month once and feeds both the
-/// classification and water-balance accumulators, then finalizes classification.
-///
-/// Evaluates all 12 months per cell in stack registers (zero full-grid accumulator or monthly
-/// raster allocations), keeping peak RAM bounded to the final output rasters even at `4096×2048`.
+/// Downscales all 12 months onto `edit_effective_elev_m`, then classifies every cell and sums its
+/// annual water balance.
 pub fn stream_edit_climate(
     climate: &SimClimate,
     edit_effective_elev_m: &Grid<f32>,
     params: &PlanetParams,
     cfg: &HydrologyConfig,
 ) -> Result<EditClimatePass, EngineError> {
-    stream_edit_climate_fused(climate, edit_effective_elev_m, params, cfg)
+    run_edit_pass(climate, edit_effective_elev_m, params, cfg, false)
 }
 
-/// Like [`stream_edit_climate`], but keeps the 12 downscaled month pairs instead of dropping each
-/// after use; retrieve them with [`EditClimatePass::take_downscaled_months`].
+/// Like [`stream_edit_climate`], but also returns the 12 downscaled month pairs; retrieve them
+/// with [`EditClimatePass::take_downscaled_months`].
 ///
 /// Costs `24 × 4 B` per edit cell for as long as the caller keeps them (~48 MB at `1024×512`),
 /// so only use it when those rasters would otherwise be downscaled again.
@@ -183,275 +172,295 @@ pub fn stream_edit_climate_keeping_months(
     params: &PlanetParams,
     cfg: &HydrologyConfig,
 ) -> Result<EditClimatePass, EngineError> {
-    stream_edit_climate_month_by_month(climate, edit_effective_elev_m, params, cfg, true)
+    run_edit_pass(climate, edit_effective_elev_m, params, cfg, true)
 }
 
-/// Evaluates all 12 months for one land cell in registers, returning `(koppen, zone, biome,
-/// annual_precip, annual_pet, annual_runoff, mean_soil_moisture)`.
-#[inline]
-fn eval_fused_land_cell(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-    spinup: &WaterBalanceSpinup,
-    cell: OrographicCellGeo,
-    re_by_month: &[f64; MONTHS_PER_YEAR],
-    summer_by_month: &[bool; MONTHS_PER_YEAR],
-    ctx: (&OrographicContext, &HydrologyConfig, f64),
-) -> (u8, u8, u8, f32, f32, f32, f32) {
-    let (orog_ctx, cfg, inv_soil_norm) = ctx;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "elev_m originates from f32 edit raster"
-    )]
-    let elev_m = cell.elev_m as f32;
-    let mut stats = SeasonalStats::default();
-    let mut storage_mm = spinup.seed_land_storage_stencil(cell.sim_stencil);
-    let (mut sum_precip_mm, mut sum_pet_mm, mut sum_runoff_mm, mut sum_storage_mm) =
-        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-
-    for m in 0..MONTHS_PER_YEAR {
-        let t_c = climate
-            .temperature
-            .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
-        let p_f32 = sample_orographic_precip_stencil_mm(
-            &OrographicFields {
-                precip_synoptic_mm: &climate.moisture.precip_synoptic_monthly_mm[m],
-                wind_u_mps: &climate.moisture.transport_wind_u_monthly_mps[m],
-                wind_v_mps: &climate.moisture.transport_wind_v_monthly_mps[m],
-                edit_effective_elev_m,
-            },
-            cell,
-            orog_ctx,
-        );
-        stats.push_month(t_c, p_f32, summer_by_month[m]);
-
-        let p_mm = f64::from(p_f32).max(0.0);
-        sum_precip_mm += p_mm;
-        let pet_mm = oudin_pet_month_mm(f64::from(t_c), re_by_month[m]);
-        let ro_mm = step_soil_bucket(&mut storage_mm, p_mm, pet_mm, cfg.soil_bucket_params());
-        sum_pet_mm += pet_mm;
-        sum_runoff_mm += ro_mm;
-        sum_storage_mm += storage_mm;
-    }
-
-    let k = classify_koppen_from_stats(&stats);
-    let b = classify_biome_from_stats(k, &stats, elev_m);
-    (
-        k.id(),
-        k.zone().id(),
-        b.id(),
-        to_f32(sum_precip_mm),
-        to_f32(sum_pet_mm),
-        to_f32(sum_runoff_mm),
-        to_f32((sum_storage_mm * inv_soil_norm).clamp(0.0, 1.0)),
-    )
-}
-
-#[inline]
-fn ocean_annual_precip_mm(climate: &SimClimate, sim_stencil: BilinearStencil) -> f32 {
-    let sum_p: f64 = climate
-        .moisture
-        .precip_synoptic_monthly_mm
-        .iter()
-        .map(|g| {
-            let p_f32 = to_f32(f64::from(g.sample_stencil(sim_stencil)).max(0.0));
-            f64::from(p_f32).max(0.0)
-        })
-        .sum();
-    to_f32(sum_p)
-}
-
-/// Zero-accumulator cell-fused 12-month pass: keeps per-cell `SeasonalStats` and soil-bucket
-/// state in CPU registers instead of allocating ~704 MiB of full-grid accumulators at `4096×2048`.
-/// Outputs are bit-identical to [`stream_edit_climate_month_by_month`].
-fn stream_edit_climate_fused(
+fn run_edit_pass(
     climate: &SimClimate,
     edit_effective_elev_m: &Grid<f32>,
     params: &PlanetParams,
     cfg: &HydrologyConfig,
+    keep_months: bool,
 ) -> Result<EditClimatePass, EngineError> {
     let (w, h) = (
         edit_effective_elev_m.width(),
         edit_effective_elev_m.height(),
     );
-    let n = w * h;
-    let elev_s = edit_effective_elev_m.as_slice();
     let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
-    let grad_step_m = edit_effective_elev_m.dy_m().max(25_000.0);
-    let inv_soil_norm = 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0));
-    let orog_ctx = OrographicContext::new(grad_step_m, climate.moisture.orographic_params);
-    let deg_lat_per_m = 180.0 / (std::f64::consts::PI * EARTH_RADIUS_M);
-
-    let sim_ref = &climate.sim_elevation_m;
+    let evaluator = CellEvaluator {
+        climate,
+        edit_effective_elev_m,
+        orographic: OrographicContext::new(
+            edit_effective_elev_m.dy_m().max(25_000.0),
+            climate.moisture.orographic_params,
+        ),
+        cfg,
+        inv_soil_norm: 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0)),
+        radiation_by_row: radiation_by_row_mj_m2_day(h, &spinup.dec_by_month),
+        spinup,
+    };
     let sim_xs: Vec<_> = (0..w)
         .map(|x| {
-            let lon = edit_effective_elev_m.lon_deg(x);
-            (lon, sim_ref.bilinear_x(lon))
+            let lon_deg = edit_effective_elev_m.lon_deg(x);
+            (lon_deg, climate.sim_elevation_m.bilinear_x(lon_deg))
         })
         .collect();
 
-    let radiation_by_row = radiation_by_row_mj_m2_day(h, &spinup.dec_by_month);
-
-    let mut koppen_out = vec![0_u8; n];
-    let mut zone_out = vec![0_u8; n];
-    let mut biome_out = vec![0_u8; n];
-    let mut annual_precip_out = vec![0.0_f32; n];
-    let mut annual_pet_out = vec![0.0_f32; n];
-    let mut annual_runoff_out = vec![0.0_f32; n];
-    let mut mean_soil_out = vec![0.0_f32; n];
-
-    koppen_out
-        .par_chunks_exact_mut(w)
-        .zip(zone_out.par_chunks_exact_mut(w))
-        .zip(biome_out.par_chunks_exact_mut(w))
-        .zip(annual_precip_out.par_chunks_exact_mut(w))
-        .zip(annual_pet_out.par_chunks_exact_mut(w))
-        .zip(annual_runoff_out.par_chunks_exact_mut(w))
-        .zip(mean_soil_out.par_chunks_exact_mut(w))
+    let mut rasters = PassRasters::new(w * h, keep_months);
+    rasters
+        .rows_mut(w)
+        .into_par_iter()
         .enumerate()
-        .for_each(
-            |(y, ((((((k_row, z_row), b_row), p_row), pet_row), ro_row), sm_row))| {
-                let lat_deg = edit_effective_elev_m.lat_deg(y);
-                let lat_rad = lat_deg.to_radians();
-                let cos_lat = lat_rad.cos().max(0.08);
-                let dlon_per_m = deg_lat_per_m / cos_lat;
-                let sim_y = sim_ref.bilinear_y(lat_deg);
-                let elev_row = &elev_s[y * w..(y + 1) * w];
-                let summer_by_month = std::array::from_fn(|m| is_summer_month(m, lat_deg));
+        .for_each(|(y, mut row)| evaluator.eval_row(y, &sim_xs, &mut row));
 
-                for x in 0..w {
-                    let elev_m = elev_row[x];
-                    let (lon_deg, sim_x) = sim_xs[x];
-                    let sim_stencil = BilinearStencil { x: sim_x, y: sim_y };
-
-                    if elev_m < 0.0 {
-                        p_row[x] = ocean_annual_precip_mm(climate, sim_stencil);
-                        continue;
-                    }
-
-                    let cell = OrographicCellGeo {
-                        sim_stencil,
-                        lat_deg,
-                        lon_deg,
-                        cos_lat,
-                        dlon_per_m,
-                        elev_m: f64::from(elev_m),
-                    };
-                    (
-                        k_row[x], z_row[x], b_row[x], p_row[x], pet_row[x], ro_row[x], sm_row[x],
-                    ) = eval_fused_land_cell(
-                        climate,
-                        edit_effective_elev_m,
-                        &spinup,
-                        cell,
-                        &radiation_by_row[y],
-                        &summer_by_month,
-                        (&orog_ctx, cfg, inv_soil_norm),
-                    );
-                }
-            },
-        );
-
-    Ok(EditClimatePass {
-        classification: ClassificationMaps {
-            koppen: Grid::from_vec(w, h, koppen_out)?,
-            zone: Grid::from_vec(w, h, zone_out)?,
-            biome: Grid::from_vec(w, h, biome_out)?,
-        },
-        water_balance: WaterBalanceGrids {
-            annual_precip_mm: Grid::from_vec(w, h, annual_precip_out)?,
-            annual_pet_mm: Grid::from_vec(w, h, annual_pet_out)?,
-            annual_runoff_mm: Grid::from_vec(w, h, annual_runoff_out)?,
-            mean_soil_moisture: Grid::from_vec(w, h, mean_soil_out)?,
-            open_water: Some(OpenWaterClimate::new(climate, radiation_by_row)),
-        },
-        cfg: *cfg,
-        outlet_cuts: Vec::new(),
-        downscaled_months: None,
-    })
+    let open_water = OpenWaterClimate::new(climate, evaluator.radiation_by_row);
+    rasters.into_pass(w, h, open_water, *cfg)
 }
 
-fn stream_edit_climate_month_by_month(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-    params: &PlanetParams,
-    cfg: &HydrologyConfig,
-    keep_months: bool,
-) -> Result<EditClimatePass, EngineError> {
-    let w = edit_effective_elev_m.width();
-    let elev_s = edit_effective_elev_m.as_slice();
-
-    let mut seasonal = EditSeasonalAccumulator::new(edit_effective_elev_m);
-    let mut water = WaterBalanceAccumulator::new(climate, edit_effective_elev_m, params, cfg)?;
-
-    let downscaled_months = stream_downscaled_months(
-        climate,
-        edit_effective_elev_m,
-        keep_months,
-        |month, temp_c, precip_mm| {
-            let (water_month, water_cells) = water.month_cells_mut(month);
-            seasonal
-                .stats_mut()
-                .par_chunks_mut(w)
-                .zip(water_cells.par_chunks_mut(w))
-                .enumerate()
-                .for_each(|(y, (stats_row, water_row))| {
-                    let span = y * w..(y + 1) * w;
-                    let lat_deg = edit_effective_elev_m.lat_deg(y);
-                    let elev_row = &elev_s[span.clone()];
-                    let temp_row = &temp_c[span.clone()];
-                    let precip_row = &precip_mm[span];
-                    EditSeasonalAccumulator::push_month_row(
-                        month, lat_deg, stats_row, elev_row, temp_row, precip_row,
-                    );
-                    water_month.push_row(lat_deg, water_row, elev_row, temp_row, precip_row);
-                });
-        },
-    )?;
-
-    // Classify (and drop the seasonal accumulators) before finalizing the water balance so the
-    // two per-cell accumulators are not both alive alongside the output rasters.
-    let classification = seasonal.finish(edit_effective_elev_m)?;
-    let water_balance = water.finish()?;
-    Ok(EditClimatePass {
-        classification,
-        water_balance,
-        cfg: *cfg,
-        outlet_cuts: Vec::new(),
-        downscaled_months,
-    })
+/// Output rasters of the edit pass, filled one row at a time in parallel.
+struct PassRasters {
+    koppen: Vec<u8>,
+    zone: Vec<u8>,
+    biome: Vec<u8>,
+    annual_precip_mm: Vec<f32>,
+    annual_pet_mm: Vec<f32>,
+    annual_runoff_mm: Vec<f32>,
+    mean_soil_moisture: Vec<f32>,
+    /// Kept `(temperature °C, precipitation mm)` rasters of each month; empty unless requested.
+    months: Vec<(Vec<f32>, Vec<f32>)>,
 }
 
-/// Downscales each month's temperature (`°C`) and precipitation (`mm/month`) onto
-/// `edit_effective_elev_m` once, handing row-major slices to `on_month(month, temp_c, precip_mm)`.
-///
-/// With `keep_months == false` each month is dropped before the next is downscaled, so only one
-/// month of full-resolution rasters is alive at a time and `None` is returned. With
-/// `keep_months == true` the owned grids are returned instead of dropped.
-pub(crate) fn stream_downscaled_months(
-    climate: &SimClimate,
-    edit_effective_elev_m: &Grid<f32>,
-    keep_months: bool,
-    mut on_month: impl FnMut(usize, &[f32], &[f32]),
-) -> Result<Option<DownscaledMonths>, EngineError> {
-    let mut kept = keep_months.then(|| DownscaledMonths {
-        temp_c: Vec::with_capacity(MONTHS_PER_YEAR),
-        precip_mm: Vec::with_capacity(MONTHS_PER_YEAR),
-    });
-    for month in 0..MONTHS_PER_YEAR {
-        let temp_grid = climate
-            .temperature
-            .downscale_month_c(month, edit_effective_elev_m)?;
-        let precip_grid = climate
-            .moisture
-            .downscale_precip_month_mm(month, edit_effective_elev_m)?;
-        on_month(month, temp_grid.as_slice(), precip_grid.as_slice());
-        if let Some(kept) = kept.as_mut() {
-            kept.temp_c.push(temp_grid);
-            kept.precip_mm.push(precip_grid);
+/// One row of every raster in [`PassRasters`].
+struct PassRow<'a> {
+    koppen: &'a mut [u8],
+    zone: &'a mut [u8],
+    biome: &'a mut [u8],
+    annual_precip_mm: &'a mut [f32],
+    annual_pet_mm: &'a mut [f32],
+    annual_runoff_mm: &'a mut [f32],
+    mean_soil_moisture: &'a mut [f32],
+    months: Vec<(&'a mut [f32], &'a mut [f32])>,
+}
+
+impl PassRow<'_> {
+    /// Stores month `month` of column `x` if months are kept.
+    #[inline]
+    fn keep_month(&mut self, month: usize, x: usize, temp_c: f32, precip_mm: f32) {
+        if let Some((temp_row, precip_row)) = self.months.get_mut(month) {
+            temp_row[x] = temp_c;
+            precip_row[x] = precip_mm;
         }
     }
-    Ok(kept)
+}
+
+impl PassRasters {
+    fn new(len: usize, keep_months: bool) -> Self {
+        let kept = if keep_months { MONTHS_PER_YEAR } else { 0 };
+        Self {
+            koppen: vec![0; len],
+            zone: vec![0; len],
+            biome: vec![0; len],
+            annual_precip_mm: vec![0.0; len],
+            annual_pet_mm: vec![0.0; len],
+            annual_runoff_mm: vec![0.0; len],
+            mean_soil_moisture: vec![0.0; len],
+            months: (0..kept)
+                .map(|_| (vec![0.0; len], vec![0.0; len]))
+                .collect(),
+        }
+    }
+
+    /// Splits every raster into rows of `w` cells, North to South.
+    fn rows_mut(&mut self, w: usize) -> Vec<PassRow<'_>> {
+        let mut months: Vec<_> = self
+            .months
+            .iter_mut()
+            .map(|(t, p)| t.chunks_exact_mut(w).zip(p.chunks_exact_mut(w)))
+            .collect();
+        self.koppen
+            .chunks_exact_mut(w)
+            .zip(self.zone.chunks_exact_mut(w))
+            .zip(self.biome.chunks_exact_mut(w))
+            .zip(self.annual_precip_mm.chunks_exact_mut(w))
+            .zip(self.annual_pet_mm.chunks_exact_mut(w))
+            .zip(self.annual_runoff_mm.chunks_exact_mut(w))
+            .zip(self.mean_soil_moisture.chunks_exact_mut(w))
+            .map(
+                |((((((koppen, zone), biome), precip), pet), runoff), soil)| PassRow {
+                    koppen,
+                    zone,
+                    biome,
+                    annual_precip_mm: precip,
+                    annual_pet_mm: pet,
+                    annual_runoff_mm: runoff,
+                    mean_soil_moisture: soil,
+                    months: months.iter_mut().filter_map(Iterator::next).collect(),
+                },
+            )
+            .collect()
+    }
+
+    fn into_pass(
+        self,
+        w: usize,
+        h: usize,
+        open_water: OpenWaterClimate,
+        cfg: HydrologyConfig,
+    ) -> Result<EditClimatePass, EngineError> {
+        let downscaled_months = if self.months.is_empty() {
+            None
+        } else {
+            let (temp_c, precip_mm): (Vec<_>, Vec<_>) = self.months.into_iter().unzip();
+            let to_grids = |rasters: Vec<Vec<f32>>| {
+                rasters
+                    .into_iter()
+                    .map(|raster| Grid::from_vec(w, h, raster))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            Some(DownscaledMonths {
+                temp_c: to_grids(temp_c)?,
+                precip_mm: to_grids(precip_mm)?,
+            })
+        };
+        Ok(EditClimatePass {
+            classification: ClassificationMaps {
+                koppen: Grid::from_vec(w, h, self.koppen)?,
+                zone: Grid::from_vec(w, h, self.zone)?,
+                biome: Grid::from_vec(w, h, self.biome)?,
+            },
+            water_balance: WaterBalanceGrids {
+                annual_precip_mm: Grid::from_vec(w, h, self.annual_precip_mm)?,
+                annual_pet_mm: Grid::from_vec(w, h, self.annual_pet_mm)?,
+                annual_runoff_mm: Grid::from_vec(w, h, self.annual_runoff_mm)?,
+                mean_soil_moisture: Grid::from_vec(w, h, self.mean_soil_moisture)?,
+                open_water: Some(open_water),
+            },
+            cfg,
+            outlet_cuts: Vec::new(),
+            downscaled_months,
+        })
+    }
+}
+
+/// Inputs shared by every cell of the edit pass.
+struct CellEvaluator<'a> {
+    climate: &'a SimClimate,
+    edit_effective_elev_m: &'a Grid<f32>,
+    orographic: OrographicContext,
+    cfg: &'a HydrologyConfig,
+    /// Scales a 12-month storage sum (`mm`) to mean soil moisture (`0..=1`).
+    inv_soil_norm: f64,
+    radiation_by_row: Vec<[f64; MONTHS_PER_YEAR]>,
+    spinup: WaterBalanceSpinup,
+}
+
+impl CellEvaluator<'_> {
+    /// Evaluates edit-grid row `y`; `sim_xs` holds each column's longitude and sim-grid stencil.
+    fn eval_row(&self, y: usize, sim_xs: &[(f64, BilinearX)], row: &mut PassRow<'_>) {
+        let lat_deg = self.edit_effective_elev_m.lat_deg(y);
+        let cos_lat = lat_deg.to_radians().cos().max(0.08);
+        let dlon_per_m = 180.0 / (std::f64::consts::PI * EARTH_RADIUS_M) / cos_lat;
+        let sim_y = self.climate.sim_elevation_m.bilinear_y(lat_deg);
+
+        for (x, &(lon_deg, sim_x)) in sim_xs.iter().enumerate() {
+            let elev_m = *self.edit_effective_elev_m.get(x, y);
+            let sim_stencil = BilinearStencil { x: sim_x, y: sim_y };
+            if elev_m < 0.0 {
+                self.eval_ocean_cell(x, sim_stencil, elev_m, row);
+            } else {
+                let cell = OrographicCellGeo {
+                    sim_stencil,
+                    lat_deg,
+                    lon_deg,
+                    cos_lat,
+                    dlon_per_m,
+                    elev_m: f64::from(elev_m),
+                };
+                self.eval_land_cell((x, y), cell, elev_m, row);
+            }
+        }
+    }
+
+    /// Ocean cells only sum synoptic rain; their class and soil products stay zero.
+    #[inline]
+    fn eval_ocean_cell(
+        &self,
+        x: usize,
+        sim_stencil: BilinearStencil,
+        elev_m: f32,
+        row: &mut PassRow<'_>,
+    ) {
+        let mut sum_precip_mm = 0.0_f64;
+        for (m, precip) in self
+            .climate
+            .moisture
+            .precip_synoptic_monthly_mm
+            .iter()
+            .enumerate()
+        {
+            let precip_mm = to_f32(f64::from(precip.sample_stencil(sim_stencil)).max(0.0));
+            sum_precip_mm += f64::from(precip_mm);
+            if !row.months.is_empty() {
+                let temp_c =
+                    self.climate
+                        .temperature
+                        .sample_point_stencil_c(m, sim_stencil, elev_m);
+                row.keep_month(m, x, temp_c, precip_mm);
+            }
+        }
+        row.annual_precip_mm[x] = to_f32(sum_precip_mm);
+    }
+
+    #[inline]
+    fn eval_land_cell(
+        &self,
+        (x, y): (usize, usize),
+        cell: OrographicCellGeo,
+        elev_m: f32,
+        row: &mut PassRow<'_>,
+    ) {
+        let moisture = &self.climate.moisture;
+        let soil_params = self.cfg.soil_bucket_params();
+        let mut stats = SeasonalStats::default();
+        let mut storage_mm = self.spinup.seed_land_storage_stencil(cell.sim_stencil);
+        let (mut sum_precip_mm, mut sum_pet_mm, mut sum_runoff_mm, mut sum_storage_mm) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+
+        for (m, &radiation) in self.radiation_by_row[y].iter().enumerate() {
+            let temp_c =
+                self.climate
+                    .temperature
+                    .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
+            let precip_mm = sample_orographic_precip_stencil_mm(
+                &OrographicFields {
+                    precip_synoptic_mm: &moisture.precip_synoptic_monthly_mm[m],
+                    wind_u_mps: &moisture.transport_wind_u_monthly_mps[m],
+                    wind_v_mps: &moisture.transport_wind_v_monthly_mps[m],
+                    edit_effective_elev_m: self.edit_effective_elev_m,
+                },
+                cell,
+                &self.orographic,
+            );
+            row.keep_month(m, x, temp_c, precip_mm);
+            stats.push_month(temp_c, precip_mm, is_summer_month(m, cell.lat_deg));
+
+            let precip_mm = f64::from(precip_mm).max(0.0);
+            let pet_mm = oudin_pet_month_mm(f64::from(temp_c), radiation);
+            sum_runoff_mm += step_soil_bucket(&mut storage_mm, precip_mm, pet_mm, soil_params);
+            sum_precip_mm += precip_mm;
+            sum_pet_mm += pet_mm;
+            sum_storage_mm += storage_mm;
+        }
+
+        let koppen = classify_koppen_from_stats(&stats);
+        row.koppen[x] = koppen.id();
+        row.zone[x] = koppen.zone().id();
+        row.biome[x] = classify_biome_from_stats(koppen, &stats, elev_m).id();
+        row.annual_precip_mm[x] = to_f32(sum_precip_mm);
+        row.annual_pet_mm[x] = to_f32(sum_pet_mm);
+        row.annual_runoff_mm[x] = to_f32(sum_runoff_mm);
+        row.mean_soil_moisture[x] = to_f32((sum_storage_mm * self.inv_soil_norm).clamp(0.0, 1.0));
+    }
 }
 
 #[cfg(test)]
@@ -460,10 +469,13 @@ mod tests {
     use crate::climate::{NoopObserver, SimConfig};
     use crate::climate_25d::simulate_climate;
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
-    use crate::{classify_edit_grid, compute_hydrology};
+    use crate::water_balance::extraterrestrial_radiation_mj_m2_day;
+    use crate::{classify_biome, classify_koppen};
 
+    /// Rebuilds every cell's products from whole-month rasters, without the
+    /// cell-by-cell pass, and expects exactly the same values.
     #[test]
-    fn fused_edit_products_match_standalone_classification_and_hydrology_exactly() {
+    fn pass_matches_products_rebuilt_from_monthly_rasters() {
         let world = generate_synthetic_world(
             SyntheticWorldKind::Cordillera,
             128,
@@ -475,28 +487,63 @@ mod tests {
         let sim =
             simulate_climate(&world, &params, &SimConfig::new(72, 36), &mut NoopObserver).unwrap();
         let edit = world.effective_grid(params.sea_level_offset_m);
+        let cfg = HydrologyConfig::default();
+        let pass = stream_edit_climate(&sim, &edit, &params, &cfg).unwrap();
+        let (class, water) = (&pass.classification, &pass.water_balance);
+        assert!(class.is_valid_for(128, 64));
 
-        let fused = compute_edit_products(&sim, &edit, &params).unwrap();
-        let classification = classify_edit_grid(&sim, &edit).unwrap();
-        let hydrology = compute_hydrology(&sim, &edit, &params).unwrap();
+        let temp_c: [Grid<f32>; MONTHS_PER_YEAR] =
+            std::array::from_fn(|m| sim.temperature.downscale_month_c(m, &edit).unwrap());
+        let precip_mm: [Grid<f32>; MONTHS_PER_YEAR] =
+            std::array::from_fn(|m| sim.moisture.downscale_precip_month_mm(m, &edit).unwrap());
+        let spinup = WaterBalanceSpinup::new(&sim, &params, &cfg).unwrap();
+        let mut land_cells = 0;
+        for (y, x) in (0..64).flat_map(|y| (0..128).map(move |x| (y, x))) {
+            let (lat_deg, elev_m) = (edit.lat_deg(y), *edit.get(x, y));
+            let temps: [f32; MONTHS_PER_YEAR] = std::array::from_fn(|m| *temp_c[m].get(x, y));
+            let precips: [f32; MONTHS_PER_YEAR] = std::array::from_fn(|m| *precip_mm[m].get(x, y));
+            let precip_sum: f64 = precips.iter().map(|&p| f64::from(p)).sum();
+            let bits = |g: &Grid<f32>| g.get(x, y).to_bits();
+            assert_eq!(bits(&water.annual_precip_mm), to_f32(precip_sum).to_bits());
 
-        assert!(fused.classification.is_valid_for(128, 64));
-        assert!(fused.hydrology.is_valid_for(128, 64));
-        assert_eq!(fused.classification, classification);
-        // Bit-level comparison so NaN or signed-zero drift cannot hide behind `PartialEq`.
-        let bits = |g: &Grid<f32>| g.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        let (a, b) = (&fused.hydrology, &hydrology);
-        for (fa, fb) in [
-            (&a.annual_precip_mm, &b.annual_precip_mm),
-            (&a.annual_pet_mm, &b.annual_pet_mm),
-            (&a.annual_runoff_mm, &b.annual_runoff_mm),
-            (&a.mean_soil_moisture, &b.mean_soil_moisture),
-            (&a.discharge_m3ps, &b.discharge_m3ps),
-            (&a.lake_depth_m, &b.lake_depth_m),
-        ] {
-            assert_eq!(bits(fa), bits(fb));
+            if elev_m < 0.0 {
+                assert_eq!(*class.koppen.get(x, y), 0);
+                assert_eq!(bits(&water.annual_runoff_mm), 0);
+                continue;
+            }
+            land_cells += 1;
+            let koppen = classify_koppen(&temps, &precips, lat_deg);
+            let biome = classify_biome(koppen, &temps, &precips, lat_deg, elev_m);
+            assert_eq!(*class.koppen.get(x, y), koppen.id());
+            assert_eq!(*class.zone.get(x, y), koppen.zone().id());
+            assert_eq!(*class.biome.get(x, y), biome.id());
+
+            let stencil = sim
+                .sim_elevation_m
+                .bilinear_stencil(lat_deg, edit.lon_deg(x));
+            let mut storage_mm = spinup.seed_land_storage_stencil(stencil);
+            let (mut pet_sum, mut runoff_sum, mut storage_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for m in 0..MONTHS_PER_YEAR {
+                let re = extraterrestrial_radiation_mj_m2_day(
+                    lat_deg.to_radians(),
+                    spinup.dec_by_month[m],
+                );
+                let pet = oudin_pet_month_mm(f64::from(temps[m]), re);
+                pet_sum += pet;
+                runoff_sum += step_soil_bucket(
+                    &mut storage_mm,
+                    f64::from(precips[m]),
+                    pet,
+                    cfg.soil_bucket_params(),
+                );
+                storage_sum += storage_mm;
+            }
+            let soil = storage_sum * (1.0 / (12.0 * cfg.soil_capacity_mm));
+            assert_eq!(bits(&water.annual_pet_mm), to_f32(pet_sum).to_bits());
+            assert_eq!(bits(&water.annual_runoff_mm), to_f32(runoff_sum).to_bits());
+            assert_eq!(bits(&water.mean_soil_moisture), to_f32(soil).to_bits());
         }
-        assert_eq!(a, b);
+        assert!(land_cells > 500, "only {land_cells} land cells compared");
     }
 
     #[test]

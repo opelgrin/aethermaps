@@ -259,7 +259,9 @@ fn equatorial_cordillera_east_flank_sustains_year_round_af_rainforest() {
     )
     .unwrap();
     let eff = world.effective_grid(0.0);
-    let cls = crate::classification::classify_edit_grid(&sim, &eff).unwrap();
+    let cls = crate::compute_edit_products(&sim, &eff, &PlanetParams::default())
+        .unwrap()
+        .classification;
     let mut land_area = 0.0_f64;
     let mut af_area = 0.0_f64;
     for y in 0..eff.height() {
