@@ -100,7 +100,7 @@ fn volcanic_islands_have_thinner_crust_than_continents() {
 
 #[test]
 fn ocean_share_matches_the_request() {
-    let requests = [0.45, 0.60, 0.70, 0.80, 0.90];
+    let requests = [0.45, 0.55, 0.60, 0.70, 0.80, 0.90];
     for (archetype, ocean_fraction) in Archetype::ALL.into_iter().zip(requests) {
         let maps = generate(TectonicParams {
             ocean_fraction,

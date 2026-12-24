@@ -48,7 +48,7 @@ pub struct TectonicParams {
 
 impl Default for TectonicParams {
     fn default() -> Self {
-        Archetype::Dispersed.params()
+        Archetype::EarthLike.params()
     }
 }
 
@@ -112,11 +112,13 @@ impl TectonicParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Archetype {
+    /// Separate continents with a few collisions under way, as on Earth today.
+    EarthLike,
     /// One landmass with worn interior ranges and active outer coasts.
     Assembled,
     /// Young narrow seas between pieces whose coasts still match.
     BreakingUp,
-    /// Several separate continents with quiet and active margins.
+    /// Several separate continents with quiet and active margins and no collisions.
     Dispersed,
     /// Continents meeting again around shrinking seas.
     Colliding,
@@ -125,8 +127,9 @@ pub enum Archetype {
 }
 
 impl Archetype {
-    /// All archetypes, following the supercontinent cycle.
-    pub const ALL: [Self; 5] = [
+    /// All archetypes: the default, then the stages of the supercontinent cycle.
+    pub const ALL: [Self; 6] = [
+        Self::EarthLike,
         Self::Assembled,
         Self::BreakingUp,
         Self::Dispersed,
@@ -138,6 +141,7 @@ impl Archetype {
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
+            Self::EarthLike => "earth_like",
             Self::Assembled => "assembled",
             Self::BreakingUp => "breaking_up",
             Self::Dispersed => "dispersed",
@@ -183,6 +187,12 @@ impl Archetype {
                 ..dispersed
             },
             Self::Dispersed => dispersed,
+            Self::EarthLike => TectonicParams {
+                ocean_fraction: 0.71,
+                drift_deg: 40.0,
+                collision_count: 3,
+                ..dispersed
+            },
             Self::Colliding => TectonicParams {
                 ocean_fraction: 0.64,
                 drift_deg: 40.0,
