@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use aether_engine::palette::{ocean_tint, province_color};
+use aether_engine::palette::{BOUNDARY_COLORS, PLATE_COLORS, ocean_tint, province_color};
 use aether_engine::tectonics::{LayoutMaps, Province, TectonicWorld};
 use aether_engine::{EARTH_RADIUS_M, Grid};
 use anyhow::{Context, Result, anyhow};
@@ -17,11 +17,6 @@ use crate::font::draw_text;
 use crate::palette::apply_shade;
 
 const COLUMNS: u32 = 3;
-const RIDGE_COLOR: Rgba<u8> = Rgba([255, 214, 92, 255]);
-const TRENCH_COLOR: Rgba<u8> = Rgba([255, 76, 76, 255]);
-const TRANSFORM_COLOR: Rgba<u8> = Rgba([226, 232, 240, 255]);
-/// Speed (`cm/yr`) below which a boundary is drawn as neither opening nor closing.
-const QUIET_CM_YR: f64 = 1.0;
 
 /// What a contact sheet shows in each panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,27 +124,7 @@ fn cell_color(kind: SheetKind, maps: &LayoutMaps, sx: usize, sy: usize) -> Rgba<
 }
 
 fn plate_color(plate: u8) -> Rgba<u8> {
-    const COLORS: [[u8; 3]; 18] = [
-        [214, 120, 92],
-        [108, 168, 214],
-        [150, 190, 96],
-        [206, 170, 84],
-        [156, 122, 200],
-        [92, 186, 166],
-        [214, 134, 178],
-        [170, 150, 124],
-        [82, 120, 190],
-        [78, 150, 110],
-        [150, 92, 110],
-        [120, 130, 74],
-        [70, 150, 180],
-        [180, 104, 60],
-        [120, 96, 160],
-        [96, 110, 130],
-        [186, 186, 130],
-        [140, 70, 80],
-    ];
-    opaque(COLORS[usize::from(plate) % COLORS.len()])
+    opaque(PLATE_COLORS[usize::from(plate) % PLATE_COLORS.len()])
 }
 
 fn draw_layout_map(img: &mut RgbaImage, ox: u32, oy: u32, kind: SheetKind, panel: &SheetPanel<'_>) {
@@ -186,13 +161,7 @@ fn draw_boundaries(img: &mut RgbaImage, ox: u32, oy: u32, world: &TectonicWorld,
     let frame = Grid::new(MAP_W as usize, MAP_H as usize, 0_u8);
     let Ok(frame) = frame else { return };
     for s in world.boundaries() {
-        let color = if s.convergence_cm_yr > QUIET_CM_YR {
-            TRENCH_COLOR
-        } else if s.convergence_cm_yr < -QUIET_CM_YR {
-            RIDGE_COLOR
-        } else {
-            TRANSFORM_COLOR
-        };
+        let color = opaque(BOUNDARY_COLORS[s.kind() as usize - 1]);
         for t in [0.0, 0.33, 0.67, 1.0] {
             let [a, b] = s.ends;
             let p = globe.apply([0, 1, 2].map(|k| a[k] * (1.0 - t) + b[k] * t));

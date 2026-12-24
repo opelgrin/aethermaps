@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use crate::climate::SimProgress;
+use crate::tectonics::{TectonicParams, TectonicWorld};
 
 use super::*;
 
@@ -556,4 +557,61 @@ fn set_planet_params_persists_without_sim_and_inspect_matches_full_downscale() {
             "month {m}: sampled {sampled_p} != full {full_p}"
         );
     }
+}
+
+#[test]
+fn tectonic_specs_keep_their_controls_apart_from_planet_params() {
+    let spec: NewWorldSpec = serde_json::from_value(serde_json::json!({
+        "mode": "tectonic",
+        "name": "Plates",
+        "tectonics": { "layout_seed": 9, "ocean_fraction": 0.6 },
+        "width": 1024,
+        "height": 512,
+        "params": {
+            "global_temp_offset_c": 0.0,
+            "axial_tilt_deg": 30.0,
+            "sea_level_offset_m": 0.0,
+            "moisture_factor": 1.0
+        }
+    }))
+    .expect("spec parses");
+    assert_eq!(spec.params.expect("planet params").axial_tilt_deg, 30.0);
+    let NewWorldTerrain::Tectonic { tectonics, .. } = spec.terrain else {
+        panic!("wrong terrain mode");
+    };
+    let expected = TectonicParams {
+        layout_seed: 9,
+        ocean_fraction: 0.6,
+        ..TectonicParams::default()
+    };
+    assert_eq!(tectonics, expected);
+}
+
+#[test]
+fn layout_preview_frames_hold_every_raster_of_the_layout() {
+    let request = LayoutPreviewRequest {
+        tectonics: TectonicParams::default(),
+        width: 64,
+        height: 32,
+    };
+    let frame = generate_layout_preview_wire(&request).expect("valid request");
+    let maps = TectonicWorld::generate(&request.tectonics)
+        .and_then(|world| world.rasterize(64, 32))
+        .expect("valid layout");
+    let cells = 64 * 32;
+    assert_eq!(frame.len(), LAYER_WIRE_HEADER_BYTES + 7 * cells);
+    let bytes = &frame[LAYER_WIRE_HEADER_BYTES + 4 * cells..];
+    assert_eq!(&bytes[..cells], maps.province.as_slice());
+    assert_eq!(&bytes[cells..2 * cells], maps.plate.as_slice());
+    assert_eq!(&bytes[2 * cells..], maps.boundary.as_slice());
+    for kind in 0..=3 {
+        assert!(maps.boundary.as_slice().contains(&kind), "no kind {kind}");
+    }
+
+    let too_large = LayoutPreviewRequest {
+        width: 1024,
+        height: 512,
+        ..request
+    };
+    assert!(generate_layout_preview_wire(&too_large).is_err());
 }

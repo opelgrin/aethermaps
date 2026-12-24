@@ -12,9 +12,10 @@ use crate::erosion::{ErosionObserver, GlobalErosionConfig, GlobalErosionSummary,
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
+use crate::world_build::WorldBuildObserver;
 
 use super::cache::{SimulationCache, caches_all_months};
-use super::types::{SimSummary, WorldMeta};
+use super::types::{NewWorldSpec, SimSummary, WorldMeta, build_terrain_elevation};
 
 /// Immutable inputs snapshotted from [`WorldState`] so a climate + hydrology simulation can run
 /// on a worker thread without holding the session lock.
@@ -38,6 +39,31 @@ pub struct SimulationOutput {
     pub(super) terrain_revision: u64,
     pub(super) world_settings: (PlanetParams, SimConfig),
     pub(super) cache: SimulationCache,
+}
+
+/// Generated world ready to replace the active one through [`WorldState::commit_world`].
+#[derive(Debug)]
+pub struct BuiltWorld {
+    pub(super) name: String,
+    pub(super) elevation: WorldElevation,
+    pub(super) params: PlanetParams,
+    pub(super) sim_config: SimConfig,
+}
+
+/// Generates the world described by `spec` without touching any session.
+pub fn build_world(
+    spec: &NewWorldSpec,
+    observer: &mut dyn WorldBuildObserver,
+) -> Result<BuiltWorld, EngineError> {
+    let params = spec.params.unwrap_or_default();
+    params.validate()?;
+    let sim_config = SimConfig::from_optional(spec.sim_width, spec.sim_height)?.unwrap_or_default();
+    Ok(BuiltWorld {
+        name: spec.terrain.world_name(),
+        elevation: build_terrain_elevation(&spec.terrain, spec.width, spec.height, observer)?,
+        params,
+        sim_config,
+    })
 }
 
 /// Immutable inputs snapshotted from [`WorldState`] so [`execute_global_erosion`] runs lock-free.

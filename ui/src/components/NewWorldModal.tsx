@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Dices,
   FolderOpen,
+  Globe,
   ImageUp,
   Mountain,
   RotateCcw,
@@ -18,7 +19,9 @@ import {
   CUSTOM_TERRAIN_BOUNDS,
   DEFAULT_CUSTOM_TERRAIN_PARAMS,
   DEFAULT_PLANET_PARAMS,
+  ERROR_CODES,
   errorText,
+  hasErrorCode,
   PLANET_PARAM_BOUNDS,
   rasterAsFloat32,
   SIM_GRID_PRESETS,
@@ -27,12 +30,22 @@ import type {
   CustomTerrainParams,
   HeightmapImportConfig,
   LayerRaster,
+  LayoutPreview,
+  LayoutPreviewRequest,
   NewWorldSpec,
   NewWorldTerrain,
   PlanetParams,
   TerrainPreviewRequest,
+  WorldBuildProgress,
 } from "../bridge";
-import { colorForValue } from "../lib/colorscales";
+import { BuildProgressFooter } from "./new-world/BuildProgressFooter";
+import { renderElevationPreview } from "./new-world/elevationPreview";
+import type { PreviewStats } from "./new-world/elevationPreview";
+import { labelRuggedness, labelShelfWidth } from "./new-world/labels";
+import { TectonicPanel } from "./new-world/TectonicPanel";
+import { TectonicPreview } from "./new-world/TectonicPreview";
+import { INITIAL_TECTONIC_PARAMS, tectonicParamsOf } from "./new-world/tectonics";
+import type { TectonicForm } from "./new-world/tectonics";
 import { ModalDialog } from "./ui/ModalDialog";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
@@ -56,7 +69,7 @@ export interface ImportProjectOptions extends NewProjectOptions {
   params: PlanetParams;
 }
 
-type NewWorldTab = "procedural" | "import" | "blank";
+type NewWorldTab = "procedural" | "tectonic" | "import" | "blank";
 
 /** Defaults and accepted limits of the elevation form fields, in metres. */
 const BLANK_DEPTH_M = { initial: -2500, min: -9500, max: -1 };
@@ -75,7 +88,11 @@ interface NewWorldModalProps {
   initialTab?: NewWorldTab;
   onClose: () => void;
   onOpenProject: () => void;
+  /** Progress of the world being created, once the engine has started on it. */
+  buildProgress: WorldBuildProgress | null;
+  onCancelBuild: () => void;
   onPreviewTerrain?: (req: TerrainPreviewRequest) => Promise<LayerRaster>;
+  onPreviewLayout: (req: LayoutPreviewRequest) => Promise<LayoutPreview>;
   onCreateWorld: (spec: NewWorldSpec, options: NewProjectOptions) => Promise<void>;
   onImportHeightmap: (
     pngBytes: ArrayBuffer,
@@ -185,14 +202,6 @@ function labelFragmentation(v: number): string {
   return "Archipelago";
 }
 
-function labelRuggedness(v: number): string {
-  if (v < 0.2) return "Smooth";
-  if (v < 0.4) return "Gentle";
-  if (v < 0.6) return "Organic";
-  if (v < 0.8) return "Rugged";
-  return "Jagged";
-}
-
 function labelMountainCoverage(v: number): string {
   if (v < 0.2) return "Rare ranges";
   if (v < 0.4) return "Sparse";
@@ -207,91 +216,6 @@ function labelLatitudeBias(v: number): string {
   if (v < 0.2) return "Uniform";
   if (v < 0.6) return "Tropical";
   return "Equatorial belt";
-}
-
-function labelShelfWidth(v: number): string {
-  if (v < 0.2) return "Drop-off";
-  if (v < 0.4) return "Narrow";
-  if (v < 0.6) return "Earth-like";
-  if (v < 0.8) return "Broad";
-  return "Shallow seas";
-}
-
-interface PreviewStats {
-  oceanPct: number;
-  minM: number;
-  maxM: number;
-}
-
-function renderElevationPreview(
-  canvas: HTMLCanvasElement,
-  elev: Float32Array,
-  width: number,
-  height: number,
-  seaLevelOffsetM: number,
-): PreviewStats {
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return { oceanPct: 0, minM: 0, maxM: 0 };
-
-  const out = ctx.createImageData(width, height);
-  const dst = out.data;
-
-  let oceanWeight = 0;
-  let totalWeight = 0;
-  let minM = Number.POSITIVE_INFINITY;
-  let maxM = Number.NEGATIVE_INFINITY;
-
-  for (let y = 0; y < height; y++) {
-    const latRad = ((90 - ((y + 0.5) * 180) / height) * Math.PI) / 180;
-    const rowWeight = Math.max(0, Math.cos(latRad));
-    const yUp = Math.max(0, y - 1);
-    const yDn = Math.min(height - 1, y + 1);
-    const rowOff = y * width;
-
-    for (let x = 0; x < width; x++) {
-      const idx = rowOff + x;
-      const eff = (elev[idx] ?? 0) - seaLevelOffsetM;
-      if (eff < minM) minM = eff;
-      if (eff > maxM) maxM = eff;
-      if (eff < 0) oceanWeight += rowWeight;
-      totalWeight += rowWeight;
-
-      const rgb = colorForValue("elevation", eff, false);
-
-      // Subtle directional hillshade on land so mountain ridges read cleanly in the mini-preview
-      let shade = 1.0;
-      if (eff >= 0) {
-        const xL = (x + width - 1) % width;
-        const xR = (x + 1) % width;
-        const hL = (elev[rowOff + xL] ?? eff) - seaLevelOffsetM;
-        const hR = (elev[rowOff + xR] ?? eff) - seaLevelOffsetM;
-        const hU = (elev[yUp * width + x] ?? eff) - seaLevelOffsetM;
-        const hD = (elev[yDn * width + x] ?? eff) - seaLevelOffsetM;
-        const dx = (hR - hL) / 1800;
-        const dy = (hD - hU) / 1800;
-        const nz = 1.0;
-        const len = Math.hypot(dx, dy, nz);
-        const dot = (-dx * 0.55 - dy * 0.55 + nz * 0.63) / len;
-        shade = Math.max(0.65, Math.min(1.22, 0.45 + 0.9 * dot));
-      }
-
-      const px = idx * 4;
-      dst[px] = Math.min(255, Math.max(0, Math.round(rgb[0] * shade)));
-      dst[px + 1] = Math.min(255, Math.max(0, Math.round(rgb[1] * shade)));
-      dst[px + 2] = Math.min(255, Math.max(0, Math.round(rgb[2] * shade)));
-      dst[px + 3] = 255;
-    }
-  }
-
-  ctx.putImageData(out, 0, 0);
-  const oceanPct = totalWeight > 0 ? (oceanWeight / totalWeight) * 100 : 0;
-  return {
-    oceanPct,
-    minM: Number.isFinite(minM) ? minM : 0,
-    maxM: Number.isFinite(maxM) ? maxM : 0,
-  };
 }
 
 interface ClimatePreset {
@@ -360,12 +284,19 @@ export function NewWorldModal({
   open,
   busy,
   initialTab = "procedural",
-  onClose,
+  buildProgress,
+  onClose: closeDialog,
+  onCancelBuild,
   onOpenProject,
   onPreviewTerrain,
+  onPreviewLayout,
   onCreateWorld,
   onImportHeightmap,
 }: NewWorldModalProps) {
+  // Closing mid-way would hide a world that is about to replace the open one.
+  const onClose = () => {
+    if (!busy) closeDialog();
+  };
   const unitSystem = useUnitSystem();
   const elevUnit = elevationUnit(unitSystem);
   const [tab, setTab] = useState<NewWorldTab>(initialTab);
@@ -383,6 +314,14 @@ export function NewWorldModal({
     DEFAULT_CUSTOM_TERRAIN_PARAMS,
   );
   const [showMoreCustom, setShowMoreCustom] = useState(false);
+
+  const [tectonicForm, setTectonicForm] = useState<TectonicForm>({
+    archetype: "earth_like",
+    params: INITIAL_TECTONIC_PARAMS,
+    layoutSeedText: String(INITIAL_TECTONIC_PARAMS.layout_seed),
+    detailSeedText: String(INITIAL_TECTONIC_PARAMS.detail_seed),
+  });
+  const tectonicParams = useMemo(() => tectonicParamsOf(tectonicForm), [tectonicForm]);
 
   // Procedural live preview state
   const [previewRaster, setPreviewRaster] = useState<LayerRaster | null>(null);
@@ -594,6 +533,12 @@ export function NewWorldModal({
           return;
         }
         await onCreateWorld({ ...common, mode: "blank_ocean", depth_m: blankDepthM }, options);
+      } else if (tab === "tectonic") {
+        if (!tectonicParams) {
+          setLocalError("Seeds must be non-negative whole numbers.");
+          return;
+        }
+        await onCreateWorld({ ...common, mode: "tectonic", tectonics: tectonicParams }, options);
       } else if (tab === "procedural") {
         const parsedSeed = Number.parseInt(seedText, 10);
         if (!Number.isFinite(parsedSeed) || parsedSeed < 0) {
@@ -657,9 +602,12 @@ export function NewWorldModal({
           { ...options, simGrid, params: initialParams },
         );
       }
-      onClose();
+      closeDialog();
     } catch (err) {
-      setLocalError(errorText(err));
+      // After a cancel the dialog stays open with every setting as it was.
+      if (!hasErrorCode(err, ERROR_CODES.cancelled)) {
+        setLocalError(errorText(err));
+      }
     }
   };
 
@@ -690,37 +638,51 @@ export function NewWorldModal({
         </div>
 
         {/* Two-Column Studio Dialog Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[1.2fr_1fr]">
+        <div
+          inert={busy}
+          className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto transition-opacity md:grid-cols-[1.2fr_1fr] ${
+            busy ? "opacity-60" : ""
+          }`}
+        >
           {/* Left Column: Terrain Source */}
           <div className="flex flex-col border-b border-line md:border-r md:border-b-0">
             <Tabs.Root
               value={tab}
-              onValueChange={(v) =>
-                handleTabChange(v === "import" ? "import" : v === "blank" ? "blank" : "procedural")
-              }
+              onValueChange={(v) => handleTabChange(v as NewWorldTab)}
               className="flex flex-1 flex-col"
             >
-              <Tabs.List className="grid grid-cols-3 gap-1 border-b border-line bg-sunken/60 px-3.5 py-1.5 text-xs">
+              <Tabs.List className="grid grid-cols-[auto_auto_auto_auto] gap-1 border-b border-line bg-sunken/60 px-3.5 py-1.5 text-xs">
                 <Tabs.Trigger
                   value="procedural"
                   data-testid="new-world-tab-procedural"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
+                  className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
                 >
                   <Mountain className="h-3.5 w-3.5" />
                   <span>Procedural</span>
                 </Tabs.Trigger>
                 <Tabs.Trigger
+                  value="tectonic"
+                  data-testid="new-world-tab-tectonic"
+                  className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>Plate Tectonics</span>
+                  <span className="rounded-xs border border-brass-line bg-brass-soft px-1 text-[9px] text-brass">
+                    Beta
+                  </span>
+                </Tabs.Trigger>
+                <Tabs.Trigger
                   value="import"
                   data-testid="new-world-tab-import"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
+                  className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
                 >
                   <ImageUp className="h-3.5 w-3.5" />
-                  <span>Heightmap PNG</span>
+                  <span>Heightmap</span>
                 </Tabs.Trigger>
                 <Tabs.Trigger
                   value="blank"
                   data-testid="new-world-tab-blank"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
+                  className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
                 >
                   <Waves className="h-3.5 w-3.5" />
                   <span>Blank Ocean</span>
@@ -918,6 +880,10 @@ export function NewWorldModal({
                   )}
                 </Tabs.Content>
 
+                <Tabs.Content value="tectonic">
+                  <TectonicPanel form={tectonicForm} onChange={setTectonicForm} />
+                </Tabs.Content>
+
                 <Tabs.Content value="import" className="flex flex-col gap-3">
                   <div className="flex items-center justify-between gap-2 rounded-sm border border-dashed border-line-strong bg-sunken/60 px-3 py-2.5">
                     <div className="min-w-0">
@@ -1064,6 +1030,14 @@ export function NewWorldModal({
               </div>
             )}
 
+            {tab === "tectonic" && (
+              <TectonicPreview
+                params={tectonicParams}
+                seaLevelOffsetM={initialParams.sea_level_offset_m}
+                onPreviewLayout={onPreviewLayout}
+              />
+            )}
+
             <div>
               <label className="mb-1 block text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase">
                 Project Name
@@ -1169,6 +1143,9 @@ export function NewWorldModal({
         )}
 
         {/* Footer */}
+        {busy && buildProgress ? (
+          <BuildProgressFooter progress={buildProgress} onCancel={onCancelBuild} />
+        ) : (
         <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-5 py-2.5">
           <button
             type="button"
@@ -1198,6 +1175,7 @@ export function NewWorldModal({
             )}
             <button
               type="button"
+              disabled={busy}
               onClick={onClose}
               className="rounded-sm border border-line-strong px-3 py-1.5 text-xs font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
             >
@@ -1214,6 +1192,7 @@ export function NewWorldModal({
             </button>
           </div>
         </div>
+        )}
     </ModalDialog>
   );
 }

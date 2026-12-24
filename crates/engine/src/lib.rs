@@ -28,6 +28,7 @@ pub mod spherical_pde;
 pub mod tectonics;
 pub mod terrain;
 mod water_balance;
+pub mod world_build;
 pub mod world_state;
 
 pub use classification::{
@@ -89,11 +90,15 @@ pub use spherical_pde::{
 pub use terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
+pub use world_build::{
+    NoopWorldBuildObserver, WorldBuildObserver, WorldBuildProgress, WorldBuildStage,
+};
 pub use world_state::{
-    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LAYER_WIRE_HEADER_BYTES,
-    LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput,
-    SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState, execute_global_erosion,
-    execute_simulation, generate_terrain_preview_wire,
+    BuiltWorld, CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot,
+    LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest, NewWorldSpec, NewWorldTerrain,
+    SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, TerrainPreviewRequest,
+    WorldMeta, WorldState, build_world, execute_global_erosion, execute_simulation,
+    generate_layout_preview_wire, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

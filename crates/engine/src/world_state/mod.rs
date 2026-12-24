@@ -43,21 +43,22 @@ use crate::sculpt::{
 use crate::terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
+use crate::world_build::NoopWorldBuildObserver;
 use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
 pub use runner::{
-    ErosionOutput, ErosionRunResult, ErosionSnapshot, SimulationOutput, SimulationSnapshot,
-    execute_global_erosion, execute_simulation,
+    BuiltWorld, ErosionOutput, ErosionRunResult, ErosionSnapshot, SimulationOutput,
+    SimulationSnapshot, build_world, execute_global_erosion, execute_simulation,
 };
 pub use types::{
-    CellClimateReport, LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary,
-    TerrainPreviewRequest, WorldMeta, generate_terrain_preview_wire,
+    CellClimateReport, LayerId, LayoutPreviewRequest, NewWorldSpec, NewWorldTerrain,
+    SimProgressEvent, SimSummary, TerrainPreviewRequest, WorldMeta, generate_layout_preview_wire,
+    generate_terrain_preview_wire,
 };
 
 pub use wire::LAYER_WIRE_HEADER_BYTES;
 
 use cache::SimulationCache;
-use types::build_terrain_elevation;
 use wire::{elevation_stats, encode_effective_f32_wire, encode_f32_wire, encode_u8_wire};
 
 /// Authoritative in-memory world session state owned by `src-tauri` or `aether-cli serve-dev`.
@@ -218,29 +219,18 @@ impl WorldState {
         Ok(self.meta())
     }
 
-    /// Replaces the active world from a [`NewWorldSpec`], clearing simulation caches and undo history.
+    /// Generates a world from `spec` and replaces the active one, clearing simulation caches and undo
+    /// history.
     pub fn create_world(&mut self, spec: &NewWorldSpec) -> Result<WorldMeta, EngineError> {
-        let next_params = spec.params.unwrap_or_default();
-        next_params.validate()?;
-        let next_sim =
-            SimConfig::from_optional(spec.sim_width, spec.sim_height)?.unwrap_or_default();
+        Ok(self.commit_world(build_world(spec, &mut NoopWorldBuildObserver)?))
+    }
 
-        let elevation = build_terrain_elevation(&spec.terrain, spec.width, spec.height)?;
-        let name = match &spec.terrain {
-            NewWorldTerrain::BlankOcean { name, .. } | NewWorldTerrain::Procedural { name, .. } => {
-                name.clone()
-            }
-            NewWorldTerrain::Synthetic { preset, name, .. } => name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| preset.display_name().to_string(), str::to_string),
-        };
-
-        self.replace_elevation(name, elevation);
-        self.params = next_params;
-        self.sim_config = next_sim;
-        Ok(self.meta())
+    /// Replaces the active world with one from [`build_world`].
+    pub fn commit_world(&mut self, built: BuiltWorld) -> WorldMeta {
+        self.replace_elevation(built.name, built.elevation);
+        self.params = built.params;
+        self.sim_config = built.sim_config;
+        self.meta()
     }
 
     /// Imports an 8-bit or 16-bit PNG heightmap with sea-level calibration and optional

@@ -25,6 +25,37 @@ const REFERENCE_RATE_CM_YR: f64 = 5.0;
 /// Speed scale (`cm/yr`) over which weak convergence fades in smoothly.
 const RATE_SOFTNESS_CM_YR: f64 = 0.6;
 
+/// Speed (`cm/yr`) below which a boundary counts as neither opening nor closing.
+const QUIET_CM_YR: f64 = 1.0;
+
+/// How the plates on either side of a boundary move, for display only: the terrain follows the
+/// speeds themselves, without a switch between kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BoundaryKind {
+    /// Plates separate and new sea floor or a rift forms.
+    Spreading = 1,
+    /// Plates close in on each other.
+    Closing = 2,
+    /// Plates slide past each other or barely move.
+    Sliding = 3,
+}
+
+impl BoundaryKind {
+    /// All kinds in discriminant order.
+    pub const ALL: [Self; 3] = [Self::Spreading, Self::Closing, Self::Sliding];
+
+    /// Human-readable name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Spreading => "Spreading",
+            Self::Closing => "Closing",
+            Self::Sliding => "Sliding or slow",
+        }
+    }
+}
+
 /// Short piece of plate boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundarySegment {
@@ -41,6 +72,28 @@ pub struct BoundarySegment {
 }
 
 impl BoundarySegment {
+    /// How the plates on either side move.
+    #[must_use]
+    pub fn kind(&self) -> BoundaryKind {
+        if self.convergence_cm_yr > QUIET_CM_YR {
+            BoundaryKind::Closing
+        } else if self.convergence_cm_yr < -QUIET_CM_YR {
+            BoundaryKind::Spreading
+        } else {
+            BoundaryKind::Sliding
+        }
+    }
+
+    /// Unit vectors along the segment, at most `spacing_rad` apart and including both ends.
+    pub(super) fn points(&self, spacing_rad: f64) -> impl Iterator<Item = Vec3> + '_ {
+        let steps = (self.length_rad() / spacing_rad).ceil().max(1.0);
+        let [a, b] = self.ends;
+        std::iter::successors(Some(0.0), move |&i| (i < steps).then_some(i + 1.0)).map(move |i| {
+            let t = i / steps;
+            unit([0, 1, 2].map(|k| a[k] * (1.0 - t) + b[k] * t))
+        })
+    }
+
     fn middle(&self) -> Vec3 {
         let [a, b] = self.ends;
         unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]])

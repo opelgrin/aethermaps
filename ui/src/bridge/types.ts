@@ -6,6 +6,8 @@ import {
   EROSION_PARAM_LIMITS,
   EROSION_PRESETS as ENGINE_EROSION_PRESETS,
   PLANET_PARAM_LIMITS,
+  TECTONIC_ARCHETYPES as ENGINE_TECTONIC_ARCHETYPES,
+  TECTONIC_LIMITS,
 } from "../lib/engine.generated";
 
 export type LayerId =
@@ -436,6 +438,64 @@ export const CUSTOM_TERRAIN_BOUNDS = {
   shelf_width: { ...CUSTOM_TERRAIN_LIMITS.shelf_width, step: 0.01 },
 } as const;
 
+/** Controls of the plate generator without its seeds. */
+export type TectonicControls = Record<keyof typeof TECTONIC_LIMITS, number>;
+
+export interface TectonicParams extends TectonicControls {
+  /** Seed for plates, continents, and their history. */
+  layout_seed: number;
+  /** Seed for coastline and terrain detail; changing it keeps the layout. */
+  detail_seed: number;
+}
+
+export type TectonicArchetype = keyof typeof ENGINE_TECTONIC_ARCHETYPES;
+
+export const TECTONIC_ARCHETYPES: Record<TectonicArchetype, TectonicControls> =
+  ENGINE_TECTONIC_ARCHETYPES;
+
+/** Engine-enforced limits plus the slider step of each control offered in the editor. */
+export const TECTONIC_BOUNDS = {
+  ocean_fraction: { ...TECTONIC_LIMITS.ocean_fraction, step: 0.01 },
+  continent_count: { ...TECTONIC_LIMITS.continent_count, step: 1 },
+  tectonic_activity: { ...TECTONIC_LIMITS.tectonic_activity, step: 0.05 },
+  coastline_detail: { ...TECTONIC_LIMITS.coastline_detail, step: 0.05 },
+  shelf_width: { ...TECTONIC_LIMITS.shelf_width, step: 0.05 },
+  globe_tilt_deg: { ...TECTONIC_LIMITS.globe_tilt_deg, step: 5 },
+  globe_tilt_lon_deg: { ...TECTONIC_LIMITS.globe_tilt_lon_deg, step: 5 },
+} as const;
+
+export interface LayoutPreviewRequest {
+  tectonics: TectonicParams;
+  width: number;
+  height: number;
+}
+
+/** Quick look at the plate layout of a tectonic world; all rasters share the same grid. */
+export interface LayoutPreview {
+  width: number;
+  height: number;
+  /** Height of the crust before mountains and rivers form (`m`). */
+  elevation: Float32Array;
+  /** Index into `PROVINCE_NAMES`. */
+  province: Uint8Array;
+  plate: Uint8Array;
+  /** `0` away from plate boundaries, else 1 + index into `BOUNDARY_NAMES`. */
+  boundary: Uint8Array;
+}
+
+/** Progress of world creation; stage names come from the engine. */
+export interface WorldBuildProgress {
+  stage: "terrain" | "layout" | "mountains" | "valleys";
+  stage_label: string;
+  /** Position of the stage, from 1. */
+  step: number;
+  steps: number;
+  fraction: number;
+  message: string;
+}
+
+export type WorldBuildProgressCb = (progress: WorldBuildProgress) => void;
+
 export type NewWorldTerrain =
   | {
       mode: "blank_ocean";
@@ -447,6 +507,11 @@ export type NewWorldTerrain =
       name: string;
       seed: number;
       custom?: CustomTerrainParams;
+    }
+  | {
+      mode: "tectonic";
+      name: string;
+      tectonics: TectonicParams;
     }
   | {
       mode: "synthetic";
@@ -650,7 +715,10 @@ export interface EngineBridge {
   undoTerrain(): Promise<DirtyPatch | null>;
   redoTerrain(): Promise<DirtyPatch | null>;
   previewTerrain(req: TerrainPreviewRequest): Promise<LayerRaster>;
-  createWorld(spec: NewWorldSpec): Promise<WorldMeta>;
+  previewLayout(req: LayoutPreviewRequest): Promise<LayoutPreview>;
+  createWorld(spec: NewWorldSpec, onProgress: WorldBuildProgressCb): Promise<WorldMeta>;
+  /** Stops a running `createWorld`, which then rejects as cancelled and changes nothing. */
+  cancelCreateWorld(): Promise<void>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   renameWorld(name: string): Promise<WorldMeta>;
   setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta>;
@@ -722,6 +790,32 @@ export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
     bytes: new Uint8Array(frame, LAYER_WIRE_HEADER_BYTES, payloadBytes),
     width,
     height,
+  };
+}
+
+/** Decodes the frame of `generate_layout_preview_wire()` in Rust zero-copy. */
+export function decodeLayoutPreviewWire(frame: ArrayBuffer): LayoutPreview {
+  if (frame.byteLength < LAYER_WIRE_HEADER_BYTES) {
+    throw new Error(`Layout preview payload too small (${frame.byteLength} bytes)`);
+  }
+  const view = new DataView(frame);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  const cells = width * height;
+  if (frame.byteLength !== LAYER_WIRE_HEADER_BYTES + 7 * cells) {
+    throw new Error(
+      `Layout preview length mismatch: ${frame.byteLength} bytes for a ${width}×${height} grid`,
+    );
+  }
+  const classes = (index: number) =>
+    new Uint8Array(frame, LAYER_WIRE_HEADER_BYTES + (4 + index) * cells, cells);
+  return {
+    width,
+    height,
+    elevation: new Float32Array(frame, LAYER_WIRE_HEADER_BYTES, cells),
+    province: classes(0),
+    plate: classes(1),
+    boundary: classes(2),
   };
 }
 

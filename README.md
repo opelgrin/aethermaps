@@ -45,7 +45,7 @@ If no release is posted yet for your platform, see [Building from Source](#build
 ## What You Can Do
 
 - **Sculpt & generate worlds**
-  - Start from a blank ocean, a procedural FBM/ridged world generator (`1024×512`, `2048×1024`, or `4096×2048`), or import an 8/16-bit PNG heightmap with sea-level calibration.
+  - Start from a blank ocean, a plate-tectonic world (beta), a procedural FBM/ridged world generator (`1024×512`, `2048×1024`, or `4096×2048`), or import an 8/16-bit PNG heightmap with sea-level calibration.
   - Shape terrain with 6 brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`), land/ocean lock, seamless horizontal wrapping, and Undo/Redo.
 - **Simulate a living climate**
   - Adjust four bounded planetary knobs — global temperature offset, axial tilt, sea-level offset, and moisture factor — and re-simulate on a fast background worker thread with selectable simulation resolution.

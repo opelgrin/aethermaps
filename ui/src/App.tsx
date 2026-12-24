@@ -4,6 +4,7 @@ import { createEngineBridge, DEFAULT_GLOBAL_EROSION_CONFIG, getRuntimeMode } fro
 import type {
   BrushKind,
   GlobalErosionConfig,
+  LayoutPreviewRequest,
   LayerId,
   TerrainPreviewRequest,
   ViewportBookmark,
@@ -142,7 +143,7 @@ export function App() {
     setTimelinePlaying,
   } = session;
   const hasSimulation = Boolean(session.meta?.has_simulation);
-  const { selectedMonth, timelinePlaying } = session;
+  const { creatingWorld, selectedMonth, timelinePlaying } = session;
 
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);
@@ -205,6 +206,10 @@ export function App() {
   }, []);
   const previewTerrain = useCallback(
     (req: TerrainPreviewRequest) => bridge.previewTerrain(req),
+    [bridge],
+  );
+  const previewLayout = useCallback(
+    (req: LayoutPreviewRequest) => bridge.previewLayout(req),
     [bridge],
   );
   const openExport = useCallback(() => setExportOpen(true), []);
@@ -319,7 +324,8 @@ export function App() {
           } else if (exportOpen) {
             setExportOpen(false);
           } else if (newWorldOpen) {
-            setNewWorldOpen(false);
+            // A world being created is cancelled with its own button, not by accident.
+            if (!creatingWorld) setNewWorldOpen(false);
           } else if (shortcutsOpen) {
             setShortcutsOpen(false);
           } else if (appMenuOpen) {
@@ -360,6 +366,7 @@ export function App() {
     activeTool,
     appMenuOpen,
     bookmarksMenuOpen,
+    creatingWorld,
     erosionPopoverOpen,
     exportOpen,
     handleOpenProject,
@@ -752,7 +759,10 @@ export function App() {
           initialTab={newWorldInitialTab}
           onClose={() => setNewWorldOpen(false)}
           onOpenProject={handleOpenProject}
+          buildProgress={session.worldBuildProgress}
+          onCancelBuild={() => void session.handleCancelCreateWorld()}
           onPreviewTerrain={previewTerrain}
+          onPreviewLayout={previewLayout}
           onCreateWorld={session.handleCreateWorld}
           onImportHeightmap={session.handleImportHeightmap}
         />

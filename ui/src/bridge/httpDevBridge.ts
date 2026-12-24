@@ -1,4 +1,10 @@
-import { BridgeError, decodeDirtyPatchWire, decodeLayerWire, ERROR_CODES } from "./types";
+import {
+  BridgeError,
+  decodeDirtyPatchWire,
+  decodeLayerWire,
+  decodeLayoutPreviewWire,
+  ERROR_CODES,
+} from "./types";
 import type {
   BrushStroke,
   CellClimateReport,
@@ -13,6 +19,8 @@ import type {
   HeightmapImportConfig,
   LayerId,
   LayerRaster,
+  LayoutPreview,
+  LayoutPreviewRequest,
   NewWorldSpec,
   PlanetParams,
   ProgressCb,
@@ -22,6 +30,8 @@ import type {
   SimSummary,
   TerrainPreviewRequest,
   ViewportBookmark,
+  WorldBuildProgress,
+  WorldBuildProgressCb,
   WorldMeta,
 } from "./types";
 
@@ -31,14 +41,10 @@ interface ErrorPayload {
   code?: string;
 }
 
-type SimStreamEvent =
-  | { type: "progress"; progress: SimProgress }
-  | { type: "complete"; summary: SimSummary }
-  | { type: "error"; error: string; code?: string };
-
-type ErosionStreamEvent =
-  | { type: "progress"; progress: ErosionProgress }
-  | { type: "complete"; result: ErosionRunResult }
+/** One NDJSON line of a streamed run; `Done` holds the fields of its final line. */
+type StreamEvent<Progress, Done> =
+  | { type: "progress"; progress: Progress }
+  | ({ type: "complete" } & Done)
   | { type: "error"; error: string; code?: string };
 
 const DEFAULT_DEV_API_URL = "http://127.0.0.1:41731";
@@ -67,6 +73,33 @@ export class HttpDevBridge implements EngineBridge {
   private async postJson<T>(path: string, payload: unknown): Promise<T> {
     const resp = await this.postJsonRaw(path, payload);
     return (await resp.json()) as T;
+  }
+
+  /** Starts a streamed run, forwards its progress, and resolves with its final line. */
+  private async postStream<Progress, Done>(
+    path: string,
+    payload: unknown,
+    onProgress: (progress: Progress) => void,
+  ): Promise<Done> {
+    const resp = await this.postJsonRaw(path, payload);
+    let done: Done | null = null;
+    for await (const line of readLines(resp)) {
+      const event = JSON.parse(line) as StreamEvent<Progress, Done>;
+      if (event.type === "progress") {
+        onProgress(event.progress);
+      } else if (event.type === "complete") {
+        done = event;
+      } else {
+        throw new BridgeError(event.code ?? ERROR_CODES.unknown, event.error);
+      }
+    }
+    if (!done) {
+      throw new BridgeError(
+        ERROR_CODES.streamInterrupted,
+        "The engine stopped responding before the run finished",
+      );
+    }
+    return done;
   }
 
   private async postOptionalDirtyPatch(path: string): Promise<DirtyPatch | null> {
@@ -118,8 +151,22 @@ export class HttpDevBridge implements EngineBridge {
     return decodeLayerWire(await resp.arrayBuffer());
   }
 
-  createWorld(spec: NewWorldSpec): Promise<WorldMeta> {
-    return this.postJson<WorldMeta>("/api/world/new", spec);
+  async previewLayout(req: LayoutPreviewRequest): Promise<LayoutPreview> {
+    const resp = await this.postJsonRaw("/api/world/preview-layout", req);
+    return decodeLayoutPreviewWire(await resp.arrayBuffer());
+  }
+
+  async createWorld(spec: NewWorldSpec, onProgress: WorldBuildProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<WorldBuildProgress, { meta: WorldMeta }>(
+      "/api/world/new",
+      spec,
+      onProgress,
+    );
+    return meta;
+  }
+
+  async cancelCreateWorld(): Promise<void> {
+    await this.postJsonRaw("/api/world/new/cancel", {});
   }
 
   async importHeightmap(
@@ -186,45 +233,11 @@ export class HttpDevBridge implements EngineBridge {
     onProgress: ProgressCb,
     simGrid?: { width: number; height: number },
   ): Promise<SimSummary> {
-    const resp = await this.postJsonRaw("/api/world/simulate", {
-      params,
-      sim_width: simGrid?.width ?? null,
-      sim_height: simGrid?.height ?? null,
-    });
-
-    if (!resp.body) {
-      const text = await resp.text();
-      return parseSimulationStreamLines(text.split("\n"), onProgress);
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let summary: SimSummary | null = null;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (value) {
-        buffer += decoder.decode(value, { stream: !done });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        summary = consumeStreamLines(lines, onProgress, summary);
-      }
-      if (done) {
-        buffer += decoder.decode();
-        if (buffer.trim().length > 0) {
-          summary = consumeStreamLines([buffer], onProgress, summary);
-        }
-        break;
-      }
-    }
-
-    if (!summary) {
-      throw new BridgeError(
-        ERROR_CODES.streamInterrupted,
-        "Simulation stream ended without a completion summary",
-      );
-    }
+    const { summary } = await this.postStream<SimProgress, { summary: SimSummary }>(
+      "/api/world/simulate",
+      { params, sim_width: simGrid?.width ?? null, sim_height: simGrid?.height ?? null },
+      onProgress,
+    );
     return summary;
   }
 
@@ -232,41 +245,11 @@ export class HttpDevBridge implements EngineBridge {
     config: GlobalErosionConfig,
     onProgress: ErosionProgressCb,
   ): Promise<ErosionRunResult> {
-    const resp = await this.postJsonRaw("/api/world/erode", config);
-
-    if (!resp.body) {
-      const text = await resp.text();
-      return parseErosionStreamLines(text.split("\n"), onProgress);
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let result: ErosionRunResult | null = null;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (value) {
-        buffer += decoder.decode(value, { stream: !done });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        result = consumeErosionStreamLines(lines, onProgress, result);
-      }
-      if (done) {
-        buffer += decoder.decode();
-        if (buffer.trim().length > 0) {
-          result = consumeErosionStreamLines([buffer], onProgress, result);
-        }
-        break;
-      }
-    }
-
-    if (!result) {
-      throw new BridgeError(
-        ERROR_CODES.streamInterrupted,
-        "Erosion stream ended without a completion result",
-      );
-    }
+    const { result } = await this.postStream<ErosionProgress, { result: ErosionRunResult }>(
+      "/api/world/erode",
+      config,
+      onProgress,
+    );
     return result;
   }
 
@@ -303,78 +286,24 @@ function triggerBrowserDownload(bytes: ArrayBuffer, filename: string, contentTyp
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function consumeStreamLines(
-  lines: readonly string[],
-  onProgress: ProgressCb,
-  currentSummary: SimSummary | null,
-): SimSummary | null {
-  let summary = currentSummary;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0) {
-      continue;
+/** Yields the non-empty lines of a response body as they arrive. */
+async function* readLines(resp: Response): AsyncGenerator<string> {
+  let buffer = "";
+  if (resp.body) {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (done) break;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      yield* lines.filter((line) => line.trim().length > 0);
     }
-    const event = JSON.parse(trimmed) as SimStreamEvent;
-    if (event.type === "progress") {
-      onProgress(event.progress);
-    } else if (event.type === "complete") {
-      summary = event.summary;
-    } else if (event.type === "error") {
-      throw new BridgeError(event.code ?? ERROR_CODES.unknown, event.error);
-    }
+  } else {
+    buffer = await resp.text();
   }
-  return summary;
-}
-
-function parseSimulationStreamLines(
-  lines: readonly string[],
-  onProgress: ProgressCb,
-): SimSummary {
-  const summary = consumeStreamLines(lines, onProgress, null);
-  if (!summary) {
-    throw new BridgeError(
-      ERROR_CODES.streamInterrupted,
-      "Simulation stream ended without a completion summary",
-    );
-  }
-  return summary;
-}
-
-function consumeErosionStreamLines(
-  lines: readonly string[],
-  onProgress: ErosionProgressCb,
-  currentResult: ErosionRunResult | null,
-): ErosionRunResult | null {
-  let result = currentResult;
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0) {
-      continue;
-    }
-    const event = JSON.parse(trimmed) as ErosionStreamEvent;
-    if (event.type === "progress") {
-      onProgress(event.progress);
-    } else if (event.type === "complete") {
-      result = event.result;
-    } else if (event.type === "error") {
-      throw new BridgeError(event.code ?? ERROR_CODES.unknown, event.error);
-    }
-  }
-  return result;
-}
-
-function parseErosionStreamLines(
-  lines: readonly string[],
-  onProgress: ErosionProgressCb,
-): ErosionRunResult {
-  const result = consumeErosionStreamLines(lines, onProgress, null);
-  if (!result) {
-    throw new BridgeError(
-      ERROR_CODES.streamInterrupted,
-      "Erosion stream ended without a completion result",
-    );
-  }
-  return result;
+  yield* buffer.split("\n").filter((line) => line.trim().length > 0);
 }
 
 async function assertOk(resp: Response): Promise<void> {

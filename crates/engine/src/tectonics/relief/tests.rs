@@ -2,12 +2,14 @@
 
 use super::super::{Archetype, TectonicParams};
 use super::*;
+use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 
 /// Relief with a history grid `h` cells high, coarser than usual to keep tests quick.
 fn relief(params: &TectonicParams, h: usize, doublings: u32) -> Vec<ReliefMaps> {
+    let mut observer = NoopWorldBuildObserver;
     TectonicWorld::generate(params)
         .expect("parameters are within bounds")
-        .build_relief_from(h, doublings)
+        .build_relief_from(h, doublings, &mut Progress::new(&mut observer, 1))
         .expect("valid dimensions")
 }
 
@@ -173,5 +175,63 @@ fn extreme_controls_give_sound_terrain() {
         assert!(peak.is_finite() && peak < 10_000.0, "peak {peak} m");
         assert!(deepest.is_finite() && deepest > -13_000.0, "{deepest} m");
         assert!((ocean_share(&map) - f64::from(params.ocean_fraction)).abs() < 0.005);
+    }
+}
+
+/// Records progress and cancels after `limit` updates.
+struct Watcher {
+    limit: usize,
+    seen: Vec<WorldBuildProgress>,
+}
+
+impl WorldBuildObserver for Watcher {
+    fn on_progress(&mut self, progress: WorldBuildProgress) {
+        self.seen.push(progress);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.seen.len() >= self.limit
+    }
+}
+
+#[test]
+fn builds_report_steady_progress_and_stop_when_cancelled() {
+    let world = TectonicWorld::generate(&Archetype::Oceanic.params()).expect("valid parameters");
+    let build = |limit| {
+        let mut watcher = Watcher {
+            limit,
+            seen: Vec::new(),
+        };
+        let mut progress = Progress::new(&mut watcher, 1);
+        progress.layout_done();
+        let result = world.build_relief_from(64, 1, &mut progress);
+        (result, watcher.seen)
+    };
+
+    let (result, seen) = build(usize::MAX);
+    assert!(result.is_ok());
+    assert!(seen.windows(2).all(|w| w[0].fraction <= w[1].fraction));
+    assert!(seen.windows(2).all(|w| w[0].step <= w[1].step));
+    assert!(seen.iter().all(|p| (0.0..=1.0).contains(&p.fraction)));
+    let last = seen.last().expect("progress was reported");
+    assert!(last.fraction > 0.99, "stopped at {}", last.fraction);
+
+    for limit in [1, 20, seen.len() - 1] {
+        let (result, seen) = build(limit);
+        assert_eq!(result, Err(EngineError::Cancelled));
+        assert_eq!(seen.len(), limit, "the build went on after cancelling");
+    }
+}
+
+#[test]
+fn only_doublings_of_the_reference_grid_are_built() {
+    for (size, doublings) in [((1024, 512), 0), ((2048, 1024), 1), ((4096, 2048), 2)] {
+        assert_eq!(TectonicWorld::doublings_for(size.0, size.1), Ok(doublings));
+    }
+    for (width, height) in [(512, 256), (1024, 1024), (1500, 750), (8192, 4096)] {
+        assert_eq!(
+            TectonicWorld::doublings_for(width, height),
+            Err(EngineError::InvalidDimensions { width, height })
+        );
     }
 }

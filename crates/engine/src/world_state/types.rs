@@ -11,8 +11,13 @@ use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
 use crate::project::ViewportBookmark;
+use crate::tectonics::{TectonicParams, TectonicWorld, generate_tectonic_world};
 use crate::terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
+};
+
+use crate::world_build::{
+    NoopWorldBuildObserver, WorldBuildObserver, WorldBuildProgress, WorldBuildStage,
 };
 
 use super::wire::encode_f32_wire;
@@ -205,6 +210,14 @@ pub enum NewWorldTerrain {
         #[serde(default)]
         custom: Option<CustomTerrainParams>,
     },
+    /// Planet built from moving plates.
+    Tectonic {
+        /// Human-readable world name.
+        name: String,
+        /// Plate layout controls and seeds; missing ones take the Earth-like defaults.
+        #[serde(default)]
+        tectonics: TectonicParams,
+    },
     /// Named synthetic fantasy preset.
     Synthetic {
         /// Preset archetype (`"cordillera"`, `"supercontinent"`, or `"archipelago"`).
@@ -218,10 +231,27 @@ pub enum NewWorldTerrain {
     },
 }
 
+impl NewWorldTerrain {
+    /// Name of the world, falling back to the preset's own.
+    pub(super) fn world_name(&self) -> String {
+        match self {
+            Self::BlankOcean { name, .. }
+            | Self::Procedural { name, .. }
+            | Self::Tectonic { name, .. } => name.clone(),
+            Self::Synthetic { preset, name, .. } => name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| preset.display_name().to_string(), str::to_string),
+        }
+    }
+}
+
 /// Request specification for a fast, non-mutating low-resolution terrain preview.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerrainPreviewRequest {
-    /// Terrain source to preview (`Procedural` or `Synthetic`; `BlankOcean` returns flat seabed).
+    /// Terrain source to preview. `BlankOcean` returns flat seabed and `Tectonic` the plate layout
+    /// before mountains and rivers; [`LayoutPreviewRequest`] also shows its provinces and plates.
     #[serde(flatten)]
     pub terrain: NewWorldTerrain,
     /// Preview grid width (default `256`, bounded to `16..=512`).
@@ -243,23 +273,69 @@ const fn default_preview_height() -> usize {
 /// Generates a low-resolution terrain preview encoded in the standard `[width:u32, height:u32,
 /// f32 LE...]` binary wire frame without mutating any active [`WorldState`].
 pub fn generate_terrain_preview_wire(req: &TerrainPreviewRequest) -> Result<Vec<u8>, EngineError> {
-    if !(16..=512).contains(&req.width) || !(8..=256).contains(&req.height) {
-        return Err(EngineError::InvalidParameter {
-            name: "preview_size",
-            value: req.width as f32,
-            min: 16.0,
-            max: 512.0,
-        });
+    check_preview_size(req.width, req.height)?;
+    if let NewWorldTerrain::Tectonic { tectonics, .. } = &req.terrain {
+        let maps = TectonicWorld::generate(tectonics)?.rasterize(req.width, req.height)?;
+        return Ok(encode_f32_wire(&maps.base_elevation_m));
     }
-    let elev = build_terrain_elevation(&req.terrain, req.width, req.height)?;
+    let elev = build_terrain_elevation(
+        &req.terrain,
+        req.width,
+        req.height,
+        &mut NoopWorldBuildObserver,
+    )?;
     Ok(encode_f32_wire(elev.sculpted_grid()))
+}
+
+fn check_preview_size(width: usize, height: usize) -> Result<(), EngineError> {
+    if (16..=512).contains(&width) && (8..=256).contains(&height) {
+        return Ok(());
+    }
+    Err(EngineError::InvalidParameter {
+        name: "preview_size",
+        value: width as f32,
+        min: 16.0,
+        max: 512.0,
+    })
+}
+
+/// Request for a quick look at the plate layout a tectonic world will be built from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutPreviewRequest {
+    /// Plate layout controls and seeds.
+    #[serde(default)]
+    pub tectonics: TectonicParams,
+    /// Preview grid width (bounded to `16..=512`).
+    #[serde(default = "default_preview_width")]
+    pub width: usize,
+    /// Preview grid height (bounded to `8..=256`).
+    #[serde(default = "default_preview_height")]
+    pub height: usize,
+}
+
+/// Rasterizes a plate layout into one binary frame, without touching any [`WorldState`].
+///
+/// The frame is `[width:u32, height:u32]`, then the crust's height (`f32` LE, `m`), then one `u8`
+/// raster each for provinces, plates, and boundary kinds, as in [`crate::tectonics::LayoutMaps`].
+pub fn generate_layout_preview_wire(req: &LayoutPreviewRequest) -> Result<Vec<u8>, EngineError> {
+    check_preview_size(req.width, req.height)?;
+    let maps = TectonicWorld::generate(&req.tectonics)?.rasterize(req.width, req.height)?;
+    let mut frame = encode_f32_wire(&maps.base_elevation_m);
+    for raster in [&maps.province, &maps.plate, &maps.boundary] {
+        frame.extend_from_slice(raster.as_slice());
+    }
+    Ok(frame)
 }
 
 pub(super) fn build_terrain_elevation(
     terrain: &NewWorldTerrain,
     width: usize,
     height: usize,
+    observer: &mut dyn WorldBuildObserver,
 ) -> Result<WorldElevation, EngineError> {
+    if !matches!(terrain, NewWorldTerrain::Tectonic { .. }) {
+        observer.on_progress(WorldBuildProgress::new(WorldBuildStage::Terrain, 0.0, ""));
+    }
     match terrain {
         NewWorldTerrain::BlankOcean { depth_m, .. } => {
             let depth = depth_m.unwrap_or(-2_500.0);
@@ -276,6 +352,9 @@ pub(super) fn build_terrain_elevation(
         }
         NewWorldTerrain::Procedural { seed, custom, .. } => {
             generate_procedural_world(width, height, *seed, &custom.unwrap_or_default())
+        }
+        NewWorldTerrain::Tectonic { tectonics, .. } => {
+            generate_tectonic_world(tectonics, width, height, observer)
         }
         NewWorldTerrain::Synthetic { preset, seed, .. } => {
             let actual_seed = seed.unwrap_or_else(|| preset.default_seed());

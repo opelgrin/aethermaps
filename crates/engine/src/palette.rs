@@ -258,6 +258,42 @@ pub const PROVINCE_COLORS: [[u8; 3]; 12] = [
     [232, 64, 92],   // Volcanic islands
 ];
 
+/// Tectonic plate colours; plates beyond the table start over.
+pub const PLATE_COLORS: [[u8; 3]; 18] = [
+    [214, 120, 92],
+    [108, 168, 214],
+    [150, 190, 96],
+    [206, 170, 84],
+    [156, 122, 200],
+    [92, 186, 166],
+    [214, 134, 178],
+    [170, 150, 124],
+    [82, 120, 190],
+    [78, 150, 110],
+    [150, 92, 110],
+    [120, 130, 74],
+    [70, 150, 180],
+    [180, 104, 60],
+    [120, 96, 160],
+    [96, 110, 130],
+    [186, 186, 130],
+    [140, 70, 80],
+];
+
+/// Plate boundary colours, in the order of [`crate::tectonics::BoundaryKind::ALL`].
+pub const BOUNDARY_COLORS: [[u8; 3]; 3] = [
+    [255, 214, 92],  // Spreading
+    [255, 76, 76],   // Closing
+    [226, 232, 240], // Sliding or slow
+];
+
+/// Tables of the plate layout preview, by the name used in the generated UI module.
+pub const LAYOUT_TABLES: [(&str, &[[u8; 3]]); 3] = [
+    ("PROVINCE_COLORS", &PROVINCE_COLORS),
+    ("PLATE_COLORS", &PLATE_COLORS),
+    ("BOUNDARY_COLORS", &BOUNDARY_COLORS),
+];
+
 /// Every continuous ramp, by the name used in the generated UI module.
 pub const RAMPS: [(&str, &[Stop]); 8] = [
     ("OCEAN_TINT_STOPS", &OCEAN_TINT_STOPS),

@@ -13,6 +13,8 @@ use super::rivers::{ErosionStep, Rivers};
 
 /// Rounds of carving per doubling.
 const ROUNDS: u32 = 8;
+/// Share of the refinement's run time that passes before the first round.
+const SETUP_SHARE: f64 = 0.2;
 /// Duration of one round (`Myr`). Small valleys adjust quickly, so little time is needed.
 const ROUND_MYR: f64 = 0.4;
 /// Initial roughness that guides new valleys, relative to the relief around a cell.
@@ -20,20 +22,30 @@ const ROUGHNESS: f64 = 0.35;
 /// Spacing of new valleys in cells of the finer grid.
 const VALLEY_CELLS: f64 = 1.5;
 
+/// Crust of the finer grid.
+pub(super) struct FineCrust<'a> {
+    /// Height of the crust before mountains and erosion (`m`).
+    pub(super) base: &'a Grid<f32>,
+    pub(super) samples: &'a [CrustSample],
+}
+
 impl TectonicWorld {
     /// Doubles the resolution of `coarse`, whose resampled terrain is `target`.
     ///
     /// New valleys are carved by the same rivers as before. After every round the finer surface is
     /// shifted smoothly so that its average over each coarse cell stays put, as ongoing uplift
     /// would do; what remains is only relief the coarser grid could not hold.
+    ///
+    /// `round_done` receives the share of the work that each part finished and may stop the build.
     pub(super) fn refine(
         &self,
         coarse: &Grid<f32>,
         target: Vec<f64>,
-        fine_base: &Grid<f32>,
-        samples: &[CrustSample],
+        crust: &FineCrust<'_>,
         sea_level_m: f64,
+        mut round_done: impl FnMut(f64) -> Result<(), EngineError>,
     ) -> Result<Grid<f32>, EngineError> {
+        let fine_base = crust.base;
         let (w, h) = (fine_base.width(), fine_base.height());
         let kept = Grid::from_vec(w, h, target.iter().map(|&e| to_f32(e)).collect())?
             .downsample_area_weighted(coarse.width(), coarse.height())?;
@@ -41,7 +53,7 @@ impl TectonicWorld {
 
         let mut rivers = Rivers::new(
             fine_base,
-            samples,
+            crust.samples,
             VALLEY_CELLS * fine_base.dy_m(),
             self.layout.params.detail_seed,
             |i| self.globe.apply_inverse(cell_center(i, w, h)),
@@ -52,9 +64,11 @@ impl TectonicWorld {
             duration_myr: ROUND_MYR,
             deposit: false,
         };
+        round_done(SETUP_SHARE)?;
         for _ in 0..ROUNDS {
             rivers.erode(&mut fine, &step);
             restore_means(&mut fine, &kept, sea_level_m)?;
+            round_done((1.0 - SETUP_SHARE) / f64::from(ROUNDS))?;
         }
         Grid::from_vec(w, h, fine.into_iter().map(to_f32).collect())
     }

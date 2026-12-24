@@ -13,8 +13,9 @@ use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
     ErosionProgress, ErosionRunResult, ExportRequest, GlobalErosionConfig, HeightmapImportConfig,
-    LayerId, NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SimProgressEvent, SimSummary,
-    SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark, WorldSession, WorldState,
+    LayerId, LayoutPreviewRequest, NewWorldSpec, NoopObserver, PlanetParams, SimConfig,
+    SimProgressEvent, SimSummary, SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark,
+    WorldBuildProgress, WorldMeta, WorldSession, WorldState, generate_layout_preview_wire,
     generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
@@ -120,6 +121,14 @@ enum SimStreamLine {
 enum ErosionStreamLine {
     Progress { progress: ErosionProgress },
     Complete { result: ErosionRunResult },
+    Error { code: &'static str, error: String },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WorldBuildStreamLine {
+    Progress { progress: WorldBuildProgress },
+    Complete { meta: WorldMeta },
     Error { code: &'static str, error: String },
 }
 
@@ -253,6 +262,11 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         return;
     }
 
+    if method == Method::Post && path == "/api/world/new" {
+        handle_create_world(request, session);
+        return;
+    }
+
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
     } else {
@@ -325,12 +339,13 @@ fn route(
             let req: TerrainPreviewRequest = read_json_body(request)?;
             Ok(binary_octet_response(generate_terrain_preview_wire(&req)?))
         }
-        (Method::Post, "/api/world/new") => {
-            let spec: NewWorldSpec = read_json_body(request)?;
-            Ok(json_response(
-                200,
-                &session.mutate_terrain(|w| w.create_world(&spec))?,
-            ))
+        (Method::Post, "/api/world/preview-layout") => {
+            let req: LayoutPreviewRequest = read_json_body(request)?;
+            Ok(binary_octet_response(generate_layout_preview_wire(&req)?))
+        }
+        (Method::Post, "/api/world/new/cancel") => {
+            session.cancel_world_build();
+            Ok(Response::empty(StatusCode(204)).boxed())
         }
         (Method::Post, "/api/world/import-heightmap") => {
             handle_import_heightmap(request, query, session)
@@ -354,7 +369,7 @@ fn route(
             let bytes = read_binary_body(request, MAX_UPLOAD_BYTES)?;
             Ok(json_response(
                 200,
-                &session.mutate_terrain(|w| w.load_project_bytes(&bytes))?,
+                &session.replace_world(|w| w.load_project_bytes(&bytes))?,
             ))
         }
         (Method::Post, "/api/world/export-download") => handle_export_download(request, session),
@@ -388,7 +403,7 @@ fn handle_import_heightmap(
     let png_bytes = read_binary_body(request, MAX_UPLOAD_BYTES)?;
     Ok(json_response(
         200,
-        &session.mutate_terrain(|w| w.import_heightmap(&png_bytes, &cfg))?,
+        &session.replace_world(|w| w.import_heightmap(&png_bytes, &cfg))?,
     ))
 }
 
@@ -435,6 +450,31 @@ fn handle_simulate(mut request: Request, session: &WorldSession) {
     let last = match result {
         Ok(summary) => SimStreamLine::Complete { summary },
         Err(err) => SimStreamLine::Error {
+            code: err.code(),
+            error: err.to_string(),
+        },
+    };
+    let _ = write_stream_line(&mut writer, &last);
+    let _ = write_stream_end(&mut writer);
+}
+
+fn handle_create_world(mut request: Request, session: &WorldSession) {
+    let spec = match read_json_body::<NewWorldSpec>(&mut request) {
+        Ok(spec) => spec,
+        Err(err) => {
+            respond(request, error_response(&err));
+            return;
+        }
+    };
+
+    let mut writer = request.into_writer();
+    let _ = write_stream_head(&mut writer);
+    let result = session.create_world(&spec, |progress| {
+        let _ = write_stream_line(&mut writer, &WorldBuildStreamLine::Progress { progress });
+    });
+    let last = match result {
+        Ok(meta) => WorldBuildStreamLine::Complete { meta },
+        Err(err) => WorldBuildStreamLine::Error {
             code: err.code(),
             error: err.to_string(),
         },

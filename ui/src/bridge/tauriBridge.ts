@@ -7,6 +7,7 @@ import {
   BridgeError,
   decodeDirtyPatchWire,
   decodeLayerWire,
+  decodeLayoutPreviewWire,
   ERROR_CODES,
   slugifyFilename,
   toBridgeError,
@@ -26,6 +27,8 @@ import type {
   GlobalErosionConfig,
   HeightmapImportConfig,
   LayerId,
+  LayoutPreview,
+  LayoutPreviewRequest,
   NewWorldSpec,
   PlanetParams,
   ProgressCb,
@@ -35,11 +38,14 @@ import type {
   SimSummary,
   TerrainPreviewRequest,
   ViewportBookmark,
+  WorldBuildProgress,
+  WorldBuildProgressCb,
   WorldMeta,
 } from "./types";
 
 const SIM_PROGRESS_EVENT = "sim-progress";
 const EROSION_PROGRESS_EVENT = "erosion-progress";
+const WORLD_BUILD_PROGRESS_EVENT = "world-build-progress";
 const MENU_ACTION_EVENT = "menu-action";
 const OPEN_FILE_EVENT = "open-file-requested";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
@@ -101,8 +107,24 @@ export class TauriBridge implements EngineBridge {
     return decodeLayerWire(toArrayBuffer(raw));
   }
 
-  createWorld(spec: NewWorldSpec): Promise<WorldMeta> {
-    return invoke<WorldMeta>("create_world", { spec });
+  async previewLayout(req: LayoutPreviewRequest): Promise<LayoutPreview> {
+    const raw = await invoke<BinaryIpcResult>("preview_layout", { req });
+    return decodeLayoutPreviewWire(toArrayBuffer(raw));
+  }
+
+  async createWorld(spec: NewWorldSpec, onProgress: WorldBuildProgressCb): Promise<WorldMeta> {
+    const unlisten = await listen<WorldBuildProgress>(WORLD_BUILD_PROGRESS_EVENT, (event) => {
+      onProgress(event.payload);
+    });
+    try {
+      return await invoke<WorldMeta>("create_world", { spec });
+    } finally {
+      unlisten();
+    }
+  }
+
+  async cancelCreateWorld(): Promise<void> {
+    await invoke("cancel_create_world");
   }
 
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta> {

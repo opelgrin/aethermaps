@@ -20,6 +20,7 @@ mod drift;
 mod layout;
 mod params;
 mod plates;
+mod progress;
 mod provinces;
 mod random;
 mod relief;
@@ -30,11 +31,13 @@ mod tests;
 
 use rayon::prelude::*;
 
+use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
+use crate::world_build::{WorldBuildObserver, WorldBuildStage};
 
-pub use boundaries::BoundarySegment;
+pub use boundaries::{BoundaryKind, BoundarySegment};
 pub use layout::{Craton, Fragment, Hotspot, Plate, PlateLayout, Suture, Warping};
 pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
@@ -44,6 +47,7 @@ pub use sphere::Rotation;
 use boundaries::{InfluenceField, trace_boundaries};
 use crust::{OutlineWarp, fragment_margin};
 use plates::PlateMap;
+use progress::Progress;
 use provinces::{Column, CrustColumn};
 use seafloor::Seafloor;
 use sphere::{SphereMesh, Vec3, weighted_quantile};
@@ -57,6 +61,26 @@ const LAND_M_PER_KM: f64 = 151.5;
 /// Depth change per kilometre of crust under water (`m/km`): `(3300 - 2800) / (3300 - 1030)`.
 const SEABED_M_PER_KM: f64 = 220.3;
 
+/// Generates finished terrain, with progress reports and cancellation.
+///
+/// The edit grid must be `1024 x 512` or a doubling of it up to `4096 x 2048`; every size shows the
+/// same world.
+pub fn generate_tectonic_world(
+    params: &TectonicParams,
+    width: usize,
+    height: usize,
+    observer: &mut dyn WorldBuildObserver,
+) -> Result<WorldElevation, EngineError> {
+    params.validate()?;
+    let doublings = TectonicWorld::doublings_for(width, height)?;
+    // The coarsest map is the average of the next finer one, which is always built.
+    let mut progress = Progress::new(observer, doublings.max(1));
+    progress.begin(WorldBuildStage::Layout, "")?;
+    let world = TectonicWorld::generate(params)?;
+    progress.layout_done();
+    WorldElevation::new(world.build_finest(doublings, &mut progress)?)
+}
+
 /// Rasterized layout. All grids share the same dimensions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutMaps {
@@ -68,6 +92,8 @@ pub struct LayoutMaps {
     pub province: Grid<u8>,
     /// Plate indices.
     pub plate: Grid<u8>,
+    /// [`BoundaryKind`] discriminants along plate boundaries, `0` elsewhere.
+    pub boundary: Grid<u8>,
 }
 
 /// World evaluated from a [`PlateLayout`].
@@ -221,7 +247,23 @@ impl TectonicWorld {
                 height,
                 (0..width * height).into_par_iter().map(plate).collect(),
             )?,
+            boundary: self.boundary_grid(width, height)?,
         })
+    }
+
+    /// Marks the cells that plate boundaries pass through.
+    fn boundary_grid(&self, width: usize, height: usize) -> Result<Grid<u8>, EngineError> {
+        let mut grid = Grid::new(width, height, 0_u8)?;
+        let cell_rad = std::f64::consts::PI / height as f64;
+        for segment in &self.segments {
+            for p in segment.points(0.5 * cell_rad) {
+                let [x, y, z] = self.globe.apply(p);
+                let (lat, lon) = (z.atan2(x.hypot(y)), y.atan2(x));
+                let (col, row) = grid.nearest_cell(lat.to_degrees(), lon.to_degrees());
+                *grid.get_mut(col, row) = segment.kind() as u8;
+            }
+        }
+        Ok(grid)
     }
 
     /// Crust at every cell center, with irregularity down to two cells.

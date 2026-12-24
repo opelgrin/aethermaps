@@ -20,6 +20,7 @@ import type {
   SimProgress,
   SimSummary,
   ViewportBookmark,
+  WorldBuildProgress,
   WorldMeta,
 } from "../bridge";
 import type { ImportProjectOptions, NewProjectOptions } from "../components/NewWorldModal";
@@ -146,6 +147,7 @@ export function useWorldSession({
   const [simProgress, setSimProgress] = useState<SimProgress | null>(null);
   const [simSummary, setSimSummary] = useState<SimSummary | null>(null);
   const [eroding, setEroding] = useState(false);
+  const [worldBuildProgress, setWorldBuildProgress] = useState<WorldBuildProgress | null>(null);
   const [erosionProgress, setErosionProgress] = useState<ErosionProgress | null>(null);
   const [lastErosionSummary, setLastErosionSummary] = useState<GlobalErosionSummary | null>(null);
   const [pinnedPoint, setPinnedPoint] = useState<{ lat: number; lon: number } | null>(null);
@@ -158,6 +160,8 @@ export function useWorldSession({
   const monthReqIdRef = useRef(0);
   const inspectReqIdRef = useRef(0);
   const simRunningRef = useRef(false);
+  /** Settles when the latest simulation run has finished or was cancelled. */
+  const simRunRef = useRef<Promise<void>>(Promise.resolve());
   const erodingRef = useRef(false);
   const brushQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingBrushRef = useRef<{ session: number; stroke: BrushStroke } | null>(null);
@@ -527,6 +531,10 @@ export function useWorldSession({
       // Claim the run before the first await, so a second trigger cannot pass the guards.
       const session = worldSessionRef.current;
       simRunningRef.current = true;
+      let settle = () => {};
+      simRunRef.current = new Promise((resolve) => {
+        settle = resolve;
+      });
       setSimRunning(true);
       setSimProgress(null);
       setErrorMessage(null);
@@ -589,6 +597,7 @@ export function useWorldSession({
         }
       } finally {
         simRunningRef.current = false;
+        settle();
         setSimRunning(false);
       }
     },
@@ -754,6 +763,7 @@ export function useWorldSession({
         return;
       }
       setCreatingWorld(true);
+      setWorldBuildProgress(null);
       try {
         setErrorMessage(null);
         const newMeta = await create();
@@ -761,6 +771,8 @@ export function useWorldSession({
         await resetWorldSession(newMeta);
         onShowToast(`${verb} ${newMeta.name} (${newMeta.edit_width}×${newMeta.edit_height})`);
         if (autoSimulate) {
+          // The engine stops the old world's simulation only once the new world is in place.
+          await simRunRef.current;
           void handleSimulate({
             params: newMeta.params,
             simGrid: { width: newMeta.sim_width, height: newMeta.sim_height },
@@ -779,9 +791,20 @@ export function useWorldSession({
 
   const handleCreateWorld = useCallback(
     (spec: NewWorldSpec, options: NewProjectOptions) =>
-      replaceWorld(() => bridge.createWorld(spec), "Created", options.autoSimulate),
+      replaceWorld(
+        () => bridge.createWorld(spec, setWorldBuildProgress),
+        "Created",
+        options.autoSimulate,
+      ),
     [bridge, replaceWorld],
   );
+  const handleCancelCreateWorld = useCallback(async () => {
+    try {
+      await bridge.cancelCreateWorld();
+    } catch (err) {
+      reportError(err);
+    }
+  }, [bridge, reportError]);
 
   const handleImportHeightmap = useCallback(
     (pngBytes: ArrayBuffer, cfg: HeightmapImportConfig, options: ImportProjectOptions) =>
@@ -1054,6 +1077,7 @@ export function useWorldSession({
     projectDirty,
     recentProjects,
     creatingWorld,
+    worldBuildProgress,
     canUndo,
     canRedo,
     activeLayer,
@@ -1087,6 +1111,7 @@ export function useWorldSession({
     handleUndo,
     handleRedo,
     handleCreateWorld,
+    handleCancelCreateWorld,
     handleImportHeightmap,
     handleSaveProject,
     handleOpenProject,

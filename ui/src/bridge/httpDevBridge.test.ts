@@ -6,6 +6,7 @@ import {
   DEFAULT_PLANET_PARAMS,
   decodeDirtyPatchWire,
   decodeLayerWire,
+  decodeLayoutPreviewWire,
   ERROR_CODES,
   errorText,
   hasErrorCode,
@@ -13,7 +14,14 @@ import {
   rasterAsFloat32,
   toBridgeError,
 } from "./index";
-import type { ErosionProgress, ErosionRunResult, SimProgress, SimSummary, WorldMeta } from "./types";
+import type {
+  ErosionProgress,
+  ErosionRunResult,
+  NewWorldSpec,
+  SimProgress,
+  SimSummary,
+  WorldMeta,
+} from "./types";
 
 describe("HttpDevBridge", () => {
   it("fetches WorldMeta and raw Float32Array binary layers", async () => {
@@ -175,6 +183,67 @@ describe("HttpDevBridge", () => {
     header.setUint32(4, 2, true);
     expect(() => decodeLayerWire(frame)).toThrow("Layer byte length mismatch");
     expect(() => decodeLayerWire(new ArrayBuffer(4))).toThrow("too small");
+  });
+
+  it("splits a layout preview frame into its rasters", () => {
+    const frame = new ArrayBuffer(8 + 7 * 2);
+    const header = new DataView(frame);
+    header.setUint32(0, 2, true);
+    header.setUint32(4, 1, true);
+    new Float32Array(frame, 8, 2).set([-4000, 250]);
+    new Uint8Array(frame, 16).set([0, 3, 5, 6, 0, 2]);
+    const layout = decodeLayoutPreviewWire(frame);
+    expect([layout.width, layout.height]).toEqual([2, 1]);
+    expect(Array.from(layout.elevation)).toEqual([-4000, 250]);
+    expect(Array.from(layout.province)).toEqual([0, 3]);
+    expect(Array.from(layout.plate)).toEqual([5, 6]);
+    expect(Array.from(layout.boundary)).toEqual([0, 2]);
+    expect(() => decodeLayoutPreviewWire(frame.slice(0, 20))).toThrow("length mismatch");
+  });
+
+  it("reports world creation progress across split chunks and rejects when cancelled", async () => {
+    const step = (fraction: number) => ({
+      stage: "mountains",
+      stage_label: "Raising and wearing down mountains",
+      step: 2,
+      steps: 3,
+      fraction,
+      message: "12 of 30 million years",
+    });
+    const respond = (last: object) => {
+      const text = [
+        { type: "progress", progress: step(0.2) },
+        { type: "progress", progress: step(0.4) },
+        last,
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n");
+      const bytes = new TextEncoder().encode(text);
+      // Network chunks do not respect line ends.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += 50) controller.enqueue(bytes.slice(i, i + 50));
+          controller.close();
+        },
+      });
+      return new HttpDevBridge(
+        "http://127.0.0.1:41731",
+        vi.fn<typeof fetch>(async () => new Response(body, { status: 200 })),
+      );
+    };
+    const spec: NewWorldSpec = { mode: "blank_ocean", name: "Sea", width: 1024, height: 512 };
+
+    const seen: number[] = [];
+    const meta = await respond({ type: "complete", meta: { name: "Sea" } }).createWorld(spec, (p) =>
+      seen.push(p.fraction),
+    );
+    expect(meta.name).toBe("Sea");
+    expect(seen).toEqual([0.2, 0.4]);
+
+    const err = await respond({ type: "error", code: "cancelled", error: "cancelled" })
+      .createWorld(spec, () => {})
+      .catch((e: unknown) => e);
+    expect(hasErrorCode(err, ERROR_CODES.cancelled)).toBe(true);
   });
 
   it("throws BridgeError with the backend code and message for HTTP failures", async () => {

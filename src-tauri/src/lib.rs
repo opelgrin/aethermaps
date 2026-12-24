@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErosionRunResult,
     ErrorPayload, ExportReport, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
-    NewWorldSpec, PlanetParams, RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest,
-    ViewportBookmark, WorldMeta, WorldSession, WorldState, generate_terrain_preview_wire,
-    has_extension,
+    LayoutPreviewRequest, NewWorldSpec, PlanetParams, RiverNetwork, SimConfig, SimSummary,
+    TerrainPreviewRequest, ViewportBookmark, WorldMeta, WorldSession, WorldState,
+    generate_layout_preview_wire, generate_terrain_preview_wire, has_extension,
 };
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -23,6 +23,8 @@ use tauri::{AppHandle, Emitter, State};
 pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
 /// Event name emitted to the frontend with [`aether_engine::ErosionProgress`] payloads.
 pub const EROSION_PROGRESS_EVENT: &str = "erosion-progress";
+/// Event name emitted to the frontend with [`aether_engine::WorldBuildProgress`] payloads.
+pub const WORLD_BUILD_PROGRESS_EVENT: &str = "world-build-progress";
 /// Event name emitted to the frontend when a native OS menu bar item is triggered.
 pub const MENU_ACTION_EVENT: &str = "menu-action";
 /// Event name emitted when the OS asks an already-running app to open a `.aether` file.
@@ -120,13 +122,22 @@ where
     run_session_task(state, move |session| session.with_world(f)).await
 }
 
-/// Terrain-replacing command that cancels any in-flight simulation first.
+/// Terrain-changing command that cancels any in-flight simulation first.
 async fn terrain_cmd<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
 {
     run_session_task(state, move |session| session.mutate_terrain(f)).await
+}
+
+/// Command that opens another world, cancelling any in-flight simulation or world build first.
+async fn replace_cmd<T, F>(state: &SessionState<'_>, f: F) -> CommandResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut WorldState) -> Result<T, EngineError> + Send + 'static,
+{
+    run_session_task(state, move |session| session.replace_world(f)).await
 }
 
 #[tauri::command]
@@ -241,8 +252,33 @@ async fn preview_terrain(req: TerrainPreviewRequest) -> CommandResult<Response> 
 }
 
 #[tauri::command]
-async fn create_world(state: SessionState<'_>, spec: NewWorldSpec) -> CommandResult<WorldMeta> {
-    terrain_cmd(&state, move |w| w.create_world(&spec)).await
+async fn preview_layout(req: LayoutPreviewRequest) -> CommandResult<Response> {
+    let bytes = run_blocking(move || generate_layout_preview_wire(&req)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn create_world(
+    app: AppHandle,
+    state: SessionState<'_>,
+    spec: NewWorldSpec,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.create_world(&spec, |progress| {
+            let _ = app.emit(WORLD_BUILD_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+/// Stops the world being created, if any; the open project stays as it is.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri extracts `State<'_, T>` by value for commands"
+)]
+fn cancel_create_world(state: SessionState<'_>) {
+    state.cancel_world_build();
 }
 
 /// Imports an 8-bit or 16-bit PNG heightmap sent as raw binary IPC bytes (`InvokeBody::Raw`)
@@ -275,7 +311,7 @@ async fn import_heightmap(
         }
     };
 
-    terrain_cmd(&state, move |w| w.import_heightmap(&png_bytes, &cfg)).await
+    replace_cmd(&state, move |w| w.import_heightmap(&png_bytes, &cfg)).await
 }
 
 #[tauri::command]
@@ -298,7 +334,7 @@ async fn save_project_path(state: SessionState<'_>, path: String) -> CommandResu
 
 #[tauri::command]
 async fn load_project_path(state: SessionState<'_>, path: String) -> CommandResult<WorldMeta> {
-    terrain_cmd(&state, move |w| w.load_project_path(&PathBuf::from(&path))).await
+    replace_cmd(&state, move |w| w.load_project_path(&PathBuf::from(&path))).await
 }
 
 #[tauri::command]
@@ -546,7 +582,9 @@ pub fn run() {
             undo_terrain,
             redo_terrain,
             preview_terrain,
+            preview_layout,
             create_world,
+            cancel_create_world,
             import_heightmap,
             rename_world,
             set_bookmarks,
