@@ -1,0 +1,177 @@
+//! Invariants of finished terrain: gravity limits height, and every resolution shows one world.
+
+use super::super::{Archetype, TectonicParams};
+use super::*;
+
+/// Relief with a history grid `h` cells high, coarser than usual to keep tests quick.
+fn relief(params: &TectonicParams, h: usize, doublings: u32) -> Vec<ReliefMaps> {
+    TectonicWorld::generate(params)
+        .expect("parameters are within bounds")
+        .build_relief_from(h, doublings)
+        .expect("valid dimensions")
+}
+
+fn ocean_share(map: &ReliefMaps) -> f64 {
+    map.elevation_m.area_weighted_fraction(|e| e < 0.0)
+}
+
+/// Peak height and width above half of it, in cells, of a range of the given height (`m`) that
+/// spreads for 10 Myr without uplift or erosion.
+fn spread_range(height_m: f64) -> (f64, usize) {
+    const H: usize = 128;
+    const RANGE_CELLS: usize = 4;
+    let world = TectonicWorld::generate(&Archetype::Dispersed.params()).expect("valid parameters");
+    let idle = CrustSample {
+        growing_km: 0.0,
+        ..world.sample([1.0, 0.0, 0.0], 0.1)
+    };
+    let samples = vec![idle; 2 * H * H];
+    let grid = Grid::new(2 * H, H, 0.0_f32).expect("valid dimensions");
+    let height: Vec<f64> = (0..samples.len())
+        .map(|i| {
+            if i % (2 * H) < RANGE_CELLS {
+                height_m
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut surface = Surface {
+        crust_km: height
+            .iter()
+            .map(|e| world.sea_level_crust_km() + e / LAND_M_PER_KM)
+            .collect(),
+        elevation_m: height,
+    };
+    let sphere = Sphere::new(&grid);
+    for _ in 0..20 {
+        world.thicken(&mut surface, &samples, &sphere);
+    }
+    let equator = &surface.elevation_m[H / 2 * 2 * H..(H / 2 + 1) * 2 * H];
+    let peak = equator.iter().copied().fold(0.0, f64::max);
+    let width = equator.iter().filter(|&&e| e > 0.5 * peak).count();
+    (peak, width)
+}
+
+#[test]
+fn gravity_spreads_high_ranges_and_spares_low_ones() {
+    let (low_peak, low_width) = spread_range(2_000.0);
+    assert!(low_peak > 1_950.0, "a 2 km range sank to {low_peak} m");
+    assert_eq!(low_width, 4);
+
+    let (high_peak, high_width) = spread_range(12_000.0);
+    assert!(
+        high_peak < 8_000.0,
+        "a 12 km range still stands {high_peak} m"
+    );
+    assert!(high_width > low_width, "a 12 km range did not widen");
+}
+
+#[test]
+fn eroded_crust_rebounds_by_its_buoyant_share() {
+    let grid = Grid::new(64, 32, 0.0_f32).expect("valid dimensions");
+    let n = grid.len();
+    let mut surface = Surface {
+        elevation_m: vec![1_000.0; n],
+        crust_km: vec![40.0; n],
+    };
+    rebound(&mut surface, &mut vec![100.0; n], &Sphere::new(&grid));
+    for (e, t) in surface.elevation_m.iter().zip(&surface.crust_km) {
+        assert!((e - 1_084.85).abs() < 1.0e-6, "rebounded to {e} m");
+        assert!((t - 39.9).abs() < 1.0e-9, "crust is {t} km");
+    }
+}
+
+#[test]
+fn only_small_hollows_silt_up() {
+    let mut grid = Grid::new(256, 128, 100.0_f32).expect("valid dimensions");
+    *grid.get_mut(200, 64) = -30.0;
+    for y in 40..80 {
+        for x in 0..60 {
+            *grid.get_mut(x, y) = -30.0;
+        }
+    }
+    silt_up_hollows(&mut grid, 0.0);
+    assert!(*grid.get(200, 64) > 0.0, "a pond of one cell is still wet");
+    assert!(*grid.get(30, 60) < 0.0, "the sea was filled in");
+}
+
+#[test]
+fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
+    let params = Archetype::Colliding.params();
+    let levels = relief(&params, 256, 1);
+    let [coarse, fine] = [&levels[0], &levels[1]];
+    for map in [coarse, fine] {
+        let share = ocean_share(map);
+        assert!(
+            (share - f64::from(params.ocean_fraction)).abs() < 0.005,
+            "asked for {} ocean, got {share}",
+            params.ocean_fraction
+        );
+        assert!(map.elevation_m.as_slice().iter().all(|e| e.is_finite()));
+    }
+
+    let (w, h) = (coarse.elevation_m.width(), coarse.elevation_m.height());
+    let averaged = fine
+        .elevation_m
+        .downsample_elevation_for_sim(w, h, 0.0)
+        .expect("valid dimensions");
+    let (mut moved, mut land, mut error2, mut detail2) = (0.0, 0.0, 0.0, 0.0);
+    for y in 0..h {
+        let area = averaged.cell_area_m2(y) / averaged.cell_area_m2(h / 2);
+        for x in 0..w {
+            let (a, c) = (*averaged.get(x, y), *coarse.elevation_m.get(x, y));
+            if (a >= 0.0) != (c >= 0.0) {
+                moved += area;
+            } else if c >= 0.0 {
+                land += area;
+                error2 += area * f64::from(a - c).powi(2);
+                let within = f64::from(*fine.elevation_m.get(2 * x, 2 * y) - a);
+                detail2 += area * within * within;
+            }
+        }
+    }
+    let error_m = (error2 / land).sqrt();
+    let detail_m = (detail2 / land).sqrt();
+    assert!(
+        moved / land < 0.02,
+        "{} of land changed sides",
+        moved / land
+    );
+    assert!(error_m < 20.0, "averages differ by {error_m} m");
+    assert!(detail_m > 2.0 * error_m, "only {detail_m} m of new detail");
+}
+
+#[test]
+fn the_same_layout_gives_the_same_terrain() {
+    let params = Archetype::Oceanic.params();
+    assert_eq!(relief(&params, 128, 0), relief(&params, 128, 0));
+}
+
+#[test]
+fn extreme_controls_give_sound_terrain() {
+    let base = Archetype::Dispersed.params();
+    let corners = [
+        TectonicParams {
+            ocean_fraction: 0.40,
+            collision_count: 6,
+            interior_rift_count: 6,
+            tectonic_activity: 1.0,
+            ..base
+        },
+        TectonicParams {
+            ocean_fraction: 0.92,
+            continent_count: 1,
+            collision_count: 0,
+            tectonic_activity: 0.0,
+            ..base
+        },
+    ];
+    for params in corners {
+        let map = relief(&params, 128, 0).remove(0);
+        let (deepest, peak) = map.elevation_m.min_max();
+        assert!(peak.is_finite() && peak < 10_000.0, "peak {peak} m");
+        assert!(deepest.is_finite() && deepest > -13_000.0, "{deepest} m");
+        assert!((ocean_share(&map) - f64::from(params.ocean_fraction)).abs() < 0.005);
+    }
+}

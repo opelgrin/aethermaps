@@ -14,6 +14,9 @@ use crate::atlas::tectonics::{
     SheetKind, SheetPanel, render_pole_sheet, render_resolution_sheet, render_sheet,
 };
 
+mod climate;
+mod relief;
+
 /// Smallest share of the globe that counts as a continent (Australia covers about 1.5%).
 const CONTINENT_MIN_FRACTION: f64 = 0.01;
 
@@ -40,6 +43,12 @@ pub(crate) struct TectonicsPreviewArgs {
     /// Override the archetype's ocean share.
     #[arg(long)]
     ocean: Option<f32>,
+    /// Also build finished terrain (mountains, rivers, flooding) for every seed.
+    #[arg(long)]
+    relief: bool,
+    /// Also simulate the climate of the first seed (and of a noise world) and write atlases.
+    #[arg(long)]
+    climate: bool,
     /// Also compare the first seed at 1024, 2048, and 4096 columns.
     #[arg(long)]
     resolutions: bool,
@@ -86,6 +95,12 @@ pub(crate) fn run(args: &TectonicsPreviewArgs) -> Result<()> {
         args.archetype
     );
 
+    if args.relief {
+        relief::print_yardsticks()?;
+    }
+    if args.climate {
+        climate::preview_noise(&args.out)?;
+    }
     let mut report = Vec::new();
     for archetype in archetypes {
         let rendered = (args.first_seed..args.first_seed + args.seeds)
@@ -97,6 +112,23 @@ pub(crate) fn run(args: &TectonicsPreviewArgs) -> Result<()> {
         }
         if args.resolutions {
             compare_resolutions(archetype, &rendered[0].world, args)?;
+        }
+        if args.relief {
+            let worlds: Vec<_> = rendered
+                .iter()
+                .map(|r| (r.metrics.seed, &r.world))
+                .collect();
+            relief::preview(archetype.slug(), &worlds, args.resolutions, &args.out)?;
+        }
+        if args.climate {
+            let first = &rendered[0];
+            climate::preview(
+                archetype.slug(),
+                first.metrics.seed,
+                &first.world,
+                args.resolutions,
+                &args.out,
+            )?;
         }
         report.extend(rendered.into_iter().map(|r| r.metrics));
     }
@@ -286,7 +318,7 @@ fn compare_resolutions(
     world: &TectonicWorld,
     args: &TectonicsPreviewArgs,
 ) -> Result<()> {
-    let mut levels = Vec::new();
+    let mut levels: Vec<LayoutMaps> = Vec::new();
     for (w, h) in [(1024, 512), (2048, 1024), (4096, 2048)] {
         let start = Instant::now();
         let maps = world.rasterize(w, h)?;
@@ -306,7 +338,10 @@ fn compare_resolutions(
     let slug = archetype.slug();
     render_resolution_sheet(
         &format!("{slug} / resolutions"),
-        &levels,
+        &levels
+            .iter()
+            .map(|l| &l.base_elevation_m)
+            .collect::<Vec<_>>(),
         &centers,
         &args.out.join(format!("{slug}_resolutions.png")),
     )

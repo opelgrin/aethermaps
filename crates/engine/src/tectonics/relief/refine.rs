@@ -1,0 +1,159 @@
+//! Adds the detail a finer grid can show without changing the world it shows.
+
+use rayon::prelude::*;
+
+use crate::error::EngineError;
+use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::noise::SphericalNoise;
+
+use super::super::provinces::CrustSample;
+use super::super::random::Fractal;
+use super::super::{TectonicWorld, cell_center};
+use super::rivers::{ErosionStep, Rivers};
+
+/// Rounds of carving per doubling.
+const ROUNDS: u32 = 8;
+/// Duration of one round (`Myr`). Small valleys adjust quickly, so little time is needed.
+const ROUND_MYR: f64 = 0.4;
+/// Initial roughness that guides new valleys, relative to the relief around a cell.
+const ROUGHNESS: f64 = 0.35;
+/// Spacing of new valleys in cells of the finer grid.
+const VALLEY_CELLS: f64 = 1.5;
+
+impl TectonicWorld {
+    /// Doubles the resolution of `coarse`, whose resampled terrain is `target`.
+    ///
+    /// New valleys are carved by the same rivers as before. After every round the finer surface is
+    /// shifted smoothly so that its average over each coarse cell stays put, as ongoing uplift
+    /// would do; what remains is only relief the coarser grid could not hold.
+    pub(super) fn refine(
+        &self,
+        coarse: &Grid<f32>,
+        target: Vec<f64>,
+        fine_base: &Grid<f32>,
+        samples: &[CrustSample],
+        sea_level_m: f64,
+    ) -> Result<Grid<f32>, EngineError> {
+        let (w, h) = (fine_base.width(), fine_base.height());
+        let kept = Grid::from_vec(w, h, target.iter().map(|&e| to_f32(e)).collect())?
+            .downsample_area_weighted(coarse.width(), coarse.height())?;
+        let mut fine = self.roughen(target, &local_relief(coarse)?);
+
+        let mut rivers = Rivers::new(
+            fine_base,
+            samples,
+            VALLEY_CELLS * fine_base.dy_m(),
+            self.layout.params.detail_seed,
+            |i| self.globe.apply_inverse(cell_center(i, w, h)),
+        );
+        let step = ErosionStep {
+            // The large drowned valleys come from the coarser grid.
+            sea_level_m,
+            duration_myr: ROUND_MYR,
+            deposit: false,
+        };
+        for _ in 0..ROUNDS {
+            rivers.erode(&mut fine, &step);
+            restore_means(&mut fine, &kept, sea_level_m)?;
+        }
+        Grid::from_vec(w, h, fine.into_iter().map(to_f32).collect())
+    }
+
+    /// Resamples the coarse grid's terrain and adds the detail of the finer crust. Valleys are
+    /// moved sideways by up to about half of `bend_cells` coarse cells.
+    pub(super) fn bend_courses(
+        &self,
+        coarse: &Grid<f32>,
+        coarse_base: &Grid<f32>,
+        fine_base: &Grid<f32>,
+        bend_cells: f64,
+    ) -> Vec<f64> {
+        let (w, h) = (fine_base.width(), fine_base.height());
+        let coarse_cell_rad = std::f64::consts::PI / coarse.height() as f64;
+        let bends = [0x6265_6e64, 0x7475_726e].map(|stream| Fractal {
+            noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(stream)),
+            wavelength_rad: 5.0 * coarse_cell_rad,
+            gain: 0.6,
+        });
+        (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                let center = cell_center(i, w, h);
+                let p = self.globe.apply_inverse(center);
+                let [north, east] = bends
+                    .map(|f| bend_cells * coarse_cell_rad * f.sample(p, 0, 3, coarse_cell_rad));
+                let lat = lat_deg_for_row(i / w, h);
+                let lon = lon_deg_for_col(i % w, w);
+                // Near a pole a sideways step spans many degrees of longitude.
+                let across = east / lat.to_radians().cos().max(coarse_cell_rad);
+                let shifted = coarse.sample_bicubic(
+                    (lat + north.to_degrees()).clamp(-90.0, 90.0),
+                    lon + across.to_degrees(),
+                );
+                let crust_detail = fine_base.as_slice()[i] - coarse_base.sample_bicubic(lat, lon);
+                f64::from(shifted) + f64::from(crust_detail)
+            })
+            .collect()
+    }
+
+    /// Adds the unevenness that new valleys start from, in proportion to the surrounding relief.
+    fn roughen(&self, mut fine: Vec<f64>, relief: &Grid<f32>) -> Vec<f64> {
+        let (w, h) = (2 * relief.width(), 2 * relief.height());
+        let cell_rad = std::f64::consts::PI / h as f64;
+        let roughness = Fractal {
+            noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x726f_7567)),
+            wavelength_rad: 8.0 * cell_rad,
+            gain: 0.6,
+        };
+        fine.par_iter_mut().enumerate().for_each(|(i, e)| {
+            let p = self.globe.apply_inverse(cell_center(i, w, h));
+            let (lat, lon) = (lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w));
+            *e += ROUGHNESS
+                * roughness.sample(p, 0, 3, 2.0 * cell_rad)
+                * f64::from(relief.sample_bilinear(lat, lon));
+        });
+        fine
+    }
+}
+
+/// Difference between the highest and lowest cell around each cell (`m`), on land only.
+fn local_relief(grid: &Grid<f32>) -> Result<Grid<f32>, EngineError> {
+    Grid::from_par_fn(grid.width(), grid.height(), |x, y| {
+        let (x, y) = (x.cast_signed(), y.cast_signed());
+        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
+            let e = grid.get_wrapped(x + dx, y + dy).max(0.0);
+            low = low.min(e);
+            high = high.max(e);
+        }
+        high - low
+    })
+}
+
+/// Shifts land in `fine` smoothly until its average over every coarse cell matches `coarse`. Cells
+/// that straddle a shore are left alone.
+fn restore_means(
+    fine: &mut [f64],
+    coarse: &Grid<f32>,
+    sea_level_m: f64,
+) -> Result<(), EngineError> {
+    /// Smooth shifts overlap neighbouring cells, so a second pass is needed.
+    const PASSES: u32 = 2;
+    let (w, h) = (2 * coarse.width(), 2 * coarse.height());
+    for _ in 0..PASSES {
+        let error = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
+            let cells = [0, 1, 2, 3].map(|k| fine[(2 * y + k / 2) * w + 2 * x + k % 2]);
+            if cells.iter().any(|&e| e < sea_level_m) {
+                return 0.0;
+            }
+            *coarse.get(x, y) - to_f32(0.25 * cells.iter().sum::<f64>())
+        })?;
+        fine.par_iter_mut().enumerate().for_each(|(i, e)| {
+            if *e >= sea_level_m {
+                let (lat, lon) = (lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w));
+                *e += f64::from(error.sample_bilinear(lat, lon));
+            }
+        });
+    }
+    Ok(())
+}

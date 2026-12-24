@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use aether_engine::Grid;
 use aether_engine::palette::{ocean_tint, province_color};
 use aether_engine::tectonics::{LayoutMaps, Province, TectonicWorld};
+use aether_engine::{EARTH_RADIUS_M, Grid};
 use anyhow::{Context, Result, anyhow};
 use image::{Rgba, RgbaImage};
 
@@ -14,6 +14,7 @@ use super::{
     overlay_coast_graticule, render_map,
 };
 use crate::font::draw_text;
+use crate::palette::apply_shade;
 
 const COLUMNS: u32 = 3;
 const RIDGE_COLOR: Rgba<u8> = Rgba([255, 214, 92, 255]);
@@ -235,38 +236,143 @@ pub(crate) fn render_pole_sheet(title: &str, panels: &[SheetPanel<'_>], out: &Pa
     save(&img, out)
 }
 
+/// Radius of the polar views, as a share of the globe's radius (`sin 40°`).
+const POLE_REACH: f64 = 0.642_787_609_686_539_3;
+
 /// Orthographic views of both poles as `(x, y, color)` pixels.
 fn pole_views(world: &TectonicWorld) -> Vec<(u32, u32, Rgba<u8>)> {
-    let reach = 40.0_f64.to_radians().sin();
-    let half = MAP_H / 2;
+    let min_wavelength_rad = 4.0 * POLE_REACH / f64::from(MAP_H);
+    pole_pixels(|at| {
+        let crust = world.sample(at(0.0, 0.0), min_wavelength_rad);
+        #[expect(clippy::cast_possible_truncation, reason = "elevation fits in f32")]
+        let elev = world.elevation_m(&crust) as f32;
+        opaque(if elev >= 0.0 {
+            province_color(crust.province as u8)
+        } else {
+            ocean_tint(elev)
+        })
+    })
+}
+
+/// Colors each pixel of the polar views. `color` receives a function that gives the point on
+/// the globe at an offset in pixels.
+fn pole_pixels(
+    color: impl Fn(&dyn Fn(f64, f64) -> [f64; 3]) -> Rgba<u8>,
+) -> Vec<(u32, u32, Rgba<u8>)> {
+    let half = f64::from(MAP_H / 2);
     let mut pixels = Vec::new();
     for (side, sign) in [(0, 1.0), (1, -1.0)] {
         for (px, py) in (0..MAP_H).flat_map(|py| (0..MAP_H).map(move |px| (px, py))) {
-            let x = (f64::from(px) + 0.5 - f64::from(half)) / f64::from(half) * reach;
-            let y = (f64::from(half) - f64::from(py) - 0.5) / f64::from(half) * reach;
-            let r2 = x * x + y * y;
-            if r2 > reach * reach {
-                continue;
-            }
-            let p = [x * sign, y, sign * (1.0 - r2).sqrt()];
-            let crust = world.sample(p, 2.0 * reach / f64::from(half));
-            #[expect(clippy::cast_possible_truncation, reason = "elevation fits in f32")]
-            let elev = world.base_elevation_m(crust.thickness_km) as f32;
-            let color = if elev >= 0.0 {
-                province_color(crust.province as u8)
-            } else {
-                ocean_tint(elev)
+            let at = |dx: f64, dy: f64| {
+                let x = (f64::from(px) + 0.5 + dx - half) / half * POLE_REACH;
+                let y = (half - f64::from(py) - 0.5 - dy) / half * POLE_REACH;
+                [x * sign, y, sign * (1.0 - x * x - y * y).max(0.0).sqrt()]
             };
-            pixels.push((side * MAP_H + px, py, opaque(color)));
+            let [x, y, _] = at(0.0, 0.0);
+            if x.hypot(y) <= POLE_REACH {
+                pixels.push((side * MAP_H + px, py, color(&at)));
+            }
         }
     }
     pixels
 }
 
+/// Renders finished terrain at both poles from above.
+pub(crate) fn render_relief_pole_sheet(
+    title: &str,
+    panels: &[ReliefPanel<'_>],
+    out: &Path,
+) -> Result<()> {
+    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
+    let mut img = new_sheet(
+        rows,
+        title,
+        "LEFT = NORTH POLE | RIGHT = SOUTH POLE | OUT TO 50 DEG",
+    );
+    let pixel_m = 2.0 * POLE_REACH / f64::from(MAP_H) * EARTH_RADIUS_M;
+    for (i, panel) in panels.iter().enumerate() {
+        let (col, row) = grid_slot(i);
+        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
+        let height = |p: [f64; 3]| {
+            let lat = p[2].atan2(p[0].hypot(p[1])).to_degrees();
+            panel
+                .elevation_m
+                .sample_bilinear(lat, p[1].atan2(p[0]).to_degrees())
+        };
+        let view = pole_pixels(|at| {
+            let slope = |a: [f64; 3], b: [f64; 3]| f64::from(height(b) - height(a)) / pixel_m;
+            shade(
+                height(at(0.0, 0.0)),
+                slope(at(-0.5, 0.0), at(0.5, 0.0)),
+                slope(at(0.0, -0.5), at(0.0, 0.5)),
+            )
+        });
+        for (x, y, color) in view {
+            img.put_pixel(ox + x, oy + y, color);
+        }
+        draw_caption(&mut img, ox, oy, &panel.caption);
+    }
+    save(&img, out)
+}
+
+/// Elevation colors of a map cell, lit from the northwest.
+fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> {
+    let (x, y) = (sx.cast_signed(), sy.cast_signed());
+    let at = |dx: isize, dy: isize| f64::from(*elev.get_wrapped(x + dx, y + dy));
+    let right = (at(1, 0) - at(-1, 0)) / (2.0 * elev.dx_m(sy).max(0.25 * elev.dy_m()));
+    let down = (at(0, 1) - at(0, -1)) / (2.0 * elev.dy_m());
+    shade(*elev.get(sx, sy), right, down)
+}
+
+/// Elevation color lit from the top left, given the slopes to the right and down.
+fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
+    /// Vertical exaggeration, as a brightness change per unit of slope.
+    const EXAGGERATION: f64 = 22.0;
+    let strength = if elev_m >= 0.0 {
+        EXAGGERATION
+    } else {
+        0.4 * EXAGGERATION
+    };
+    #[expect(clippy::cast_possible_truncation, reason = "light is within 0.5..1.4")]
+    let light = (1.0 + (right + down) * 0.7 * strength).clamp(0.5, 1.4) as f32;
+    apply_shade(elevation_color(elev_m), light)
+}
+
+/// Finished terrain of one world on a contact sheet.
+pub(crate) struct ReliefPanel<'a> {
+    pub elevation_m: &'a Grid<f32>,
+    pub title: String,
+    pub caption: String,
+}
+
+/// Renders shaded terrain of up to a dozen worlds side by side.
+pub(crate) fn render_relief_sheet(
+    title: &str,
+    panels: &[ReliefPanel<'_>],
+    out: &Path,
+) -> Result<()> {
+    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
+    let mut img = new_sheet(rows, title, "");
+    for (i, panel) in panels.iter().enumerate() {
+        let (col, row) = grid_slot(i);
+        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
+        let elev = panel.elevation_m;
+        render_map(
+            &mut img,
+            ox,
+            oy,
+            (elev.width(), elev.height()),
+            |_, _, sx, sy| shaded_relief(elev, sx, sy),
+        );
+        draw_caption(&mut img, ox, oy, &panel.caption);
+    }
+    save(&img, out)
+}
+
 /// Renders the same regions of one world at several edit resolutions, magnified to equal size.
 pub(crate) fn render_resolution_sheet(
     title: &str,
-    levels: &[LayoutMaps],
+    levels: &[&Grid<f32>],
     centers: &[(f64, f64)],
     out: &Path,
 ) -> Result<()> {
@@ -278,8 +384,7 @@ pub(crate) fn render_resolution_sheet(
         "EACH ROW SHOWS ONE REGION AT INCREASING RESOLUTION",
     );
     for (row, &(lat0, lon0)) in centers.iter().enumerate() {
-        for (col, maps) in levels.iter().enumerate() {
-            let elev = &maps.base_elevation_m;
+        for (col, elev) in levels.iter().enumerate() {
             let label = format!(
                 "{}X{} AROUND {lat0:.0} {lon0:.0}",
                 elev.width(),
@@ -293,7 +398,7 @@ pub(crate) fn render_resolution_sheet(
                     let v = 0.5 - (f64::from(py) + 0.5) / f64::from(MAP_H);
                     let lat = (lat0 + v * SPAN_DEG * 0.5).clamp(-89.9, 89.9);
                     let (sx, sy) = elev.nearest_cell(lat, lon0 + u * SPAN_DEG);
-                    let color = cell_color(SheetKind::Coasts, maps, sx, sy);
+                    let color = shaded_relief(elev, sx, sy);
                     img.put_pixel(ox + px, oy + py, color);
                 }
             }

@@ -8,6 +8,8 @@ use super::*;
 const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
 /// Crust thickness change (`km`) that the steepest natural slope stays below over 10 cm.
 const MAX_JUMP_KM: f64 = 0.001;
+/// The same for height, including the sea floor's ridges and trenches (`m`).
+const MAX_JUMP_M: f64 = 0.2;
 
 fn world(archetype: Archetype, seed: u64) -> TectonicWorld {
     generate(TectonicParams {
@@ -76,6 +78,8 @@ fn crust_has_no_seams() {
         let world = world(archetype, 1);
         let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 24);
         assert!(jump < MAX_JUMP_KM, "{archetype:?}: {jump} km jump");
+        let jump = largest_jump(|p| world.elevation_m(&world.sample(p, FINE)), 24);
+        assert!(jump < MAX_JUMP_M, "{archetype:?}: {jump} m jump");
     }
 }
 

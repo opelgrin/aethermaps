@@ -11,8 +11,8 @@
 //!    floats above the sea level that meets the requested ocean share.
 //!
 //! Every step works on unit vectors, never on raster cells, and natural irregularity is applied to
-//! outlines and crust thickness rather than to the resulting height. Mountains, erosion, and ocean
-//! depth detail are not modelled here.
+//! outlines and crust thickness rather than to the resulting height. Mountain growth, erosion, and
+//! flooding then run on grids (`relief`).
 
 mod boundaries;
 mod crust;
@@ -22,6 +22,8 @@ mod params;
 mod plates;
 mod provinces;
 mod random;
+mod relief;
+mod seafloor;
 mod sphere;
 #[cfg(test)]
 mod tests;
@@ -36,12 +38,14 @@ pub use boundaries::BoundarySegment;
 pub use layout::{Craton, Fragment, Hotspot, Plate, PlateLayout, Suture, Warping};
 pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
+pub use relief::ReliefMaps;
 pub use sphere::Rotation;
 
 use boundaries::{InfluenceField, trace_boundaries};
 use crust::{OutlineWarp, fragment_margin};
 use plates::PlateMap;
 use provinces::{Column, CrustColumn};
+use seafloor::Seafloor;
 use sphere::{SphereMesh, Vec3, weighted_quantile};
 
 /// Quads per cube face when solving for sea level (about 60 km).
@@ -76,6 +80,7 @@ pub struct TectonicWorld {
     column: CrustColumn,
     segments: Vec<BoundarySegment>,
     influence: InfluenceField,
+    seafloor: Seafloor,
     sea_level_crust_km: f64,
 }
 
@@ -104,6 +109,7 @@ impl TectonicWorld {
         );
         let mut world = Self {
             influence: InfluenceField::new(&[], &[], &[], &plates, params.layout_seed, |_| 0.0),
+            seafloor: Seafloor::new(&segments),
             layout,
             globe,
             warp,
@@ -166,6 +172,12 @@ impl TectonicWorld {
             }
     }
 
+    /// Height (`m`) of the crust in `sample` relative to sea level, before erosion.
+    #[must_use]
+    pub fn elevation_m(&self, sample: &CrustSample) -> f64 {
+        self.base_elevation_m(sample.thickness_km) + sample.seabed_offset_m
+    }
+
     /// Plate at unit vector `p`.
     #[must_use]
     pub fn plate_at(&self, p: [f64; 3]) -> usize {
@@ -178,33 +190,45 @@ impl TectonicWorld {
         if width == 0 || height == 0 {
             return Err(EngineError::InvalidDimensions { width, height });
         }
-        let min_wavelength_rad = 2.0 * std::f64::consts::PI / height as f64;
-        let cells: Vec<(f32, f32, u8, u8)> = (0..width * height)
-            .into_par_iter()
-            .map(|i| {
-                let lat = lat_deg_for_row(i / width, height).to_radians();
-                let lon = lon_deg_for_col(i % width, width).to_radians();
-                let p = SphericalNoise::unit_sphere(lat, lon);
-                let sample = self.sample(p, min_wavelength_rad);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "parameter bounds keep the plate count below 20"
-                )]
-                let plate = self.plate_at(p) as u8;
-                (
-                    to_f32(self.base_elevation_m(sample.thickness_km)),
-                    to_f32(sample.thickness_km),
-                    sample.province as u8,
-                    plate,
-                )
-            })
-            .collect();
+        let samples = self.sample_grid(width, height);
+        let plate = |i: usize| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "parameter bounds keep the plate count below 20"
+            )]
+            let plate = self.plate_at(cell_center(i, width, height)) as u8;
+            plate
+        };
+        let map = |value: fn(&Self, &CrustSample) -> f64| {
+            Grid::from_vec(
+                width,
+                height,
+                samples.par_iter().map(|s| to_f32(value(self, s))).collect(),
+            )
+        };
         Ok(LayoutMaps {
-            base_elevation_m: column_grid(&cells, width, height, |c| c.0)?,
-            crust_thickness_km: column_grid(&cells, width, height, |c| c.1)?,
-            province: column_grid(&cells, width, height, |c| c.2)?,
-            plate: column_grid(&cells, width, height, |c| c.3)?,
+            base_elevation_m: map(Self::elevation_m)?,
+            crust_thickness_km: map(|_, s| s.thickness_km)?,
+            province: Grid::from_vec(
+                width,
+                height,
+                samples.iter().map(|s| s.province as u8).collect(),
+            )?,
+            plate: Grid::from_vec(
+                width,
+                height,
+                (0..width * height).into_par_iter().map(plate).collect(),
+            )?,
         })
+    }
+
+    /// Crust at every cell center, with irregularity down to two cells.
+    fn sample_grid(&self, width: usize, height: usize) -> Vec<CrustSample> {
+        let min_wavelength_rad = 2.0 * std::f64::consts::PI / height as f64;
+        (0..width * height)
+            .into_par_iter()
+            .map(|i| self.sample(cell_center(i, width, height), min_wavelength_rad))
+            .collect()
     }
 
     fn sample_untilted(&self, p: Vec3, min_wavelength_rad: f64) -> CrustSample {
@@ -212,7 +236,13 @@ impl TectonicWorld {
         let ragged = self.warp.refine(p, p, min_wavelength_rad);
         let effect = self.influence.at(ragged);
         let column = self.crust_column(p, effect.active_margin, min_wavelength_rad);
-        self.column.finish(&column, &effect, p, min_wavelength_rad)
+        let floor_lift_m = if column.continental() < 1.0 {
+            self.seafloor.lift_m(p)
+        } else {
+            0.0
+        };
+        self.column
+            .finish(&column, &effect, floor_lift_m, p, min_wavelength_rad)
     }
 
     /// Continental column at `p`, or ocean floor where there is none.
@@ -254,17 +284,20 @@ impl TectonicWorld {
         let samples: Vec<(f64, f64)> = mesh
             .cells()
             .par_iter()
-            .map(|&(p, w)| (self.sample_untilted(p, min_wavelength_rad).thickness_km, w))
+            .map(|&(p, w)| {
+                let sample = self.sample_untilted(p, min_wavelength_rad);
+                // Crust that would float at the same height without the sea-floor offset.
+                let level_km = sample.thickness_km + sample.seabed_offset_m / SEABED_M_PER_KM;
+                (level_km, w)
+            })
             .collect();
         weighted_quantile(samples, ocean_fraction)
     }
 }
 
-fn column_grid<T>(
-    cells: &[(f32, f32, u8, u8)],
-    width: usize,
-    height: usize,
-    pick: impl Fn(&(f32, f32, u8, u8)) -> T,
-) -> Result<Grid<T>, EngineError> {
-    Grid::from_vec(width, height, cells.iter().map(pick).collect())
+/// Unit vector to the center of cell `i`.
+fn cell_center(i: usize, width: usize, height: usize) -> Vec3 {
+    let lat = lat_deg_for_row(i / width, height).to_radians();
+    let lon = lon_deg_for_col(i % width, width).to_radians();
+    SphericalNoise::unit_sphere(lat, lon)
 }

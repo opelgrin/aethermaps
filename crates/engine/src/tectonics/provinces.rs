@@ -32,15 +32,23 @@ const FORELAND_KM: f64 = 2.6;
 /// Thickness added by a hotspot swell (`km`).
 const SWELL_KM: f64 = 1.6;
 /// Thinning along the axis of an active continental rift (`km`).
-const RIFT_KM: f64 = 2.6;
+const RIFT_KM: f64 = 2.0;
 /// Uplift of rift shoulders (`km`).
-const RIFT_SHOULDER_KM: f64 = 1.6;
+const RIFT_SHOULDER_KM: f64 = 4.5;
 /// Distance over which crust thins towards the edge of an active margin (`km`).
 const ACTIVE_TAPER_KM: f64 = 150.0;
 /// Half-width of an old mountain belt (`rad`).
 const SUTURE_REACH_RAD: f64 = km_to_rad(420.0);
 /// Half-width of a rift valley (`rad`).
-const RIFT_REACH_RAD: f64 = km_to_rad(130.0);
+const RIFT_REACH_RAD: f64 = km_to_rad(115.0);
+/// Depth of a fully developed trench below the surrounding floor (`m`).
+const TRENCH_M: f64 = 4_200.0;
+/// Depth of a sheared trough along a sliding boundary at sea (`m`).
+const FRACTURE_ZONE_M: f64 = 900.0;
+/// Thinning along a sliding boundary on land (`km`).
+const FAULT_VALLEY_KM: f64 = 3.0;
+/// Share of present mountain crust that is still being added while the relief forms.
+const GROWING_SHARE: f64 = 0.6;
 
 /// Upper bound on the blocks of one fragment, set by the `craton_count` range.
 const MAX_BLOCKS: usize = 32;
@@ -118,6 +126,10 @@ impl Province {
 pub struct CrustSample {
     /// Crust thickness (`km`).
     pub thickness_km: f64,
+    /// Part of the thickness that plates are still building today (`km`).
+    pub growing_km: f64,
+    /// Height of the sea floor relative to old, undisturbed floor (`m`); fades out on continents.
+    pub seabed_offset_m: f64,
     /// Province.
     pub province: Province,
     /// Time since the crust was last formed or deformed (`Ma`).
@@ -296,6 +308,7 @@ impl CrustColumn {
         &self,
         column: &Column,
         effect: &Influence,
+        floor_lift_m: f64,
         p: Vec3,
         min_wavelength_rad: f64,
     ) -> CrustSample {
@@ -310,18 +323,27 @@ impl CrustColumn {
             * (volcanic_km / 14.0).min(1.0);
         let collision = 1.0 - (-1.3 * effect.collision).exp();
         let plateau = 1.0 - (-effect.plateau).exp();
+        let trench = 1.0 - (-effect.trench).exp();
+        let fault = 1.0 - (-effect.fault).exp();
         let foreland = (1.0 - (-effect.foreland).exp()) * column.inland;
         let thickness_km = column.thickness_km
             + volcanic_km
             + ragged
             + SWELL_KM * effect.swell
             + (COLLISION_KM * collision + PLATEAU_KM * plateau) * c
-            - FORELAND_KM * foreland;
+            - FORELAND_KM * foreland
+            - FAULT_VALLEY_KM * fault * c;
+        let growing_km =
+            GROWING_SHARE * c * (ARC_KM * arc + COLLISION_KM * collision + PLATEAU_KM * plateau);
+        let seabed_offset_m =
+            (floor_lift_m - TRENCH_M * trench - FRACTURE_ZONE_M * fault) * (1.0 - c);
         let interior = &column.interior;
         let province = classify(column, effect, [arc, volcano, collision, plateau, foreland]);
         let deformed = (arc + collision).min(1.0) * c;
         CrustSample {
             thickness_km: thickness_km.max(0.5 * OCEANIC_CRUST_KM),
+            growing_km,
+            seabed_offset_m,
             province,
             age_ma: if c > 0.5 {
                 interior.age_ma * (1.0 - deformed) + 40.0 * deformed

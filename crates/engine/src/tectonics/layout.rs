@@ -376,7 +376,7 @@ fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Ve
                 cratons: [a, b],
                 age_ma,
                 // Roots thin with age as erosion and rebound wear the belt down.
-                root_km: rng.range(7.0, 11.0) * (-age_ma / 900.0).exp(),
+                root_km: rng.range(9.0, 14.0) * (-age_ma / 900.0).exp(),
                 opening: 0.0,
             });
         }
@@ -416,7 +416,7 @@ fn warp_interiors(shapes: &[FragmentShape], rng: &mut Rng) -> Vec<Warping> {
                 thickness_km: if is_basin {
                     rng.range(-4.5, -2.0)
                 } else {
-                    rng.range(2.5, 6.0)
+                    rng.range(4.0, 9.0)
                 },
             });
             remaining -= 1.0;

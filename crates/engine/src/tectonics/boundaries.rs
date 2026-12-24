@@ -142,6 +142,10 @@ pub(super) struct Influence {
     pub(super) foreland: f64,
     /// Nearness to a coast above a sinking plate.
     pub(super) active_margin: f64,
+    /// Sea floor bent down where a plate sinks.
+    pub(super) trench: f64,
+    /// Crust sheared along a boundary whose plates slide past each other.
+    pub(super) fault: f64,
     /// Individual arc and hotspot volcanoes.
     pub(super) volcano: f64,
     /// Broad swell under a hotspot.
@@ -155,6 +159,8 @@ enum Effect {
     Plateau,
     Foreland,
     ActiveMargin,
+    Trench,
+    Fault,
     Volcano,
     Swell,
 }
@@ -195,6 +201,8 @@ const fn profile(offset_km: f64, reach_km: f64, effect: Effect) -> Profile {
 const ARC: Profile = profile(210.0, 230.0, Effect::Arc);
 const ACTIVE_MARGIN: Profile = profile(100.0, 700.0, Effect::ActiveMargin);
 const ARC_FORELAND: Profile = profile(640.0, 380.0, Effect::Foreland);
+const TRENCH: Profile = profile(-60.0, 130.0, Effect::Trench);
+const FAULT: Profile = profile(0.0, 110.0, Effect::Fault);
 const COLLISION: Profile = profile(40.0, 420.0, Effect::Collision);
 const COLLISION_PLATEAU: Profile = profile(520.0, 750.0, Effect::Plateau);
 const COLLISION_FORELAND: Profile = profile(-480.0, 380.0, Effect::Foreland);
@@ -240,6 +248,8 @@ impl InfluenceField {
                 Effect::Plateau => &mut sum.plateau,
                 Effect::Foreland => &mut sum.foreland,
                 Effect::ActiveMargin => &mut sum.active_margin,
+                Effect::Trench => &mut sum.trench,
+                Effect::Fault => &mut sum.fault,
                 Effect::Volcano => &mut sum.volcano,
                 Effect::Swell => &mut sum.swell,
             } += value;
@@ -305,6 +315,13 @@ fn closing_strength(convergence_cm_yr: f64) -> f64 {
     1.6 * x / (0.6 + x)
 }
 
+/// Dimensionless sliding rate, fading where the plates also close or part.
+fn sliding_strength(s: &BoundarySegment) -> f64 {
+    let shear = s.shear_cm_yr;
+    let across = s.convergence_cm_yr / RATE_SOFTNESS_CM_YR;
+    shear / (shear + REFERENCE_RATE_CM_YR) / (1.0 + 0.1 * across * across)
+}
+
 /// How far an arc has grown (`0.0` = submerged seamounts, above `1.0` = large islands).
 ///
 /// Real arcs swell and thin along strike with the age and sediment supply of the sinking plate.
@@ -349,9 +366,7 @@ fn segment_bumps(
     is_continent: &impl Fn(Vec3) -> f64,
 ) -> Vec<Bump> {
     let strength = closing_strength(s.convergence_cm_yr);
-    if strength < 1.0e-4 {
-        return Vec::new();
-    }
+    let sliding = sliding_strength(s);
     let middle = s.middle();
     let normal = overriding_normal(s, plates, seed);
     let probe = |km: f64| is_continent(walk(middle, normal, km_to_rad(km)));
@@ -365,6 +380,8 @@ fn segment_bumps(
         (ARC, sinking * maturity),
         (ACTIVE_MARGIN, sinking),
         (ARC_FORELAND, sinking * over),
+        (TRENCH, sinking),
+        (FAULT, sliding),
         (COLLISION, pressing),
         (COLLISION_PLATEAU, pressing),
         (COLLISION_FORELAND, pressing),
