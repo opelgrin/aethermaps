@@ -84,6 +84,21 @@ fn crust_has_no_seams() {
 }
 
 #[test]
+fn volcanic_islands_have_thinner_crust_than_continents() {
+    let world = world(Archetype::Oceanic, 1);
+    let mut rng = Rng::new(3, 3);
+    let thickest = (0..40_000)
+        .map(|_| world.sample(rng.point(), FINE))
+        .filter(|s| s.province == Province::Volcanic && s.growing_km == 0.0)
+        .map(|s| s.thickness_km)
+        .fold(0.0, f64::max);
+    assert!(
+        (25.0..42.0).contains(&thickest),
+        "island crust reaches {thickest} km"
+    );
+}
+
+#[test]
 fn ocean_share_matches_the_request() {
     let requests = [0.45, 0.60, 0.70, 0.80, 0.90];
     for (archetype, ocean_fraction) in Archetype::ALL.into_iter().zip(requests) {

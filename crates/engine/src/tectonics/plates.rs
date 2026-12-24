@@ -5,10 +5,17 @@ use super::drift::MovedFragment;
 use super::layout::{Craton, Fragment, Plate, PlateLayout};
 use super::params::TectonicParams;
 use super::random::Rng;
-use super::sphere::{RADIUS_KM, Rotation, Vec3, angle, cross, km_to_rad, tangent_towards, unit};
+use super::sphere::{
+    RADIUS_KM, Rotation, Vec3, angle, cross, dot, km_to_rad, tangent_towards, unit,
+};
+use crate::math::smoothstep;
 
-/// Closest an ocean plate comes to a continent: where the trench sits off an active coast.
+/// Closest an ocean plate comes to a continent: where the trench sits off a coast that is pushed
+/// against it.
 const TRENCH_OFFSET_RAD: f64 = km_to_rad(80.0);
+/// Extra distance to the trench where the continent draws back. The heavy sinking plate then pulls
+/// the trench out to sea, and a new basin opens behind an island arc (Japan, the Marianas).
+const BACK_ARC_RAD: f64 = km_to_rad(750.0);
 /// Ocean plates with less open water than this around their center are not created.
 const MIN_OCEAN_PLATE_RAD: f64 = km_to_rad(700.0);
 /// Upper bound on how far the layout-scale outline warp moves a point (`rad`).
@@ -21,6 +28,8 @@ struct PlacedFragment {
     plate: Option<usize>,
     cap_center: Vec3,
     cap_radius_rad: f64,
+    /// Rotation vector of its plate (`rad/Myr`).
+    angular_velocity: Vec3,
 }
 
 /// Assigns every point on the sphere to a plate.
@@ -45,6 +54,11 @@ impl PlateMap {
             warp,
             &layout.fragments,
         );
+        for fragment in &mut map.fragments {
+            if let Some(plate) = fragment.plate {
+                fragment.angular_velocity = layout.plates[plate].angular_velocity;
+            }
+        }
         for (plate, p) in layout.plates.iter().enumerate() {
             if let Some((center, radius)) = p.ocean_cap {
                 map.ocean.push((plate, center, radius));
@@ -75,6 +89,7 @@ impl PlateMap {
                     plate: f.plate,
                     cap_center: f.rotation.apply(center),
                     cap_radius_rad: reach + rim + COARSE_WARP_BOUND_RAD,
+                    angular_velocity: [0.0; 3],
                 }
             })
             .collect();
@@ -93,18 +108,17 @@ impl PlateMap {
         angle(p, f.cap_center) - f.cap_radius_rad
     }
 
-    /// Nearest continent as `(signed distance in rad, plate)`; negative distances are inside.
+    /// Nearest continent as `(signed distance in rad, fragment)`; negative distances are inside.
     fn nearest_crust(&self, p: Vec3) -> (f64, usize) {
         let mut best = (f64::INFINITY, 0);
         for (i, f) in self.fragments.iter().enumerate() {
-            let Some(plate) = f.plate else { continue };
-            if self.fragment_gap(i, p) >= best.0 {
+            if f.plate.is_none() || self.fragment_gap(i, p) >= best.0 {
                 continue;
             }
             let q = self.warp.coarse(f.rotation.apply_inverse(p));
             let distance = -fragment_margin(&self.cratons, self.rim, i, q);
             if distance < best.0 {
-                best = (distance, plate);
+                best = (distance, i);
             }
         }
         best
@@ -112,7 +126,8 @@ impl PlateMap {
 
     /// Plate at `p`.
     pub(super) fn plate_at(&self, p: Vec3) -> usize {
-        let (crust_distance, crust_plate) = self.nearest_crust(p);
+        let (crust_distance, nearest) = self.nearest_crust(p);
+        let continent = &self.fragments[nearest];
         let q = self.warp.coarse(p);
         let ocean = self
             .ocean
@@ -120,10 +135,31 @@ impl PlateMap {
             .map(|&(plate, center, radius)| (angle(q, center) - radius, plate))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         match ocean {
-            Some((d, plate)) if d.max(TRENCH_OFFSET_RAD) < crust_distance => plate,
-            _ => crust_plate,
+            Some((d, plate)) if d.max(trench_offset_rad(continent, p)) < crust_distance => plate,
+            _ => continent.plate.unwrap_or(0),
         }
     }
+}
+
+/// Distance (`rad`) from a continent's crust to a trench at `p`.
+fn trench_offset_rad(continent: &PlacedFragment, p: Vec3) -> f64 {
+    let outward = tangent_towards(p, continent.cap_center).map(|c| -c);
+    let advance = dot(velocity_cm_yr(continent.angular_velocity, p), outward);
+    TRENCH_OFFSET_RAD + BACK_ARC_RAD * (1.0 - trench_squeeze(advance))
+}
+
+/// Velocity (`cm/yr`) over the mantle of a plate at `p`.
+pub(super) fn velocity_cm_yr(angular_velocity: Vec3, p: Vec3) -> Vec3 {
+    cross(angular_velocity, p).map(|c| c * RADIUS_KM / 10.0)
+}
+
+/// How strongly a plate is squeezed at a trench it approaches at `advance_cm_yr` (`0.0..=1.0`).
+///
+/// Trenches move little over the mantle, so the overriding plate's own motion decides whether its
+/// edge is shortened into mountains or stretched (Heuret & Lallemand 2005). The closing speed only
+/// tells how fast the other plate sinks.
+pub(super) fn trench_squeeze(advance_cm_yr: f64) -> f64 {
+    smoothstep(-0.5, 2.5, advance_cm_yr)
 }
 
 /// Converts a plate speed (`cm/yr`) to an angular rate (`rad/Myr`).

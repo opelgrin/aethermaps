@@ -107,9 +107,10 @@ impl TectonicWorld {
             [tilt_axis.cos(), tilt_axis.sin(), 0.0],
             f64::from(params.globe_tilt_deg).to_radians(),
         );
+        let seafloor = Seafloor::new(&segments);
         let mut world = Self {
-            influence: InfluenceField::new(&[], &[], &[], &plates, params.layout_seed, |_| 0.0),
-            seafloor: Seafloor::new(&segments),
+            influence: InfluenceField::default(),
+            seafloor,
             layout,
             globe,
             warp,
@@ -123,6 +124,7 @@ impl TectonicWorld {
             &world.layout.plates,
             &world.layout.hotspots,
             &world.plates,
+            &world.seafloor,
             params.layout_seed,
             |p| world.crust_column(p, 0.0, 0.03).continental(),
         );

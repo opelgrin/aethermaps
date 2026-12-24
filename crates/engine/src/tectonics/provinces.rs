@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::smoothstep;
+use crate::math::{smoothstep, softplus_pos};
 use crate::noise::SphericalNoise;
 
 use super::boundaries::Influence;
@@ -23,6 +23,13 @@ const SHIELD_KM: f64 = 2.2;
 const ARC_KM: f64 = 19.0;
 /// Thickness added by a single large volcano (`km`).
 const VOLCANO_KM: f64 = 27.0;
+/// Thickness (`km`) beyond which the root of volcanic crust turns denser than the mantle and starts to
+/// sink away, so island arcs stay thinner than continents (Jull & Kelemen 2001).
+const DENSE_ROOT_KM: f64 = 30.0;
+/// Share of any further thickening that is lost with the root.
+const ROOT_LOSS: f64 = 0.75;
+/// Thickness range over which the loss sets in (`km`).
+const ROOT_SOFTNESS_KM: f64 = 1.5;
 /// Thickness added where continents press together (`km`).
 const COLLISION_KM: f64 = 20.0;
 /// Thickness added behind a collision (`km`).
@@ -333,6 +340,8 @@ impl CrustColumn {
             + (COLLISION_KM * collision + PLATEAU_KM * plateau) * c
             - FORELAND_KM * foreland
             - FAULT_VALLEY_KM * fault * c;
+        let lost_root_km = ROOT_LOSS * softplus_pos(thickness_km - DENSE_ROOT_KM, ROOT_SOFTNESS_KM);
+        let thickness_km = thickness_km - lost_root_km * (1.0 - c);
         let growing_km =
             GROWING_SHARE * c * (ARC_KM * arc + COLLISION_KM * collision + PLATEAU_KM * plateau);
         let seabed_offset_m =

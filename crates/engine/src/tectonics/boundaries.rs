@@ -5,12 +5,13 @@
 
 use rayon::prelude::*;
 
-use crate::math::softplus_pos;
+use crate::math::{smoothstep, softplus_pos};
 use crate::noise::SphericalNoise;
 
 use super::layout::{Hotspot, Plate};
-use super::plates::PlateMap;
+use super::plates::{PlateMap, trench_squeeze, velocity_cm_yr};
 use super::random::{Fractal, Rng};
+use super::seafloor::Seafloor;
 use super::sphere::{
     RADIUS_KM, Rotation, SphereMesh, Vec3, angle, cross, dot, km_to_rad, norm, sub, unit, walk,
 };
@@ -175,7 +176,7 @@ struct Bump {
 }
 
 /// All bumps, indexed by position.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct InfluenceField {
     bumps: Vec<Bump>,
     bins: Vec<Vec<u32>>,
@@ -198,14 +199,77 @@ const fn profile(offset_km: f64, reach_km: f64, effect: Effect) -> Profile {
     }
 }
 
-const ARC: Profile = profile(210.0, 230.0, Effect::Arc);
 const ACTIVE_MARGIN: Profile = profile(100.0, 700.0, Effect::ActiveMargin);
-const ARC_FORELAND: Profile = profile(640.0, 380.0, Effect::Foreland);
 const TRENCH: Profile = profile(-60.0, 130.0, Effect::Trench);
 const FAULT: Profile = profile(0.0, 110.0, Effect::Fault);
 const COLLISION: Profile = profile(40.0, 420.0, Effect::Collision);
 const COLLISION_PLATEAU: Profile = profile(520.0, 750.0, Effect::Plateau);
 const COLLISION_FORELAND: Profile = profile(-480.0, 380.0, Effect::Foreland);
+
+/// Shape of the arc above a sinking plate.
+///
+/// Young floor is warm and light. It slides in at a shallow angle and drags on the plate above, so
+/// melting starts farther inland and shortening reaches deep into the continent (western North
+/// America). Old floor sinks steeply below a narrow arc.
+struct Subduction {
+    /// Unit normal pointing onto the overriding plate.
+    normal: Vec3,
+    /// Distance from the trench to the volcanoes (`km`).
+    arc_km: f64,
+    /// Half-width of the arc (`km`).
+    reach_km: f64,
+    /// Shortening of the overriding plate (`0.0..=1.0`).
+    squeeze: f64,
+}
+
+impl Subduction {
+    fn new(s: &BoundarySegment, plates: &[Plate], seed: u64, seafloor: &Seafloor) -> Self {
+        const STEEP_ARC_KM: f64 = 200.0;
+        const STEEP_REACH_KM: f64 = 220.0;
+        /// Extra distance and half-width above the youngest, flattest slabs.
+        const FLAT_KM: f64 = 280.0;
+        let middle = s.middle();
+        let second = second_overrides(s.plates, plates, seed);
+        let normal = if second {
+            s.normal
+        } else {
+            s.normal.map(|c| -c)
+        };
+        let overriding = &plates[s.plates[usize::from(second)]];
+        let advance = -dot(velocity_cm_yr(overriding.angular_velocity, middle), normal);
+        let sinking_age = seafloor.age_myr(walk(middle, normal, km_to_rad(-100.0)));
+        let flat = 1.0 - smoothstep(15.0, 90.0, sinking_age);
+        Self {
+            normal,
+            arc_km: STEEP_ARC_KM + FLAT_KM * flat,
+            reach_km: STEEP_REACH_KM + FLAT_KM * flat,
+            squeeze: trench_squeeze(advance),
+        }
+    }
+
+    /// Effects of this trench with their amounts. `over` tells how continental the overriding
+    /// crust is.
+    fn effects(&self, sinking: f64, maturity: f64, over: f64) -> [(Profile, f64); 4] {
+        /// Share of a continental range that magma alone builds, without shortening.
+        const MAGMATIC_SHARE: f64 = 0.3;
+        let shortened = MAGMATIC_SHARE + (1.0 - MAGMATIC_SHARE) * self.squeeze;
+        let growth = over * shortened + (1.0 - over);
+        let inland =
+            |km: f64, reach_km: f64, effect: Effect| profile(self.arc_km + km, reach_km, effect);
+        [
+            (
+                inland(0.0, self.reach_km, Effect::Arc),
+                sinking * maturity * growth,
+            ),
+            (
+                inland(self.reach_km + 210.0, 380.0, Effect::Foreland),
+                sinking * over * self.squeeze,
+            ),
+            (ACTIVE_MARGIN, sinking),
+            (TRENCH, sinking),
+        ]
+    }
+}
 
 impl InfluenceField {
     /// Collects the bumps of every boundary and hotspot. `is_continent` tells how continental the
@@ -215,14 +279,20 @@ impl InfluenceField {
         plates: &[Plate],
         hotspots: &[Hotspot],
         map: &PlateMap,
+        seafloor: &Seafloor,
         layout_seed: u64,
         is_continent: impl Fn(Vec3) -> f64 + Sync,
     ) -> Self {
         let mut bumps: Vec<Bump> = segments
             .par_iter()
-            .flat_map_iter(|s| segment_bumps(s, plates, layout_seed, &is_continent))
+            .flat_map_iter(|s| {
+                let trench = Subduction::new(s, plates, layout_seed, seafloor);
+                segment_bumps(s, &trench, layout_seed, &is_continent)
+            })
             .collect();
-        bumps.extend(arc_volcanoes(segments, plates, layout_seed, &is_continent));
+        bumps.extend(arc_volcanoes(segments, layout_seed, &is_continent, |s| {
+            Subduction::new(s, plates, layout_seed, seafloor)
+        }));
         for (i, hotspot) in hotspots.iter().enumerate() {
             let mut rng = Rng::new(layout_seed, 100 + i as u64);
             bumps.extend(hotspot_chain(hotspot, plates, map, &mut rng));
@@ -350,48 +420,32 @@ fn second_overrides(sides: [usize; 2], plates: &[Plate], seed: u64) -> bool {
     }
 }
 
-/// Unit normal pointing onto the overriding plate.
-fn overriding_normal(s: &BoundarySegment, plates: &[Plate], seed: u64) -> Vec3 {
-    if second_overrides(s.plates, plates, seed) {
-        s.normal
-    } else {
-        s.normal.map(|c| -c)
-    }
-}
-
 fn segment_bumps(
     s: &BoundarySegment,
-    plates: &[Plate],
+    trench: &Subduction,
     seed: u64,
     is_continent: &impl Fn(Vec3) -> f64,
 ) -> Vec<Bump> {
     let strength = closing_strength(s.convergence_cm_yr);
-    let sliding = sliding_strength(s);
     let middle = s.middle();
-    let normal = overriding_normal(s, plates, seed);
-    let probe = |km: f64| is_continent(walk(middle, normal, km_to_rad(km)));
+    let probe = |km: f64| is_continent(walk(middle, trench.normal, km_to_rad(km)));
     let (over, under) = (probe(200.0), probe(-200.0));
-    let sinking = strength * (1.0 - under);
     let pressing = strength * under * over;
-
     let maturity = arc_maturity(middle, seed);
 
     [
-        (ARC, sinking * maturity),
-        (ACTIVE_MARGIN, sinking),
-        (ARC_FORELAND, sinking * over),
-        (TRENCH, sinking),
-        (FAULT, sliding),
+        (FAULT, sliding_strength(s)),
         (COLLISION, pressing),
         (COLLISION_PLATEAU, pressing),
         (COLLISION_FORELAND, pressing),
     ]
     .into_iter()
+    .chain(trench.effects(strength * (1.0 - under), maturity, over))
     .filter(|&(_, amount)| amount > 1.0e-4)
     .map(|(p, amount)| {
         let reach_rad = km_to_rad(p.reach_km);
         Bump {
-            center: walk(middle, normal, km_to_rad(p.offset_km)),
+            center: walk(middle, trench.normal, km_to_rad(p.offset_km)),
             reach_rad,
             // Integrating the bump along a straight boundary gives `reach * 32 / 35`.
             weight: amount * s.length_rad() / (reach_rad * 32.0 / 35.0),
@@ -404,9 +458,9 @@ fn segment_bumps(
 /// Scatters separate volcanoes along arcs, so island arcs are chains instead of walls.
 fn arc_volcanoes(
     segments: &[BoundarySegment],
-    plates: &[Plate],
     seed: u64,
     is_continent: &impl Fn(Vec3) -> f64,
+    subduction: impl Fn(&BoundarySegment) -> Subduction,
 ) -> Vec<Bump> {
     /// Mean spacing of volcanic centers along strike (`rad`).
     const SPACING_RAD: f64 = km_to_rad(115.0);
@@ -420,9 +474,13 @@ fn arc_volcanoes(
         if !hit {
             continue;
         }
-        let normal = overriding_normal(s, plates, seed);
-        let center = walk(s.middle(), normal, km_to_rad(ARC.offset_km + across_km));
-        let under = is_continent(walk(s.middle(), normal, km_to_rad(-200.0)));
+        let trench = subduction(s);
+        let center = walk(
+            s.middle(),
+            trench.normal,
+            km_to_rad(trench.arc_km + across_km),
+        );
+        let under = is_continent(walk(s.middle(), trench.normal, km_to_rad(-200.0)));
         let maturity = arc_maturity(s.middle(), seed);
         let weight = closing_strength(s.convergence_cm_yr) * (1.0 - under) * maturity * size * 1.8;
         if weight > 0.05 {
@@ -481,6 +539,58 @@ mod tests {
         for (i, (center, _)) in SphereMesh::new(INDEX_MESH_N).cells().iter().enumerate() {
             assert_eq!(bin_of(*center), i);
         }
+    }
+
+    /// Amounts of `[arc, foreland]` crust and the arc's distance from a trench beside a continent
+    /// that moves towards it at `advance_cm_yr`, while the plates close at 6 cm/yr.
+    fn coast_beside_trench(advance_cm_yr: f64, seafloor: &Seafloor) -> ([f64; 2], f64) {
+        let rate = |cm_yr: f64| [0.0, 0.0, cm_yr * 10.0 / RADIUS_KM];
+        // The trench runs north-south at 0° E, with the continent to its east.
+        let plates = [
+            Plate {
+                angular_velocity: rate(-advance_cm_yr),
+                ocean_cap: None,
+            },
+            Plate {
+                angular_velocity: rate(6.0 - advance_cm_yr),
+                ocean_cap: Some(([1.0, 0.0, 0.0], 0.5)),
+            },
+        ];
+        let segment = BoundarySegment {
+            ends: [unit([1.0, 0.0, -0.01]), unit([1.0, 0.0, 0.01])],
+            plates: [0, 1],
+            convergence_cm_yr: 6.0,
+            shear_cm_yr: 0.0,
+            normal: [0.0, -1.0, 0.0],
+        };
+        let trench = Subduction::new(&segment, &plates, 1, seafloor);
+        assert!(trench.normal[1] > 0.99, "the ocean plate must sink");
+        let [arc, foreland, ..] = trench.effects(1.0, 1.0, 1.0);
+        ([arc.1, foreland.1], trench.arc_km)
+    }
+
+    #[test]
+    fn coasts_rise_only_where_the_continent_pushes_on_the_trench() {
+        let old_floor = Seafloor::new(&[]);
+        let ([pushed, pushed_foreland], _) = coast_beside_trench(3.0, &old_floor);
+        let ([drawn_back, no_foreland], _) = coast_beside_trench(-2.0, &old_floor);
+        assert!(pushed > 0.95 && pushed_foreland > 0.95);
+        assert!(drawn_back < 0.35 * pushed, "still builds {drawn_back}");
+        assert!(no_foreland < 1.0e-9);
+    }
+
+    #[test]
+    fn young_floor_puts_the_range_farther_inland() {
+        let ridge = Seafloor::new(&[BoundarySegment {
+            ends: [unit([1.0, -0.05, -0.1]), unit([1.0, -0.05, 0.1])],
+            plates: [1, 2],
+            convergence_cm_yr: -8.0,
+            shear_cm_yr: 0.0,
+            normal: [0.0, 1.0, 0.0],
+        }]);
+        let (_, young) = coast_beside_trench(3.0, &ridge);
+        let (_, old) = coast_beside_trench(3.0, &Seafloor::new(&[]));
+        assert!(young > old + 100.0, "{young} km against {old} km");
     }
 
     #[test]
