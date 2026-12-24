@@ -114,7 +114,7 @@ fn apply_stream_power_incision(
             eff_m[r]
         };
 
-        let area_u = geom.row_area_m2[u / geom.w];
+        let area_u = geom.cell_area_m2(u);
         sum_land_area_m2 += area_u;
 
         if h_u > h_r {
@@ -149,7 +149,7 @@ fn apply_alluvial_deposition(
 
     for &u_u32 in &scratch.flow.order {
         let u = u_u32 as usize;
-        let area_u = geom.row_area_m2[u / geom.w];
+        let area_u = geom.cell_area_m2(u);
         let incoming =
             f64::from(scratch.sediment_m3[u]) + f64::from(scratch.incised_m[u]) * area_u * dep_frac;
 
@@ -285,6 +285,32 @@ fn finalize_global_erosion(
     (mean_abs_delta_m, max_incision_m, max_deposition_m)
 }
 
+/// Carries the change of every merged cell over to the raster.
+fn apply_cell_changes(
+    eff_m: &mut [f32],
+    before_m: &[f32],
+    after_m: &[f32],
+    geom: &SphericalD8Geometry,
+    config: &GlobalErosionConfig,
+) {
+    let change_m: Vec<f64> = after_m
+        .iter()
+        .zip(before_m)
+        .map(|(&after, &before)| f64::from(after) - f64::from(before))
+        .collect();
+    eff_m.par_iter_mut().enumerate().for_each(|(idx, e)| {
+        let (cell, merged) = geom.cell_at(idx);
+        if merged == 1 {
+            *e = after_m[cell];
+        } else if !config.protect_ocean {
+            *e += to_f32(geom.interpolate(&change_m, idx));
+        } else if *e >= 0.0 {
+            // Land stays land where a merged cell straddles a shore.
+            *e = (*e + to_f32(geom.interpolate(&change_m, idx))).max(MIN_COAST_LAND_M.min(*e));
+        }
+    });
+}
+
 /// Runs a deterministic global hydraulic + thermal erosion pass on `sculpted_m` in place.
 ///
 /// Operates on effective elevation (`sculpted_m - sea_level_offset_m`), optionally weighting
@@ -315,17 +341,21 @@ pub fn erode_global(
         .map(|&s| s - sea_level_offset_m)
         .collect();
     let initial_eff_m = eff_m.clone();
+    let merge = |raster: &[f32]| geom.merge(raster).into_iter().map(to_f32).collect();
+    let mut cells_m: Vec<f32> = merge(&eff_m);
+    let initial_cells_m = cells_m.clone();
 
     let effective_rain = config.use_simulated_rain.then_some(rainfall_mm).flatten();
     let (rain_weights, used_simulated_rain) = build_rain_weights(&eff_m, &geom, effective_rain);
+    let rain_weights: Vec<f32> = merge(&rain_weights);
 
     let talus_tan = f64::from(config.talus_angle_deg).to_radians().tan();
     let creep_diffusivity_m2 = f64::from(config.thermal_strength) * THERMAL_DIFFUSIVITY_M2;
     let run_hydraulic = config.hydraulic_strength > 1.0e-4;
     let run_thermal = config.thermal_strength > 1.0e-4;
-    let mut scratch = ErosionScratch::new(geom.w * geom.h);
+    let mut scratch = ErosionScratch::new(geom.cell_count());
     let mut window = FlowWindow::new(&geom, VALLEY_WIDTH_M, |idx| {
-        !config.protect_ocean || initial_eff_m[idx] >= 0.0
+        !config.protect_ocean || initial_cells_m[idx] >= 0.0
     });
 
     for iter in 0..config.iterations {
@@ -341,7 +371,7 @@ pub fn erode_global(
 
         if run_hydraulic {
             step_fluvial_fastscape(
-                &mut eff_m,
+                &mut cells_m,
                 &geom,
                 &rain_weights,
                 config,
@@ -351,7 +381,7 @@ pub fn erode_global(
         }
         if run_thermal {
             step_thermal_talus(
-                &mut eff_m,
+                &mut cells_m,
                 &geom,
                 talus_tan,
                 creep_diffusivity_m2,
@@ -364,6 +394,8 @@ pub fn erode_global(
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
+
+    apply_cell_changes(&mut eff_m, &initial_cells_m, &cells_m, &geom, config);
 
     let (mean_abs_delta_m, max_incision_m, max_deposition_m) =
         finalize_global_erosion(sculpted_m, &eff_m, &initial_eff_m, sea_level_offset_m);

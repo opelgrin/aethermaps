@@ -25,6 +25,8 @@ pub(crate) struct FlowWindow {
     land_area_m2: Vec<f32>,
     /// Zonal window sums, reused between iterations.
     zonal_sums: Vec<f32>,
+    /// Result per raster cell, reused between iterations.
+    gathered_m2: Vec<f32>,
 }
 
 impl FlowWindow {
@@ -65,10 +67,11 @@ impl FlowWindow {
             row_half_cells,
             land_area_m2: Vec::new(),
             zonal_sums: vec![0.0; geom.w * geom.h],
+            gathered_m2: vec![0.0; geom.w * geom.h],
         };
         let mut land_area_m2 = vec![0.0; geom.w * geom.h];
         window.sum_into(geom, &mut land_area_m2, |idx| {
-            if is_land(idx) {
+            if is_land(geom.cell_at(idx).0) {
                 geom.row_area_m2[idx / geom.w]
             } else {
                 0.0
@@ -90,15 +93,18 @@ impl FlowWindow {
         receiver_dist_m: &[f32],
         gathered_m2: &mut [f32],
     ) {
-        self.sum_into(geom, gathered_m2, |idx| {
-            if receiver[idx] == NO_RECEIVER {
+        // The window works on the raster, over which a merged cell spreads its flow evenly.
+        let mut gathered = std::mem::take(&mut self.gathered_m2);
+        self.sum_into(geom, &mut gathered, |idx| {
+            let (cell, merged) = geom.cell_at(idx);
+            if receiver[cell] == NO_RECEIVER {
                 0.0
             } else {
-                f64::from(drainage_m2[idx]) * f64::from(receiver_dist_m[idx])
+                f64::from(drainage_m2[cell]) * f64::from(receiver_dist_m[cell]) / merged as f64
             }
         });
         let width_m = to_f32(self.width_m);
-        gathered_m2
+        gathered
             .par_iter_mut()
             .zip(&self.land_area_m2)
             .for_each(|(sum, &land_m2)| {
@@ -108,6 +114,10 @@ impl FlowWindow {
                     0.0
                 };
             });
+        for (out, mean) in gathered_m2.iter_mut().zip(geom.merge(&gathered)) {
+            *out = to_f32(mean);
+        }
+        self.gathered_m2 = gathered;
     }
 
     /// Sums `value(idx)` over the window around every cell, counting partly covered cells by their

@@ -51,6 +51,8 @@ pub(super) struct Rivers {
     above_sea_m: Vec<f32>,
     rain: Vec<f32>,
     gathered_m2: Vec<f32>,
+    /// Total height change of every cell so far (`m`).
+    carved_m: Vec<f64>,
 }
 
 impl Rivers {
@@ -63,7 +65,8 @@ impl Rivers {
         seed: u64,
         position: impl Fn(usize) -> Vec3 + Sync,
     ) -> Self {
-        let n = samples.len();
+        let geom = SphericalD8Geometry::from_grid(grid);
+        let n = geom.cell_count();
         let rock_bodies = Fractal {
             noise: SphericalNoise::new(seed.wrapping_add(0x726f_636b)),
             wavelength_rad: 0.08,
@@ -71,20 +74,20 @@ impl Rivers {
         };
         let min_wavelength_rad = 2.0 * std::f64::consts::PI / grid.height() as f64;
         let hardness = (HARD_ROCK_PER_MYR / SOFT_ROCK_PER_MYR).ln();
+        let erodibility: Vec<f64> = samples
+            .par_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let variety = rock_bodies.sample(position(i), 0, 8, min_wavelength_rad);
+                let intact = SOFT_ROCK_PER_MYR * (hardness * s.rock_strength).exp();
+                intact * (ROCK_VARIETY * variety).exp() * (1.0 + FRACTURING_PER_KM * s.growing_km)
+            })
+            .collect();
         Self {
-            geom: SphericalD8Geometry::from_grid(grid),
             flow: DrainageNetwork::new(n),
-            erodibility: samples
-                .par_iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let variety = rock_bodies.sample(position(i), 0, 8, min_wavelength_rad);
-                    let intact = SOFT_ROCK_PER_MYR * (hardness * s.rock_strength).exp();
-                    intact
-                        * (ROCK_VARIETY * variety).exp()
-                        * (1.0 + FRACTURING_PER_KM * s.growing_km)
-                })
-                .collect(),
+            erodibility: geom.merge(&erodibility),
+            carved_m: vec![0.0; n],
+            geom,
             valley_width_m,
             above_sea_m: vec![0.0; n],
             rain: vec![1.0; n],
@@ -92,9 +95,45 @@ impl Rivers {
         }
     }
 
-    /// Erodes `elevation_m` and returns the net rock removed per cell (`m`, negative where
+    /// Erodes `elevation_m` and returns the net rock removed per raster cell (`m`, negative where
     /// sediment settled).
     pub(super) fn erode(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+        let before_m = self.geom.merge(elevation_m);
+        let mut cells_m = before_m.clone();
+        let lost_m = self.erode_cells(&mut cells_m, step);
+        for ((change, before), carved) in cells_m.iter_mut().zip(&before_m).zip(&mut self.carved_m)
+        {
+            *change -= before;
+            *carved += *change;
+        }
+        let geom = &self.geom;
+        elevation_m
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, e)| *e += cells_m[geom.cell_at(i).0]);
+        (0..elevation_m.len())
+            .into_par_iter()
+            .map(|i| lost_m[geom.cell_at(i).0])
+            .collect()
+    }
+
+    /// Smooths the steps that merged polar cells leave along parallels. Call once, after the last
+    /// round of erosion.
+    pub(super) fn blend_merged_cells(&self, elevation_m: &mut [f64]) {
+        elevation_m.par_iter_mut().enumerate().for_each(|(i, e)| {
+            let (cell, merged) = self.geom.cell_at(i);
+            if merged > 1 {
+                *e += self.geom.interpolate(&self.carved_m, i) - self.carved_m[cell];
+            }
+        });
+    }
+
+    pub(super) const fn geom(&self) -> &SphericalD8Geometry {
+        &self.geom
+    }
+
+    /// [`Self::erode`] on merged cells.
+    pub(super) fn erode_cells(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
         self.above_sea_m
             .par_iter_mut()
             .zip(&*elevation_m)
@@ -168,11 +207,10 @@ impl Rivers {
     /// Drops sediment on the way to the sea: first into hollows, then along the river in proportion
     /// to its load.
     fn settle(&self, elevation_m: &mut [f64], lost_m: &mut [f64]) {
-        let w = self.geom.w;
         let mut load_m3 = vec![0.0_f64; elevation_m.len()];
         for &u in &self.flow.order {
             let u = u as usize;
-            let area = self.geom.row_area_m2[u / w];
+            let area = self.geom.cell_area_m2(u);
             let load = load_m3[u] + lost_m[u] * area;
             let hollow_m = f64::from(self.flow.filled_elev[u] - self.above_sea_m[u]).max(0.0);
             let along_river_m = SETTLING * load / f64::from(self.flow.drainage_m2[u]).max(area);

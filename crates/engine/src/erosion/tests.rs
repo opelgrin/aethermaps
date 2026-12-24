@@ -3,10 +3,12 @@
 use crate::d8::{d8_neighbor, precompute_row_d8_distances};
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::noise::SphericalNoise;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
 use super::{
-    ErosionObserver, ErosionPreset, GlobalErosionConfig, NoopErosionObserver, erode_global,
+    ErosionObserver, ErosionPreset, GlobalErosionConfig, NoopErosionObserver, SphericalD8Geometry,
+    erode_global,
 };
 
 fn total_spherical_volume(grid: &Grid<f32>) -> f64 {
@@ -200,6 +202,103 @@ fn incision_of_rivers_and_planar_slopes_is_resolution_invariant() {
     });
     assert_within("lowering of planar flanks", coarse.0, fine.0, 0.05);
     assert_within("river profile", coarse.1, fine.1, 0.10);
+}
+
+/// Hilly continent of 35° radius around the pole, or the same land around `(0° N, 0° E)`.
+fn continent(at_pole: bool) -> Grid<f32> {
+    let noise = SphericalNoise::new(11);
+    let (w, h) = (512, 256);
+    Grid::from_par_fn(w, h, |x, y| {
+        let p = SphericalNoise::unit_sphere(
+            lat_deg_for_row(y, h).to_radians(),
+            lon_deg_for_col(x, w).to_radians(),
+        );
+        // `p[0]` always points from the center of the continent.
+        let p = if at_pole { [p[2], p[0], p[1]] } else { p };
+        let inland_deg = 35.0 - p[0].clamp(-1.0, 1.0).acos().to_degrees();
+        to_f32(if inland_deg < 0.0 {
+            -3_000.0
+        } else {
+            60.0 * inland_deg + 900.0 * (1.0 + noise.fbm_sphere(p, 5.0, 4, 2.0, 0.5))
+        })
+    })
+    .expect("continent")
+}
+
+/// Roughness around the center of [`continent`] relative to roughness away from it, measured
+/// `8°..25°` from the center over a distance shorter than a cell.
+fn streakiness(grid: &Grid<f32>, at_pole: bool) -> f64 {
+    const STEP_RAD: f64 = 0.001;
+    let elev_m = |distance: f64, azimuth: f64| {
+        let (s, c) = distance.sin_cos();
+        let p = [c, s * azimuth.cos(), s * azimuth.sin()];
+        let [x, y, z] = if at_pole { [p[1], p[2], p[0]] } else { p };
+        let (lat, lon) = (z.atan2(x.hypot(y)), y.atan2(x));
+        f64::from(grid.sample_bilinear(lat.to_degrees(), lon.to_degrees()))
+    };
+    let (mut around, mut away) = (0.0, 0.0);
+    for ring in 0..60 {
+        let distance = (8.0 + 17.0 * f64::from(ring) / 60.0).to_radians();
+        let turn = STEP_RAD / distance.sin();
+        for i in 0..720 {
+            let azimuth = f64::from(i).to_radians() * 0.5;
+            around += (elev_m(distance, azimuth + turn) - elev_m(distance, azimuth - turn)).powi(2);
+            away += (elev_m(distance + STEP_RAD, azimuth) - elev_m(distance - STEP_RAD, azimuth))
+                .powi(2);
+        }
+    }
+    (around / away).sqrt()
+}
+
+/// Raster cells are slivers near the poles; rivers must not carve one valley into each.
+#[test]
+fn erosion_carves_the_same_land_alike_at_the_pole_and_the_equator() {
+    let cfg = ErosionPreset::Mature.config();
+    let [pole, equator] =
+        [true, false].map(|at_pole| streakiness(&eroded(&continent(at_pole), &cfg), at_pole));
+    assert!(
+        (pole / equator - 1.0).abs() < 0.15,
+        "valleys point at the pole: streakiness {pole} there, {equator} at the equator"
+    );
+}
+
+#[test]
+fn merged_cells_are_square_and_neighbors_agree() {
+    let grid = Grid::new(256, 128, 0.0_f32).expect("grid");
+    let geom = SphericalD8Geometry::from_grid(&grid);
+    let mut links = std::collections::HashMap::new();
+    let mut area_m2 = 0.0;
+    for cell in 0..geom.cell_count() {
+        area_m2 += geom.cell_area_m2(cell);
+        geom.for_each_neighbor(cell, |n, dist_m| {
+            assert_ne!(cell, n);
+            assert!(
+                links.insert((cell, n), dist_m).is_none(),
+                "{cell} meets {n} twice"
+            );
+        });
+    }
+    let sphere_m2 = 4.0 * std::f64::consts::PI * EARTH_RADIUS_M * EARTH_RADIUS_M;
+    assert!((area_m2 / sphere_m2 - 1.0).abs() < 1.0e-3);
+    for (&(a, b), &dist_m) in &links {
+        let back_m = links.get(&(b, a)).expect("neighbors see each other");
+        assert!((dist_m - back_m).abs() < 1.0e-6 * dist_m);
+        assert!(
+            dist_m > 0.65 * grid.dy_m() && dist_m < 2.0 * grid.dy_m(),
+            "{dist_m} m apart"
+        );
+    }
+
+    // Interpolating back to the raster keeps the total of every parallel.
+    let field: Vec<f64> = (0..geom.cell_count())
+        .map(|i| (i * i % 97) as f64)
+        .collect();
+    for y in 0..grid.height() {
+        let row = y * grid.width()..(y + 1) * grid.width();
+        let smooth: f64 = row.clone().map(|i| geom.interpolate(&field, i)).sum();
+        let steps: f64 = row.map(|i| field[geom.cell_at(i).0]).sum();
+        assert!((smooth - steps).abs() < 1.0e-6 * steps.max(1.0));
+    }
 }
 
 #[test]

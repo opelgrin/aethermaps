@@ -2,6 +2,7 @@
 
 use rayon::prelude::*;
 
+use crate::erosion::SphericalD8Geometry;
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
@@ -64,12 +65,22 @@ impl TectonicWorld {
             duration_myr: ROUND_MYR,
             deposit: false,
         };
+        let coarse_cells = SphericalD8Geometry::from_grid(coarse);
         round_done(SETUP_SHARE)?;
+        let before = rivers.geom().merge(&fine);
+        let mut cells = before.clone();
         for _ in 0..ROUNDS {
-            rivers.erode(&mut fine, &step);
-            restore_means(&mut fine, &kept, sea_level_m)?;
+            rivers.erode_cells(&mut cells, &step);
+            restore_means(&mut cells, rivers.geom(), &kept, &coarse_cells, sea_level_m)?;
             round_done((1.0 - SETUP_SHARE) / f64::from(ROUNDS))?;
         }
+        for (cell, before) in cells.iter_mut().zip(&before) {
+            *cell -= before;
+        }
+        let geom = rivers.geom();
+        fine.par_iter_mut()
+            .enumerate()
+            .for_each(|(i, e)| *e += geom.interpolate(&cells, i));
         Grid::from_vec(w, h, fine.into_iter().map(to_f32).collect())
     }
 
@@ -146,9 +157,13 @@ fn local_relief(grid: &Grid<f32>) -> Result<Grid<f32>, EngineError> {
 
 /// Shifts land in `fine` smoothly until its average over every coarse cell matches `coarse`. Cells
 /// that straddle a shore are left alone.
+///
+/// Both levels work on merged cells near the poles, as rivers do.
 fn restore_means(
     fine: &mut [f64],
+    fine_cells: &SphericalD8Geometry,
     coarse: &Grid<f32>,
+    coarse_cells: &SphericalD8Geometry,
     sea_level_m: f64,
 ) -> Result<(), EngineError> {
     /// Smooth shifts overlap neighbouring cells, so a second pass is needed.
@@ -156,18 +171,26 @@ fn restore_means(
     let (w, h) = (2 * coarse.width(), 2 * coarse.height());
     for _ in 0..PASSES {
         let error = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
-            let cells = [0, 1, 2, 3].map(|k| fine[(2 * y + k / 2) * w + 2 * x + k % 2]);
+            let cells = [0, 1, 2, 3]
+                .map(|k| fine[fine_cells.cell_at((2 * y + k / 2) * w + 2 * x + k % 2).0]);
             if cells.iter().any(|&e| e < sea_level_m) {
                 return 0.0;
             }
             *coarse.get(x, y) - to_f32(0.25 * cells.iter().sum::<f64>())
         })?;
-        fine.par_iter_mut().enumerate().for_each(|(i, e)| {
+        let merged = coarse_cells.merge(error.as_slice());
+        let error = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
+            to_f32(coarse_cells.interpolate(&merged, y * coarse.width() + x))
+        })?;
+        let shift: Vec<f32> = (0..w * h)
+            .into_par_iter()
+            .map(|i| error.sample_bilinear(lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w)))
+            .collect();
+        for (e, shift) in fine.iter_mut().zip(fine_cells.merge(&shift)) {
             if *e >= sea_level_m {
-                let (lat, lon) = (lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w));
-                *e += f64::from(error.sample_bilinear(lat, lon));
+                *e += shift;
             }
-        });
+        }
     }
     Ok(())
 }

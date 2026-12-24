@@ -254,6 +254,7 @@ impl TectonicWorld {
             time_myr += STEP_MYR;
             progress.history_done(STEP_MYR / HISTORY_MYR);
         }
+        rivers.blend_merged_cells(&mut surface.elevation_m);
         Ok(surface.elevation_m)
     }
 
