@@ -1,0 +1,421 @@
+//! Crust thickness and geological provinces at a point.
+
+use serde::{Deserialize, Serialize};
+
+use crate::math::smoothstep;
+use crate::noise::SphericalNoise;
+
+use super::boundaries::Influence;
+use super::crust::{ALL_OCTAVES, quiet_margin_rad, rim_distance};
+use super::layout::PlateLayout;
+use super::random::Fractal;
+use super::sphere::{Vec3, angle, km_to_rad};
+
+/// Oceanic crust thickness (`km`).
+pub(super) const OCEANIC_CRUST_KM: f64 = 7.0;
+/// Crust of a flat, sediment-covered continental interior (`km`).
+const PLATFORM_CRUST_KM: f64 = 34.0;
+/// Crust where the steep continental slope gives way to the gently inclined shelf (`km`).
+const SHELF_BREAK_CRUST_KM: f64 = 28.5;
+/// Extra thickness of bare ancient shields (`km`).
+const SHIELD_KM: f64 = 2.2;
+/// Thickness added by a mature arc (`km`).
+const ARC_KM: f64 = 19.0;
+/// Thickness added by a single large volcano (`km`).
+const VOLCANO_KM: f64 = 27.0;
+/// Thickness added where continents press together (`km`).
+const COLLISION_KM: f64 = 20.0;
+/// Thickness added behind a collision (`km`).
+const PLATEAU_KM: f64 = 13.0;
+/// Crust-equivalent of the downward bend in front of a range (`km`).
+const FORELAND_KM: f64 = 2.6;
+/// Thickness added by a hotspot swell (`km`).
+const SWELL_KM: f64 = 1.6;
+/// Thinning along the axis of an active continental rift (`km`).
+const RIFT_KM: f64 = 2.6;
+/// Uplift of rift shoulders (`km`).
+const RIFT_SHOULDER_KM: f64 = 1.6;
+/// Distance over which crust thins towards the edge of an active margin (`km`).
+const ACTIVE_TAPER_KM: f64 = 150.0;
+/// Half-width of an old mountain belt (`rad`).
+const SUTURE_REACH_RAD: f64 = km_to_rad(420.0);
+/// Half-width of a rift valley (`rad`).
+const RIFT_REACH_RAD: f64 = km_to_rad(130.0);
+
+/// Upper bound on the blocks of one fragment, set by the `craton_count` range.
+const MAX_BLOCKS: usize = 32;
+
+/// Geological province: the broad character of the crust at a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum Province {
+    /// Deep ocean floor.
+    OceanFloor,
+    /// Thinned continental edge: coastal plain, shelf, and slope.
+    ContinentalMargin,
+    /// Bare, low, ancient crust.
+    Shield,
+    /// Flat interior plain on sediment-covered old crust.
+    Platform,
+    /// Broad sag filled with sediment.
+    Basin,
+    /// Worn mountain belt along an old suture.
+    AncientRange,
+    /// Broad interior upland.
+    Highland,
+    /// Active continental rift.
+    RiftValley,
+    /// Mountain belt forming today.
+    YoungRange,
+    /// High interior behind a collision.
+    Plateau,
+    /// Lowland in front of a young range.
+    ForelandBasin,
+    /// Island arc or hotspot volcano.
+    Volcanic,
+}
+
+impl Province {
+    /// All provinces in discriminant order.
+    pub const ALL: [Self; 12] = [
+        Self::OceanFloor,
+        Self::ContinentalMargin,
+        Self::Shield,
+        Self::Platform,
+        Self::Basin,
+        Self::AncientRange,
+        Self::Highland,
+        Self::RiftValley,
+        Self::YoungRange,
+        Self::Plateau,
+        Self::ForelandBasin,
+        Self::Volcanic,
+    ];
+
+    /// Human-readable name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::OceanFloor => "Ocean floor",
+            Self::ContinentalMargin => "Continental margin",
+            Self::Shield => "Ancient shield",
+            Self::Platform => "Interior plain",
+            Self::Basin => "Sedimentary basin",
+            Self::AncientRange => "Ancient range",
+            Self::Highland => "Highland",
+            Self::RiftValley => "Rift valley",
+            Self::YoungRange => "Young range",
+            Self::Plateau => "Plateau",
+            Self::ForelandBasin => "Foreland lowland",
+            Self::Volcanic => "Volcanic islands",
+        }
+    }
+}
+
+/// Crust properties at one point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrustSample {
+    /// Crust thickness (`km`).
+    pub thickness_km: f64,
+    /// Province.
+    pub province: Province,
+    /// Time since the crust was last formed or deformed (`Ma`).
+    pub age_ma: f64,
+    /// Resistance to erosion (`0.0` = loose sediment, `1.0` = hard shield rock).
+    pub rock_strength: f64,
+}
+
+/// Continental interior as left by its history, before present plate boundaries act on it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Interior {
+    thickness_km: f64,
+    shield: f64,
+    ancient: f64,
+    rift: f64,
+    sag: f64,
+    upland: f64,
+    age_ma: f64,
+}
+
+/// `1.0` at zero distance, smoothly reaching `0.0` at `reach`.
+fn bump(distance: f64, reach: f64) -> f64 {
+    let s = 1.0 - (distance / reach).powi(2);
+    if s > 0.0 { s * s } else { 0.0 }
+}
+
+/// Composes crust thickness from history, plate boundaries, and natural irregularity.
+#[derive(Debug, Clone)]
+pub(super) struct CrustColumn {
+    /// Blocks of each fragment, by index into the layout.
+    members: Vec<Vec<usize>>,
+    /// Sutures of each fragment as `(position in members, position in members, suture index)`.
+    joins: Vec<Vec<(usize, usize, usize)>>,
+    irregularity: Fractal,
+    irregularity_km: f64,
+    shelf_variation: Fractal,
+    quiet_taper_rad: f64,
+}
+
+impl CrustColumn {
+    pub(super) fn new(layout: &PlateLayout) -> Self {
+        let members: Vec<Vec<usize>> = (0..layout.fragments.len())
+            .map(|f| {
+                (0..layout.cratons.len())
+                    .filter(|&c| layout.cratons[c].fragment == f)
+                    .collect()
+            })
+            .collect();
+        let joins = members
+            .iter()
+            .map(|own| {
+                let position = |c: usize| own.iter().position(|&m| m == c);
+                layout
+                    .sutures
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        Some((position(s.cratons[0])?, position(s.cratons[1])?, i))
+                    })
+                    .collect()
+            })
+            .collect();
+        let params = &layout.params;
+        let detail = f64::from(params.coastline_detail);
+        Self {
+            members,
+            joins,
+            irregularity: Fractal {
+                noise: SphericalNoise::new(params.detail_seed.wrapping_add(0x6372_7573)),
+                wavelength_rad: 0.42,
+                gain: 0.52 + 0.16 * detail,
+            },
+            irregularity_km: 5.0 + 3.0 * detail,
+            shelf_variation: Fractal {
+                noise: SphericalNoise::new(params.layout_seed.wrapping_add(0x7368_656c)),
+                wavelength_rad: 0.38,
+                gain: 0.5,
+            },
+            quiet_taper_rad: quiet_margin_rad(f64::from(params.shelf_width)),
+        }
+    }
+
+    /// Thickness irregularity (`km`) in whichever frame `p` is given.
+    fn irregularity_km(&self, p: Vec3, min_wavelength_rad: f64) -> f64 {
+        self.irregularity_km
+            * self
+                .irregularity
+                .sample(p, 0, ALL_OCTAVES, min_wavelength_rad)
+    }
+
+    /// Continental crust `margin_rad` inside the edge of `fragment` at pre-drift position `q`.
+    pub(super) fn continental(
+        &self,
+        layout: &PlateLayout,
+        fragment: usize,
+        q: Vec3,
+        margin_rad: f64,
+        active_margin: f64,
+        min_wavelength_rad: f64,
+    ) -> Column {
+        let interior = self.interior(layout, fragment, q);
+        let irregularity_km = self.irregularity_km(q, min_wavelength_rad);
+        let active = active_margin / (active_margin + 0.35);
+        // Shelves widen and pinch out along the same coast.
+        let width = (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, 1.0e-9)).clamp(0.3, 2.0);
+        let quiet = self.quiet_taper_rad * width;
+        let taper = quiet + (km_to_rad(ACTIVE_TAPER_KM).min(quiet) - quiet) * active;
+        let s = margin_rad / taper;
+        let slope = smoothstep(0.0, 0.28, s);
+        let shelf = smoothstep(0.12, 1.0, s);
+        let thickness_km = OCEANIC_CRUST_KM
+            + (SHELF_BREAK_CRUST_KM - OCEANIC_CRUST_KM) * slope
+            + (interior.thickness_km - SHELF_BREAK_CRUST_KM) * shelf
+            + irregularity_km * slope * (1.0 - 0.35 * shelf);
+        Column {
+            thickness_km,
+            continental: slope,
+            inland: shelf,
+            interior,
+        }
+    }
+
+    fn interior(&self, layout: &PlateLayout, fragment: usize, q: Vec3) -> Interior {
+        let own = &self.members[fragment];
+        let mut rims = [f64::INFINITY; MAX_BLOCKS];
+        let mut nearest = (f64::INFINITY, 0);
+        let mut second = f64::INFINITY;
+        for (slot, &c) in rims.iter_mut().zip(own) {
+            *slot = rim_distance(&layout.cratons[c], q);
+            if *slot < nearest.0 {
+                second = nearest.0;
+                nearest = (*slot, c);
+            } else {
+                second = second.min(*slot);
+            }
+        }
+        let host = &layout.cratons[nearest.1];
+        let mut out = Interior {
+            // Shields crop out in the heart of a block and dip under sediment towards its rim and
+            // towards the line where the neighbouring block takes over.
+            shield: host.shield
+                * smoothstep(0.05, 0.5, -nearest.0 / host.radius_rad)
+                * smoothstep(0.0, 0.06, second - nearest.0),
+            age_ma: host.age_ma,
+            thickness_km: PLATFORM_CRUST_KM,
+            ..Interior::default()
+        };
+        for &(a, b, index) in &self.joins[fragment] {
+            let suture = &layout.sutures[index];
+            // Belts fade out where a third block comes between the two that built them.
+            let between = 1.0 - smoothstep(0.0, 0.07, rims[a].min(rims[b]) - nearest.0);
+            let across = 0.5 * (rims[a] - rims[b]);
+            let belt = between * bump(across, SUTURE_REACH_RAD);
+            if belt <= 0.0 {
+                continue;
+            }
+            let worn = belt * (1.0 - suture.opening);
+            let axis = between * bump(across, RIFT_REACH_RAD) * suture.opening;
+            out.thickness_km += suture.root_km * worn + RIFT_SHOULDER_KM * belt * suture.opening
+                - (RIFT_KM + RIFT_SHOULDER_KM) * axis;
+            out.ancient += worn * suture.root_km / 6.0;
+            out.rift += axis;
+        }
+        for w in layout.warpings.iter().filter(|w| w.fragment == fragment) {
+            let change = w.thickness_km * bump(angle(q, w.center), w.reach_rad);
+            out.thickness_km += change;
+            out.sag += (-change).max(0.0);
+            out.upland += change.max(0.0);
+        }
+        out.thickness_km += SHIELD_KM * out.shield;
+        out
+    }
+
+    /// Adds the work of present plate boundaries and hotspots to the thickest column at `p`.
+    pub(super) fn finish(
+        &self,
+        column: &Column,
+        effect: &Influence,
+        p: Vec3,
+        min_wavelength_rad: f64,
+    ) -> CrustSample {
+        let c = column.continental;
+        let volcano = 1.0 - (-effect.volcano).exp();
+        let arc = 1.0 - (-effect.arc).exp();
+        let volcanic_km = ARC_KM * arc + VOLCANO_KM * volcano * (1.0 - 0.8 * c);
+        // Volcanic crust gets the same natural irregularity as continents, in proportion.
+        let ragged = self.irregularity_km(p, min_wavelength_rad)
+            * 1.6
+            * (1.0 - c)
+            * (volcanic_km / 14.0).min(1.0);
+        let collision = 1.0 - (-1.3 * effect.collision).exp();
+        let plateau = 1.0 - (-effect.plateau).exp();
+        let foreland = (1.0 - (-effect.foreland).exp()) * column.inland;
+        let thickness_km = column.thickness_km
+            + volcanic_km
+            + ragged
+            + SWELL_KM * effect.swell
+            + (COLLISION_KM * collision + PLATEAU_KM * plateau) * c
+            - FORELAND_KM * foreland;
+        let interior = &column.interior;
+        let province = classify(column, effect, [arc, volcano, collision, plateau, foreland]);
+        let deformed = (arc + collision).min(1.0) * c;
+        CrustSample {
+            thickness_km: thickness_km.max(0.5 * OCEANIC_CRUST_KM),
+            province,
+            age_ma: if c > 0.5 {
+                interior.age_ma * (1.0 - deformed) + 40.0 * deformed
+            } else {
+                60.0
+            },
+            rock_strength: (0.55 + 0.4 * interior.shield + 0.25 * interior.ancient.min(1.0)
+                - 0.12 * interior.sag
+                - 0.25 * foreland)
+                .clamp(0.1, 1.0),
+        }
+    }
+}
+
+/// Continental crust at a point before present boundaries act.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Column {
+    pub(super) thickness_km: f64,
+    /// `0.0` at the crust edge, `1.0` above the continental slope.
+    continental: f64,
+    /// `0.0` at the shelf break, `1.0` in the interior.
+    inland: f64,
+    interior: Interior,
+}
+
+impl Column {
+    /// Plain ocean floor.
+    pub(super) fn ocean() -> Self {
+        Self {
+            thickness_km: OCEANIC_CRUST_KM,
+            continental: 0.0,
+            inland: 0.0,
+            interior: Interior::default(),
+        }
+    }
+
+    pub(super) const fn continental(&self) -> f64 {
+        self.continental
+    }
+
+    /// Combines overlapping crust. The thicker column decides the history, while every quantity
+    /// that shapes the thickness is the larger of the two and so has no step where they swap.
+    pub(super) const fn stacked_with(self, other: Self) -> Self {
+        let interior = if other.thickness_km > self.thickness_km {
+            other.interior
+        } else {
+            self.interior
+        };
+        Self {
+            thickness_km: self.thickness_km.max(other.thickness_km),
+            continental: self.continental.max(other.continental),
+            inland: self.inland.max(other.inland),
+            interior,
+        }
+    }
+}
+
+/// Names the strongest influence at a point. Labels, age, and rock strength may step where one
+/// piece of crust meets another; thickness never does.
+fn classify(
+    column: &Column,
+    effect: &Influence,
+    [arc, volcano, collision, plateau, foreland]: [f64; 5],
+) -> Province {
+    let interior = &column.interior;
+    if column.continental < 0.5 {
+        return if arc.max(volcano) > 0.3 {
+            Province::Volcanic
+        } else if column.continental > 0.02 {
+            Province::ContinentalMargin
+        } else {
+            Province::OceanFloor
+        };
+    }
+    let ranked = [
+        (arc.max(collision) / 0.33, Province::YoungRange),
+        (plateau / 0.38, Province::Plateau),
+        (interior.rift / 0.25, Province::RiftValley),
+        (foreland / 0.38, Province::ForelandBasin),
+        (interior.ancient / 0.32, Province::AncientRange),
+        (interior.upland / 1.6, Province::Highland),
+        (interior.sag / 1.3, Province::Basin),
+        (0.6 * effect.swell / 0.4, Province::Highland),
+        (interior.shield / 0.45, Province::Shield),
+    ];
+    let strongest = ranked.iter().find(|&&(score, _)| score >= 1.0);
+    if let Some(&(_, province)) = strongest
+        && (column.inland > 0.45 || province == Province::YoungRange)
+    {
+        return province;
+    }
+    if column.inland < 0.6 {
+        Province::ContinentalMargin
+    } else {
+        Province::Platform
+    }
+}

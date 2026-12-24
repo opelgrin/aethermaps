@@ -242,6 +242,22 @@ pub const BIOME_COLORS: [[u8; 3]; 15] = [
     [142, 136, 148], // 14 ALPINE
 ];
 
+/// Geological province colours, indexed by [`crate::tectonics::Province`] discriminant.
+pub const PROVINCE_COLORS: [[u8; 3]; 12] = [
+    [22, 48, 92],    // Ocean floor
+    [168, 200, 150], // Continental margin
+    [206, 120, 128], // Ancient shield
+    [214, 204, 150], // Interior plain
+    [240, 230, 176], // Sedimentary basin
+    [150, 112, 84],  // Ancient range
+    [190, 156, 96],  // Highland
+    [226, 92, 48],   // Rift valley
+    [96, 60, 68],    // Young range
+    [138, 98, 128],  // Plateau
+    [142, 186, 104], // Foreland lowland
+    [232, 64, 92],   // Volcanic islands
+];
+
 /// Every continuous ramp, by the name used in the generated UI module.
 pub const RAMPS: [(&str, &[Stop]); 8] = [
     ("OCEAN_TINT_STOPS", &OCEAN_TINT_STOPS),
@@ -358,6 +374,12 @@ pub const fn biome_color(id: u8) -> [u8; 3] {
     categorical_color(&BIOME_COLORS, id)
 }
 
+/// Geological province colour for a `Province` discriminant.
+#[must_use]
+pub const fn province_color(id: u8) -> [u8; 3] {
+    categorical_color(&PROVINCE_COLORS, id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +392,7 @@ mod tests {
             assert_eq!(biome_color(id), pick(&BIOME_COLORS));
             assert_eq!(koppen_color(id), pick(&KOPPEN_COLORS));
             assert_eq!(zone_color(id), pick(&ZONE_COLORS));
+            assert_eq!(province_color(id), pick(&PROVINCE_COLORS));
         }
         assert_eq!(biome_color(0), OCEAN_FILL_RGB);
         assert_eq!(koppen_color(31), OCEAN_FILL_RGB);

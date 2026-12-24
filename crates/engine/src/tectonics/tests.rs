@@ -1,0 +1,299 @@
+//! Invariants of tectonic layouts: exact ocean share, no seams, and one world at every resolution.
+
+use super::random::Rng;
+use super::sphere::{add_scaled, unit};
+use super::*;
+
+/// Band limit (`rad`) of a `1024 x 512` raster.
+const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
+/// Crust thickness change (`km`) that the steepest natural slope stays below over 10 cm.
+const MAX_JUMP_KM: f64 = 0.001;
+
+fn world(archetype: Archetype, seed: u64) -> TectonicWorld {
+    generate(TectonicParams {
+        layout_seed: seed,
+        detail_seed: seed,
+        ..archetype.params()
+    })
+}
+
+fn generate(params: TectonicParams) -> TectonicWorld {
+    TectonicWorld::generate(&params).expect("parameters are within bounds")
+}
+
+fn ocean_share(maps: &LayoutMaps) -> f64 {
+    maps.base_elevation_m.area_weighted_fraction(|e| e < 0.0)
+}
+
+/// Largest jump in `f` along great circles, found by bisecting every step towards its steeper half
+/// until it is about 10 cm long. A continuous field leaves next to nothing at that length.
+fn largest_jump(f: impl Fn(Vec3) -> f64 + Sync, circles: u64) -> f64 {
+    const STEPS: u32 = 1500;
+    const SHORTEST_RAD: f64 = 1.6e-8;
+    (0..circles)
+        .into_par_iter()
+        .map(|circle| {
+            let mut rng = Rng::new(circle, 0x7465_7374);
+            let start = rng.point();
+            let heading = rng.tangent(start);
+            let value = |t: f64| {
+                f(unit(add_scaled(
+                    start.map(|c| c * t.cos()),
+                    heading,
+                    t.sin(),
+                )))
+            };
+            let step = std::f64::consts::TAU / f64::from(STEPS);
+            let mut worst = 0.0_f64;
+            for i in 0..STEPS {
+                let (mut lo, mut hi) = (f64::from(i) * step, f64::from(i + 1) * step);
+                let (mut f_lo, mut f_hi) = (value(lo), value(hi));
+                while hi - lo > SHORTEST_RAD && (f_hi - f_lo).abs() > worst {
+                    let mid = f64::midpoint(lo, hi);
+                    let f_mid = value(mid);
+                    if (f_mid - f_lo).abs() > (f_hi - f_mid).abs() {
+                        (hi, f_hi) = (mid, f_mid);
+                    } else {
+                        (lo, f_lo) = (mid, f_mid);
+                    }
+                }
+                worst = worst.max((f_hi - f_lo).abs());
+            }
+            worst
+        })
+        .reduce(|| 0.0, f64::max)
+}
+
+#[test]
+fn jump_finder_sees_a_step() {
+    let jump = largest_jump(|p| if p[0] > 0.3 { 0.2 } else { 0.0 }, 4);
+    assert!((jump - 0.2).abs() < 1.0e-9, "found {jump}");
+}
+
+#[test]
+fn crust_has_no_seams() {
+    for archetype in Archetype::ALL {
+        let world = world(archetype, 1);
+        let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 24);
+        assert!(jump < MAX_JUMP_KM, "{archetype:?}: {jump} km jump");
+    }
+}
+
+#[test]
+fn ocean_share_matches_the_request() {
+    let requests = [0.45, 0.60, 0.70, 0.80, 0.90];
+    for (archetype, ocean_fraction) in Archetype::ALL.into_iter().zip(requests) {
+        let maps = generate(TectonicParams {
+            ocean_fraction,
+            ..archetype.params()
+        })
+        .rasterize(360, 180)
+        .expect("valid dimensions");
+        let share = ocean_share(&maps);
+        assert!(
+            (share - f64::from(ocean_fraction)).abs() < 0.01,
+            "{archetype:?}: asked for {ocean_fraction}, got {share}"
+        );
+    }
+}
+
+#[test]
+fn finer_rasters_show_the_same_world_in_more_detail() {
+    for archetype in Archetype::ALL {
+        let world = world(archetype, 3);
+        let [coarse, fine] = [(256, 128), (1024, 512)]
+            .map(|(w, h)| world.rasterize(w, h).expect("valid dimensions"));
+        assert!((ocean_share(&coarse) - ocean_share(&fine)).abs() < 0.004);
+
+        let mut moved = 0.0;
+        for y in 0..128 {
+            let weight = lat_deg_for_row(y, 128).to_radians().cos();
+            for x in 0..256 {
+                let land = (0..16)
+                    .filter(|i| *fine.base_elevation_m.get(4 * x + i % 4, 4 * y + i / 4) >= 0.0)
+                    .count();
+                let was_land = *coarse.base_elevation_m.get(x, y) >= 0.0;
+                if (was_land && land < 8) || (!was_land && land > 8) {
+                    moved += weight;
+                }
+            }
+        }
+        let total: f64 = (0..128)
+            .map(|y| 256.0 * lat_deg_for_row(y, 128).to_radians().cos())
+            .sum();
+        assert!(moved / total < 0.02, "{archetype:?}: {}", moved / total);
+
+        // Same coast measured with a finer ruler: more edges than mere cell splitting gives.
+        let growth = coast_edges(&fine) as f64 / (4 * coast_edges(&coarse)) as f64;
+        assert!(growth > 1.1, "{archetype:?}: coast grew only {growth}x");
+    }
+}
+
+/// Land-water cell edges.
+fn coast_edges(maps: &LayoutMaps) -> usize {
+    let elev = &maps.base_elevation_m;
+    let (w, h) = (elev.width(), elev.height());
+    let land = |x: usize, y: usize| *elev.get(x % w, y) >= 0.0;
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            usize::from(land(x, y) != land(x + 1, y))
+                + usize::from(y + 1 < h && land(x, y) != land(x, y + 1))
+        })
+        .sum()
+}
+
+#[test]
+fn the_same_parameters_give_the_same_world() {
+    let [a, b] = [(); 2].map(|()| world(Archetype::Colliding, 5));
+    assert_eq!(a.layout(), b.layout());
+    assert_eq!(
+        a.rasterize(180, 90).expect("valid dimensions"),
+        b.rasterize(180, 90).expect("valid dimensions")
+    );
+    assert_ne!(a.layout(), world(Archetype::Colliding, 6).layout());
+}
+
+#[test]
+fn a_saved_layout_restores_the_world() {
+    let original = world(Archetype::Dispersed, 4);
+    let json = serde_json::to_string(original.layout()).expect("layouts serialize");
+    let restored = TectonicWorld::from_layout(serde_json::from_str(&json).expect("layouts parse"));
+    assert_eq!(
+        original.rasterize(180, 90).expect("valid dimensions"),
+        restored.rasterize(180, 90).expect("valid dimensions")
+    );
+}
+
+#[test]
+fn detail_seed_keeps_the_continents() {
+    let params = Archetype::Dispersed.params();
+    let [a, b] = [1, 2].map(|detail_seed| {
+        generate(TectonicParams {
+            detail_seed,
+            ..params
+        })
+    });
+    assert_eq!(a.layout().cratons, b.layout().cratons);
+    assert_eq!(a.layout().plates, b.layout().plates);
+    let [a, b] = [a, b].map(|w| w.rasterize(360, 180).expect("valid dimensions"));
+    let differing = a
+        .base_elevation_m
+        .as_slice()
+        .iter()
+        .zip(b.base_elevation_m.as_slice())
+        .filter(|(a, b)| (**a >= 0.0) != (**b >= 0.0))
+        .count();
+    let share = differing as f64 / (360.0 * 180.0);
+    assert!(share > 0.0 && share < 0.12, "{share} of cells changed side");
+}
+
+#[test]
+fn tilting_the_globe_moves_the_world_without_changing_it() {
+    let params = Archetype::Dispersed.params();
+    let upright = generate(params);
+    let tilted = generate(TectonicParams {
+        globe_tilt_deg: 75.0,
+        globe_tilt_lon_deg: -40.0,
+        ..params
+    });
+    let mut rng = Rng::new(9, 9);
+    for _ in 0..500 {
+        let p = rng.point();
+        let a = upright.sample(p, FINE).thickness_km;
+        let b = tilted
+            .sample(tilted.globe_rotation().apply(p), FINE)
+            .thickness_km;
+        assert!((a - b).abs() < 1.0e-6, "{a} km became {b} km");
+    }
+}
+
+#[test]
+fn continents_have_varied_interiors() {
+    for archetype in Archetype::ALL {
+        let maps = world(archetype, 1)
+            .rasterize(360, 180)
+            .expect("valid dimensions");
+        let present = Province::ALL
+            .iter()
+            .filter(|&&p| {
+                maps.province
+                    .as_slice()
+                    .iter()
+                    .zip(maps.base_elevation_m.as_slice())
+                    .any(|(&q, &e)| q == p as u8 && e >= 0.0)
+            })
+            .count();
+        assert!(present >= 7, "{archetype:?} has only {present} provinces");
+    }
+}
+
+#[test]
+fn every_corner_of_the_controls_works() {
+    let base = Archetype::Dispersed.params();
+    let corners = [
+        TectonicParams {
+            ocean_fraction: 0.40,
+            continent_count: 8,
+            craton_count: 8,
+            microcontinent_count: 12,
+            drift_deg: 90.0,
+            collision_count: 6,
+            interior_rift_count: 6,
+            ocean_plate_count: 10,
+            hotspot_count: 24,
+            tectonic_activity: 1.0,
+            coastline_detail: 1.0,
+            shelf_width: 1.0,
+            ..base
+        },
+        TectonicParams {
+            ocean_fraction: 0.92,
+            continent_count: 1,
+            craton_count: 28,
+            microcontinent_count: 0,
+            drift_deg: 0.0,
+            collision_count: 0,
+            interior_rift_count: 0,
+            ocean_plate_count: 1,
+            hotspot_count: 0,
+            tectonic_activity: 0.0,
+            coastline_detail: 0.0,
+            shelf_width: 0.0,
+            ..base
+        },
+    ];
+    for params in corners {
+        let world = generate(params);
+        let maps = world.rasterize(360, 180).expect("valid dimensions");
+        assert!(
+            maps.crust_thickness_km
+                .as_slice()
+                .iter()
+                .all(|t| t.is_finite())
+        );
+        assert!((ocean_share(&maps) - f64::from(params.ocean_fraction)).abs() < 0.012);
+        let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 8);
+        assert!(jump < MAX_JUMP_KM, "{jump} km jump");
+    }
+}
+
+#[test]
+fn out_of_range_controls_are_rejected() {
+    let params = Archetype::Dispersed.params();
+    assert!(
+        TectonicWorld::generate(&TectonicParams {
+            ocean_fraction: 0.99,
+            ..params
+        })
+        .is_err()
+    );
+    assert!(
+        TectonicWorld::generate(&TectonicParams {
+            continent_count: 0,
+            ..params
+        })
+        .is_err()
+    );
+    assert!(params.validate().is_ok());
+}

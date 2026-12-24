@@ -198,7 +198,7 @@ fn grad_dot(hash: u64, dx: f64, dy: f64, dz: f64) -> f64 {
 }
 
 #[inline]
-const fn splitmix64(mut x: u64) -> u64 {
+pub(crate) const fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

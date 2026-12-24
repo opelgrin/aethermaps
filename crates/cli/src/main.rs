@@ -6,6 +6,7 @@ mod palette;
 mod palette_ts;
 mod report;
 mod serve_dev;
+mod tectonics_preview;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -239,6 +240,8 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_EDIT_HEIGHT)]
         edit_height: usize,
     },
+    /// Render plate-tectonic layouts (plates, provinces, coastlines) as contact sheets + metrics.
+    TectonicsPreview(tectonics_preview::TectonicsPreviewArgs),
 }
 
 #[derive(Debug, Args)]
@@ -403,6 +406,7 @@ fn main() -> Result<()> {
             edit_width,
             edit_height,
         } => run_erode_preview(&out, edit_width, edit_height),
+        Command::TectonicsPreview(args) => tectonics_preview::run(&args),
     }
 }
 

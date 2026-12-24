@@ -25,6 +25,7 @@ pub mod sculpt;
 pub mod session;
 mod solar;
 pub mod spherical_pde;
+pub mod tectonics;
 pub mod terrain;
 mod water_balance;
 pub mod world_state;
