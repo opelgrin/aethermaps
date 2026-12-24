@@ -10,7 +10,7 @@ use crate::sculpt::{BrushFalloff, BrushLock};
 /// Earth radius in kilometers for brush distance math.
 pub(super) const EARTH_RADIUS_KM: f64 = EARTH_RADIUS_M * 1.0e-3;
 /// Sentinel indicating no downstream D8 receiver (ocean cell or global sink).
-pub(super) const NO_RECEIVER: u32 = u32::MAX;
+pub(crate) const NO_RECEIVER: u32 = u32::MAX;
 /// Physical reference drainage basin area (`50,000 km²` in `m²`) for resolution-independent
 /// stream-power scaling (`(A / A_ref)^m`).
 pub(super) const STREAM_POWER_REF_AREA_M2: f64 = 5.0e10;

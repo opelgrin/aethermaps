@@ -11,11 +11,11 @@ use rayon::prelude::*;
 
 use crate::grid::to_f32;
 
-use super::config::{NO_RECEIVER, VALLEY_WIDTH_M};
-use super::global::SphericalD8Geometry;
+use super::config::NO_RECEIVER;
+use super::drainage::SphericalD8Geometry;
 
 /// Square `width_m × width_m` land-only averaging window centred on each cell.
-pub(super) struct FlowWindow {
+pub(crate) struct FlowWindow {
     width_m: f64,
     /// Row offsets the window overlaps, with the covered fraction of each row (`0..=1`).
     row_coverage: Vec<(isize, f32)>,
@@ -30,13 +30,17 @@ pub(super) struct FlowWindow {
 impl FlowWindow {
     /// Builds the window for `geom`; `is_land` selects the cells that carry discharge.
     ///
-    /// The width is [`VALLEY_WIDTH_M`], or one cell on grids too coarse to resolve it.
-    pub(super) fn new(geom: &SphericalD8Geometry, is_land: impl Fn(usize) -> bool + Sync) -> Self {
+    /// The width is `min_width_m`, or one cell on grids too coarse to resolve it.
+    pub(crate) fn new(
+        geom: &SphericalD8Geometry,
+        min_width_m: f64,
+        is_land: impl Fn(usize) -> bool + Sync,
+    ) -> Self {
         let dy_m = geom.row_d8_dist[0][0];
         let width_m = geom
             .row_d8_dist
             .iter()
-            .fold(VALLEY_WIDTH_M.max(dy_m), |acc, dists| acc.max(dists[2]));
+            .fold(min_width_m.max(dy_m), |acc, dists| acc.max(dists[2]));
 
         let half_rows = 0.5 * width_m / dy_m;
         let mut row_coverage = vec![(0_isize, to_f32((2.0 * half_rows).min(1.0)))];
@@ -78,7 +82,7 @@ impl FlowWindow {
     ///
     /// A D8 step of length `d` crosses a cell along a strip of width `cell area / d`, so discharge
     /// per unit width times cell area is `drainage × d`.
-    pub(super) fn gather(
+    pub(crate) fn gather(
         &mut self,
         geom: &SphericalD8Geometry,
         drainage_m2: &[f32],

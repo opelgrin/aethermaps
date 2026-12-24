@@ -6,7 +6,7 @@ use crate::d8::d8_neighbor;
 use crate::grid::to_f32;
 
 use super::config::MAX_THERMAL_RATE;
-use super::global::SphericalD8Geometry;
+use super::drainage::SphericalD8Geometry;
 
 /// One iteration of thermal talus creep with a fixed physical diffusivity.
 ///
@@ -45,7 +45,7 @@ pub(super) fn step_thermal_talus(
 /// moves excess volume `ΔV = (rate / 8) * excess_m * min(A_a, A_b)` from the higher cell to the
 /// lower cell. Because every directed edge is symmetric, total spherical volume `Σ h_i A_i` is
 /// conserved exactly (up to floating-point rounding) while running lock-free in parallel.
-fn thermal_talus_pass(
+pub(crate) fn thermal_talus_pass(
     eff_m: &mut [f32],
     geom: &SphericalD8Geometry,
     talus_tan: f64,

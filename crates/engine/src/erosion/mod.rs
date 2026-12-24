@@ -15,6 +15,7 @@
 
 mod brush;
 mod config;
+mod drainage;
 mod flow_width;
 mod global;
 mod thermal;
