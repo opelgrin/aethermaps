@@ -12,10 +12,11 @@ use crate::sculpt::{MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
 use super::config::{
     BASE_ERODIBILITY_M, DEFAULT_RAIN_REF_MM, ErosionObserver, ErosionProgress, GlobalErosionConfig,
-    GlobalErosionSummary, ISOSTATIC_COAST_TAPER_M, MAX_DEPOSIT_PER_STEP_M, MAX_THERMAL_RATE,
-    MIN_COAST_LAND_M, NO_RECEIVER, RAIN_WEIGHT_CAP, RAIN_WEIGHT_FLOOR, STREAM_POWER_M,
-    STREAM_POWER_REF_AREA_M2,
+    GlobalErosionSummary, ISOSTATIC_COAST_TAPER_M, MAX_DEPOSIT_PER_STEP_M, MIN_COAST_LAND_M,
+    NO_RECEIVER, RAIN_WEIGHT_CAP, RAIN_WEIGHT_FLOOR, STREAM_POWER_M, STREAM_POWER_REF_AREA_M2,
+    THERMAL_DIFFUSIVITY_M2,
 };
+use super::flow_width::FlowWindow;
 use super::thermal::step_thermal_talus;
 
 /// Precomputed spherical row geometry shared by fluvial and thermal erosion steps.
@@ -97,6 +98,7 @@ struct ErosionScratch {
     donor_count: Vec<u8>,
     order: Vec<u32>,
     drainage_m2: Vec<f32>,
+    gathered_m2: Vec<f32>,
     incised_m: Vec<f32>,
     sediment_m3: Vec<f32>,
     thermal_buf: Vec<f32>,
@@ -113,6 +115,7 @@ impl ErosionScratch {
             donor_count: vec![0; n],
             order: Vec::with_capacity(n),
             drainage_m2: vec![0.0; n],
+            gathered_m2: vec![0.0; n],
             incised_m: vec![0.0; n],
             sediment_m3: vec![0.0; n],
             thermal_buf: vec![0.0; n],
@@ -362,7 +365,7 @@ fn apply_stream_power_incision(
 
         if h_u > h_r {
             let q_norm =
-                (f64::from(scratch.drainage_m2[u]).max(0.0) * inv_ref_area).powf(STREAM_POWER_M);
+                (f64::from(scratch.gathered_m2[u]).max(0.0) * inv_ref_area).powf(STREAM_POWER_M);
             let dist_m = f64::from(scratch.receiver_dist_m[u]).max(1.0);
             let factor = (k_step_m * q_norm) / dist_m;
             let h_new = to_f32((f64::from(h_u) + factor * f64::from(h_r)) / (1.0 + factor));
@@ -466,12 +469,20 @@ fn step_fluvial_fastscape(
     geom: &SphericalD8Geometry,
     rain_weights: &[f32],
     config: &GlobalErosionConfig,
+    window: &mut FlowWindow,
     scratch: &mut ErosionScratch,
 ) {
     priority_flood_order(eff_m, geom.w, geom.h, config.protect_ocean, scratch);
     assign_d8_receivers(eff_m, geom, config.protect_ocean, scratch);
     build_topological_order(eff_m, config.protect_ocean, scratch);
     accumulate_drainage_area(geom, rain_weights, scratch);
+    window.gather(
+        geom,
+        &scratch.drainage_m2,
+        &scratch.receiver,
+        &scratch.receiver_dist_m,
+        &mut scratch.gathered_m2,
+    );
     let (sum_incised_m3, sum_land_m2) = apply_stream_power_incision(eff_m, geom, config, scratch);
     apply_alluvial_deposition(eff_m, geom, config, scratch);
     apply_isostatic_rebound(
@@ -556,10 +567,13 @@ pub fn erode_global(
     let (rain_weights, used_simulated_rain) = build_rain_weights(&eff_m, &geom, effective_rain);
 
     let talus_tan = f64::from(config.talus_angle_deg).to_radians().tan();
-    let thermal_rate = f64::from(config.thermal_strength) * MAX_THERMAL_RATE;
+    let creep_diffusivity_m2 = f64::from(config.thermal_strength) * THERMAL_DIFFUSIVITY_M2;
     let run_hydraulic = config.hydraulic_strength > 1.0e-4;
     let run_thermal = config.thermal_strength > 1.0e-4;
     let mut scratch = ErosionScratch::new(geom.w * geom.h);
+    let mut window = FlowWindow::new(&geom, |idx| {
+        !config.protect_ocean || initial_eff_m[idx] >= 0.0
+    });
 
     for iter in 0..config.iterations {
         if observer.is_cancelled() {
@@ -573,14 +587,21 @@ pub fn erode_global(
         });
 
         if run_hydraulic {
-            step_fluvial_fastscape(&mut eff_m, &geom, &rain_weights, config, &mut scratch);
+            step_fluvial_fastscape(
+                &mut eff_m,
+                &geom,
+                &rain_weights,
+                config,
+                &mut window,
+                &mut scratch,
+            );
         }
         if run_thermal {
             step_thermal_talus(
                 &mut eff_m,
                 &geom,
                 talus_tan,
-                thermal_rate,
+                creep_diffusivity_m2,
                 config.protect_ocean,
                 &mut scratch.thermal_buf,
             );
