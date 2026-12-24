@@ -164,6 +164,44 @@ fn thermal_creep_spreads_equally_far_at_every_resolution() {
     assert_within("thermal creep", coarse, fine, 0.10);
 }
 
+/// A straight river collects two planar flanks: total discharge controls the river, discharge per
+/// unit contour width controls the flanks, and both must erode alike on every grid.
+#[test]
+fn incision_of_rivers_and_planar_slopes_is_resolution_invariant() {
+    let cfg = GlobalErosionConfig {
+        iterations: 5,
+        thermal_strength: 0.0,
+        deposition_fraction: 0.0,
+        uplift_preservation: 0.0,
+        ..GlobalErosionConfig::default()
+    };
+    // Off the equator so that one row of cells, not two, is lowest on both grids.
+    let river_y_km = 13.0;
+    let [coarse, fine] = [1024, 2048].map(|width| {
+        let valley = island_grid(width, |x_km, y_km| {
+            let across_km = (y_km - river_y_km).abs();
+            if x_km.abs() > 1_600.0 || across_km > 1_200.0 {
+                return -3_000.0;
+            }
+            let upstream = (1_600.0 - x_km) / 3_200.0;
+            10.0 + 1_200.0 * upstream * upstream + 1.2 * across_km
+        });
+        let after = eroded(&valley, &cfg);
+        let flanks = mean_abs(&averaged_change(&valley, &after), |lat, lon| {
+            (3.0..9.0).contains(&lat.abs()) && lon.abs() < 9.0
+        });
+
+        let river_m = [-8.0, -4.0, 0.0].map(|lon_deg| {
+            let (x, _) = after.nearest_cell(0.0, lon_deg);
+            let rows = width / 4 - width / 512..width / 4 + width / 512;
+            rows.map(|y| *after.get(x, y)).fold(f32::INFINITY, f32::min)
+        });
+        (flanks, f64::from(river_m.iter().sum::<f32>()))
+    });
+    assert_within("lowering of planar flanks", coarse.0, fine.0, 0.05);
+    assert_within("river profile", coarse.1, fine.1, 0.10);
+}
+
 #[test]
 fn global_erosion_is_deterministic_finite_and_protects_ocean() {
     let world = generate_synthetic_world(
