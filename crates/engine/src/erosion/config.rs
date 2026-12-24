@@ -18,7 +18,9 @@ pub(super) const STREAM_POWER_REF_AREA_M2: f64 = 5.0e10;
 pub(super) const STREAM_POWER_M: f64 = 0.5;
 /// Base physical knickpoint retreat length scale (`m` per iteration at `A = A_ref`, `strength = 1`).
 pub(super) const BASE_ERODIBILITY_M: f64 = 12_500.0;
-/// Maximum thermal creep transfer rate per iteration (`<= 0.45` ensures unconditional stability).
+/// Talus-creep diffusivity (`m²` per iteration, per D8 neighbor pair, at `thermal_strength = 1`).
+pub(super) const THERMAL_DIFFUSIVITY_M2: f64 = 8.0e7;
+/// Maximum thermal creep transfer rate per pass (`<= 0.45` ensures unconditional stability).
 pub(super) const MAX_THERMAL_RATE: f64 = 0.42;
 /// Minimum rainfall erosion weight floor so arid mountain belts still form wadis/canyons.
 pub(super) const RAIN_WEIGHT_FLOOR: f64 = 0.18;

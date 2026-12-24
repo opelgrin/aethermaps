@@ -2,7 +2,7 @@
 
 use crate::d8::{d8_neighbor, precompute_row_d8_distances};
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
 use super::{
@@ -21,6 +21,55 @@ fn total_spherical_volume(grid: &Grid<f32>) -> f64 {
         }
     }
     vol
+}
+
+/// Samples `elev_m(x_km, y_km)` on a `width × width/2` grid, with `(0, 0)` where the equator meets
+/// the prime meridian, `x` eastward, and `y` northward.
+fn island_grid(width: usize, elev_m: impl Fn(f64, f64) -> f64 + Sync) -> Grid<f32> {
+    let km_per_deg = EARTH_RADIUS_M.to_radians() * 1.0e-3;
+    let height = width / 2;
+    Grid::from_par_fn(width, height, |x, y| {
+        let lat_deg = lat_deg_for_row(y, height);
+        let x_km = lon_deg_for_col(x, width) * km_per_deg * lat_deg.to_radians().cos();
+        to_f32(elev_m(x_km, lat_deg * km_per_deg))
+    })
+    .expect("island grid")
+}
+
+fn eroded(before: &Grid<f32>, config: &GlobalErosionConfig) -> Grid<f32> {
+    let mut after = before.clone();
+    erode_global(&mut after, 0.0, config, None, &mut NoopErosionObserver).expect("erosion");
+    after
+}
+
+/// Elevation change `after - before`, averaged onto a common `512×256` grid.
+fn averaged_change(before: &Grid<f32>, after: &Grid<f32>) -> Grid<f32> {
+    let mut change = after.clone();
+    for (elev, &initial) in change.as_mut_slice().iter_mut().zip(before.as_slice()) {
+        *elev -= initial;
+    }
+    change.downsample_area_weighted(512, 256).expect("average")
+}
+
+/// Area-weighted mean of `|value|` where `select(lat_deg, lon_deg)` holds.
+fn mean_abs(grid: &Grid<f32>, select: impl Fn(f64, f64) -> bool) -> f64 {
+    let (mut sum, mut area) = (0.0_f64, 0.0_f64);
+    for y in 0..grid.height() {
+        for x in 0..grid.width() {
+            if select(grid.lat_deg(y), grid.lon_deg(x)) {
+                sum += f64::from(grid.get(x, y).abs()) * grid.cell_area_m2(y);
+                area += grid.cell_area_m2(y);
+            }
+        }
+    }
+    sum / area
+}
+
+fn assert_within(label: &str, coarse: f64, fine: f64, tolerance: f64) {
+    assert!(
+        (fine / coarse - 1.0).abs() < tolerance,
+        "{label} must not depend on the grid: {coarse} at 1024x512, {fine} at 2048x1024"
+    );
 }
 
 fn max_land_slope(grid: &Grid<f32>) -> f64 {
@@ -50,18 +99,10 @@ fn max_land_slope(grid: &Grid<f32>) -> f64 {
 
 #[test]
 fn pure_thermal_erosion_conserves_spherical_volume_and_reduces_max_slope() {
-    let mut grid = Grid::new(512, 256, 100.0_f32).expect("grid");
-    // Build a steep conical massif (`dy_m ≈ 78 km`, peak ~7,300 m -> ~2.6° slope > 0.8° talus).
-    for y in 118..138 {
-        for x in 246..266 {
-            let dx = (x as f32 - 256.0).abs();
-            let dy = (y as f32 - 128.0).abs();
-            let r = dx.hypot(dy);
-            if r < 3.5 {
-                *grid.get_mut(x, y) = 100.0 + (3.5 - r) * 2_200.0;
-            }
-        }
-    }
+    // Steep conical massif (peak ~7,800 m, 1.6° flanks > 0.8° talus) on a flat 100 m plain.
+    let mut grid = island_grid(1024, |x_km, y_km| {
+        100.0 + (270.0 - x_km.hypot(y_km)).max(0.0) * 28.5
+    });
     let vol_before = total_spherical_volume(&grid);
     let slope_before = max_land_slope(&grid);
 
@@ -102,6 +143,25 @@ fn pure_thermal_erosion_conserves_spherical_volume_and_reduces_max_slope() {
         rel_vol_err < 1.0e-5,
         "thermal erosion must conserve spherical volume (rel err {rel_vol_err})"
     );
+}
+
+#[test]
+fn thermal_creep_spreads_equally_far_at_every_resolution() {
+    let cfg = GlobalErosionConfig {
+        iterations: 4,
+        hydraulic_strength: 0.0,
+        thermal_strength: 0.8,
+        talus_angle_deg: 0.8,
+        protect_ocean: true,
+        ..GlobalErosionConfig::default()
+    };
+    let [coarse, fine] = [1024, 2048].map(|width| {
+        let cone = island_grid(width, |x_km, y_km| {
+            100.0 + (500.0 - x_km.hypot(y_km)).max(0.0) * 16.0
+        });
+        mean_abs(&averaged_change(&cone, &eroded(&cone, &cfg)), |_, _| true)
+    });
+    assert_within("thermal creep", coarse, fine, 0.10);
 }
 
 #[test]

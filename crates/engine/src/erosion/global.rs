@@ -12,9 +12,9 @@ use crate::sculpt::{MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
 use super::config::{
     BASE_ERODIBILITY_M, DEFAULT_RAIN_REF_MM, ErosionObserver, ErosionProgress, GlobalErosionConfig,
-    GlobalErosionSummary, ISOSTATIC_COAST_TAPER_M, MAX_DEPOSIT_PER_STEP_M, MAX_THERMAL_RATE,
-    MIN_COAST_LAND_M, NO_RECEIVER, RAIN_WEIGHT_CAP, RAIN_WEIGHT_FLOOR, STREAM_POWER_M,
-    STREAM_POWER_REF_AREA_M2,
+    GlobalErosionSummary, ISOSTATIC_COAST_TAPER_M, MAX_DEPOSIT_PER_STEP_M, MIN_COAST_LAND_M,
+    NO_RECEIVER, RAIN_WEIGHT_CAP, RAIN_WEIGHT_FLOOR, STREAM_POWER_M, STREAM_POWER_REF_AREA_M2,
+    THERMAL_DIFFUSIVITY_M2,
 };
 use super::thermal::step_thermal_talus;
 
@@ -556,7 +556,7 @@ pub fn erode_global(
     let (rain_weights, used_simulated_rain) = build_rain_weights(&eff_m, &geom, effective_rain);
 
     let talus_tan = f64::from(config.talus_angle_deg).to_radians().tan();
-    let thermal_rate = f64::from(config.thermal_strength) * MAX_THERMAL_RATE;
+    let creep_diffusivity_m2 = f64::from(config.thermal_strength) * THERMAL_DIFFUSIVITY_M2;
     let run_hydraulic = config.hydraulic_strength > 1.0e-4;
     let run_thermal = config.thermal_strength > 1.0e-4;
     let mut scratch = ErosionScratch::new(geom.w * geom.h);
@@ -580,7 +580,7 @@ pub fn erode_global(
                 &mut eff_m,
                 &geom,
                 talus_tan,
-                thermal_rate,
+                creep_diffusivity_m2,
                 config.protect_ocean,
                 &mut scratch.thermal_buf,
             );
