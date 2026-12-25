@@ -833,7 +833,7 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}) | Qmax={:>7.0} m3/s | L={}/{} | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}) | W_eq={:>3.1}/{:>3.1}/{:>3.1} | Qmax={:>7.0} m3/s | L={}/{} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
@@ -847,6 +847,9 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
             w.global_mean_precip_mm_yr,
             w.land_mean_precip_mm_yr,
             w.ocean_mean_precip_mm_yr,
+            w.eq_land_wind_mps,
+            w.eq_land_transport_wind_mps,
+            w.eq_ocean_wind_mps,
             w.max_discharge_m3ps,
             w.freshwater_lake_count,
             w.endorheic_lake_count,
@@ -1147,9 +1150,46 @@ struct AtmosphereTempStats {
     pressure_min_hpa: f32,
     pressure_max_hpa: f32,
     max_wind_speed_mps: f32,
+    eq_land_wind_mps: f64,
+    eq_land_transport_wind_mps: f64,
+    eq_ocean_wind_mps: f64,
+    midlat_land_wind_mps: f64,
+    midlat_ocean_wind_mps: f64,
     temp_min_c: f32,
     temp_max_c: f32,
     temp_mean_c: f64,
+}
+
+fn band_wind_mean_mps(
+    u_months: &[Grid<f32>; aether_engine::MONTHS_PER_YEAR],
+    v_months: &[Grid<f32>; aether_engine::MONTHS_PER_YEAR],
+    ocean_mask: &Grid<u8>,
+    want_ocean: bool,
+    abs_lat_min: f64,
+    abs_lat_max: f64,
+) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut weight = 0.0_f64;
+    for m in [0_usize, 6] {
+        let u = &u_months[m];
+        let v = &v_months[m];
+        for y in 0..u.height() {
+            let abs_lat = u.lat_deg(y).abs();
+            if !(abs_lat_min..=abs_lat_max).contains(&abs_lat) {
+                continue;
+            }
+            let area = u.cell_area_m2(y);
+            for x in 0..u.width() {
+                let is_ocean = *ocean_mask.get(x, y) != 0;
+                if is_ocean == want_ocean {
+                    let speed = f64::from(*u.get(x, y)).hypot(f64::from(*v.get(x, y)));
+                    sum += speed * area;
+                    weight += area;
+                }
+            }
+        }
+    }
+    if weight > 0.0 { sum / weight } else { 0.0 }
 }
 
 fn compute_atmosphere_temp_stats(climate: &SimClimate) -> AtmosphereTempStats {
@@ -1181,10 +1221,56 @@ fn compute_atmosphere_temp_stats(climate: &SimClimate) -> AtmosphereTempStats {
         .annual_mean_surface_temp_c()
         .area_weighted_mean();
 
+    let eq_land_wind_mps = band_wind_mean_mps(
+        &climate.atmosphere.wind_u_monthly_mps,
+        &climate.atmosphere.wind_v_monthly_mps,
+        &climate.ocean_mask,
+        false,
+        0.0,
+        5.0,
+    );
+    let eq_land_transport_wind_mps = band_wind_mean_mps(
+        &climate.moisture.transport_wind_u_monthly_mps,
+        &climate.moisture.transport_wind_v_monthly_mps,
+        &climate.ocean_mask,
+        false,
+        0.0,
+        5.0,
+    );
+    let eq_ocean_wind_mps = band_wind_mean_mps(
+        &climate.atmosphere.wind_u_monthly_mps,
+        &climate.atmosphere.wind_v_monthly_mps,
+        &climate.ocean_mask,
+        true,
+        0.0,
+        5.0,
+    );
+    let midlat_land_wind_mps = band_wind_mean_mps(
+        &climate.atmosphere.wind_u_monthly_mps,
+        &climate.atmosphere.wind_v_monthly_mps,
+        &climate.ocean_mask,
+        false,
+        35.0,
+        55.0,
+    );
+    let midlat_ocean_wind_mps = band_wind_mean_mps(
+        &climate.atmosphere.wind_u_monthly_mps,
+        &climate.atmosphere.wind_v_monthly_mps,
+        &climate.ocean_mask,
+        true,
+        35.0,
+        55.0,
+    );
+
     AtmosphereTempStats {
         pressure_min_hpa,
         pressure_max_hpa,
         max_wind_speed_mps,
+        eq_land_wind_mps,
+        eq_land_transport_wind_mps,
+        eq_ocean_wind_mps,
+        midlat_land_wind_mps,
+        midlat_ocean_wind_mps,
         temp_min_c,
         temp_max_c,
         temp_mean_c,
@@ -1279,6 +1365,11 @@ fn summarize_world(
         pressure_min_hpa: atm.pressure_min_hpa,
         pressure_max_hpa: atm.pressure_max_hpa,
         max_wind_speed_mps: atm.max_wind_speed_mps,
+        eq_land_wind_mps: atm.eq_land_wind_mps,
+        eq_land_transport_wind_mps: atm.eq_land_transport_wind_mps,
+        eq_ocean_wind_mps: atm.eq_ocean_wind_mps,
+        midlat_land_wind_mps: atm.midlat_land_wind_mps,
+        midlat_ocean_wind_mps: atm.midlat_ocean_wind_mps,
         temp_min_c: atm.temp_min_c,
         temp_max_c: atm.temp_max_c,
         temp_mean_c: atm.temp_mean_c,

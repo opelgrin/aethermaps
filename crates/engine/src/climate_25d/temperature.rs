@@ -23,7 +23,9 @@ use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
-use crate::solar::{daily_insolation_geom, solar_declination_rad};
+use crate::solar::{
+    LandRadiativeParams, land_insolation_climatology, radiative_land_equilibrium_c,
+};
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
     solve_spherical_pde_sequential,
@@ -76,37 +78,18 @@ impl Default for Temperature25dConfig {
     }
 }
 
-/// Evaluates daily-mean absorbed orbital insolation index weighted for surface air equilibrium
-/// (combines exact hour-angle solar integral, noon zenith transmission, and polar albedo).
-#[must_use]
-fn surface_insolation_index(lat_rad: f64, dec_rad: f64) -> f64 {
-    let raw_i = daily_insolation_geom(lat_rad, dec_rad);
-    let cos_noon = (lat_rad - dec_rad).cos().max(0.0);
-    let transmission = 0.40 + 0.60 * cos_noon;
-    let sin_lat = lat_rad.sin();
-    let albedo_retention = 1.0 - 0.35 * sin_lat * sin_lat;
-    raw_i * transmission * albedo_retention
-}
-
-/// Evaluates sea-level radiative equilibrium land temperature `T_rad(φ, m)` (`°C`), blending
-/// monthly orbital insolation with annual-mean insolation (`seasonal_insol_buffering`) to
-/// represent soil heat capacity and atmospheric meridional heat buffering.
-#[must_use]
-fn radiative_land_equilibrium_c(
-    lat_rad: f64,
-    dec_rad: f64,
-    annual_mean_insol: f64,
-    global_temp_offset_c: f64,
-    cfg: &Temperature25dConfig,
-) -> f64 {
-    let monthly_insol = surface_insolation_index(lat_rad, dec_rad);
-    let buf = cfg.seasonal_insol_buffering.clamp(0.0, 0.75);
-    let eff_insol = (1.0 - buf) * monthly_insol + buf * annual_mean_insol;
-    // Keep Earth-obliquity normalization anchored at 1.02 so seasonal buffering preserves
-    // realistic global mean surface temperature (~15 °C).
-    let norm = (eff_insol / 1.02).clamp(0.0, 1.35);
-    let span = cfg.t_rad_peak_c - cfg.t_rad_polar_night_c;
-    cfg.t_rad_polar_night_c + span * norm.powf(cfg.t_rad_insol_power) + global_temp_offset_c
+impl Temperature25dConfig {
+    /// Extracts the sea-level continental radiative parameters shared with Stage 2.
+    #[must_use]
+    pub(crate) const fn land_radiative_params(&self) -> LandRadiativeParams {
+        LandRadiativeParams {
+            seasonal_lag_days: self.seasonal_lag_days,
+            t_rad_peak_c: self.t_rad_peak_c,
+            t_rad_polar_night_c: self.t_rad_polar_night_c,
+            t_rad_insol_power: self.t_rad_insol_power,
+            seasonal_insol_buffering: self.seasonal_insol_buffering,
+        }
+    }
 }
 
 /// Evaluates the surface temperature (`°C`) that air over water relaxes toward: `water_c` over open
@@ -152,6 +135,7 @@ struct TemperatureMonthCtx<'a> {
     temp_offset_c: f64,
     inv_tau_land: f64,
     inv_tau_marine: f64,
+    land_radiative: LandRadiativeParams,
     cfg: &'a Temperature25dConfig,
     solver_cfg: PdeSolverConfig,
     lakes: Option<&'a LakeSurface>,
@@ -172,8 +156,13 @@ fn solve_temperature_month(
 
     for (y, &ann_insol) in ctx.annual_insol_by_row.iter().enumerate() {
         let lat_rad = ctx.geom.lat_rad(y);
-        let t_rad =
-            radiative_land_equilibrium_c(lat_rad, dec_rad, ann_insol, ctx.temp_offset_c, ctx.cfg);
+        let t_rad = radiative_land_equilibrium_c(
+            lat_rad,
+            dec_rad,
+            ann_insol,
+            ctx.temp_offset_c,
+            &ctx.land_radiative,
+        );
         let row_off = y * w;
         for x in 0..w {
             let idx = row_off + x;
@@ -285,19 +274,9 @@ pub(crate) fn solve_temperature_stage(
         max_iterations: 300,
     };
 
-    let dec_months: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
-        solar_declination_rad(m, params.axial_tilt_deg, cfg.seasonal_lag_days)
-    });
-    let annual_insol_by_row: Vec<f64> = (0..h)
-        .map(|y| {
-            let lat_rad = geom.lat_rad(y);
-            dec_months
-                .iter()
-                .map(|&d| surface_insolation_index(lat_rad, d))
-                .sum::<f64>()
-                / MONTHS_PER_YEAR as f64
-        })
-        .collect();
+    let land_radiative = cfg.land_radiative_params();
+    let (dec_months, annual_insol_by_row) =
+        land_insolation_climatology(geom, params.axial_tilt_deg, cfg.seasonal_lag_days);
 
     observer.on_progress(SimProgress {
         stage: SimStage::SurfaceTemperature,
@@ -319,6 +298,7 @@ pub(crate) fn solve_temperature_stage(
         temp_offset_c: f64::from(params.global_temp_offset_c),
         inv_tau_land,
         inv_tau_marine,
+        land_radiative,
         cfg,
         solver_cfg,
         lakes,

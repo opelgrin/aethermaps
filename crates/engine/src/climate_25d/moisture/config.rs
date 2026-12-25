@@ -16,14 +16,8 @@ pub(super) const EARTH_REF_TILT_DEG: f64 = 23.44;
 /// rainforest belt closer to the geographic equator, keeping `~20°–25°` subtropical deserts
 /// (Atacama, Namib, Sahara) inside the subsidence belt during summer solstice.
 pub(super) const THERMAL_EQUATOR_MIGRATION_FACTOR: f64 = 0.22;
-/// Uniform lower-tropospheric Ekman drag (`s⁻¹`) for mid-latitude moisture transport winds.
+/// Uniform lower-tropospheric Ekman drag (`s⁻¹`) for moisture transport winds.
 pub(super) const FREE_TROP_DRAG_INV_S: f64 = 3.6e-5;
-/// Additional equatorial convective momentum damping (`s⁻¹`, cumulus friction near `f → 0`)
-/// preventing continental cross-equatorial pressure gradients from driving unphysical `7+ m/s`
-/// dry-hemisphere gales across equatorial rainforests.
-pub(super) const EQUATORIAL_CUMULUS_DRAG_INV_S: f64 = 3.2e-5;
-/// Latitudinal Gaussian half-width (`deg`) of equatorial cumulus momentum damping.
-pub(super) const EQUATORIAL_DRAG_HALF_WIDTH_DEG: f64 = 12.0;
 /// Cross-isobar frictional fraction for column-moisture-weighted transport winds (`H_E / H_q`).
 ///
 /// Water vapor extends over a deeper scale height (`~2.2 km`) than the frictional Ekman layer
@@ -95,9 +89,6 @@ pub(super) const RH_COND_MAX_FACTOR: f64 = 2.4;
 pub(super) const MIN_Q_SAT_MM: f64 = 2.5;
 /// Warm equatorial land deep-convection condensation multiplier (`dimensionless`).
 pub(super) const EQ_CONV_LAND_BOOST: f64 = 1.25;
-/// Temperature ramp (`°C`) for equatorial land deep-convection onset (`smoothstep(min, full, T)`).
-pub(super) const EQ_CONV_TEMP_MIN_C: f64 = 18.0;
-pub(super) const EQ_CONV_TEMP_FULL_C: f64 = 26.0;
 /// Average seconds per calendar month (`365 / 12` days).
 pub(super) const SECONDS_PER_MONTH: f64 = DAYS_PER_MONTH * SECONDS_PER_DAY;
 

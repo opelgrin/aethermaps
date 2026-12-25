@@ -27,6 +27,11 @@ pub use moisture::Moisture25dConfig;
 pub use ocean::{Ocean25dConfig, SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
 
+/// Shared surface-temperature ramp (`°C`) for tropical deep convection onset (`smoothstep(min, full, T)`),
+/// used by both Stage 2 convective momentum damping and Stage 4 equatorial deep-convection condensation.
+pub(crate) const TROPICAL_CONV_TEMP_MIN_C: f64 = 18.0;
+pub(crate) const TROPICAL_CONV_TEMP_FULL_C: f64 = 26.0;
+
 /// Smoothly saturates a velocity vector to at most `max_speed_mps` while preserving direction
 /// (`max · tanh(|u| / max)`); a non-positive `max_speed_mps` disables the cap.
 #[inline]
@@ -117,13 +122,17 @@ pub fn simulate_climate_with_config(
 
     let ocean =
         ocean::solve_ocean_stage(&geom, &ocean_mask, params, &solver_config.ocean, observer)?;
+    let land_radiative = solver_config.temperature.land_radiative_params();
     let atmosphere = atmosphere::solve_atmosphere_stage(
-        &geom,
-        &sim_elevation_m,
-        &ocean_mask,
-        &ocean,
-        params,
-        &solver_config.atmosphere,
+        &atmosphere::AtmosphereStageInputs {
+            geom: &geom,
+            sim_elevation_m: &sim_elevation_m,
+            ocean_mask: &ocean_mask,
+            ocean: &ocean,
+            params,
+            cfg: &solver_config.atmosphere,
+            land_radiative: &land_radiative,
+        },
         observer,
     )?;
     let temperature = temperature::solve_temperature_stage(

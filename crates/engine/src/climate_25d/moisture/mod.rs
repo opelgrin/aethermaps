@@ -51,9 +51,7 @@ use forcing::{
     init_recycle_fraction,
 };
 use picard::{PicardSolveInputs, PicardState, run_picard_loop};
-use transport::{
-    TransportWindInputs, ZonalRegimeWeights, build_free_trop_drag, compute_transport_winds,
-};
+use transport::{TransportWindInputs, ZonalRegimeWeights, compute_transport_winds};
 
 /// Borrowed upstream fields and solver configs for running Stage 1.4.
 pub(crate) struct MoistureStageInputs<'a> {
@@ -92,7 +90,6 @@ pub(crate) fn solve_moisture_stage(
     let h = inputs.geom.height();
     let all_active = Grid::new(w, h, CellKind::Active)?;
     let terrain = build_sim_terrain_forcing(inputs.geom, inputs.sim_elevation_m, inputs.cfg);
-    let free_trop_kappa = build_free_trop_drag(inputs.geom);
     let soil_frac = soil_fraction(inputs);
     let solver_cfg = PdeSolverConfig {
         relative_tolerance: 1.0e-5,
@@ -109,15 +106,7 @@ pub(crate) fn solve_moisture_stage(
     let monthly_results: Vec<MoistureMonthOutput> = (0..MONTHS_PER_YEAR)
         .into_par_iter()
         .map(|month| {
-            solve_moisture_month(
-                month,
-                inputs,
-                &all_active,
-                &terrain,
-                &free_trop_kappa,
-                &soil_frac,
-                solver_cfg,
-            )
+            solve_moisture_month(month, inputs, &all_active, &terrain, &soil_frac, solver_cfg)
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -145,7 +134,6 @@ fn solve_moisture_month(
     inputs: &MoistureStageInputs<'_>,
     all_active: &Grid<CellKind>,
     terrain: &SimTerrainForcing,
-    free_trop_kappa: &[f64],
     soil_frac: &[f32],
     solver_cfg: PdeSolverConfig,
 ) -> Result<MoistureMonthOutput, EngineError> {
@@ -170,7 +158,6 @@ fn solve_moisture_month(
         geom: inputs.geom,
         p_sfc_pa: inputs.atmosphere.pressure_monthly_pa[month].as_slice(),
         row_regimes: &row_regimes,
-        free_trop_kappa,
         dec_rad,
         atm_cfg: inputs.atm_cfg,
         cfg: inputs.cfg,

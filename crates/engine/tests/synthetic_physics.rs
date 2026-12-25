@@ -35,6 +35,21 @@ fn build_flat_slab_continent(w: usize, h: usize) -> WorldElevation {
     WorldElevation::new(grid).expect("finite slab continent grid")
 }
 
+/// Flat `200 m` equatorial continent (`30°S..30°N`, `-45°..+45°` lon) in deep ocean.
+fn build_equatorial_slab_continent(w: usize, h: usize) -> WorldElevation {
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if (-30.0..=30.0).contains(&lat) && (-45.0..=45.0).contains(&lon) {
+            200.0_f32
+        } else {
+            -3_500.0_f32
+        }
+    })
+    .expect("valid equatorial slab dimensions");
+    WorldElevation::new(grid).expect("finite equatorial slab grid")
+}
+
 /// Flat `200 m` continent (`15°N..60°N`, `-50°..+50°` lon) bisected by a `3200 m` N–S Gaussian ridge.
 fn build_single_ridge_continent(w: usize, h: usize) -> WorldElevation {
     let grid = Grid::from_fn(w, h, |x, y| {
@@ -211,7 +226,20 @@ fn flat_slab_continent_exhibits_coastal_interior_and_monsoon_regimes() {
         "expected plausible coastal-to-interior decay at 48°N: west={p_midlat_west:.0}, interior={p_midlat_interior:.0}"
     );
 
-    // 4. Subtropical south coast exhibits summer monsoon seasonality (Jul >> Jan).
+    // 4. Subtropical south coast exhibits summer monsoon wind reversal and rainfall seasonality.
+    let u_mon_jan = f64::from(sim.atmosphere.wind_u_monthly_mps[0].sample_bilinear(12.0, 0.0));
+    let v_mon_jan = f64::from(sim.atmosphere.wind_v_monthly_mps[0].sample_bilinear(12.0, 0.0));
+    let u_mon_jul = f64::from(sim.atmosphere.wind_u_monthly_mps[6].sample_bilinear(12.0, 0.0));
+    let v_mon_jul = f64::from(sim.atmosphere.wind_v_monthly_mps[6].sample_bilinear(12.0, 0.0));
+    let rev_deg = ((u_mon_jan * u_mon_jul + v_mon_jan * v_mon_jul)
+        / (u_mon_jan.hypot(v_mon_jan) * u_mon_jul.hypot(v_mon_jul)).max(1.0e-6))
+    .clamp(-1.0, 1.0)
+    .acos()
+    .to_degrees();
+    assert!(
+        v_mon_jan < -1.0 && v_mon_jul > 1.0 && rev_deg >= 100.0,
+        "expected seasonal monsoon wind reversal on south coast: jan=({u_mon_jan:.2},{v_mon_jan:.2}), jul=({u_mon_jul:.2},{v_mon_jul:.2}), angle={rev_deg:.1}°"
+    );
     let p_monsoon_jan =
         f64::from(sim.moisture.precip_synoptic_monthly_mm[0].sample_bilinear(16.0, 0.0));
     let p_monsoon_jul =
@@ -584,4 +612,132 @@ fn equatorial_highland_has_no_hemisphere_seam_or_spurious_mediterranean_biome() 
         temperate_cols > 5,
         "expected temperate (Group C) highland cells on the 2400 m equatorial plateau, got {temperate_cols}/{plateau_cols}"
     );
+}
+
+fn equatorial_band_wind_mps(
+    u_months: &[Grid<f32>; 12],
+    v_months: &[Grid<f32>; 12],
+    ocean_mask: &Grid<u8>,
+    want_ocean: bool,
+) -> f64 {
+    let (mut sum, mut w_sum) = (0.0_f64, 0.0_f64);
+    for m in [0_usize, 6] {
+        for y in 0..u_months[m].height() {
+            if u_months[m].lat_deg(y).abs() > 5.0 {
+                continue;
+            }
+            let area = u_months[m].cell_area_m2(y);
+            for x in 0..u_months[m].width() {
+                if (*ocean_mask.get(x, y) != 0) == want_ocean {
+                    let s =
+                        f64::from(*u_months[m].get(x, y)).hypot(f64::from(*v_months[m].get(x, y)));
+                    sum += s * area;
+                    w_sum += area;
+                }
+            }
+        }
+    }
+    sum / w_sum
+}
+
+#[test]
+fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_wind() {
+    let world = build_equatorial_slab_continent(360, 180);
+
+    // Holds across both default (180x90) and quality (360x180) simulation grids.
+    let mut sfc_land_by_res = Vec::new();
+    for (w, h) in [(180, 90), (360, 180)] {
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(w, h),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        assert!(sim.is_valid());
+
+        let sfc_land = equatorial_band_wind_mps(
+            &sim.atmosphere.wind_u_monthly_mps,
+            &sim.atmosphere.wind_v_monthly_mps,
+            &sim.ocean_mask,
+            false,
+        );
+        let trop_land = equatorial_band_wind_mps(
+            &sim.moisture.transport_wind_u_monthly_mps,
+            &sim.moisture.transport_wind_v_monthly_mps,
+            &sim.ocean_mask,
+            false,
+        );
+        let sfc_ocean = equatorial_band_wind_mps(
+            &sim.atmosphere.wind_u_monthly_mps,
+            &sim.atmosphere.wind_v_monthly_mps,
+            &sim.ocean_mask,
+            true,
+        );
+        assert!(
+            sfc_land <= trop_land + 0.05,
+            "{w}x{h}: surface equatorial land wind ({sfc_land:.2} m/s) exceeds transport wind ({trop_land:.2} m/s)"
+        );
+        assert!(
+            sfc_land < sfc_ocean,
+            "{w}x{h}: surface equatorial land wind ({sfc_land:.2} m/s) exceeds ocean ({sfc_ocean:.2} m/s)"
+        );
+        assert!(
+            sfc_land < 5.0,
+            "{w}x{h}: surface equatorial land wind ({sfc_land:.2} m/s) is unphysically strong"
+        );
+        sfc_land_by_res.push(sfc_land);
+    }
+    assert!(
+        (sfc_land_by_res[0] - sfc_land_by_res[1]).abs() < 0.35,
+        "equatorial land wind drifted across resolutions: 180x90={:.2}, 360x180={:.2}",
+        sfc_land_by_res[0],
+        sfc_land_by_res[1]
+    );
+
+    // Holds across axial-tilt and global-temperature extremes without blow-up or inversion.
+    let small_world = build_equatorial_slab_continent(180, 90);
+    for params in [
+        PlanetParams {
+            axial_tilt_deg: 10.0,
+            ..PlanetParams::default()
+        },
+        PlanetParams {
+            axial_tilt_deg: 35.0,
+            ..PlanetParams::default()
+        },
+        PlanetParams {
+            global_temp_offset_c: -8.0,
+            ..PlanetParams::default()
+        },
+        PlanetParams {
+            global_temp_offset_c: 8.0,
+            ..PlanetParams::default()
+        },
+    ] {
+        let sim = simulate_climate(
+            &small_world,
+            &params,
+            &SimConfig::new(90, 45),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        assert!(sim.is_valid(), "invalid climate for {params:?}");
+        let sfc_land = equatorial_band_wind_mps(
+            &sim.atmosphere.wind_u_monthly_mps,
+            &sim.atmosphere.wind_v_monthly_mps,
+            &sim.ocean_mask,
+            false,
+        );
+        let trop_land = equatorial_band_wind_mps(
+            &sim.moisture.transport_wind_u_monthly_mps,
+            &sim.moisture.transport_wind_v_monthly_mps,
+            &sim.ocean_mask,
+            false,
+        );
+        assert!(
+            sfc_land <= trop_land + 0.25 && sfc_land < 6.5,
+            "extreme params {params:?}: sfc_land={sfc_land:.2} m/s, trop_land={trop_land:.2} m/s"
+        );
+    }
 }
