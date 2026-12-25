@@ -9,7 +9,8 @@
 //!    into seasonal continental lows (summer monsoons) and highs (winter anticyclones) plus
 //!    compensating oceanic subtropical highs / subpolar lows.
 //! 3. Solves the exact per-cell 2×2 algebraic Coriolis + Ekman friction wind balance
-//!    `f k×u + κ u = -(1/ρ) ∇P` with higher drag `κ` over land and mountains—smoothly yielding
+//!    `f k×u + κ(|u|) u = -(1/ρ) ∇P`, where `κ` combines bulk quadratic drag (higher over land and
+//!    mountains) with convective/canopy damping over perennial tropical lowlands—smoothly yielding
 //!    trade winds, westerlies, anticyclones, and cross-equatorial monsoon flow without any
 //!    equatorial singularity.
 
@@ -19,15 +20,13 @@ use crate::climate::{
     AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
     SimProgress, SimStage, into_monthly,
 };
+use crate::climate_25d::land_equilibrium::LandEquilibrium;
 use crate::climate_25d::{saturate_speed, zonal_ocean_mean};
 use crate::error::EngineError;
 use crate::grid::{EARTH_OMEGA_RAD_PER_S, Grid, to_f32};
 use crate::math::smoothstep;
 use crate::params::PlanetParams;
-use crate::solar::{
-    LandRadiativeParams, land_insolation_climatology, radiative_land_equilibrium_c,
-    solar_declination_rad,
-};
+use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
 };
@@ -43,6 +42,10 @@ const AIR_DENSITY_KG_M3: f64 = 1.225;
 /// (`f → 0`, `∇P → 0`) with no zero-wind divergence cusp.
 const SURFACE_GUSTINESS_MPS: f64 = 1.8;
 
+/// `cos(lat)` below which the zonal pressure gradient tapers linearly to zero at the poles, where
+/// `1 / dx` diverges.
+const POLAR_GRADIENT_TAPER_COS_LAT: f64 = 0.08;
+
 /// Elevation-lapsed annual-mean surface temperature ramp (`°C`, relative to
 /// `global_temp_offset_c`) isolating perennial tropical lowlands (`22.5–28.0 °C`) for
 /// tropical canopy and deep-convection boundary-layer momentum damping. Zero everywhere poleward
@@ -53,7 +56,8 @@ const TROPICAL_CANOPY_TEMP_FULL_C: f64 = 28.0;
 /// Internal physical tuning parameters for Stage 1.2 (kept separate from [`PlanetParams`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Atmosphere25dConfig {
-    /// Seasonal lag of atmospheric pressure belts and continental heating behind solstice (`days`).
+    /// Seasonal lag of atmospheric pressure belts behind solstice (`days`). Continental heating
+    /// lags by [`Temperature25dConfig::seasonal_lag_days`](super::Temperature25dConfig).
     pub seasonal_lag_days: f64,
     /// Fraction of solar declination migrated by the equatorial ITCZ pressure trough.
     pub itcz_migration_factor: f64,
@@ -166,7 +170,7 @@ pub(crate) struct AtmosphereStageInputs<'a> {
     pub(crate) ocean: &'a OceanClimate,
     pub(crate) params: &'a PlanetParams,
     pub(crate) cfg: &'a Atmosphere25dConfig,
-    pub(crate) land_radiative: &'a LandRadiativeParams,
+    pub(crate) land_equilibrium: &'a LandEquilibrium,
 }
 
 /// Runs Stage 1.2: computes 12 monthly surface pressure and near-surface wind grids on `geom`.
@@ -181,7 +185,7 @@ pub(crate) fn solve_atmosphere_stage(
         ocean,
         params,
         cfg,
-        land_radiative,
+        land_equilibrium,
     } = inputs;
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
@@ -207,30 +211,19 @@ pub(crate) fn solve_atmosphere_stage(
         max_iterations: 200,
     };
 
-    // Precompute per-cell bulk aerodynamic drag `c_d(x, y) = C_D / H` (higher over land/mountains)
-    // and perennial tropical lowland convective/canopy damping (elevation-lapsed coldest-month T).
-    let bulk_drag_grid = build_bulk_drag_field(sim_elevation_m, ocean_mask, cfg);
-    let (land_dec_months, annual_insol_by_row) = land_insolation_climatology(
-        geom,
-        params.axial_tilt_deg,
-        land_radiative.seasonal_lag_days,
-    );
-    let temp_offset_c = f64::from(params.global_temp_offset_c);
-    let baselines = build_annual_thermal_baselines(
-        geom,
-        ocean_mask,
-        ocean,
-        &land_dec_months,
-        &annual_insol_by_row,
-        temp_offset_c,
-        land_radiative,
-    );
-    let conv_drag_grid = build_convective_drag_field(
-        sim_elevation_m,
-        ocean_mask,
-        &baselines.annual_land_temp_rel_by_row,
-        cfg,
-    );
+    let drag = SurfaceDrag {
+        bulk_inv_m: build_bulk_drag_field(sim_elevation_m, ocean_mask, cfg),
+        convective_inv_s: build_convective_drag_field(inputs),
+    };
+    let zonal_sst_by_month: [Vec<f64>; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
+        compute_zonal_ocean_sst_c(
+            ocean_mask,
+            &ocean.sst_monthly_c[m],
+            land_equilibrium.month_c(m),
+        )
+    });
+    let warm_baseline_offset_by_row =
+        build_warm_baseline_offsets_c(&zonal_sst_by_month, land_equilibrium);
 
     observer.on_progress(SimProgress {
         stage: SimStage::SurfacePressureAndWinds,
@@ -256,14 +249,11 @@ pub(crate) fn solve_atmosphere_stage(
         ocean,
         params,
         cfg,
-        land_radiative,
-        land_dec_months,
-        annual_insol_by_row: &annual_insol_by_row,
-        zonal_sst_by_month: &baselines.zonal_sst_by_month,
-        warm_baseline_offset_by_row: &baselines.warm_baseline_offset_by_row,
+        land_equilibrium,
+        zonal_sst_by_month: &zonal_sst_by_month,
+        warm_baseline_offset_by_row: &warm_baseline_offset_by_row,
         prepared_helmholtz: &prepared_helmholtz,
-        bulk_drag_grid: &bulk_drag_grid,
-        conv_drag_grid: &conv_drag_grid,
+        drag: &drag,
         scale_inv_s,
         smooth_solver_cfg,
     };
@@ -294,14 +284,11 @@ struct AtmosphereMonthCtx<'a> {
     ocean: &'a OceanClimate,
     params: &'a PlanetParams,
     cfg: &'a Atmosphere25dConfig,
-    land_radiative: &'a LandRadiativeParams,
-    land_dec_months: [f64; MONTHS_PER_YEAR],
-    annual_insol_by_row: &'a [f64],
+    land_equilibrium: &'a LandEquilibrium,
     zonal_sst_by_month: &'a [Vec<f64>; MONTHS_PER_YEAR],
     warm_baseline_offset_by_row: &'a [f64],
     prepared_helmholtz: &'a PreparedSphericalPde,
-    bulk_drag_grid: &'a [f64],
-    conv_drag_grid: &'a [f64],
+    drag: &'a SurfaceDrag,
     scale_inv_s: f64,
     smooth_solver_cfg: PdeSolverConfig,
 }
@@ -314,10 +301,9 @@ fn solve_atmosphere_month(
     let (w, h) = (ctx.geom.width(), ctx.geom.height());
     let n = w * h;
     let sst = &ctx.ocean.sst_monthly_c[month];
-    let temp_offset_c = f64::from(ctx.params.global_temp_offset_c);
     let dec_rad =
         solar_declination_rad(month, ctx.params.axial_tilt_deg, ctx.cfg.seasonal_lag_days);
-    let land_dec_rad = ctx.land_dec_months[month];
+    let land_c = ctx.land_equilibrium.month_c(month);
     let zonal_ocean_sst = &ctx.zonal_sst_by_month[month];
 
     // 1. Raw land–sea thermal contrast `ΔT_raw` (`> 0` warm summer land / warm current ->
@@ -329,15 +315,7 @@ fn solve_atmosphere_month(
     let sst_s = sst.as_slice();
     for y in 0..h {
         let t_base = zonal_ocean_sst[y];
-        let lat_rad = ctx.geom.lat_rad(y);
-        let t_land = radiative_land_equilibrium_c(
-            lat_rad,
-            land_dec_rad,
-            ctx.annual_insol_by_row[y],
-            temp_offset_c,
-            ctx.land_radiative,
-        );
-        let dt_land = (t_land - t_base) - ctx.warm_baseline_offset_by_row[y];
+        let dt_land = (land_c[y] - t_base) - ctx.warm_baseline_offset_by_row[y];
         let row_off = y * w;
         for x in 0..w {
             let idx = row_off + x;
@@ -353,13 +331,13 @@ fn solve_atmosphere_month(
     let source_grid = Grid::from_vec(w, h, raw_source)?;
     let guess_grid = Grid::from_vec(w, h, raw_guess)?;
 
-    // 3. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere.
+    // 2. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere.
     let smooth_dt = ctx
         .prepared_helmholtz
         .solve_rhs_sequential(&source_grid, Some(&guess_grid), ctx.smooth_solver_cfg)?
         .into_converged_field("atmosphere.thermal_smoothing")?;
 
-    // 4. Combine zonal pressure belts with smoothed thermal anomaly.
+    // 3. Combine zonal pressure belts with smoothed thermal anomaly, then balance the winds.
     let mut pressure_data = Vec::with_capacity(n);
     let dt_s = smooth_dt.as_slice();
     let z_weight = ctx.cfg.zonal_contrast_weight;
@@ -379,13 +357,8 @@ fn solve_atmosphere_month(
         }
     }
     let pressure = Grid::from_vec(w, h, pressure_data)?;
-    let (wind_u, wind_v) = solve_ekman_winds_quadratic(
-        ctx.geom,
-        &pressure,
-        ctx.bulk_drag_grid,
-        ctx.conv_drag_grid,
-        ctx.cfg.max_wind_speed_mps,
-    )?;
+    let (wind_u, wind_v) =
+        solve_ekman_winds_quadratic(ctx.geom, &pressure, ctx.drag, ctx.cfg.max_wind_speed_mps)?;
     Ok(AtmosphereMonthOutput {
         pressure,
         wind_u,
@@ -393,58 +366,26 @@ fn solve_atmosphere_month(
     })
 }
 
-struct AnnualThermalBaselines {
-    zonal_sst_by_month: [Vec<f64>; MONTHS_PER_YEAR],
-    /// Non-negative `(annual_land_temp - annual_zonal_sst).max(0.0)` per row.
-    warm_baseline_offset_by_row: Vec<f64>,
-    /// Annual-mean sea-level radiative land temperature relative to `global_temp_offset_c`.
-    annual_land_temp_rel_by_row: Vec<f64>,
+/// Non-negative annual-mean warm bias `(T_land_ann - SST_ann).max(0.0)` (`°C`) per latitude row.
+fn build_warm_baseline_offsets_c(
+    zonal_sst_by_month: &[Vec<f64>; MONTHS_PER_YEAR],
+    land_equilibrium: &LandEquilibrium,
+) -> Vec<f64> {
+    let inv_months = 1.0 / MONTHS_PER_YEAR as f64;
+    (0..zonal_sst_by_month[0].len())
+        .map(|y| {
+            let sst_ann = zonal_sst_by_month.iter().map(|row| row[y]).sum::<f64>() * inv_months;
+            (land_equilibrium.annual_mean_c(y) - sst_ann).max(0.0)
+        })
+        .collect()
 }
 
-/// Precomputes monthly zonal-mean ocean SST, non-negative tropical warm-baseline offsets, and
-/// annual-mean relative land equilibrium temperatures per latitude row.
-fn build_annual_thermal_baselines(
-    geom: &SphericalGeometry,
-    ocean_mask: &Grid<u8>,
-    ocean: &OceanClimate,
-    land_dec_months: &[f64; MONTHS_PER_YEAR],
-    annual_insol_by_row: &[f64],
-    temp_offset_c: f64,
-    land_radiative: &LandRadiativeParams,
-) -> AnnualThermalBaselines {
-    let h = geom.height();
-    let zonal_sst_by_month: [Vec<f64>; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
-        compute_zonal_ocean_sst_c(
-            geom,
-            ocean_mask,
-            &ocean.sst_monthly_c[m],
-            land_dec_months[m],
-            annual_insol_by_row,
-            temp_offset_c,
-            land_radiative,
-        )
-    });
-    let inv_months = 1.0 / MONTHS_PER_YEAR as f64;
-    let mut warm_baseline_offset_by_row = Vec::with_capacity(h);
-    let mut annual_land_temp_rel_by_row = Vec::with_capacity(h);
-    for (y, &ann_insol) in annual_insol_by_row.iter().enumerate() {
-        let lat_rad = geom.lat_rad(y);
-        let sst_ann = zonal_sst_by_month.iter().map(|row| row[y]).sum::<f64>() * inv_months;
-        let land_ann: f64 = land_dec_months
-            .iter()
-            .map(|&d| {
-                radiative_land_equilibrium_c(lat_rad, d, ann_insol, temp_offset_c, land_radiative)
-            })
-            .sum::<f64>()
-            * inv_months;
-        warm_baseline_offset_by_row.push((land_ann - sst_ann).max(0.0));
-        annual_land_temp_rel_by_row.push(land_ann - temp_offset_c);
-    }
-    AnnualThermalBaselines {
-        zonal_sst_by_month,
-        warm_baseline_offset_by_row,
-        annual_land_temp_rel_by_row,
-    }
+/// Per-cell surface momentum drag coefficients.
+struct SurfaceDrag {
+    /// Bulk aerodynamic drag `C_D / H` (`m⁻¹`), higher over land and mountains.
+    bulk_inv_m: Vec<f64>,
+    /// Convective/canopy damping (`s⁻¹`) over perennial tropical lowlands.
+    convective_inv_s: Vec<f64>,
 }
 
 /// Builds per-cell perennial tropical lowland convective/canopy momentum damping (`s⁻¹`).
@@ -452,25 +393,21 @@ fn build_annual_thermal_baselines(
 /// Uses elevation-lapsed annual-mean equilibrium temperature (`22.5–28.0 °C`) relative to
 /// `global_temp_offset_c`, so neither seasonal mid-latitude summers (even at `35°` tilt) nor
 /// cold high plateaus receive tropical lowland drag.
-fn build_convective_drag_field(
-    sim_elevation_m: &Grid<f32>,
-    ocean_mask: &Grid<u8>,
-    annual_land_temp_rel_by_row: &[f64],
-    cfg: &Atmosphere25dConfig,
-) -> Vec<f64> {
-    let w = sim_elevation_m.width();
-    let h = sim_elevation_m.height();
-    let elev_s = sim_elevation_m.as_slice();
-    let mask_s = ocean_mask.as_slice();
+fn build_convective_drag_field(inputs: &AtmosphereStageInputs<'_>) -> Vec<f64> {
+    let (w, h) = (inputs.geom.width(), inputs.geom.height());
+    let elev_s = inputs.sim_elevation_m.as_slice();
+    let mask_s = inputs.ocean_mask.as_slice();
+    let temp_offset_c = f64::from(inputs.params.global_temp_offset_c);
     let lapse = f64::from(STANDARD_LAPSE_RATE_C_PER_M);
     let mut conv_drag = Vec::with_capacity(w * h);
-    for (y, &t_ann_sl_rel) in annual_land_temp_rel_by_row.iter().enumerate() {
+    for y in 0..h {
+        let t_ann_sl_rel = inputs.land_equilibrium.annual_mean_c(y) - temp_offset_c;
         let row_off = y * w;
         for x in 0..w {
             let idx = row_off + x;
             let k_conv = if mask_s[idx] == 0 {
                 let t_sfc_ann_rel = t_ann_sl_rel - lapse * f64::from(elev_s[idx].max(0.0));
-                cfg.convective_drag_inv_s
+                inputs.cfg.convective_drag_inv_s
                     * smoothstep(
                         TROPICAL_CANOPY_TEMP_MIN_C,
                         TROPICAL_CANOPY_TEMP_FULL_C,
@@ -486,18 +423,11 @@ fn build_convective_drag_field(
 }
 
 /// Computes zonal-mean ocean SST for each latitude row, falling back smoothly to the nearest
-/// ocean row (or radiative proxy) on all-land latitude rings such as Antarctica.
-fn compute_zonal_ocean_sst_c(
-    geom: &SphericalGeometry,
-    ocean_mask: &Grid<u8>,
-    sst: &Grid<f32>,
-    dec_rad: f64,
-    annual_insol_by_row: &[f64],
-    temp_offset_c: f64,
-    land_radiative: &LandRadiativeParams,
-) -> Vec<f64> {
-    let h = geom.height();
-    let zonal = zonal_ocean_mean(geom.width(), ocean_mask.as_slice(), sst.as_slice());
+/// ocean row (or `land_c`, the radiative land equilibrium, on ocean-free planets) on all-land
+/// latitude rings such as Antarctica.
+fn compute_zonal_ocean_sst_c(ocean_mask: &Grid<u8>, sst: &Grid<f32>, land_c: &[f64]) -> Vec<f64> {
+    let h = sst.height();
+    let zonal = zonal_ocean_mean(sst.width(), ocean_mask.as_slice(), sst.as_slice());
 
     let mut filled = Vec::with_capacity(h);
     for y in 0..h {
@@ -522,15 +452,7 @@ fn compute_zonal_ocean_sst_c(
                 break;
             }
         }
-        filled.push(nearest.unwrap_or_else(|| {
-            radiative_land_equilibrium_c(
-                geom.lat_rad(y),
-                dec_rad,
-                annual_insol_by_row[y],
-                temp_offset_c,
-                land_radiative,
-            )
-        }));
+        filled.push(nearest.unwrap_or(land_c[y]));
     }
     filled
 }
@@ -556,60 +478,24 @@ fn build_bulk_drag_field(
         .collect()
 }
 
-/// Solves `f k×u + c_d √(|u|² + U_gust²) u = -(1/ρ) ∇P` in exact closed form at every cell on
-/// the sphere, smoothly capping the resulting wind speed at `max_wind_speed_mps`.
-///
-/// Squaring the vector norm gives the quadratic `c_d² X² + (f² + c_d² U_gust²) X - |g|² = 0`
-/// in `X = |u|²`, yielding a branchless, `C∞`-smooth effective friction `κ_eff = c_d √(X + U_gust²)`
-/// that self-limits strong cross-equatorial pressure gradients (`f → 0`) without penalizing
-/// moderate mid-latitude westerlies or introducing latitude gates.
+/// Solves `f k×u + κ u = -(1/ρ) ∇P` with `κ² = k_conv² + c_d² (|u|² + U_gust²)` in exact closed
+/// form at every cell on the sphere (see [`quadratic_drag_inv_s`]), smoothly capping the resulting
+/// wind speed at `max_wind_speed_mps`.
 fn solve_ekman_winds_quadratic(
     geom: &SphericalGeometry,
     pressure_pa: &Grid<f32>,
-    bulk_drag_inv_m: &[f64],
-    conv_drag_inv_s: &[f64],
+    drag: &SurfaceDrag,
     max_wind_speed_mps: f64,
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
-    let w = geom.width();
-    let h = geom.height();
-    let n = w * h;
-    let p_s = pressure_pa.as_slice();
-    let gust_sq = SURFACE_GUSTINESS_MPS * SURFACE_GUSTINESS_MPS;
-
-    let mut u_out = vec![0.0_f32; n];
-    let mut v_out = vec![0.0_f32; n];
-
-    for y in 0..h {
-        let row_off = y * w;
-        let f = 2.0 * EARTH_OMEGA_RAD_PER_S * geom.lat_rad(y).sin();
-        let f_sq = f * f;
-        // Taper zonal gradient very close to the poles where `1 / dx` shrinks rapidly.
-        let polar_taper = (geom.cos_lat(y) / 0.08).min(1.0);
-
-        for x in 0..w {
-            let idx = row_off + x;
-            let gx = -(geom.d_dx_east(p_s, x, y) / AIR_DENSITY_KG_M3) * polar_taper;
-            let gy = geom.d_dy_south(p_s, x, y) / AIR_DENSITY_KG_M3;
-            let g_sq = gx * gx + gy * gy;
-
-            let cd = bulk_drag_inv_m[idx].max(1.0e-9);
-            let cd_sq = cd * cd;
-            let k_conv_sq = conv_drag_inv_s[idx] * conv_drag_inv_s[idx];
-            let b = f_sq + k_conv_sq + cd_sq * gust_sq;
-            let u_sq = (2.0 * g_sq) / (b + (b * b + 4.0 * cd_sq * g_sq).sqrt());
-            let kappa = (k_conv_sq + cd_sq * (u_sq + gust_sq)).sqrt();
-
-            let inv_det = 1.0 / (kappa * kappa + f_sq);
-            let u_raw = (kappa * gx + f * gy) * inv_det;
-            let v_raw = (-f * gx + kappa * gy) * inv_det;
-
-            let (u_val, v_val) = saturate_speed(u_raw, v_raw, max_wind_speed_mps);
-            u_out[idx] = to_f32(u_val);
-            v_out[idx] = to_f32(v_val);
-        }
-    }
-
-    Ok((Grid::from_vec(w, h, u_out)?, Grid::from_vec(w, h, v_out)?))
+    solve_ekman_balance(
+        geom,
+        pressure_pa,
+        1.0,
+        max_wind_speed_mps,
+        |idx, f, g_sq| {
+            quadratic_drag_inv_s(g_sq, f, drag.bulk_inv_m[idx], drag.convective_inv_s[idx])
+        },
+    )
 }
 
 /// Solves linear Ekman balance `f k×u + κ u = -(1/ρ) ∇P` with uniform drag `kappa_inv_s`,
@@ -623,37 +509,79 @@ pub(crate) fn solve_ekman_winds_scaled(
     cross_isobar_scale: f64,
     max_wind_speed_mps: f64,
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
+    solve_ekman_balance(
+        geom,
+        pressure_pa,
+        cross_isobar_scale,
+        max_wind_speed_mps,
+        |_, _, _| kappa_inv_s,
+    )
+}
+
+/// Effective friction `κ = √(k_conv² + c_d² (|u|² + U_gust²))` (`s⁻¹`) at the exact solution of the
+/// drag balance for squared pressure-gradient acceleration `g_sq` (`m²/s⁴`).
+///
+/// Squaring the vector norm gives the quadratic
+/// `c_d² X² + (f² + k_conv² + c_d² U_gust²) X - |g|² = 0` in `X = |u|²`, whose branchless,
+/// `C∞`-smooth root self-limits strong cross-equatorial pressure gradients (`f → 0`) without
+/// penalizing moderate mid-latitude westerlies.
+#[inline]
+fn quadratic_drag_inv_s(g_sq: f64, f: f64, bulk_drag_inv_m: f64, conv_drag_inv_s: f64) -> f64 {
+    let gust_sq = SURFACE_GUSTINESS_MPS * SURFACE_GUSTINESS_MPS;
+    let cd = bulk_drag_inv_m.max(1.0e-9);
+    let cd_sq = cd * cd;
+    let k_conv_sq = conv_drag_inv_s * conv_drag_inv_s;
+    let b = f * f + k_conv_sq + cd_sq * gust_sq;
+    let u_sq = (2.0 * g_sq) / (b + (b * b + 4.0 * cd_sq * g_sq).sqrt());
+    (k_conv_sq + cd_sq * (u_sq + gust_sq)).sqrt()
+}
+
+/// Inverts the 2×2 balance `f k×u + κ u = g` for one cell, scaling the cross-isobar (`κ`) part of
+/// the wind by `cross_isobar_scale`.
+#[inline]
+fn ekman_wind_mps(gx: f64, gy: f64, f: f64, kappa: f64, cross_isobar_scale: f64) -> (f64, f64) {
+    let kappa_ageo = kappa * cross_isobar_scale;
+    let inv_det = 1.0 / (kappa * kappa + f * f);
+    (
+        (kappa_ageo * gx + f * gy) * inv_det,
+        (-f * gx + kappa_ageo * gy) * inv_det,
+    )
+}
+
+/// Balances the pressure-gradient force against Coriolis and friction at every cell, with the
+/// friction coefficient `κ` (`s⁻¹`) given by `kappa_inv_s(cell index, f, |g|²)`.
+fn solve_ekman_balance(
+    geom: &SphericalGeometry,
+    pressure_pa: &Grid<f32>,
+    cross_isobar_scale: f64,
+    max_wind_speed_mps: f64,
+    kappa_inv_s: impl Fn(usize, f64, f64) -> f64,
+) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
     let w = geom.width();
     let h = geom.height();
     let n = w * h;
     let p_s = pressure_pa.as_slice();
-    let kappa_ageo = kappa_inv_s * cross_isobar_scale;
-    let kappa_sq = kappa_inv_s * kappa_inv_s;
 
-    let mut u_out = vec![0.0_f32; n];
-    let mut v_out = vec![0.0_f32; n];
+    let mut u_out = Vec::with_capacity(n);
+    let mut v_out = Vec::with_capacity(n);
 
     for y in 0..h {
         let row_off = y * w;
         let f = 2.0 * EARTH_OMEGA_RAD_PER_S * geom.lat_rad(y).sin();
-        let inv_det = 1.0 / (kappa_sq + f * f);
-        // Taper zonal gradient very close to the poles where `1 / dx` shrinks rapidly.
-        let polar_taper = (geom.cos_lat(y) / 0.08).min(1.0);
+        let polar_taper = (geom.cos_lat(y) / POLAR_GRADIENT_TAPER_COS_LAT).min(1.0);
 
         for x in 0..w {
-            let idx = row_off + x;
             // Zonal pressure gradient force `g_x = -(1/ρ) ∂P/∂x` (`+` Eastward).
             let gx = -(geom.d_dx_east(p_s, x, y) / AIR_DENSITY_KG_M3) * polar_taper;
             // Meridional pressure gradient force `g_y = -(1/ρ) ∂P/∂y_north` (`+` Northward);
             // grid rows increase southward, so `-∂P/∂y_north = +∂P/∂y_south`.
             let gy = geom.d_dy_south(p_s, x, y) / AIR_DENSITY_KG_M3;
 
-            let u_raw = (kappa_ageo * gx + f * gy) * inv_det;
-            let v_raw = (-f * gx + kappa_ageo * gy) * inv_det;
-
+            let kappa = kappa_inv_s(row_off + x, f, gx * gx + gy * gy);
+            let (u_raw, v_raw) = ekman_wind_mps(gx, gy, f, kappa, cross_isobar_scale);
             let (u_val, v_val) = saturate_speed(u_raw, v_raw, max_wind_speed_mps);
-            u_out[idx] = to_f32(u_val);
-            v_out[idx] = to_f32(v_val);
+            u_out.push(to_f32(u_val));
+            v_out.push(to_f32(v_val));
         }
     }
 
@@ -833,16 +761,8 @@ mod tests {
     #[test]
     fn quadratic_bulk_and_convective_balance_is_exact_and_self_limiting() {
         let solve = |gx: f64, gy: f64, f: f64, cd: f64, k_conv: f64| -> (f64, f64, f64) {
-            let g_sq = gx * gx + gy * gy;
-            let gust_sq = SURFACE_GUSTINESS_MPS * SURFACE_GUSTINESS_MPS;
-            let cd_sq = cd * cd;
-            let k_conv_sq = k_conv * k_conv;
-            let b = f * f + k_conv_sq + cd_sq * gust_sq;
-            let u_sq = (2.0 * g_sq) / (b + (b * b + 4.0 * cd_sq * g_sq).sqrt());
-            let kappa = (k_conv_sq + cd_sq * (u_sq + gust_sq)).sqrt();
-            let inv_det = 1.0 / (kappa * kappa + f * f);
-            let u = (kappa * gx + f * gy) * inv_det;
-            let v = (-f * gx + kappa * gy) * inv_det;
+            let kappa = quadratic_drag_inv_s(gx * gx + gy * gy, f, cd, k_conv);
+            let (u, v) = ekman_wind_mps(gx, gy, f, kappa, 1.0);
             (u, v, kappa)
         };
 

@@ -21,12 +21,16 @@ fn build_aqua_planet(w: usize, h: usize) -> WorldElevation {
     WorldElevation::new(grid).expect("finite aqua-planet grid")
 }
 
-/// Flat `200 m` rectangular continent (`10°N..62°N`, `-45°..+45°` lon) in deep ocean.
-fn build_flat_slab_continent(w: usize, h: usize) -> WorldElevation {
+/// Flat `200 m` rectangular continent (`-45°..+45°` lon) spanning `lat_range_deg` in deep ocean.
+fn build_slab_continent(
+    w: usize,
+    h: usize,
+    lat_range_deg: std::ops::RangeInclusive<f64>,
+) -> WorldElevation {
     let grid = Grid::from_fn(w, h, |x, y| {
         let lat = lat_deg_for_row(y, h);
         let lon = lon_deg_for_col(x, w);
-        if (10.0..=62.0).contains(&lat) && (-45.0..=45.0).contains(&lon) {
+        if lat_range_deg.contains(&lat) && (-45.0..=45.0).contains(&lon) {
             200.0_f32
         } else {
             -3_500.0_f32
@@ -36,19 +40,14 @@ fn build_flat_slab_continent(w: usize, h: usize) -> WorldElevation {
     WorldElevation::new(grid).expect("finite slab continent grid")
 }
 
-/// Flat `200 m` equatorial continent (`30°S..30°N`, `-45°..+45°` lon) in deep ocean.
+/// Flat mid-latitude slab continent (`10°N..62°N`).
+fn build_flat_slab_continent(w: usize, h: usize) -> WorldElevation {
+    build_slab_continent(w, h, 10.0..=62.0)
+}
+
+/// Flat equatorial slab continent (`30°S..30°N`).
 fn build_equatorial_slab_continent(w: usize, h: usize) -> WorldElevation {
-    let grid = Grid::from_fn(w, h, |x, y| {
-        let lat = lat_deg_for_row(y, h);
-        let lon = lon_deg_for_col(x, w);
-        if (-30.0..=30.0).contains(&lat) && (-45.0..=45.0).contains(&lon) {
-            200.0_f32
-        } else {
-            -3_500.0_f32
-        }
-    })
-    .expect("valid equatorial slab dimensions");
-    WorldElevation::new(grid).expect("finite equatorial slab grid")
+    build_slab_continent(w, h, -30.0..=30.0)
 }
 
 /// Flat `200 m` continent (`15°N..60°N`, `-50°..+50°` lon) bisected by a `3200 m` N–S Gaussian ridge.
@@ -641,6 +640,41 @@ fn equatorial_band_wind_mps(
     sum / w_sum
 }
 
+/// Jan/Jul mean `|lat| <= 5°` wind speeds (`m/s`) of one simulated world.
+struct EquatorialWinds {
+    sfc_land: f64,
+    trop_land: f64,
+    sfc_ocean: f64,
+}
+
+fn simulate_equatorial_winds(
+    world: &WorldElevation,
+    params: &PlanetParams,
+    sim_cfg: &SimConfig,
+) -> EquatorialWinds {
+    let sim =
+        simulate_climate(world, params, sim_cfg, &mut NoopObserver).expect("valid sim inputs");
+    assert!(sim.is_valid(), "invalid climate for {params:?}");
+    let surface = |want_ocean| {
+        equatorial_band_wind_mps(
+            &sim.atmosphere.wind_u_monthly_mps,
+            &sim.atmosphere.wind_v_monthly_mps,
+            &sim.ocean_mask,
+            want_ocean,
+        )
+    };
+    EquatorialWinds {
+        sfc_land: surface(false),
+        trop_land: equatorial_band_wind_mps(
+            &sim.moisture.transport_wind_u_monthly_mps,
+            &sim.moisture.transport_wind_v_monthly_mps,
+            &sim.ocean_mask,
+            false,
+        ),
+        sfc_ocean: surface(true),
+    }
+}
+
 #[test]
 fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_wind() {
     let world = build_equatorial_slab_continent(360, 180);
@@ -648,33 +682,11 @@ fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_w
     // Holds across both default (180x90) and quality (360x180) simulation grids.
     let mut sfc_land_by_res = Vec::new();
     for (w, h) in [(180, 90), (360, 180)] {
-        let sim = simulate_climate(
-            &world,
-            &PlanetParams::default(),
-            &SimConfig::new(w, h),
-            &mut NoopObserver,
-        )
-        .unwrap();
-        assert!(sim.is_valid());
-
-        let sfc_land = equatorial_band_wind_mps(
-            &sim.atmosphere.wind_u_monthly_mps,
-            &sim.atmosphere.wind_v_monthly_mps,
-            &sim.ocean_mask,
-            false,
-        );
-        let trop_land = equatorial_band_wind_mps(
-            &sim.moisture.transport_wind_u_monthly_mps,
-            &sim.moisture.transport_wind_v_monthly_mps,
-            &sim.ocean_mask,
-            false,
-        );
-        let sfc_ocean = equatorial_band_wind_mps(
-            &sim.atmosphere.wind_u_monthly_mps,
-            &sim.atmosphere.wind_v_monthly_mps,
-            &sim.ocean_mask,
-            true,
-        );
+        let EquatorialWinds {
+            sfc_land,
+            trop_land,
+            sfc_ocean,
+        } = simulate_equatorial_winds(&world, &PlanetParams::default(), &SimConfig::new(w, h));
         assert!(
             sfc_land <= trop_land + 0.05,
             "{w}x{h}: surface equatorial land wind ({sfc_land:.2} m/s) exceeds transport wind ({trop_land:.2} m/s)"
@@ -716,26 +728,11 @@ fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_w
             ..PlanetParams::default()
         },
     ] {
-        let sim = simulate_climate(
-            &small_world,
-            &params,
-            &SimConfig::new(90, 45),
-            &mut NoopObserver,
-        )
-        .unwrap();
-        assert!(sim.is_valid(), "invalid climate for {params:?}");
-        let sfc_land = equatorial_band_wind_mps(
-            &sim.atmosphere.wind_u_monthly_mps,
-            &sim.atmosphere.wind_v_monthly_mps,
-            &sim.ocean_mask,
-            false,
-        );
-        let trop_land = equatorial_band_wind_mps(
-            &sim.moisture.transport_wind_u_monthly_mps,
-            &sim.moisture.transport_wind_v_monthly_mps,
-            &sim.ocean_mask,
-            false,
-        );
+        let EquatorialWinds {
+            sfc_land,
+            trop_land,
+            ..
+        } = simulate_equatorial_winds(&small_world, &params, &SimConfig::new(90, 45));
         assert!(
             sfc_land <= trop_land + 0.25 && sfc_land < 6.5,
             "extreme params {params:?}: sfc_land={sfc_land:.2} m/s, trop_land={trop_land:.2} m/s"
@@ -745,7 +742,7 @@ fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_w
 
 #[test]
 fn tropical_convective_drag_spares_midlatitude_summers_and_high_plateaus() {
-    // NH continent (5°N..70°N) plus a 4000 m subtropical/equatorial plateau (0°..32°N, -15°..+15°).
+    // NH continent (5°S..70°N) plus a 4000 m subtropical/equatorial plateau (5°S..32°N, -15°..+15°).
     let (w, h) = (180, 90);
     let grid = Grid::from_fn(w, h, |x, y| {
         let lat = lat_deg_for_row(y, h);
@@ -855,20 +852,9 @@ fn polar_cap_continent_retains_lasting_cold_high_without_deep_summer_cyclone() {
     .unwrap();
     assert!(sim.is_valid());
 
+    // The cap is the only land in this world.
     let cap_mean_hpa = |month: usize| {
-        let p = &sim.atmosphere.pressure_monthly_pa[month];
-        let (mut sum, mut area_sum) = (0.0_f64, 0.0_f64);
-        for y in 0..p.height() {
-            if p.lat_deg(y) > -70.0 {
-                continue;
-            }
-            let area = p.cell_area_m2(y);
-            for x in 0..p.width() {
-                sum += f64::from(*p.get(x, y)) * 0.01 * area;
-                area_sum += area;
-            }
-        }
-        sum / area_sum
+        land_ocean_area_means(&sim.atmosphere.pressure_monthly_pa[month], &sim.ocean_mask).0 * 0.01
     };
 
     let p_jan_hpa = cap_mean_hpa(0);

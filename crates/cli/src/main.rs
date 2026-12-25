@@ -1160,13 +1160,18 @@ struct AtmosphereTempStats {
     temp_mean_c: f64,
 }
 
+/// Equatorial `(min, max)` absolute-latitude band (`deg`) of the wind summary metrics.
+const EQUATORIAL_BAND_DEG: (f64, f64) = (0.0, 5.0);
+/// Mid-latitude `(min, max)` absolute-latitude band (`deg`) of the wind summary metrics.
+const MIDLATITUDE_BAND_DEG: (f64, f64) = (35.0, 55.0);
+
+/// Area-weighted Jan/Jul mean wind speed (`m/s`) over the ocean or land cells of a latitude band.
 fn band_wind_mean_mps(
     u_months: &[Grid<f32>; aether_engine::MONTHS_PER_YEAR],
     v_months: &[Grid<f32>; aether_engine::MONTHS_PER_YEAR],
     ocean_mask: &Grid<u8>,
     want_ocean: bool,
-    abs_lat_min: f64,
-    abs_lat_max: f64,
+    (abs_lat_min, abs_lat_max): (f64, f64),
 ) -> f64 {
     let mut sum = 0.0_f64;
     let mut weight = 0.0_f64;
@@ -1221,56 +1226,31 @@ fn compute_atmosphere_temp_stats(climate: &SimClimate) -> AtmosphereTempStats {
         .annual_mean_surface_temp_c()
         .area_weighted_mean();
 
-    let eq_land_wind_mps = band_wind_mean_mps(
-        &climate.atmosphere.wind_u_monthly_mps,
-        &climate.atmosphere.wind_v_monthly_mps,
-        &climate.ocean_mask,
-        false,
-        0.0,
-        5.0,
-    );
-    let eq_land_transport_wind_mps = band_wind_mean_mps(
-        &climate.moisture.transport_wind_u_monthly_mps,
-        &climate.moisture.transport_wind_v_monthly_mps,
-        &climate.ocean_mask,
-        false,
-        0.0,
-        5.0,
-    );
-    let eq_ocean_wind_mps = band_wind_mean_mps(
-        &climate.atmosphere.wind_u_monthly_mps,
-        &climate.atmosphere.wind_v_monthly_mps,
-        &climate.ocean_mask,
-        true,
-        0.0,
-        5.0,
-    );
-    let midlat_land_wind_mps = band_wind_mean_mps(
-        &climate.atmosphere.wind_u_monthly_mps,
-        &climate.atmosphere.wind_v_monthly_mps,
-        &climate.ocean_mask,
-        false,
-        35.0,
-        55.0,
-    );
-    let midlat_ocean_wind_mps = band_wind_mean_mps(
-        &climate.atmosphere.wind_u_monthly_mps,
-        &climate.atmosphere.wind_v_monthly_mps,
-        &climate.ocean_mask,
-        true,
-        35.0,
-        55.0,
-    );
+    let surface_wind_mps = |want_ocean, band_deg| {
+        band_wind_mean_mps(
+            &climate.atmosphere.wind_u_monthly_mps,
+            &climate.atmosphere.wind_v_monthly_mps,
+            &climate.ocean_mask,
+            want_ocean,
+            band_deg,
+        )
+    };
 
     AtmosphereTempStats {
         pressure_min_hpa,
         pressure_max_hpa,
         max_wind_speed_mps,
-        eq_land_wind_mps,
-        eq_land_transport_wind_mps,
-        eq_ocean_wind_mps,
-        midlat_land_wind_mps,
-        midlat_ocean_wind_mps,
+        eq_land_wind_mps: surface_wind_mps(false, EQUATORIAL_BAND_DEG),
+        eq_land_transport_wind_mps: band_wind_mean_mps(
+            &climate.moisture.transport_wind_u_monthly_mps,
+            &climate.moisture.transport_wind_v_monthly_mps,
+            &climate.ocean_mask,
+            false,
+            EQUATORIAL_BAND_DEG,
+        ),
+        eq_ocean_wind_mps: surface_wind_mps(true, EQUATORIAL_BAND_DEG),
+        midlat_land_wind_mps: surface_wind_mps(false, MIDLATITUDE_BAND_DEG),
+        midlat_ocean_wind_mps: surface_wind_mps(true, MIDLATITUDE_BAND_DEG),
         temp_min_c,
         temp_max_c,
         temp_mean_c,

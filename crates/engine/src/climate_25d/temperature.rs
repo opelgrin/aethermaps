@@ -19,19 +19,20 @@ use crate::climate::{
     SimProgress, SimStage, TemperatureClimate, apply_lapse_rate_c, into_monthly,
 };
 use crate::climate_25d::lake_surface::LakeSurface;
+use crate::climate_25d::land_equilibrium::{LandEquilibrium, LandRadiativeParams};
 use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
-use crate::params::PlanetParams;
-use crate::solar::{
-    LandRadiativeParams, land_insolation_climatology, radiative_land_equilibrium_c,
-};
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
     solve_spherical_pde_sequential,
 };
 
-/// Internal physical tuning parameters for Stage 1.3 (kept separate from [`PlanetParams`]).
+/// Internal physical tuning parameters for Stage 1.3 (kept separate from
+/// [`PlanetParams`](crate::PlanetParams)).
+///
+/// The land radiative-equilibrium fields (`seasonal_lag_days`, `t_rad_*`,
+/// `seasonal_insol_buffering`) also set Stage 1.2's land–sea thermal contrast.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Temperature25dConfig {
     /// Seasonal lag of land surface radiative temperature behind solar solstice (`days`).
@@ -115,7 +116,7 @@ pub(crate) struct TemperatureStageInputs<'a> {
     pub(crate) ocean_mask: &'a Grid<u8>,
     pub(crate) ocean: &'a OceanClimate,
     pub(crate) atmosphere: &'a AtmosphereClimate,
-    pub(crate) params: &'a PlanetParams,
+    pub(crate) land_equilibrium: &'a LandEquilibrium,
     pub(crate) cfg: &'a Temperature25dConfig,
     /// Lakes from a previous lake-free solution, if any.
     pub(crate) lakes: Option<&'a LakeSurface>,
@@ -130,12 +131,9 @@ struct TemperatureMonthCtx<'a> {
     elev_s: &'a [f32],
     ocean: &'a OceanClimate,
     atmosphere: &'a AtmosphereClimate,
-    annual_insol_by_row: &'a [f64],
-    dec_months: [f64; MONTHS_PER_YEAR],
-    temp_offset_c: f64,
+    land_equilibrium: &'a LandEquilibrium,
     inv_tau_land: f64,
     inv_tau_marine: f64,
-    land_radiative: LandRadiativeParams,
     cfg: &'a Temperature25dConfig,
     solver_cfg: PdeSolverConfig,
     lakes: Option<&'a LakeSurface>,
@@ -147,22 +145,13 @@ fn solve_temperature_month(
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
     let (w, h) = (ctx.geom.width(), ctx.geom.height());
     let n = w * h;
-    let dec_rad = ctx.dec_months[month];
     let sst_s = ctx.ocean.sst_monthly_c[month].as_slice();
     let ice_s = ctx.ocean.sea_ice_fraction_monthly[month].as_slice();
 
     let mut source_data = Vec::with_capacity(n);
     let mut guess_data = Vec::with_capacity(n);
 
-    for (y, &ann_insol) in ctx.annual_insol_by_row.iter().enumerate() {
-        let lat_rad = ctx.geom.lat_rad(y);
-        let t_rad = radiative_land_equilibrium_c(
-            lat_rad,
-            dec_rad,
-            ann_insol,
-            ctx.temp_offset_c,
-            &ctx.land_radiative,
-        );
+    for (y, &t_rad) in ctx.land_equilibrium.month_c(month).iter().enumerate() {
         let row_off = y * w;
         for x in 0..w {
             let idx = row_off + x;
@@ -246,7 +235,7 @@ pub(crate) fn solve_temperature_stage(
         ocean_mask,
         ocean,
         atmosphere,
-        params,
+        land_equilibrium,
         cfg,
         lakes,
     } = inputs;
@@ -274,10 +263,6 @@ pub(crate) fn solve_temperature_stage(
         max_iterations: 300,
     };
 
-    let land_radiative = cfg.land_radiative_params();
-    let (dec_months, annual_insol_by_row) =
-        land_insolation_climatology(geom, params.axial_tilt_deg, cfg.seasonal_lag_days);
-
     observer.on_progress(SimProgress {
         stage: SimStage::SurfaceTemperature,
         fraction: 0.42,
@@ -293,12 +278,9 @@ pub(crate) fn solve_temperature_stage(
         elev_s: sim_elevation_m.as_slice(),
         ocean,
         atmosphere,
-        annual_insol_by_row: &annual_insol_by_row,
-        dec_months,
-        temp_offset_c: f64::from(params.global_temp_offset_c),
+        land_equilibrium,
         inv_tau_land,
         inv_tau_marine,
-        land_radiative,
         cfg,
         solver_cfg,
         lakes,
@@ -323,6 +305,7 @@ mod tests {
     use crate::climate::{NoopObserver, SimConfig};
     use crate::climate_25d::simulate_climate;
     use crate::elevation::WorldElevation;
+    use crate::params::PlanetParams;
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
     #[test]

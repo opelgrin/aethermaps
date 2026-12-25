@@ -117,10 +117,10 @@ Ocean currents are the single biggest driver of realistic coastal climates (warm
 ### Stage 2 — Seasonal Surface Pressure & Winds
 For each month $m \in \{0..11\}$:
 1. **Baseline zonal pressure** $P_{\text{zonal}}(\phi, m)$: Equatorial trough (migrating seasonally with solar declination, scaled by `axial_tilt_deg`), subtropical high belts (~30° shifted seasonally), subpolar low belts (~60°), polar highs.
-2. **Land-sea thermal pressure anomaly**: Compute smoothed land heating anomaly relative to zonal/ocean baseline (hot summer continental interiors → thermal lows; freezing winter interiors → high-pressure anticyclones like the Siberian High).
+2. **Land-sea thermal pressure anomaly**: Compute smoothed land heating anomaly relative to zonal/ocean baseline (hot summer continental interiors → thermal lows; freezing winter interiors → high-pressure anticyclones like the Siberian High). Land heating uses the same radiative equilibrium $T_{\text{rad}}(\phi, m)$ as Stage 3, minus its positive annual-mean bias over zonal SST.
 3. **Geostrophic + Ekman friction wind balance**:
-   $$f \hat{\mathbf{k}} \times \mathbf{u} + \kappa \mathbf{u} = -\frac{1}{\rho} \nabla P$$
-   Solving this $2\times 2$ algebraic system per cell yields smooth, realistic winds everywhere (including cross-equatorial flow where $f \to 0$ without singular division!). Higher surface drag $\kappa$ over land and steep orography slows and turns winds toward low pressure, producing **emergent summer/winter monsoons**, **subtropical anticyclones** (dry Mediterranean summers, moist east-coast summers), and **mid-latitude westerlies**.
+   $$f \hat{\mathbf{k}} \times \mathbf{u} + \kappa \mathbf{u} = -\frac{1}{\rho} \nabla P, \qquad \kappa^2 = k_{\text{conv}}^2 + c_d^2 \left(|\mathbf{u}|^2 + U_{\text{gust}}^2\right)$$
+   where $c_d = C_D / H$ is bulk aerodynamic drag and $k_{\text{conv}}$ is convective/canopy damping over perennially warm tropical lowlands. Solving this system in closed form per cell yields smooth, realistic winds everywhere (including cross-equatorial flow where $f \to 0$ without singular division!). Higher surface drag $c_d$ over land and steep orography slows and turns winds toward low pressure, producing **emergent summer/winter monsoons**, **subtropical anticyclones** (dry Mediterranean summers, moist east-coast summers), and **mid-latitude westerlies**.
 
 ### Stage 3 — Seasonal Surface Temperature
 For each month $m \in \{0..11\}$ on the sim grid:
