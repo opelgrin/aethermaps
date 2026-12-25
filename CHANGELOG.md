@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Plate Tectonic Worlds (Beta):** New Project can build a planet from moving plates. Pick a stage of plate motion (Earth-like, Assembled, Breaking Up, Dispersed, Colliding, or Oceanic), adjust oceans, continents, activity, coasts, shelves, and globe orientation, and watch land, geological provinces, and plates in a live preview. The finished world has mountains, plateaus, worn ranges, river valleys, and ocean ridges and trenches, and shows the same continents at every resolution.
 - **Progress & Cancel for New Worlds:** Creating a world shows its progress and can be cancelled. The open project stays untouched until the new world is ready.
 
+### Fixed
+- **Simple Worlds at Fine Simulation Grids:** Worlds with a single simple continent no longer fail to simulate with an ocean "did not converge" error at `360×180` and finer. The ocean current step is also faster on every world.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
