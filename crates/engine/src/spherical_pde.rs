@@ -10,6 +10,10 @@
 //! monthly land temperature advection–diffusion, and synoptic moisture transport) reduce to this
 //! single 5-point spherical operator with per-cell boundary kinds and a cyclic-tridiagonal
 //! longitude-line preconditioned BiCGSTAB solver that eliminates polar aspect-ratio stiffness.
+//! The Stommel solve, whose weak damping couples whole ocean basins, additionally coarsens latitude
+//! (see `multilevel`) so its iteration count does not grow with resolution.
+
+mod multilevel;
 
 use std::f64::consts::PI;
 
@@ -18,6 +22,8 @@ use rayon::prelude::*;
 use crate::climate::{MIN_SIM_HEIGHT, MIN_SIM_WIDTH};
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row};
+
+use multilevel::MultilevelPreconditioner;
 
 /// Discretization form of the advection operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,7 +454,8 @@ impl PreparedSphericalPde {
         }
 
         let eff_cfg = config.scaled_for_grid(h);
-        let stats = solve_bicgstab(&self.system, &self.precond, &rhs, &mut x, eff_cfg, false);
+        let precond = |r: &[f64], out: &mut [f64]| self.precond.apply(r, out, false);
+        let stats = solve_bicgstab(&self.system, precond, &rhs, &mut x, eff_cfg, false);
         pack_solution(w, h, self.cells.as_slice(), &x, stats)
     }
 }
@@ -475,6 +482,33 @@ pub(crate) fn solve_spherical_pde_sequential(
     solve_spherical_pde_impl(geom, spec, config, false)
 }
 
+/// Solves a spherical PDE without meridional advection (`v_mps == 0`) using a latitude-coarsening
+/// multilevel preconditioner, whose iteration count barely grows with resolution.
+///
+/// Meant for basin-scale elliptic problems with little damping (the Stommel streamfunction). The
+/// other stages are damped or advection-dominated and converge faster on the cheaper line
+/// preconditioner.
+pub(crate) fn solve_spherical_pde_multilevel(
+    geom: &SphericalGeometry,
+    spec: &SphericalPdeSpec<'_>,
+    config: PdeSolverConfig,
+) -> Result<PdeSolution, EngineError> {
+    validate_spec(geom, spec, config)?;
+    debug_assert!(spec.v_mps.as_slice().iter().all(|&v| v == 0.0));
+
+    let use_inner_par = geom.width * geom.height >= INNER_PAR_MIN_CELLS;
+    let precond = MultilevelPreconditioner::build(assemble_system(geom, spec), geom);
+    let mut scratch = precond.scratch();
+    solve_assembled(
+        geom,
+        spec,
+        precond.finest(),
+        |r, out| precond.apply(r, out, &mut scratch),
+        config,
+        use_inner_par,
+    )
+}
+
 fn solve_spherical_pde_impl(
     geom: &SphericalGeometry,
     spec: &SphericalPdeSpec<'_>,
@@ -485,22 +519,38 @@ fn solve_spherical_pde_impl(
 
     let system = assemble_system(geom, spec);
     let precond = LinePreconditioner::build(&system, use_inner_par);
+    solve_assembled(
+        geom,
+        spec,
+        &system,
+        |r, out| precond.apply(r, out, use_inner_par),
+        config,
+        use_inner_par,
+    )
+}
 
-    let n = geom.width * geom.height;
-    let mut x = vec![0.0_f64; n];
+/// Runs BiCGSTAB on the operator assembled from `spec`, starting from `spec.initial_guess`.
+fn solve_assembled(
+    geom: &SphericalGeometry,
+    spec: &SphericalPdeSpec<'_>,
+    system: &FivePointSystem,
+    apply_precond: impl FnMut(&[f64], &mut [f64]),
+    config: PdeSolverConfig,
+    use_inner_par: bool,
+) -> Result<PdeSolution, EngineError> {
+    let mut x = vec![0.0_f64; geom.width * geom.height];
     if let Some(guess) = spec.initial_guess {
-        let g = guess.as_slice();
-        for i in 0..n {
-            if system.active[i] {
-                x[i] = f64::from(g[i]);
+        for ((xi, &g), &active) in x.iter_mut().zip(guess.as_slice()).zip(&system.active) {
+            if active {
+                *xi = f64::from(g);
             }
         }
     }
 
     let eff_cfg = config.scaled_for_grid(geom.height);
     let stats = solve_bicgstab(
-        &system,
-        &precond,
+        system,
+        apply_precond,
         &system.rhs,
         &mut x,
         eff_cfg,
@@ -1171,7 +1221,7 @@ impl BicgstabWork {
 
 fn solve_bicgstab(
     sys: &FivePointSystem,
-    precond: &LinePreconditioner,
+    mut apply_precond: impl FnMut(&[f64], &mut [f64]),
     rhs: &[f64],
     x: &mut [f64],
     config: PdeSolverConfig,
@@ -1231,7 +1281,7 @@ fn solve_bicgstab(
             }
         }
 
-        precond.apply(&wk.p, &mut wk.y, use_inner_par);
+        apply_precond(&wk.p, &mut wk.y);
         sys.matvec(&wk.y, &mut wk.v, use_inner_par);
         let r_hat_dot_v = deterministic_dot(&wk.r_hat, &wk.v, w, &mut row_sums, use_inner_par);
         if !r_hat_dot_v.is_finite() || r_hat_dot_v.abs() < 1.0e-300 {
@@ -1256,7 +1306,7 @@ fn solve_bicgstab(
             };
         }
 
-        precond.apply(&wk.s, &mut wk.z, use_inner_par);
+        apply_precond(&wk.s, &mut wk.z);
         sys.matvec(&wk.z, &mut wk.t, use_inner_par);
         let t_dot_t = deterministic_dot(&wk.t, &wk.t, w, &mut row_sums, use_inner_par);
         omega = if t_dot_t > 1.0e-300 {
@@ -1749,6 +1799,75 @@ mod tests {
             warm.stats.iterations <= 1,
             "expected warm start to converge immediately, got {} iters",
             warm.stats.iterations
+        );
+    }
+
+    /// Weakly damped Stommel-type solve in an ocean around one mid-latitude continent.
+    fn solve_single_continent_gyres(w: usize, h: usize, multilevel: bool) -> PdeSolution {
+        let geom = SphericalGeometry::new(w, h).unwrap();
+        let cells = Grid::from_fn(w, h, |x, y| {
+            let lat_deg = geom.lat_rad(y).to_degrees();
+            let lon_deg = crate::grid::lon_deg_for_col(x, w);
+            if ((lat_deg - 38.0) / 24.0).powi(2) + (lon_deg / 50.0).powi(2) <= 1.0 {
+                CellKind::Dirichlet(0.0)
+            } else {
+                CellKind::Active
+            }
+        })
+        .unwrap();
+        let spec = SphericalPdeSpec {
+            advection_form: AdvectionForm::Advective,
+            cells: &cells,
+            u_mps: &Grid::from_fn(w, h, |_, y| to_f32(-0.28 * geom.cos_lat(y))).unwrap(),
+            v_mps: &constant_f32(w, h, 0.0),
+            diffusivity_m2ps: &constant_f32(w, h, 1.0e5),
+            reaction_inv_s: &constant_f32(w, h, 6.0e-12),
+            source_per_s: &Grid::from_fn(w, h, |_, y| {
+                to_f32((3.0 * geom.lat_rad(y)).sin() * 1.0e-6)
+            })
+            .unwrap(),
+            initial_guess: None,
+        };
+        let config = PdeSolverConfig {
+            relative_tolerance: 1.0e-9,
+            ..PdeSolverConfig::default()
+        };
+        if multilevel {
+            solve_spherical_pde_multilevel(&geom, &spec, config).unwrap()
+        } else {
+            solve_spherical_pde(&geom, &spec, config).unwrap()
+        }
+    }
+
+    #[test]
+    fn multilevel_and_line_preconditioners_reach_the_same_solution() {
+        // Odd row count at the first coarsening, so the unpaired-row path is covered too.
+        let line = single_continent_field(90, 45, false);
+        let multilevel = single_continent_field(90, 45, true);
+        let max_abs = line.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        for (&a, &b) in line.iter().zip(&multilevel) {
+            assert!(
+                (a - b).abs() <= 1.0e-5 * max_abs,
+                "line {a} vs multilevel {b} (field max {max_abs})"
+            );
+        }
+    }
+
+    fn single_continent_field(w: usize, h: usize, multilevel: bool) -> Vec<f32> {
+        let sol = solve_single_continent_gyres(w, h, multilevel);
+        assert!(sol.stats.converged, "{:?}", sol.stats);
+        sol.field.as_slice().to_vec()
+    }
+
+    #[test]
+    fn multilevel_iteration_count_does_not_scale_with_resolution() {
+        let coarse = solve_single_continent_gyres(90, 45, true).stats;
+        let fine = solve_single_continent_gyres(360, 180, true).stats;
+        assert!(coarse.converged && fine.converged);
+        // The line preconditioner needs ~4x the iterations here (proportional to `height`).
+        assert!(
+            fine.iterations <= 2 * coarse.iterations,
+            "coarse {coarse:?}, fine {fine:?}"
         );
     }
 

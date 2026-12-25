@@ -25,7 +25,7 @@ use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, PreparedSphericalPde, SphericalGeometry,
-    SphericalPdeSpec, solve_spherical_pde,
+    SphericalPdeSpec, solve_spherical_pde_multilevel,
 };
 
 /// Reference seawater density (`kg/m³`).
@@ -396,7 +396,7 @@ fn solve_stommel_streamfunction(
     let r_pde = Grid::new(w, h, to_f32(stab_reaction))?;
     let source = Grid::from_vec(w, h, source_data)?;
 
-    let sol = solve_spherical_pde(
+    let sol = solve_spherical_pde_multilevel(
         geom,
         &SphericalPdeSpec {
             advection_form: AdvectionForm::Advective,
@@ -561,6 +561,7 @@ mod tests {
     use crate::climate::{NoopObserver, SimConfig};
     use crate::climate_25d::{Climate25dConfig, simulate_climate, simulate_climate_with_config};
     use crate::elevation::WorldElevation;
+    use crate::grid::{lat_deg_for_row, lon_deg_for_col};
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
     #[test]
@@ -845,5 +846,35 @@ mod tests {
             (nh_winter - sh_winter).abs() < 0.05,
             "aqua-planet winter sea ice must be symmetric between hemispheres: NH={nh_winter:.2}, SH={sh_winter:.2}"
         );
+    }
+
+    #[test]
+    fn stommel_solve_converges_around_a_single_continent_on_fine_sim_grids() {
+        // A lone continent leaves one ocean connected around the globe, the slowest shape for the
+        // streamfunction solve: without coarse levels it runs out of iterations at 360x180.
+        let (w, h) = (360, 180);
+        let geom = SphericalGeometry::new(w, h).unwrap();
+        let ocean_around = |is_land: &dyn Fn(f64, f64) -> bool| {
+            Grid::from_fn(w, h, |x, y| {
+                u8::from(!is_land(lat_deg_for_row(y, h), lon_deg_for_col(x, w)))
+            })
+            .unwrap()
+        };
+        let rectangle = ocean_around(&|lat, lon| (15.0..=60.0).contains(&lat) && lon.abs() <= 50.0);
+        let ellipse =
+            ocean_around(&|lat, lon| ((lat - 38.0) / 24.0).powi(2) + (lon / 50.0).powi(2) <= 1.0);
+
+        for (name, mask) in [("rectangle", rectangle), ("ellipse", ellipse)] {
+            let psi = solve_stommel_streamfunction(&geom, &mask, &Ocean25dConfig::default())
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            // Subtropical gyres keep opposite signs off the continent's east coast (its ocean
+            // basin's western boundary) and at the mirrored southern latitude.
+            let (x, y_north) = psi.nearest_cell(28.0, 60.0);
+            let (_, y_south) = psi.nearest_cell(-28.0, 60.0);
+            assert!(
+                *psi.get(x, y_north) > 0.0 && *psi.get(x, y_south) < 0.0,
+                "{name}: expected clockwise NH and counterclockwise SH gyres"
+            );
+        }
     }
 }
