@@ -108,8 +108,15 @@ pub(crate) struct WorldReport {
     pub land_mean_precip_mm_yr: f64,
     #[serde(default)]
     pub ocean_mean_precip_mm_yr: f64,
+    /// Largest synoptic rain on the sim grid, before edit-grid orographic downscaling.
     #[serde(default)]
     pub precip_max_mm_yr: f32,
+    /// Largest downscaled rain on the edit grid: what the map shows.
+    #[serde(default)]
+    pub edit_precip_max_mm_yr: f32,
+    /// Mean downscaled rain on edit-grid land.
+    #[serde(default)]
+    pub edit_land_mean_precip_mm_yr: f64,
     #[serde(default)]
     pub koppen_class_count: usize,
     #[serde(default)]
@@ -260,6 +267,10 @@ pub(crate) struct WorldDiff {
     pub max_wind_speed_delta_mps: f32,
     pub temp_mean_delta_c: f64,
     pub global_mean_precip_delta_mm_yr: f64,
+    #[serde(default)]
+    pub edit_precip_max_delta_mm_yr: f32,
+    #[serde(default)]
+    pub edit_land_mean_precip_delta_mm_yr: f64,
     pub max_discharge_delta_m3ps: f32,
     pub invariants_passed_a: bool,
     pub invariants_passed_b: bool,

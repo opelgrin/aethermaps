@@ -445,6 +445,101 @@ fn narrow_sculpted_ridge_casts_smooth_non_striped_rain_shadow() {
     );
 }
 
+/// Land rain (`mm·m²`) of `field`, sampled at the cells of `elev`.
+fn land_rain_total(field: &Grid<f32>, elev: &Grid<f32>) -> f64 {
+    let mut sum = 0.0;
+    for y in 0..elev.height() {
+        for x in 0..elev.width() {
+            if *elev.get(x, y) >= 0.0 {
+                let mm = field.sample_bilinear(elev.lat_deg(y), elev.lon_deg(x));
+                sum += f64::from(mm) * elev.cell_area_m2(y);
+            }
+        }
+    }
+    sum
+}
+
+/// Synoptic and downscaled rain over rough islands and ranges, with everything shifted east by
+/// `shift_deg` (`180°` keeps every grid aligned).
+fn downscale_rough_land(shift_deg: f64) -> (Grid<f32>, Grid<f32>, Grid<f32>) {
+    let (w, h) = (512, 256);
+    let edit = Grid::from_fn(w, h, |x, y| {
+        let lon = (crate::grid::lon_deg_for_col(x, w) - shift_deg).to_radians();
+        let lat = crate::grid::lat_deg_for_row(y, h).to_radians();
+        let relief = (3.0 * lon).sin() * (4.0 * lat).cos() + 0.6 * (40.0 * lon + 21.0 * lat).sin();
+        to_f32(2_500.0 * relief)
+    })
+    .unwrap();
+    let sim = |f: fn(f64, f64) -> f64| {
+        Grid::from_fn(90, 45, |x, y| {
+            let lon = (crate::grid::lon_deg_for_col(x, 90) - shift_deg).to_radians();
+            to_f32(f(lon, crate::grid::lat_deg_for_row(y, 45).to_radians()))
+        })
+        .unwrap()
+    };
+    let p_syn = sim(|lon, lat| 120.0 + 80.0 * (2.0 * lon).cos() * lat.cos());
+    let u_q = sim(|lon, lat| 9.0 * (3.0 * lat).cos() + 2.0 * lon.sin());
+    let v_q = sim(|lon, lat| 4.0 * (2.0 * lon + lat).sin());
+    let p_edit = downscale_orographic_precip_month_mm(
+        &OrographicFields {
+            precip_synoptic_mm: &p_syn,
+            wind_u_mps: &u_q,
+            wind_v_mps: &v_q,
+            edit_effective_elev_m: &edit,
+        },
+        &OrographicDownscaleParams::default(),
+    )
+    .unwrap();
+    (edit, p_syn, p_edit)
+}
+
+#[test]
+fn orographic_downscale_never_adds_land_rain() {
+    let (edit, p_syn, p_edit) = downscale_rough_land(0.0);
+    let before = land_rain_total(&p_syn, &edit);
+    let after = land_rain_total(&p_edit, &edit);
+    let ratio = after / before;
+    // This land is all steep relief, so shadows outweigh windward gains by more than on real maps.
+    assert!(
+        (0.8..=1.0 + 1.0e-6).contains(&ratio),
+        "land rain total changed by a factor of {ratio:.6}"
+    );
+
+    // The balance must not be met by switching the modulation off.
+    let (mut wettest, mut driest) = (0.0_f32, f32::INFINITY);
+    for y in 64..192 {
+        for x in 0..edit.width() {
+            if *edit.get(x, y) >= 0.0 {
+                let ratio =
+                    p_edit.get(x, y) / p_syn.sample_bilinear(edit.lat_deg(y), edit.lon_deg(x));
+                wettest = wettest.max(ratio);
+                driest = driest.min(ratio);
+            }
+        }
+    }
+    assert!(
+        wettest > 1.5 && driest < 0.5,
+        "expected windward/lee contrast, got factors {driest:.2}..{wettest:.2}"
+    );
+}
+
+#[test]
+fn orographic_balance_has_no_seam_at_the_date_line() {
+    let (_, _, centred) = downscale_rough_land(0.0);
+    let (_, _, shifted) = downscale_rough_land(180.0);
+    let (w, h) = (centred.width(), centred.height());
+    for y in 0..h {
+        for x in 0..w {
+            let a = *centred.get(x, y);
+            let b = *shifted.get((x + w / 2) % w, y);
+            assert!(
+                (a - b).abs() <= 1.0e-3 * a.max(1.0),
+                "rain depends on longitude at ({x}, {y}): {a} vs {b}"
+            );
+        }
+    }
+}
+
 #[test]
 fn humid_air_never_condenses_more_than_saturated_ascent_on_slopes() {
     let gamma_orog = 1.0e-5;

@@ -3,9 +3,10 @@
 
 use crate::climate::OrographicDownscaleParams;
 use crate::error::EngineError;
-use crate::grid::{BilinearStencil, Grid, to_f32};
+use crate::grid::{BilinearStencil, BilinearX, BilinearY, Grid, to_f32};
 use crate::math::smoothstep;
 
+use super::budget::orographic_budget_scale;
 use super::config::{
     DEG_LAT_PER_M, EDIT_OROG_SLOPE_DEADZONE_MPS, OROG_FULL_WIND_MPS, OROG_MIN_WIND_MPS,
     OROG_SHADOW_TAPER_END_M, OROG_SHADOW_TAPER_START_M,
@@ -18,6 +19,10 @@ const OROG_SHADOW_DISTS_M: [f64; 8] = [
     30_000.0, 60_000.0, 95_000.0, 130_000.0, 170_000.0, 210_000.0, 250_000.0, 290_000.0,
 ];
 
+/// Smallest slope sampling step (`m`), so slopes stay resolution-independent across
+/// `512×256` .. `4096×2048` edit grids without amplifying single-pixel elevation noise.
+const MIN_SLOPE_STEP_M: f64 = 25_000.0;
+
 /// Borrowed monthly synoptic and edit-grid elevation fields for Smith–Barstad downscaling.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OrographicFields<'a> {
@@ -27,15 +32,76 @@ pub(crate) struct OrographicFields<'a> {
     pub(crate) edit_effective_elev_m: &'a Grid<f32>,
 }
 
-/// Precomputed edit-grid cell coordinates and sim-grid stencil for hot-loop orographic sampling.
+/// Precomputed edit-grid cell coordinates and stencils for hot-loop orographic sampling.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OrographicCellGeo {
     pub(crate) sim_stencil: BilinearStencil,
-    pub(crate) lat_deg: f64,
-    pub(crate) lon_deg: f64,
-    pub(crate) cos_lat: f64,
-    pub(crate) dlon_per_m: f64,
-    pub(crate) elev_m: f64,
+    budget_stencil: BilinearStencil,
+    lat_deg: f64,
+    lon_deg: f64,
+    cos_lat: f64,
+    dlon_per_m: f64,
+    elev_m: f64,
+}
+
+/// Longitude and horizontal stencils shared by every cell of an edit-grid column.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrographicColumn {
+    pub(crate) sim_x: BilinearX,
+    pub(super) budget_x: BilinearX,
+    lon_deg: f64,
+}
+
+impl OrographicColumn {
+    /// `sim` and `budget_scale` may be any grids of the sim and budget dimensions.
+    pub(crate) fn new(sim: &Grid<f32>, budget_scale: &Grid<f32>, lon_deg: f64) -> Self {
+        Self {
+            sim_x: sim.bilinear_x(lon_deg),
+            budget_x: budget_scale.bilinear_x(lon_deg),
+            lon_deg,
+        }
+    }
+}
+
+/// Latitude geometry and vertical stencils shared by every cell of an edit-grid row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrographicRow {
+    pub(crate) sim_y: BilinearY,
+    pub(super) budget_y: BilinearY,
+    lat_deg: f64,
+    cos_lat: f64,
+}
+
+impl OrographicRow {
+    /// `sim` and `budget_scale` may be any grids of the sim and budget dimensions.
+    pub(crate) fn new(sim: &Grid<f32>, budget_scale: &Grid<f32>, lat_deg: f64) -> Self {
+        Self {
+            sim_y: sim.bilinear_y(lat_deg),
+            budget_y: budget_scale.bilinear_y(lat_deg),
+            lat_deg,
+            cos_lat: lat_deg.to_radians().cos().max(0.08),
+        }
+    }
+
+    /// Geometry of the cell where this row meets `column`.
+    #[inline]
+    pub(crate) fn cell(&self, column: OrographicColumn, elev_m: f64) -> OrographicCellGeo {
+        OrographicCellGeo {
+            sim_stencil: BilinearStencil {
+                x: column.sim_x,
+                y: self.sim_y,
+            },
+            budget_stencil: BilinearStencil {
+                x: column.budget_x,
+                y: self.budget_y,
+            },
+            lat_deg: self.lat_deg,
+            lon_deg: column.lon_deg,
+            cos_lat: self.cos_lat,
+            dlon_per_m: DEG_LAT_PER_M / self.cos_lat,
+            elev_m,
+        }
+    }
 }
 
 /// Precomputed constants shared across all cells of a Smith–Barstad orographic downscale pass.
@@ -53,7 +119,11 @@ impl OrographicContext {
     /// Precomputes resolution-independent gradient steps, upwind convolution weights, and
     /// distance-tapered rain-shadow recovery weights once per pass.
     #[must_use]
-    pub(crate) fn new(grad_step_m: f64, params: OrographicDownscaleParams) -> Self {
+    pub(crate) fn for_edit_grid(
+        edit_effective_elev_m: &Grid<f32>,
+        params: OrographicDownscaleParams,
+    ) -> Self {
+        let grad_step_m = edit_effective_elev_m.dy_m().max(MIN_SLOPE_STEP_M);
         let conv_weights = OROG_CONV_FRACS.map(|frac| (-frac).exp());
         let wt_sum: f64 = conv_weights.iter().sum();
         let shadow_dist_weights = OROG_SHADOW_DISTS_M.map(|dist_m| {
@@ -70,13 +140,14 @@ impl OrographicContext {
     }
 }
 
-/// Fast Smith–Barstad orographic precipitation evaluation (`mm/month`) for a single edit-grid
-/// cell, reusing a precomputed sim-grid [`BilinearStencil`], row latitude geometry, and
-/// [`OrographicContext`].
+/// Smith–Barstad orographic precipitation (`mm/month`) of a single edit-grid cell, kept
+/// within the synoptic supply by `budget_scale` (one month of
+/// [`OrographicBudget`](super::OrographicBudget)).
 #[inline]
 #[must_use]
 pub(crate) fn sample_orographic_precip_stencil_mm(
     fields: &OrographicFields<'_>,
+    budget_scale: &Grid<f32>,
     cell: OrographicCellGeo,
     ctx: &OrographicContext,
 ) -> f32 {
@@ -86,14 +157,25 @@ pub(crate) fn sample_orographic_precip_stencil_mm(
     if cell.elev_m < 0.0 || p_syn <= 0.0 {
         return to_f32(p_syn);
     }
+    let scale = f64::from(budget_scale.sample_stencil(cell.budget_stencil));
+    to_f32(p_syn * land_orographic_factor(fields, cell, ctx) * scale)
+}
 
+/// Dimensionless slope and rain-shadow factor on synoptic rain over a land cell, before balancing.
+#[inline]
+#[must_use]
+pub(super) fn land_orographic_factor(
+    fields: &OrographicFields<'_>,
+    cell: OrographicCellGeo,
+    ctx: &OrographicContext,
+) -> f64 {
     let u = f64::from(fields.wind_u_mps.sample_stencil(cell.sim_stencil));
     let v = f64::from(fields.wind_v_mps.sample_stencil(cell.sim_stencil));
     let speed = u.hypot(v);
     // Smooth C¹ ramp vanishing identically at `OROG_MIN_WIND_MPS` so calm ITCZ troughs and wind
     // reversals never produce single-pixel step cliffs or 180° upwind-ray flips.
     if speed <= OROG_MIN_WIND_MPS {
-        return to_f32(p_syn);
+        return 1.0;
     }
     let wind_weight = smoothstep(OROG_MIN_WIND_MPS, OROG_FULL_WIND_MPS, speed);
 
@@ -135,8 +217,7 @@ pub(crate) fn sample_orographic_precip_stencil_mm(
         .exp();
 
     let raw_factor = (lift * lee * shadow).clamp(ctx.params.min_factor, ctx.params.max_factor);
-    let factor = 1.0 + wind_weight * (raw_factor - 1.0);
-    to_f32((p_syn * factor).max(0.0))
+    1.0 + wind_weight * (raw_factor - 1.0)
 }
 
 /// Evaluates the exponentially weighted upwind convolution of `u · ∇h` modeling cloud formation
@@ -197,30 +278,24 @@ fn sample_upwind_barrier_excess_m(
 #[must_use]
 pub(crate) fn sample_orographic_precip_cell_mm(
     fields: &OrographicFields<'_>,
-    x: usize,
-    y: usize,
-    grad_step_m: f64,
+    budget_scale: &Grid<f32>,
+    (x, y): (usize, usize),
     params: &OrographicDownscaleParams,
 ) -> f32 {
     let elev = fields.edit_effective_elev_m;
-    let lat_deg = elev.lat_deg(y);
-    let lon_deg = elev.lon_deg(x);
-    let cos_lat = lat_deg.to_radians().cos().max(0.08);
-    let cell = OrographicCellGeo {
-        sim_stencil: fields.precip_synoptic_mm.bilinear_stencil(lat_deg, lon_deg),
-        lat_deg,
-        lon_deg,
-        cos_lat,
-        dlon_per_m: DEG_LAT_PER_M / cos_lat,
-        elev_m: f64::from(*elev.get(x, y)),
-    };
-    let ctx = OrographicContext::new(grad_step_m, *params);
-    sample_orographic_precip_stencil_mm(fields, cell, &ctx)
+    let sim = fields.precip_synoptic_mm;
+    let cell = OrographicRow::new(sim, budget_scale, elev.lat_deg(y)).cell(
+        OrographicColumn::new(sim, budget_scale, elev.lon_deg(x)),
+        f64::from(*elev.get(x, y)),
+    );
+    let ctx = OrographicContext::for_edit_grid(elev, *params);
+    sample_orographic_precip_stencil_mm(fields, budget_scale, cell, &ctx)
 }
 
 /// Downscales one month of synoptic precipitation (`mm/month`) onto `edit_effective_elev_m`
 /// using Smith & Barstad (2004) linear orographic uplift (`u · ∇h`) with advective cloud
-/// conversion/fallout smoothing and upwind barrier rain-shadow stripping.
+/// conversion/fallout smoothing and upwind barrier rain-shadow stripping. Rain moves between
+/// slopes and shadows, but the land total never exceeds that of the synoptic field.
 pub(crate) fn downscale_orographic_precip_month_mm(
     fields: &OrographicFields<'_>,
     params: &OrographicDownscaleParams,
@@ -230,37 +305,21 @@ pub(crate) fn downscale_orographic_precip_month_mm(
     let h = elev.height();
     let elev_s = elev.as_slice();
 
-    // Physical gradient step size (`>= 25 km`) keeps slope forcing resolution-independent across
-    // `512×256` .. `4096×2048` edit grids without amplifying single-pixel elevation noise.
-    let grad_step_m = elev.dy_m().max(25_000.0);
-    let ctx = OrographicContext::new(grad_step_m, *params);
+    let ctx = OrographicContext::for_edit_grid(elev, *params);
+    let budget_scale = orographic_budget_scale(fields, params)?;
 
-    // Precompute horizontal sim-grid bilinear coordinates once per column (`x`) so inner loops
-    // don't repeat longitude wrapping for every row.
-    let sim_xs: Vec<_> = (0..w)
-        .map(|x| {
-            let lon = elev.lon_deg(x);
-            (lon, fields.precip_synoptic_mm.bilinear_x(lon))
-        })
+    // Horizontal stencils once per column, so inner loops don't repeat longitude wrapping.
+    let sim = fields.precip_synoptic_mm;
+    let columns: Vec<_> = (0..w)
+        .map(|x| OrographicColumn::new(sim, &budget_scale, elev.lon_deg(x)))
         .collect();
 
-    Grid::from_par_rows(w, h, 0.0_f32, |y, row| {
-        let lat_deg = elev.lat_deg(y);
-        let cos_lat = lat_deg.to_radians().cos().max(0.08);
-        let dlon_per_m = DEG_LAT_PER_M / cos_lat;
-        let sim_y = fields.precip_synoptic_mm.bilinear_y(lat_deg);
+    Grid::from_par_rows(w, h, 0.0_f32, |y, out_row| {
+        let row = OrographicRow::new(sim, &budget_scale, elev.lat_deg(y));
         let elev_row = &elev_s[y * w..(y + 1) * w];
-        for (x, (dst, &elev_f32)) in row.iter_mut().zip(elev_row).enumerate() {
-            let (lon_deg, sim_x) = sim_xs[x];
-            let cell = OrographicCellGeo {
-                sim_stencil: BilinearStencil { x: sim_x, y: sim_y },
-                lat_deg,
-                lon_deg,
-                cos_lat,
-                dlon_per_m,
-                elev_m: f64::from(elev_f32),
-            };
-            *dst = sample_orographic_precip_stencil_mm(fields, cell, &ctx);
+        for ((dst, &elev_m), &column) in out_row.iter_mut().zip(elev_row).zip(&columns) {
+            let cell = row.cell(column, f64::from(elev_m));
+            *dst = sample_orographic_precip_stencil_mm(fields, &budget_scale, cell, &ctx);
         }
     })
 }

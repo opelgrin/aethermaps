@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Simple Worlds at Fine Simulation Grids:** Worlds with a single simple continent no longer fail to simulate with an ocean "did not converge" error at `360×180` and finer. The ocean current step is also faster on every world.
+- **Extreme Mountain Rainfall:** Windward slopes no longer count the same slope several times, which gave some ranges two to three times too much rain. Land gets slightly less rain overall, and results depend less on the simulation resolution.
 
 ## [0.4.0] - 2026-12-23
 

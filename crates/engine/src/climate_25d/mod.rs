@@ -25,7 +25,7 @@ use land_equilibrium::LandEquilibrium;
 
 pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
 pub use lake_surface::Lake25dConfig;
-pub use moisture::Moisture25dConfig;
+pub use moisture::{Moisture25dConfig, OrographicBudget};
 pub use ocean::{Ocean25dConfig, SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
 

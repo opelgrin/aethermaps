@@ -613,11 +613,12 @@ impl WorldState {
             monthly_temp_c[m] = t;
             temp_sum += f64::from(t);
 
-            monthly_precip_mm[m] =
-                cache
-                    .climate
-                    .moisture
-                    .sample_precip_point_mm(m, ex, ey, climate_elev_m)?;
+            monthly_precip_mm[m] = cache.climate.moisture.sample_precip_point_mm(
+                m,
+                (ex, ey),
+                climate_elev_m,
+                &cache.edit_products.orographic_budget,
+            )?;
         }
 
         #[expect(

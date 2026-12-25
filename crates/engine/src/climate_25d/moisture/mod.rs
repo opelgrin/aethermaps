@@ -15,6 +15,7 @@
 //!    (`u · ∇h` with advective cloud conversion/fallout smoothing, alias-free distance-tapered
 //!    upwind barrier shadows, and smooth weak-wind attenuation across calm ITCZ troughs).
 
+mod budget;
 mod config;
 mod forcing;
 mod orography;
@@ -38,11 +39,13 @@ use crate::params::PlanetParams;
 use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{CellKind, PdeSolverConfig, SphericalGeometry};
 
+pub use budget::OrographicBudget;
 pub use config::Moisture25dConfig;
 pub(crate) use forcing::saturation_vapor_pressure_hpa;
 pub(crate) use orography::{
-    OrographicCellGeo, OrographicContext, OrographicFields, downscale_orographic_precip_month_mm,
-    sample_orographic_precip_cell_mm, sample_orographic_precip_stencil_mm,
+    OrographicCellGeo, OrographicColumn, OrographicContext, OrographicFields, OrographicRow,
+    downscale_orographic_precip_month_mm, sample_orographic_precip_cell_mm,
+    sample_orographic_precip_stencil_mm,
 };
 
 use config::SECONDS_PER_MONTH;
