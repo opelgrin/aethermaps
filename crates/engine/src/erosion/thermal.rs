@@ -19,6 +19,14 @@ pub(super) struct Talus {
     pub(super) protect_ocean: bool,
 }
 
+/// Reusable `f32` scratch buffers for [`Talus::relax_with`].
+#[derive(Debug, Default)]
+pub(super) struct TalusScratch {
+    before: Vec<f32>,
+    after: Vec<f32>,
+    previous: Vec<f32>,
+}
+
 impl Talus {
     /// One iteration of creep with a fixed physical diffusivity.
     ///
@@ -45,27 +53,32 @@ impl Talus {
         }
     }
 
-    /// Moves material downhill in `elevation_m`, given per merged cell.
-    pub(super) fn relax(
+    /// Moves material downhill in `elevation_m`, given per merged cell, reusing `scratch` buffers.
+    pub(super) fn relax_with(
         &self,
         elevation_m: &mut [f64],
         sea_level_m: f64,
         geom: &SphericalD8Geometry,
+        scratch: &mut TalusScratch,
     ) {
-        let before: Vec<f32> = elevation_m
-            .par_iter()
-            .map(|&e| to_f32(e - sea_level_m))
-            .collect();
-        let mut after = before.clone();
-        let mut previous = vec![0.0; before.len()];
+        let n = elevation_m.len();
+        scratch.before.resize(n, 0.0);
+        scratch.after.resize(n, 0.0);
+        scratch.previous.resize(n, 0.0);
+        scratch
+            .before
+            .par_iter_mut()
+            .zip(&*elevation_m)
+            .for_each(|(dst, &e)| *dst = to_f32(e - sea_level_m));
+        scratch.after.copy_from_slice(&scratch.before);
         for _ in 0..self.passes {
-            std::mem::swap(&mut previous, &mut after);
-            self.pass(&previous, &mut after, geom);
+            std::mem::swap(&mut scratch.previous, &mut scratch.after);
+            self.pass(&scratch.previous, &mut scratch.after, geom);
         }
         elevation_m
             .par_iter_mut()
-            .zip(&after)
-            .zip(&before)
+            .zip(&scratch.after)
+            .zip(&scratch.before)
             .for_each(|((e, after), before)| *e += f64::from(after - before));
     }
 

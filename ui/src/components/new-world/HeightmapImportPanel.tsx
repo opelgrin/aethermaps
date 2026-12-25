@@ -29,8 +29,8 @@ export function HeightmapImportPanel({
     if (!canvas || !previewBitmap) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    canvas.width = previewBitmap.width;
-    canvas.height = previewBitmap.height;
+    if (canvas.width !== previewBitmap.width) canvas.width = previewBitmap.width;
+    if (canvas.height !== previewBitmap.height) canvas.height = previewBitmap.height;
 
     const src = previewBitmap.data;
     const out = ctx.createImageData(previewBitmap.width, previewBitmap.height);

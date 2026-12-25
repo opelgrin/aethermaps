@@ -14,10 +14,10 @@ import {
 export type ClassView = "provinces" | "plates";
 
 const NO_COLOR: Rgb = [0, 0, 0];
-
-function mix(a: Rgb, b: Rgb, t: number): Rgb {
-  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-}
+const COAST_KEEP = 1 - LAYOUT_COAST_BLEND;
+const PLATE_SEA_R = PLATE_SEA_RGB[0];
+const PLATE_SEA_G = PLATE_SEA_RGB[1];
+const PLATE_SEA_B = PLATE_SEA_RGB[2];
 
 /** Colours of a layout seen as provinces or plates, as RGBA bytes. */
 export function classViewPixels(
@@ -26,35 +26,69 @@ export function classViewPixels(
   seaLevelOffsetM: number,
 ): Uint8ClampedArray<ArrayBuffer> {
   const { width, height, elevation, province, plate, boundary } = layout;
-  const out = new Uint8ClampedArray(width * height * 4);
-  const isLand = (i: number) => (elevation[i] ?? 0) >= seaLevelOffsetM;
+  const total = width * height;
+  const out = new Uint8ClampedArray(total * 4);
+  const plateCount = PLATE_COLORS.length;
 
-  for (let i = 0; i < width * height; i++) {
-    const land = isLand(i);
-    let rgb: Rgb;
+  for (let i = 0; i < total; i++) {
+    const elev = elevation[i] ?? 0;
+    const land = elev >= seaLevelOffsetM;
+    let r: number;
+    let g: number;
+    let b: number;
+
     if (view === "plates") {
-      const hue = PLATE_COLORS[(plate[i] ?? 0) % PLATE_COLORS.length] ?? NO_COLOR;
-      rgb = land ? hue : mix(hue, PLATE_SEA_RGB, PLATE_SEA_BLEND);
+      const hue = PLATE_COLORS[(plate[i] ?? 0) % plateCount] ?? NO_COLOR;
+      if (land) {
+        r = hue[0];
+        g = hue[1];
+        b = hue[2];
+      } else {
+        r = hue[0] + (PLATE_SEA_R - hue[0]) * PLATE_SEA_BLEND;
+        g = hue[1] + (PLATE_SEA_G - hue[1]) * PLATE_SEA_BLEND;
+        b = hue[2] + (PLATE_SEA_B - hue[2]) * PLATE_SEA_BLEND;
+      }
     } else {
-      rgb = land
+      const rgb = land
         ? (PROVINCE_COLORS[province[i] ?? 0] ?? NO_COLOR)
-        : sampleRamp(OCEAN_TINT_STOPS, (elevation[i] ?? 0) - seaLevelOffsetM);
+        : sampleRamp(OCEAN_TINT_STOPS, elev - seaLevelOffsetM);
+      r = rgb[0];
+      g = rgb[1];
+      b = rgb[2];
     }
 
     const kind = boundary[i] ?? 0;
     if (view === "plates" && kind > 0) {
-      rgb = BOUNDARY_COLORS[kind - 1] ?? rgb;
+      const bc = BOUNDARY_COLORS[kind - 1];
+      if (bc) {
+        r = bc[0];
+        g = bc[1];
+        b = bc[2];
+      }
     } else if (land) {
       const x = i % width;
-      const west = i - x + ((x + width - 1) % width);
-      const east = i - x + ((x + 1) % width);
-      const south = i + width < width * height ? i + width : i;
+      const rowStart = i - x;
+      const west = rowStart + (x === 0 ? width - 1 : x - 1);
+      const east = rowStart + (x + 1 === width ? 0 : x + 1);
+      const south = i + width < total ? i + width : i;
       const north = i >= width ? i - width : i;
-      if (![west, east, north, south].every(isLand)) {
-        rgb = mix(rgb, NO_COLOR, LAYOUT_COAST_BLEND);
+      if (
+        (elevation[west] ?? 0) < seaLevelOffsetM ||
+        (elevation[east] ?? 0) < seaLevelOffsetM ||
+        (elevation[north] ?? 0) < seaLevelOffsetM ||
+        (elevation[south] ?? 0) < seaLevelOffsetM
+      ) {
+        r *= COAST_KEEP;
+        g *= COAST_KEEP;
+        b *= COAST_KEEP;
       }
     }
-    out.set([rgb[0], rgb[1], rgb[2], 255], i * 4);
+
+    const px = i * 4;
+    out[px] = r;
+    out[px + 1] = g;
+    out[px + 2] = b;
+    out[px + 3] = 255;
   }
   return out;
 }

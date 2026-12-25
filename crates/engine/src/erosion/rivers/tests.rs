@@ -159,7 +159,7 @@ fn open_water_is_wide_on_oceans_and_narrow_in_closed_seas() {
 
 fn wear(rivers: &Rivers, coasts: &Coasts, elevation_m: &mut [f64], lost_m: &mut [f64]) {
     let (geom, rock) = (&rivers.geom, &rivers.erodibility);
-    coasts.wear(geom, rock, elevation_m, lost_m, &STEP);
+    coasts.wear(geom, rock, elevation_m, lost_m, &STEP, false);
 }
 
 #[test]

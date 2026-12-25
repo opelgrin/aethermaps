@@ -34,7 +34,6 @@ use rayon::prelude::*;
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
-use crate::noise::SphericalNoise;
 use crate::world_build::{WorldBuildObserver, WorldBuildStage};
 
 pub use boundaries::{BoundaryKind, BoundarySegment};
@@ -207,38 +206,43 @@ impl TectonicWorld {
         self.base_elevation_m(sample.thickness_km) + sample.seabed_offset_m
     }
 
-    /// Plate at unit vector `p`.
-    fn plate_at(&self, p: [f64; 3]) -> usize {
-        self.plates.plate_at(self.globe.apply_inverse(p))
-    }
-
     /// Rasterizes the world. Irregularity finer than two cells is left out, so a coarser grid shows
     /// the same world with less detail.
     pub fn rasterize(&self, width: usize, height: usize) -> Result<LayoutMaps, EngineError> {
         if width == 0 || height == 0 {
             return Err(EngineError::InvalidDimensions { width, height });
         }
-        let samples = self.sample_grid(width, height);
-        let plate = |i: usize| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "parameter bounds keep the plate count below 20"
-            )]
-            let plate = self.plate_at(cell_center(i, width, height)) as u8;
-            plate
-        };
+        let coords = GridCoords::new(width, height);
+        let min_wavelength_rad = 2.0 * std::f64::consts::PI / height as f64;
+        let len = width * height;
+        let mut base_elevation_m = vec![0.0_f32; len];
+        let mut province = vec![0_u8; len];
+        let mut plate = vec![0_u8; len];
+
+        base_elevation_m
+            .par_chunks_exact_mut(width)
+            .zip(province.par_chunks_exact_mut(width))
+            .zip(plate.par_chunks_exact_mut(width))
+            .enumerate()
+            .for_each(|(y, ((elev_row, prov_row), plate_row))| {
+                for x in 0..width {
+                    let p = self.globe.apply_inverse(coords.unit_vec(x, y));
+                    let sample = self.sample_untilted(p, min_wavelength_rad);
+                    elev_row[x] = to_f32(self.elevation_m(&sample));
+                    prov_row[x] = sample.province as u8;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "parameter bounds keep the plate count below 20"
+                    )]
+                    let plate_id = self.plates.plate_at(p) as u8;
+                    plate_row[x] = plate_id;
+                }
+            });
+
         Ok(LayoutMaps {
-            base_elevation_m: self.elevation_grid(&samples, width, height)?,
-            province: Grid::from_vec(
-                width,
-                height,
-                samples.iter().map(|s| s.province as u8).collect(),
-            )?,
-            plate: Grid::from_vec(
-                width,
-                height,
-                (0..width * height).into_par_iter().map(plate).collect(),
-            )?,
+            base_elevation_m: Grid::from_vec(width, height, base_elevation_m)?,
+            province: Grid::from_vec(width, height, province)?,
+            plate: Grid::from_vec(width, height, plate)?,
             boundary: self.boundary_grid(width, height)?,
         })
     }
@@ -269,10 +273,17 @@ impl TectonicWorld {
 
     /// Crust at every cell center, with irregularity down to two cells.
     fn sample_grid(&self, width: usize, height: usize) -> Vec<CrustSample> {
+        let coords = GridCoords::new(width, height);
         let min_wavelength_rad = 2.0 * std::f64::consts::PI / height as f64;
-        (0..width * height)
+        (0..height)
             .into_par_iter()
-            .map(|i| self.sample(cell_center(i, width, height), min_wavelength_rad))
+            .flat_map_iter(|y| {
+                let coords = &coords;
+                (0..width).map(move |x| {
+                    let p = self.globe.apply_inverse(coords.unit_vec(x, y));
+                    self.sample_untilted(p, min_wavelength_rad)
+                })
+            })
             .collect()
     }
 
@@ -372,9 +383,50 @@ fn crust_column(
     best
 }
 
-/// Unit vector to the center of cell `i`.
-fn cell_center(i: usize, width: usize, height: usize) -> Vec3 {
-    let lat = lat_deg_for_row(i / width, height).to_radians();
-    let lon = lon_deg_for_col(i % width, width).to_radians();
-    SphericalNoise::unit_sphere(lat, lon)
+/// Precomputed row/column spherical coordinates and trig tables for an equirectangular grid.
+pub(super) struct GridCoords {
+    lat_deg: Vec<f64>,
+    lon_deg: Vec<f64>,
+    sin_lat: Vec<f64>,
+    cos_lat: Vec<f64>,
+    sin_lon: Vec<f64>,
+    cos_lon: Vec<f64>,
+}
+
+impl GridCoords {
+    pub(super) fn new(width: usize, height: usize) -> Self {
+        let lat_deg: Vec<f64> = (0..height).map(|y| lat_deg_for_row(y, height)).collect();
+        let lon_deg: Vec<f64> = (0..width).map(|x| lon_deg_for_col(x, width)).collect();
+        let (sin_lat, cos_lat): (Vec<f64>, Vec<f64>) =
+            lat_deg.iter().map(|d| d.to_radians().sin_cos()).unzip();
+        let (sin_lon, cos_lon): (Vec<f64>, Vec<f64>) =
+            lon_deg.iter().map(|d| d.to_radians().sin_cos()).unzip();
+        Self {
+            lat_deg,
+            lon_deg,
+            sin_lat,
+            cos_lat,
+            sin_lon,
+            cos_lon,
+        }
+    }
+
+    /// Unit vector to the center of cell `(x, y)`.
+    #[inline]
+    pub(super) fn unit_vec(&self, x: usize, y: usize) -> Vec3 {
+        let c = self.cos_lat[y];
+        [c * self.cos_lon[x], c * self.sin_lon[x], self.sin_lat[y]]
+    }
+
+    /// `(lat_deg, lon_deg)` at the center of cell `(x, y)`.
+    #[inline]
+    pub(super) fn lat_lon_deg(&self, x: usize, y: usize) -> (f64, f64) {
+        (self.lat_deg[y], self.lon_deg[x])
+    }
+
+    /// `cos(lat)` of row `y`.
+    #[inline]
+    pub(super) fn cos_lat(&self, y: usize) -> f64 {
+        self.cos_lat[y]
+    }
 }

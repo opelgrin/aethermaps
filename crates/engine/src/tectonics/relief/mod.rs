@@ -30,7 +30,7 @@ use super::progress::Progress;
 use super::provinces::CrustSample;
 use super::random::{Fractal, salts};
 use super::sphere::{km_to_rad, weighted_quantile_by_row};
-use super::{LAND_M_PER_KM, TectonicWorld, cell_center};
+use super::{GridCoords, LAND_M_PER_KM, TectonicWorld};
 use refine::FineCrust;
 
 /// Height of the history grid (`2048 x 1024`, cells of about 20 km). Rivers lie at least a few
@@ -222,20 +222,29 @@ impl TectonicWorld {
             wavelength_rad: km_to_rad(INHERITED_WAVELENGTH_KM),
             gain: 0.7,
         };
+        let (w, h) = (base.width(), base.height());
+        let coords = GridCoords::new(w, h);
         let mut surface = Surface {
             elevation_m: base
                 .as_slice()
-                .par_iter()
-                .zip(samples)
+                .par_chunks_exact(w)
+                .zip(samples.par_chunks_exact(w))
                 .enumerate()
-                .map(|(i, (&e, s))| {
-                    let ground = f64::from(e) - LAND_M_PER_KM * s.growing_km;
-                    let p = self
-                        .globe
-                        .apply_inverse(cell_center(i, base.width(), base.height()));
-                    let uneven = INHERITED_ROUGHNESS_M * inherited.sample(p, 0, 4, base.dlat_rad());
-                    // Shores keep the outline of the layout.
-                    ground + uneven * smoothstep(0.0, 400.0, ground)
+                .flat_map_iter(|(y, (elev_row, sample_row))| {
+                    let coords = &coords;
+                    let inherited = &inherited;
+                    let dlat = base.dlat_rad();
+                    elev_row
+                        .iter()
+                        .zip(sample_row)
+                        .enumerate()
+                        .map(move |(x, (&e, s))| {
+                            let ground = f64::from(e) - LAND_M_PER_KM * s.growing_km;
+                            let p = self.globe.apply_inverse(coords.unit_vec(x, y));
+                            let uneven = INHERITED_ROUGHNESS_M * inherited.sample(p, 0, 4, dlat);
+                            // Shores keep the outline of the layout.
+                            ground + uneven * smoothstep(0.0, 400.0, ground)
+                        })
                 })
                 .collect(),
             crust_km: samples

@@ -4,7 +4,7 @@ import type { LayoutPreview, LayoutPreviewRequest, TectonicParams } from "../../
 import { BOUNDARY_NAMES, PROVINCE_NAMES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS, PROVINCE_COLORS } from "../../lib/palette.generated";
 import type { Rgb } from "../../lib/palette.generated";
-import { renderElevationPreview } from "./elevationPreview";
+import { computeOceanPct, renderElevationPreview } from "./elevationPreview";
 import { classViewPixels, provincesOnLand } from "./layoutPreview";
 import type { ClassView } from "./layoutPreview";
 import { useDebouncedPreview } from "./useDebouncedPreview";
@@ -36,7 +36,6 @@ export function TectonicPreview({
   onPreviewLayout,
 }: TectonicPreviewProps) {
   const [view, setView] = useState<View>("land");
-  const [oceanPct, setOceanPct] = useState<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const request = useMemo<LayoutPreviewRequest | null>(
@@ -49,13 +48,23 @@ export function TectonicPreview({
     DEBOUNCE_MS,
   );
 
+  const oceanPct = useMemo(
+    () =>
+      layout
+        ? computeOceanPct(layout.elevation, layout.width, layout.height, seaLevelOffsetM)
+        : null,
+    [layout, seaLevelOffsetM],
+  );
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !layout) return;
     const { width, height, elevation } = layout;
-    // Drawing the land first also measures it, whichever view is shown.
-    setOceanPct(renderElevationPreview(canvas, elevation, width, height, seaLevelOffsetM).oceanPct);
-    if (view !== "land") {
+    if (view === "land") {
+      renderElevationPreview(canvas, elevation, width, height, seaLevelOffsetM);
+    } else {
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
       const pixels = classViewPixels(layout, view, seaLevelOffsetM);
       canvas.getContext("2d")?.putImageData(new ImageData(pixels, width, height), 0, 0);
     }

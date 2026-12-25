@@ -17,19 +17,26 @@ use super::work_grid::RIVER_GRID_HEIGHT;
 /// cells they would miss small islands and leave bars in front of drowned land.
 pub(super) fn wear_shores(
     terrain_m: &mut Grid<f32>,
+    existing_geom: Option<&SphericalD8Geometry>,
     config: &GlobalErosionConfig,
     step: &ErosionStep,
     weather: Option<&ErosionWeather>,
     observer: &mut dyn ErosionObserver,
 ) -> Result<Grid<f32>, EngineError> {
     let (w, h) = (terrain_m.width(), terrain_m.height());
-    let geom = SphericalD8Geometry::from_grid(terrain_m);
+    let owned_geom;
+    let geom = if let Some(g) = existing_geom {
+        g
+    } else {
+        owned_geom = SphericalD8Geometry::from_grid(terrain_m);
+        &owned_geom
+    };
     let waves = weather
         .map(|weather| waves(weather, terrain_m))
         .transpose()?;
     // The same waves cut through a narrower cell in less time.
     let wave_cut_m = WAVE_CUT_M * h as f64 / RIVER_GRID_HEIGHT as f64;
-    let coasts = Coasts::new(&geom, wave_cut_m, waves);
+    let coasts = Coasts::new(geom, wave_cut_m, waves);
     let ground = vec![GROUND_PER_MYR; geom.cell_count()];
     let mut cells_m = geom.merge(terrain_m.as_slice());
     let mut cut_m = vec![0.0; cells_m.len()];
@@ -37,15 +44,26 @@ pub(super) fn wear_shores(
         if observer.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        coasts.wear(&geom, &ground, &mut cells_m, &mut cut_m, step);
+        coasts.wear(
+            geom,
+            &ground,
+            &mut cells_m,
+            &mut cut_m,
+            step,
+            config.protect_ocean,
+        );
     }
 
     let cut_m: Vec<f32> = geom.to_raster(&cut_m).into_par_iter().map(to_f32).collect();
-    for (e, cut) in terrain_m.as_mut_slice().iter_mut().zip(&cut_m) {
-        if *e >= 0.0 || !config.protect_ocean {
-            *e -= cut;
-        }
-    }
+    terrain_m
+        .as_mut_slice()
+        .par_iter_mut()
+        .zip(&cut_m)
+        .for_each(|(e, &cut)| {
+            if *e >= 0.0 || !config.protect_ocean {
+                *e -= cut;
+            }
+        });
     Grid::from_vec(w, h, cut_m)
 }
 

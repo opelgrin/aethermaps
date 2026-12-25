@@ -97,19 +97,18 @@ pub struct ErosionRunResult {
 
 /// Executes [`erode_global`] on an immutable [`ErosionSnapshot`] without holding any session lock.
 pub(crate) fn execute_global_erosion(
-    snapshot: &ErosionSnapshot,
+    mut snapshot: ErosionSnapshot,
     observer: &mut dyn ErosionObserver,
 ) -> Result<ErosionOutput, EngineError> {
-    let mut eroded_sculpted_m = snapshot.sculpted_m.clone();
     let summary = erode_global(
-        &mut eroded_sculpted_m,
+        &mut snapshot.sculpted_m,
         snapshot.sea_level_offset_m,
         &snapshot.config,
         snapshot.weather.as_ref(),
         observer,
     )?;
     Ok(ErosionOutput {
-        eroded_sculpted_m,
+        eroded_sculpted_m: snapshot.sculpted_m,
         summary,
         terrain_revision: snapshot.terrain_revision,
     })

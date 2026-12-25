@@ -4,6 +4,8 @@
 //! become. Every edit size is therefore eroded on the same grid. Smaller maps take averages of the
 //! result, and larger ones keep their own fine detail on top of it.
 
+use rayon::prelude::*;
+
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 
@@ -29,6 +31,8 @@ impl<'a> WorkGrid<'a> {
         let h = RIVER_GRID_HEIGHT.min(2 * edit_m.height());
         let before_m = if h > edit_m.height() {
             subdivide(edit_m)?
+        } else if h == edit_m.height() && 2 * h == edit_m.width() {
+            edit_m.clone()
         } else {
             edit_m.downsample_elevation_for_sim(2 * h, h, 0.0)?
         };
@@ -55,10 +59,11 @@ impl<'a> WorkGrid<'a> {
     ) -> Result<Grid<f32>, EngineError> {
         let (w, h) = (self.edit_m.width(), self.edit_m.height());
         let mut change_m = after_m.clone();
-        let changes = change_m.as_mut_slice().iter_mut();
-        for (change, before) in changes.zip(self.before_m.as_slice()) {
-            *change -= before;
-        }
+        change_m
+            .as_mut_slice()
+            .par_iter_mut()
+            .zip(self.before_m.as_slice())
+            .for_each(|(change, before)| *change -= before);
         let change_m = resize(&change_m, w, h)?;
         let wave_cut_m = wave_cut_m.map(|cut_m| resize(cut_m, w, h)).transpose()?;
         let worn_m = self

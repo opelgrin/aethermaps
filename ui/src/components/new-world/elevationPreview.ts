@@ -6,6 +6,29 @@ export interface PreviewStats {
   maxM: number;
 }
 
+/** Area-weighted ocean share (%) of `elev` at `seaLevelOffsetM`. */
+export function computeOceanPct(
+  elev: Float32Array,
+  width: number,
+  height: number,
+  seaLevelOffsetM: number,
+): number {
+  let oceanWeight = 0;
+  let totalWeight = 0;
+  for (let y = 0; y < height; y++) {
+    const latRad = ((90 - ((y + 0.5) * 180) / height) * Math.PI) / 180;
+    const rowWeight = Math.max(0, Math.cos(latRad));
+    const rowOff = y * width;
+    let oceanCells = 0;
+    for (let x = 0; x < width; x++) {
+      if ((elev[rowOff + x] ?? 0) < seaLevelOffsetM) oceanCells++;
+    }
+    oceanWeight += oceanCells * rowWeight;
+    totalWeight += width * rowWeight;
+  }
+  return totalWeight > 0 ? (oceanWeight / totalWeight) * 100 : 0;
+}
+
 export function renderElevationPreview(
   canvas: HTMLCanvasElement,
   elev: Float32Array,
@@ -13,8 +36,8 @@ export function renderElevationPreview(
   height: number,
   seaLevelOffsetM: number,
 ): PreviewStats {
-  canvas.width = width;
-  canvas.height = height;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) return { oceanPct: 0, minM: 0, maxM: 0 };
 

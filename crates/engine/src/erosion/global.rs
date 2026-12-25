@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::sculpt::{MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
@@ -15,7 +17,7 @@ use super::diffusion::Sphere;
 use super::drainage::SphericalD8Geometry;
 use super::rivers::{ErosionStep, Rivers, SETTLING};
 use super::shores::wear_shores;
-use super::thermal::Talus;
+use super::thermal::{Talus, TalusScratch};
 use super::work_grid::{WorkGrid, keep_land};
 
 /// Rain relative to the average over land (`RAIN_WEIGHT_FLOOR..=RAIN_WEIGHT_CAP`).
@@ -57,14 +59,20 @@ struct Pass<'a> {
     raster: &'a Grid<f32>,
     rivers: Rivers,
     crust: Sphere,
-    /// Height of every merged cell (`m`).
+    talus_scratch: TalusScratch,
+    /// Initial height of every merged cell (`m`).
+    before_m: Vec<f64>,
+    /// Current height of every merged cell (`m`).
     cells_m: Vec<f64>,
+    /// Reusable merged rebound buffer (`m`).
+    raised_merged_m: Vec<f64>,
 }
 
 impl<'a> Pass<'a> {
     fn new(raster: &'a Grid<f32>, config: &'a GlobalErosionConfig, step: ErosionStep) -> Self {
         let geom = SphericalD8Geometry::from_grid(raster);
-        let cells_m = geom.merge(raster.as_slice());
+        let before_m = geom.merge(raster.as_slice());
+        let cells_m = before_m.clone();
         let ground = vec![GROUND_PER_MYR; geom.cell_count()];
         let settling = SETTLING * f64::from(config.deposition_fraction) / USUAL_DEPOSITION;
         Self {
@@ -73,7 +81,10 @@ impl<'a> Pass<'a> {
             raster,
             rivers: Rivers::new(geom, ground, VALLEY_WIDTH_M, settling),
             crust: Sphere::new(raster),
+            talus_scratch: TalusScratch::default(),
+            before_m,
             cells_m,
+            raised_merged_m: Vec::new(),
         }
     }
 
@@ -102,7 +113,7 @@ impl<'a> Pass<'a> {
             strength * THERMAL_DIFFUSIVITY_M2,
             self.config.protect_ocean,
         );
-        creep.relax(&mut self.cells_m, 0.0, geom);
+        creep.relax_with(&mut self.cells_m, 0.0, geom, &mut self.talus_scratch);
     }
 
     /// Raises the surface where erosion unloaded the crust and lowers it under new sediment.
@@ -114,35 +125,37 @@ impl<'a> Pass<'a> {
         let mut raised_m = self.rivers.geom().to_raster(lost_m);
         self.crust
             .diffuse(&mut raised_m, &|_| FLEXURE_M * FLEXURE_M);
-        for (e, raised) in self
-            .cells_m
-            .iter_mut()
-            .zip(self.rivers.geom().merge(&raised_m))
-        {
-            *e += share * raised;
-        }
+        self.rivers
+            .geom()
+            .merge_into(&raised_m, &mut self.raised_merged_m);
+        self.cells_m
+            .par_iter_mut()
+            .zip(&self.raised_merged_m)
+            .for_each(|(e, &raised)| *e += share * raised);
     }
 
-    /// Heights after the pass (`m`).
-    fn finish(self) -> Result<Grid<f32>, EngineError> {
-        let geom = self.rivers.geom();
-        let before_m = geom.merge(self.raster.as_slice());
-        let change_m = geom.delta_to_raster(&before_m, &self.cells_m);
-        let raster = self.raster.as_slice().iter().zip(change_m);
-        Grid::from_vec(
-            self.raster.width(),
-            self.raster.height(),
-            raster
-                .map(|(&before, change)| {
-                    let after = to_f32(f64::from(before) + change);
-                    if before < 0.0 {
-                        after
-                    } else {
-                        keep_land(before, after)
-                    }
-                })
-                .collect(),
-        )
+    /// Heights after the pass (`m`), plus the work grid's D8 geometry for optional reuse by waves.
+    fn finish(self) -> Result<(Grid<f32>, SphericalD8Geometry), EngineError> {
+        let geom = self.rivers.into_geom();
+        let change_m = geom.delta_to_raster(&self.before_m, &self.cells_m);
+        let values: Vec<f32> = self
+            .raster
+            .as_slice()
+            .par_iter()
+            .zip(change_m)
+            .map(|(&before, change)| {
+                let after = to_f32(f64::from(before) + change);
+                if before < 0.0 {
+                    after
+                } else {
+                    keep_land(before, after)
+                }
+            })
+            .collect();
+        Ok((
+            Grid::from_vec(self.raster.width(), self.raster.height(), values)?,
+            geom,
+        ))
     }
 }
 
@@ -240,19 +253,19 @@ pub fn erode_global(
         pass.step();
     }
 
-    let mut carved_m = pass.finish()?;
-    let mut wear = |terrain_m: &mut Grid<f32>| {
+    let (mut carved_m, work_geom) = pass.finish()?;
+    let mut wear = |terrain_m: &mut Grid<f32>, existing_geom: Option<&SphericalD8Geometry>| {
         let shores = config.wear_coasts && config.hydraulic_strength > 0.0;
         shores
-            .then(|| wear_shores(terrain_m, config, &step, weather, observer))
+            .then(|| wear_shores(terrain_m, existing_geom, config, &step, weather, observer))
             .transpose()
     };
     let eroded_m = if work.edit_is_finer() {
         let mut eroded_m = work.finish(&carved_m, None, config.protect_ocean)?;
-        wear(&mut eroded_m)?;
+        wear(&mut eroded_m, None)?;
         eroded_m
     } else {
-        let wave_cut_m = wear(&mut carved_m)?;
+        let wave_cut_m = wear(&mut carved_m, Some(&work_geom))?;
         work.finish(&carved_m, wave_cut_m.as_ref(), config.protect_ocean)?
     };
 

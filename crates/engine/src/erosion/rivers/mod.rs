@@ -12,7 +12,7 @@ use crate::grid::to_f32;
 use super::config::MAX_THERMAL_RATE;
 use super::drainage::{DrainageNetwork, SphericalD8Geometry};
 use super::flow_width::FlowWindow;
-use super::thermal::Talus;
+use super::thermal::{Talus, TalusScratch};
 pub(crate) use coast::{Coasts, WAVE_CUT_M, Waves};
 pub(crate) use sediment::SETTLING;
 
@@ -50,6 +50,8 @@ pub(crate) struct Rivers {
     gathered_m2: Vec<f32>,
     /// Reusable sediment-load buffer for [`Self::settle`] (`m³`).
     load_m3: Vec<f64>,
+    /// Reusable thermal-landslide scratch buffers.
+    talus_scratch: TalusScratch,
 }
 
 impl Rivers {
@@ -77,6 +79,7 @@ impl Rivers {
             } else {
                 Vec::new()
             },
+            talus_scratch: TalusScratch::default(),
         }
     }
 
@@ -89,7 +92,11 @@ impl Rivers {
         &self.geom
     }
 
-    /// [`Self::erode`] on merged cells.
+    pub(crate) fn into_geom(self) -> SphericalD8Geometry {
+        self.geom
+    }
+
+    /// [`Self::erode_cells`] on merged cells.
     pub(crate) fn erode_cells(
         &mut self,
         elevation_m: &mut [f64],
@@ -104,6 +111,7 @@ impl Rivers {
             elevation_m,
             &mut lost_m,
             step,
+            false,
         );
         lost_m
     }
@@ -131,14 +139,19 @@ impl Rivers {
     }
 
     /// Landslides: moves rock downhill wherever the ground stands too steeply.
-    fn slide(&self, elevation_m: &mut [f64], sea_level_m: f64) {
+    fn slide(&mut self, elevation_m: &mut [f64], sea_level_m: f64) {
         let landslides = Talus {
             slope: STEEPEST_SLOPE * (SLOPE_REF_M / self.geom.dy_m()).sqrt(),
             rate: MAX_THERMAL_RATE,
             passes: SLIDE_PASSES,
             protect_ocean: true,
         };
-        landslides.relax(elevation_m, sea_level_m, &self.geom);
+        landslides.relax_with(
+            elevation_m,
+            sea_level_m,
+            &self.geom,
+            &mut self.talus_scratch,
+        );
     }
 
     /// Implicit stream-power incision, downstream to upstream.

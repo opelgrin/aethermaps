@@ -11,7 +11,7 @@ use crate::noise::SphericalNoise;
 
 use super::super::provinces::CrustSample;
 use super::super::random::{Fractal, salts};
-use super::super::{TectonicWorld, cell_center};
+use super::super::{GridCoords, TectonicWorld};
 
 /// Rounds of carving.
 const ROUNDS: u32 = 8;
@@ -111,24 +111,30 @@ impl TectonicWorld {
             gain: 0.6,
         });
         let standing = standing_relief(coarse, coarse_base, f32::NEG_INFINITY)?;
-        Ok((0..w * h)
-            .into_par_iter()
-            .map(|i| {
-                let center = cell_center(i, w, h);
-                let p = self.globe.apply_inverse(center);
-                let [north, east] = bends
-                    .map(|f| BEND_CELLS * coarse_cell_rad * f.sample(p, 0, 3, coarse_cell_rad));
-                let lat = lat_deg_for_row(i / w, h);
-                let lon = lon_deg_for_col(i % w, w);
-                // Near a pole a sideways step spans many degrees of longitude.
-                let across = east / lat.to_radians().cos().max(coarse_cell_rad);
-                let shifted = coarse.sample_bicubic(
-                    (lat + north.to_degrees()).clamp(-90.0, 90.0),
-                    lon + across.to_degrees(),
-                );
-                let crust_detail = fine_base.as_slice()[i] - coarse_base.sample_bicubic(lat, lon);
-                f64::from(shifted)
-                    + f64::from(standing.sample_bilinear(lat, lon)) * f64::from(crust_detail)
+        let coords = GridCoords::new(w, h);
+        Ok(fine_base
+            .as_slice()
+            .par_chunks_exact(w)
+            .enumerate()
+            .flat_map_iter(|(y, fine_row)| {
+                let coords = &coords;
+                let standing = &standing;
+                let cos_lat = coords.cos_lat(y).max(coarse_cell_rad);
+                fine_row.iter().enumerate().map(move |(x, &fine_elev)| {
+                    let p = self.globe.apply_inverse(coords.unit_vec(x, y));
+                    let [north, east] = bends
+                        .map(|f| BEND_CELLS * coarse_cell_rad * f.sample(p, 0, 3, coarse_cell_rad));
+                    let (lat, lon) = coords.lat_lon_deg(x, y);
+                    // Near a pole a sideways step spans many degrees of longitude.
+                    let across = east / cos_lat;
+                    let shifted = coarse.sample_bicubic(
+                        (lat + north.to_degrees()).clamp(-90.0, 90.0),
+                        lon + across.to_degrees(),
+                    );
+                    let crust_detail = fine_elev - coarse_base.sample_bicubic(lat, lon);
+                    f64::from(shifted)
+                        + f64::from(standing.sample_bilinear(lat, lon)) * f64::from(crust_detail)
+                })
             })
             .collect())
     }
@@ -137,6 +143,7 @@ impl TectonicWorld {
     fn roughen(&self, mut fine: Vec<f64>, relief: &Grid<f32>) -> Vec<f64> {
         let (w, h) = (2 * relief.width(), 2 * relief.height());
         let cell_rad = std::f64::consts::PI / h as f64;
+        let coords = GridCoords::new(w, h);
         let roughness = Fractal {
             noise: SphericalNoise::new(
                 self.layout
@@ -147,13 +154,17 @@ impl TectonicWorld {
             wavelength_rad: 8.0 * cell_rad,
             gain: 0.6,
         };
-        fine.par_iter_mut().enumerate().for_each(|(i, e)| {
-            let p = self.globe.apply_inverse(cell_center(i, w, h));
-            let (lat, lon) = (lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w));
-            *e += ROUGHNESS
-                * roughness.sample(p, 0, 3, 2.0 * cell_rad)
-                * f64::from(relief.sample_bilinear(lat, lon));
-        });
+        fine.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for (x, e) in row.iter_mut().enumerate() {
+                    let p = self.globe.apply_inverse(coords.unit_vec(x, y));
+                    let (lat, lon) = coords.lat_lon_deg(x, y);
+                    *e += ROUGHNESS
+                        * roughness.sample(p, 0, 3, 2.0 * cell_rad)
+                        * f64::from(relief.sample_bilinear(lat, lon));
+                }
+            });
         fine
     }
 }

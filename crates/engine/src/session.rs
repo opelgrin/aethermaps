@@ -143,7 +143,7 @@ impl WorldSession {
             generation,
             on_progress,
         };
-        let output = execute_global_erosion(&snapshot, &mut observer)?;
+        let output = execute_global_erosion(snapshot, &mut observer)?;
         self.with_world(|w| {
             if observer.is_superseded() {
                 return Err(EngineError::Cancelled);

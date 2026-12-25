@@ -200,7 +200,8 @@ impl Coasts {
     /// Waves plane shallows down to their base and cut back the shore, faster in soft rock and
     /// where they arrive from open water. The rubble ends up in deep water.
     ///
-    /// Works on merged cells and adds the rock removed (`m`) to `lost_m`.
+    /// Works on merged cells and adds the rock removed (`m`) to `lost_m`. When `skip_submerged` is
+    /// `true`, cells below `step.sea_level_m` are skipped without ray-marching.
     pub(crate) fn wear(
         &self,
         geom: &SphericalD8Geometry,
@@ -208,15 +209,27 @@ impl Coasts {
         elevation_m: &mut [f64],
         lost_m: &mut [f64],
         step: &ErosionStep,
+        skip_submerged: bool,
     ) {
         let base_m = step.sea_level_m - WAVE_BASE_M;
+        let min_elev_m = if skip_submerged {
+            step.sea_level_m
+        } else {
+            base_m
+        };
         let sea: Vec<bool> = elevation_m.iter().map(|&e| e < step.sea_level_m).collect();
         let is_sea = |i: usize| sea[geom.cell_at(i).0];
         elevation_m
             .par_iter_mut()
             .zip(lost_m)
             .enumerate()
-            .filter(|(_, (e, _))| **e > base_m)
+            .filter(|(_, (e, _))| {
+                if skip_submerged {
+                    **e >= min_elev_m
+                } else {
+                    **e > min_elev_m
+                }
+            })
             .for_each(|(u, (e, lost))| {
                 let (mut wet, mut all) = (0.0_f64, 0.0_f64);
                 geom.for_each_neighbor(u, |n, _| {
