@@ -1,10 +1,12 @@
-//! River erosion and deposition in physical time.
+//! Rivers cut into rock and landslides feed them, in physical time.
+
+mod sediment;
+#[cfg(test)]
+mod tests;
 
 use rayon::prelude::*;
 
-use crate::erosion::{
-    DrainageNetwork, FlowWindow, NO_RECEIVER, SphericalD8Geometry, thermal_talus_pass,
-};
+use crate::erosion::{DrainageNetwork, FlowWindow, SphericalD8Geometry, thermal_talus_pass};
 use crate::grid::{Grid, to_f32};
 use crate::noise::SphericalNoise;
 
@@ -27,9 +29,6 @@ const STEEPEST_SLOPE: f64 = 0.036;
 const SLOPE_REF_M: f64 = 40_000.0;
 /// Landslide rounds per erosion step.
 const SLIDE_PASSES: u32 = 4;
-/// How readily rivers drop their load (dimensionless `G` of Davy & Lague 2009).
-const SETTLING: f64 = 1.0;
-
 /// One step of river work.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ErosionStep {
@@ -149,7 +148,7 @@ impl Rivers {
         );
         let mut lost_m = self.incise(elevation_m, step);
         if step.deposit {
-            self.settle(elevation_m, &mut lost_m);
+            self.settle(elevation_m, &mut lost_m, step);
         }
         self.slide(elevation_m, step.sea_level_m);
         lost_m
@@ -202,25 +201,5 @@ impl Rivers {
             elevation_m[u] = lowered;
         }
         lost_m
-    }
-
-    /// Drops sediment on the way to the sea: first into hollows, then along the river in proportion
-    /// to its load.
-    fn settle(&self, elevation_m: &mut [f64], lost_m: &mut [f64]) {
-        let mut load_m3 = vec![0.0_f64; elevation_m.len()];
-        for &u in &self.flow.order {
-            let u = u as usize;
-            let area = self.geom.cell_area_m2(u);
-            let load = load_m3[u] + lost_m[u] * area;
-            let hollow_m = f64::from(self.flow.filled_elev[u] - self.above_sea_m[u]).max(0.0);
-            let along_river_m = SETTLING * load / f64::from(self.flow.drainage_m2[u]).max(area);
-            let settled_m = hollow_m.max(along_river_m).min(load / area);
-            elevation_m[u] += settled_m;
-            lost_m[u] -= settled_m;
-            let receiver = self.flow.receiver[u];
-            if receiver != NO_RECEIVER {
-                load_m3[receiver as usize] += (load - settled_m * area).max(0.0);
-            }
-        }
     }
 }
