@@ -88,6 +88,7 @@ fn run_world(
             EditProducts {
                 classification: edit_classes,
                 hydrology: hydro,
+                orographic_budget: _,
             },
         lake_filled_elev_m,
         downscaled_months: _,
@@ -833,7 +834,7 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}) | W_eq={:>3.1}/{:>3.1}/{:>3.1} | Qmax={:>7.0} m3/s | L={}/{} | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}, max {:>5.0}) | W_eq={:>3.1}/{:>3.1}/{:>3.1} | Qmax={:>7.0} m3/s | L={}/{} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
@@ -847,6 +848,7 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
             w.global_mean_precip_mm_yr,
             w.land_mean_precip_mm_yr,
             w.ocean_mean_precip_mm_yr,
+            w.edit_precip_max_mm_yr,
             w.eq_land_wind_mps,
             w.eq_land_transport_wind_mps,
             w.eq_ocean_wind_mps,
@@ -947,7 +949,7 @@ fn run_validate(
     let all_invariants_passed = worlds.iter().all(|w| w.invariants_passed);
 
     let report = ValidationReport {
-        schema_version: 10,
+        schema_version: 11,
         phase: "phase-1.5".to_string(),
         sim_width,
         sim_height,
@@ -1284,11 +1286,7 @@ fn summarize_world(
     let ocean = compute_ocean_stats(climate);
     let atm = compute_atmosphere_temp_stats(climate);
 
-    let annual_precip = climate.moisture.annual_precip_synoptic_mm();
-    let global_mean_precip_mm_yr = annual_precip.area_weighted_mean();
-    let (land_mean_precip_mm_yr, ocean_mean_precip_mm_yr) =
-        split_land_ocean_area_mean(&annual_precip, &climate.ocean_mask);
-    let (precip_min_mm_yr, precip_max_mm_yr) = annual_precip.min_max();
+    let precip = compute_precip_stats(climate, &hydrology.annual_precip_mm, edit_grid);
 
     let koppen_class_count = count_distinct_land_ids(&edit_classes.koppen);
     let biome_class_count = count_distinct_land_ids(&edit_classes.biome);
@@ -1313,8 +1311,8 @@ fn summarize_world(
         && atm.max_wind_speed_mps < 40.0
         && atm.temp_min_c >= -90.0
         && atm.temp_max_c <= 60.0
-        && precip_min_mm_yr >= 0.0
-        && (600.0..=1_400.0).contains(&global_mean_precip_mm_yr);
+        && precip.min_mm_yr >= 0.0
+        && (600.0..=1_400.0).contains(&precip.global_mean_mm_yr);
 
     WorldReport {
         name: name.to_string(),
@@ -1353,10 +1351,12 @@ fn summarize_world(
         temp_min_c: atm.temp_min_c,
         temp_max_c: atm.temp_max_c,
         temp_mean_c: atm.temp_mean_c,
-        global_mean_precip_mm_yr,
-        land_mean_precip_mm_yr,
-        ocean_mean_precip_mm_yr,
-        precip_max_mm_yr,
+        global_mean_precip_mm_yr: precip.global_mean_mm_yr,
+        land_mean_precip_mm_yr: precip.land_mean_mm_yr,
+        ocean_mean_precip_mm_yr: precip.ocean_mean_mm_yr,
+        precip_max_mm_yr: precip.max_mm_yr,
+        edit_precip_max_mm_yr: precip.edit_max_mm_yr,
+        edit_land_mean_precip_mm_yr: precip.edit_land_mean_mm_yr,
         koppen_class_count,
         biome_class_count,
         freshwater_lake_count: hydrology.stats.freshwater_lake_count,
@@ -1368,6 +1368,44 @@ fn summarize_world(
         all_finite,
         invariants_passed,
         atlas_file: atlas_file.to_string(),
+    }
+}
+
+/// Annual rain on the sim grid, and as downscaled onto the edit grid.
+#[expect(
+    clippy::struct_field_names,
+    reason = "every field carries its physical unit"
+)]
+struct PrecipStats {
+    global_mean_mm_yr: f64,
+    land_mean_mm_yr: f64,
+    ocean_mean_mm_yr: f64,
+    min_mm_yr: f32,
+    max_mm_yr: f32,
+    edit_max_mm_yr: f32,
+    edit_land_mean_mm_yr: f64,
+}
+
+fn compute_precip_stats(
+    climate: &SimClimate,
+    edit_annual_precip_mm: &Grid<f32>,
+    edit_grid: &Grid<f32>,
+) -> PrecipStats {
+    let synoptic = climate.moisture.annual_precip_synoptic_mm();
+    let (land_mean_mm_yr, ocean_mean_mm_yr) =
+        split_land_ocean_area_mean(&synoptic, &climate.ocean_mask);
+    let (min_mm_yr, max_mm_yr) = synoptic.min_max();
+    let edit_ocean_mask = edit_grid.map(|&elev_m| u8::from(elev_m < 0.0));
+    let (edit_land_mean_mm_yr, _) =
+        split_land_ocean_area_mean(edit_annual_precip_mm, &edit_ocean_mask);
+    PrecipStats {
+        global_mean_mm_yr: synoptic.area_weighted_mean(),
+        land_mean_mm_yr,
+        ocean_mean_mm_yr,
+        min_mm_yr,
+        max_mm_yr,
+        edit_max_mm_yr: edit_annual_precip_mm.min_max().1,
+        edit_land_mean_mm_yr,
     }
 }
 
@@ -1440,6 +1478,9 @@ fn build_world_diff(wa: &WorldReport, wb: &WorldReport) -> WorldDiff {
         max_wind_speed_delta_mps: wb.max_wind_speed_mps - wa.max_wind_speed_mps,
         temp_mean_delta_c: wb.temp_mean_c - wa.temp_mean_c,
         global_mean_precip_delta_mm_yr: wb.global_mean_precip_mm_yr - wa.global_mean_precip_mm_yr,
+        edit_precip_max_delta_mm_yr: wb.edit_precip_max_mm_yr - wa.edit_precip_max_mm_yr,
+        edit_land_mean_precip_delta_mm_yr: wb.edit_land_mean_precip_mm_yr
+            - wa.edit_land_mean_precip_mm_yr,
         max_discharge_delta_m3ps: wb.max_discharge_m3ps - wa.max_discharge_m3ps,
         invariants_passed_a: wa.invariants_passed,
         invariants_passed_b: wb.invariants_passed,

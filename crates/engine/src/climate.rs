@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use rayon::prelude::*;
 
+use crate::climate_25d::moisture::{
+    OrographicBudget, OrographicFields, downscale_orographic_precip_month_mm,
+    sample_orographic_precip_cell_mm,
+};
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, Grid, to_f32};
 use crate::params::PlanetParams;
@@ -485,41 +489,55 @@ impl MoistureClimate {
         edit_effective_elev_m: &Grid<f32>,
     ) -> Result<Grid<f32>, EngineError> {
         check_month(month)?;
-        crate::climate_25d::moisture::downscale_orographic_precip_month_mm(
-            &crate::climate_25d::moisture::OrographicFields {
-                precip_synoptic_mm: &self.precip_synoptic_monthly_mm[month],
-                wind_u_mps: &self.transport_wind_u_monthly_mps[month],
-                wind_v_mps: &self.transport_wind_v_monthly_mps[month],
-                edit_effective_elev_m,
-            },
+        downscale_orographic_precip_month_mm(
+            &self.orographic_fields(month, edit_effective_elev_m),
             &self.orographic_params,
         )
     }
 
+    /// Balances the orographic modulation of all 12 months over `edit_effective_elev_m`, for
+    /// repeated point samples over the same terrain.
+    pub fn orographic_budget(
+        &self,
+        edit_effective_elev_m: &Grid<f32>,
+    ) -> Result<OrographicBudget, EngineError> {
+        OrographicBudget::new(
+            |month| self.orographic_fields(month, edit_effective_elev_m),
+            &self.orographic_params,
+        )
+    }
+
+    /// Fields that downscaling `month` (`0..12`) over `edit_effective_elev_m` reads.
+    pub(crate) const fn orographic_fields<'a>(
+        &'a self,
+        month: usize,
+        edit_effective_elev_m: &'a Grid<f32>,
+    ) -> OrographicFields<'a> {
+        OrographicFields {
+            precip_synoptic_mm: &self.precip_synoptic_monthly_mm[month],
+            wind_u_mps: &self.transport_wind_u_monthly_mps[month],
+            wind_v_mps: &self.transport_wind_v_monthly_mps[month],
+            edit_effective_elev_m,
+        }
+    }
+
     /// Samples Smith–Barstad orographically downscaled monthly precipitation (`mm/month`) at a
-    /// single edit-grid cell `(x, y)` in `O(1)` time with zero heap allocations.
+    /// single edit-grid cell `(x, y)` in `O(1)` time with zero heap allocations. `budget` must come
+    /// from [`Self::orographic_budget`] over the same `edit_effective_elev_m`.
     pub fn sample_precip_point_mm(
         &self,
         month: usize,
-        x: usize,
-        y: usize,
+        (x, y): (usize, usize),
         edit_effective_elev_m: &Grid<f32>,
+        budget: &OrographicBudget,
     ) -> Result<f32, EngineError> {
         check_month(month)?;
-        Ok(
-            crate::climate_25d::moisture::sample_orographic_precip_cell_mm(
-                &crate::climate_25d::moisture::OrographicFields {
-                    precip_synoptic_mm: &self.precip_synoptic_monthly_mm[month],
-                    wind_u_mps: &self.transport_wind_u_monthly_mps[month],
-                    wind_v_mps: &self.transport_wind_v_monthly_mps[month],
-                    edit_effective_elev_m,
-                },
-                x,
-                y,
-                edit_effective_elev_m.dy_m().max(25_000.0),
-                &self.orographic_params,
-            ),
-        )
+        Ok(sample_orographic_precip_cell_mm(
+            &self.orographic_fields(month, edit_effective_elev_m),
+            budget.month(month),
+            (x, y),
+            &self.orographic_params,
+        ))
     }
 
     /// Computes total annual downscaled precipitation (`mm/yr`) on `edit_effective_elev_m` by

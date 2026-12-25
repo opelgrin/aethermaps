@@ -33,6 +33,23 @@ pub(super) struct SimTerrainForcing {
     pub(super) dh_dy_north: Vec<f64>,
 }
 
+impl SimTerrainForcing {
+    /// Rainout rate (`s⁻¹`) of saturated air that `(u, v)` (`m/s`) pushes up the coarse slope at
+    /// cell `idx`.
+    #[inline]
+    fn upslope_rainout_rate(
+        &self,
+        idx: usize,
+        (u_mps, v_mps): (f64, f64),
+        f_land: f64,
+        cfg: &Moisture25dConfig,
+    ) -> f64 {
+        let w_orog_mps = u_mps * self.dh_dx[idx] + v_mps * self.dh_dy_north[idx];
+        let steep_up_mps = (w_orog_mps - COARSE_OROG_UPSLOPE_THRESHOLD_MPS).max(0.0);
+        f_land * steep_up_mps / cfg.coarse_orog_scale_height_m
+    }
+}
+
 /// Precomputes elevation barrier attenuation `exp(-max(h, 0) / H_barrier)` for eddy diffusivity
 /// and resolution-invariant sim-grid terrain gradients (`dh/dx`, `dh/dy_north`) over a fixed
 /// physical baseline (`>= 180 km`) so coarse mountain rainout stays consistent from `180×90` to
@@ -122,6 +139,17 @@ pub(crate) fn saturation_vapor_pressure_hpa(temp_c: f64) -> f64 {
     6.1094 * ((17.625 * t) / (t + 243.04)).exp()
 }
 
+/// Local (non-convergent) condensation rate (`s⁻¹`) at relative-humidity efficiency `rh_factor`.
+///
+/// `gamma_orog = w / H_q` is already the rate at which saturated ascent condenses the whole column
+/// flux, so humid air cannot exceed it; subsaturated air must first be lifted to saturation and
+/// condenses less.
+#[inline]
+#[must_use]
+pub(super) fn local_condensation_rate(gamma_base: f64, gamma_orog: f64, rh_factor: f64) -> f64 {
+    gamma_base * rh_factor + gamma_orog * rh_factor.min(1.0)
+}
+
 /// Splits total condensation rate into net atmospheric sink `γ_net` (entering the PDE diagonal)
 /// and recycled land evapotranspiration `γ_rec` (`P = (γ_net + γ_rec) q`, `E_rec = γ_rec q`).
 ///
@@ -131,15 +159,14 @@ pub(crate) fn saturation_vapor_pressure_hpa(temp_c: f64) -> f64 {
 #[inline]
 #[must_use]
 pub(super) fn split_recycling_rates(
-    gamma_base: f64,
-    rh_factor: f64,
+    gamma_local: f64,
     conv_smooth: f64,
     conv_hard: f64,
     recycle_frac: f64,
     conv_gain: f64,
 ) -> (f64, f64) {
     let floor = conv_hard * CONVERGENCE_MMATRIX_FLOOR_FACTOR + MIN_NET_COND_RATE_INV_S;
-    let g_tot = (gamma_base * rh_factor + conv_gain * conv_smooth).max(floor);
+    let g_tot = (gamma_local + conv_gain * conv_smooth).max(floor);
     let g_net = ((1.0 - recycle_frac) * g_tot).max(floor);
     let g_rec = (g_tot - g_net).max(0.0);
     (g_net, g_rec)
@@ -218,7 +245,10 @@ pub(super) struct MonthForcingInputs<'a> {
 /// ocean evaporation fields for the Picard solve.
 pub(super) struct MonthForcing {
     pub(super) k_grid: Grid<f32>,
+    /// Synoptic condensation rate (`s⁻¹`), scaled by relative-humidity efficiency.
     pub(super) gamma_base: Vec<f64>,
+    /// Saturated upslope rainout rate (`s⁻¹`); see [`local_condensation_rate`].
+    pub(super) gamma_orog: Vec<f64>,
     pub(super) conv_smooth: Vec<f64>,
     pub(super) conv_hard: Vec<f64>,
     pub(super) q_sat_air: Vec<f64>,
@@ -284,14 +314,12 @@ struct CellCondensationInput {
     t_air: f64,
     dp_sfc_hpa: f64,
     dp_trop_hpa: f64,
-    w_orog: f64,
     marine_stab: f64,
     regime: ZonalRegimeWeights,
 }
 
-/// Evaluates non-convective condensation rate `γ_base` (`s⁻¹`) combining pressure/subsidence
-/// modulation, coarse orographic upslope rainout, marine stability, and equatorial warm-land
-/// deep convection.
+/// Evaluates synoptic condensation rate `γ_base` (`s⁻¹`) combining pressure/subsidence modulation,
+/// marine stability, and equatorial warm-land deep convection.
 #[inline]
 fn compute_cell_condensation_rate(
     cell: CellCondensationInput,
@@ -306,13 +334,6 @@ fn compute_cell_condensation_rate(
         .exp()
         .clamp(MIN_PRESSURE_COND_FACTOR, MAX_PRESSURE_COND_BOOST);
 
-    let orog_rainout = if cell.f_land > 0.0 && cell.w_orog > COARSE_OROG_UPSLOPE_THRESHOLD_MPS {
-        let steep_up = cell.w_orog - COARSE_OROG_UPSLOPE_THRESHOLD_MPS;
-        cell.f_land * (steep_up / cfg.coarse_orog_scale_height_m)
-    } else {
-        0.0
-    };
-
     // Equatorial deep convection over warm land (unified with the ITCZ belt `1 - equator_taper`).
     let thermal_conv = if cell.f_land > 0.0 {
         let warm_eq = smoothstep(EQ_CONV_TEMP_MIN_C, EQ_CONV_TEMP_FULL_C, cell.t_air);
@@ -322,10 +343,22 @@ fn compute_cell_condensation_rate(
         1.0
     };
 
-    base_cond_rate * pressure_factor * cell.marine_stab * thermal_conv + orog_rainout
+    base_cond_rate * pressure_factor * cell.marine_stab * thermal_conv
 }
 
-/// Assembles one month's diffusivity `K_eddy(φ, |∂T/∂y|, h)`, base condensation rate `γ_base`,
+/// Eddy moisture diffusivity (`m²/s`) before terrain attenuation.
+///
+/// The storm track is modulated by local baroclinicity (`|∂T/∂y|`, `°C/m`) so moisture transport
+/// focuses naturally along strong thermal fronts & east-coast storm tracks.
+#[inline]
+fn eddy_diffusivity_m2ps(regime: ZonalRegimeWeights, dtdy: f64, cfg: &Moisture25dConfig) -> f64 {
+    let baro_factor = (0.45 + 0.55 * (dtdy / BAROCLINIC_DTDY_REF_C_PER_M).clamp(0.0, 2.2)).min(1.8);
+    cfg.eddy_diff_base_m2ps
+        + EQUATORIAL_CONV_DIFF_M2PS * regime.equat_diff_env
+        + cfg.eddy_diff_storm_peak_m2ps * regime.storm_env * baro_factor
+}
+
+/// Assembles one month's diffusivity `K_eddy(φ, |∂T/∂y|, h)`, condensation rates `γ_base`/`γ_orog`,
 /// smooth/hard convergence rates, saturation column capacity `q_sat(T)`, monthly Oudin PET over
 /// land, and ocean evaporation `E_ocean`.
 pub(super) fn build_month_forcing(
@@ -334,6 +367,7 @@ pub(super) fn build_month_forcing(
     let w = inputs.geom.width();
     let h = inputs.geom.height();
     let n = w * h;
+    let terrain = inputs.terrain;
     let base_cond_rate = 1.0 / inputs.cfg.base_condensation_time_s;
     let u_s = inputs.winds.u_q.as_slice();
     let v_s = inputs.winds.v_q.as_slice();
@@ -353,6 +387,7 @@ pub(super) fn build_month_forcing(
 
     let mut k_data = Vec::with_capacity(n);
     let mut gamma_base = Vec::with_capacity(n);
+    let mut gamma_orog = Vec::with_capacity(n);
     let mut conv_smooth = Vec::with_capacity(n);
     let mut conv_hard = Vec::with_capacity(n);
     let mut q_sat_air = Vec::with_capacity(n);
@@ -370,15 +405,9 @@ pub(super) fn build_month_forcing(
             let f_land = f64::from(inputs.land_frac_s[idx]).clamp(0.0, 1.0);
             let f_ocean = 1.0 - f_land;
 
-            // Modulate storm-track eddy diffusivity by local baroclinicity (`|∂T/∂y|`) so moisture
-            // transport focuses naturally along strong thermal fronts & east-coast storm tracks.
             let dtdy = inputs.geom.d_dy_south(inputs.t_sl_s, x, y).abs();
-            let baro_factor =
-                (0.45 + 0.55 * (dtdy / BAROCLINIC_DTDY_REF_C_PER_M).clamp(0.0, 2.2)).min(1.8);
-            let k_cell = inputs.cfg.eddy_diff_base_m2ps
-                + EQUATORIAL_CONV_DIFF_M2PS * regime.equat_diff_env
-                + inputs.cfg.eddy_diff_storm_peak_m2ps * regime.storm_env * baro_factor;
-            k_data.push(to_f32(k_cell * inputs.terrain.barrier_atten[idx]));
+            let k_cell = eddy_diffusivity_m2ps(regime, dtdy, inputs.cfg);
+            k_data.push(to_f32(k_cell * terrain.barrier_atten[idx]));
 
             let u_val = f64::from(u_s[idx]);
             let v_val = f64::from(v_s[idx]);
@@ -409,7 +438,6 @@ pub(super) fn build_month_forcing(
                 dp_sfc_hpa: (f64::from(inputs.p_s[idx]) - inputs.winds.p_sfc_mean_pa) * 0.01,
                 dp_trop_hpa: (inputs.winds.p_trop_no_tw_pa[idx] - inputs.winds.p_trop_mean_pa)
                     * 0.01,
-                w_orog: u_val * inputs.terrain.dh_dx[idx] + v_val * inputs.terrain.dh_dy_north[idx],
                 marine_stab,
                 regime,
             };
@@ -418,6 +446,7 @@ pub(super) fn build_month_forcing(
                 base_cond_rate,
                 inputs.cfg,
             ));
+            gamma_orog.push(terrain.upslope_rainout_rate(idx, (u_val, v_val), f_land, inputs.cfg));
             conv_smooth.push(c_smooth);
             conv_hard.push(c_hard);
             q_sat_air.push(
@@ -436,6 +465,7 @@ pub(super) fn build_month_forcing(
     Ok(MonthForcing {
         k_grid: Grid::from_vec(w, h, k_data)?,
         gamma_base,
+        gamma_orog,
         conv_smooth,
         conv_hard,
         q_sat_air,

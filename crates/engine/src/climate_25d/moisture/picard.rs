@@ -10,8 +10,8 @@ use crate::spherical_pde::{
 
 use super::config::{Moisture25dConfig, PICARD_ITERS, PICARD_RELAXATION, SECONDS_PER_MONTH};
 use super::forcing::{
-    MonthForcing, budyko_recycle_fraction, relative_humidity_condensation_factor,
-    split_recycling_rates,
+    MonthForcing, budyko_recycle_fraction, local_condensation_rate,
+    relative_humidity_condensation_factor, split_recycling_rates,
 };
 
 /// Upper clamp (`mm`) on the initial local equilibrium guess `E_water / γ_net` for Picard pass 0.
@@ -62,8 +62,7 @@ pub(super) fn run_picard_loop(
 
         for i in 0..n {
             let (g_net, g_rec) = split_recycling_rates(
-                f.gamma_base[i],
-                state.rh_factor[i],
+                local_condensation_rate(f.gamma_base[i], f.gamma_orog[i], state.rh_factor[i]),
                 f.conv_smooth[i],
                 f.conv_hard[i],
                 state.recycle_frac[i],

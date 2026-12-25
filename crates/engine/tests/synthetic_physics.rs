@@ -286,6 +286,57 @@ fn single_ridge_continent_produces_crisp_westerly_rain_shadow() {
     );
 }
 
+/// Downscaling only moves rain within a mountain region: windward gains are paid for in the lee, at
+/// any sim resolution, and the rain shadow survives.
+#[test]
+fn single_ridge_redistributes_rain_without_adding_any() {
+    let world = build_single_ridge_continent(256, 128);
+    let eff = world.effective_grid(0.0);
+    for (sim_w, sim_h) in [(90, 45), (180, 90)] {
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams::default(),
+            &SimConfig::new(sim_w, sim_h),
+            &mut NoopObserver,
+        )
+        .unwrap();
+        let synoptic = sim.moisture.annual_precip_synoptic_mm();
+        let edit = sim.moisture.downscale_annual_precip_mm(&eff).unwrap();
+
+        // Mean land rain (mm/yr) between two longitudes in the westerlies, before and after
+        // downscaling.
+        let mean_between = |west: f64, east: f64| {
+            let (mut before, mut after, mut area) = (0.0, 0.0, 0.0);
+            for y in 0..eff.height() {
+                for x in 0..eff.width() {
+                    let (lat, lon) = (eff.lat_deg(y), eff.lon_deg(x));
+                    if *eff.get(x, y) < 0.0 || !(38.0..=55.0).contains(&lat) {
+                        continue;
+                    }
+                    if (west..=east).contains(&lon) {
+                        let a = eff.cell_area_m2(y);
+                        before += a * f64::from(synoptic.sample_bilinear(lat, lon));
+                        after += a * f64::from(*edit.get(x, y));
+                        area += a;
+                    }
+                }
+            }
+            (before / area, after / area)
+        };
+        let (before, after) = mean_between(-12.0, 12.0);
+        assert!(
+            (0.9..=1.01).contains(&(after / before)),
+            "{sim_w}x{sim_h}: ridge region rain changed from {before:.0} to {after:.0} mm/yr"
+        );
+        let (_, windward) = mean_between(-4.5, -1.0);
+        let (_, lee) = mean_between(1.0, 4.5);
+        assert!(
+            windward > 2.0 * lee,
+            "{sim_w}x{sim_h}: rain shadow lost, windward={windward:.0}, lee={lee:.0}"
+        );
+    }
+}
+
 #[test]
 fn simulation_is_resolution_consistent_between_coarse_and_default_sim_grids() {
     let world = build_flat_slab_continent(180, 90);

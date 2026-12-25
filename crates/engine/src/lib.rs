@@ -43,8 +43,8 @@ pub use climate::{
 };
 pub use climate_25d::{
     Atmosphere25dConfig, Climate25dConfig, Lake25dConfig, Moisture25dConfig, Ocean25dConfig,
-    SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C, Temperature25dConfig, resolve_climate_with_lakes,
-    simulate_climate, simulate_climate_with_config,
+    OrographicBudget, SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C, Temperature25dConfig,
+    resolve_climate_with_lakes, simulate_climate, simulate_climate_with_config,
 };
 pub use coupled::{WorldSimOptions, WorldSimTimings, WorldSimulation, simulate_world};
 pub use d8::D8_OFFSETS;

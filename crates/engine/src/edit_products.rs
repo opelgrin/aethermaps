@@ -18,10 +18,11 @@ use crate::classification::{
 };
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
 use crate::climate_25d::moisture::{
-    OrographicCellGeo, OrographicContext, OrographicFields, sample_orographic_precip_stencil_mm,
+    OrographicBudget, OrographicCellGeo, OrographicColumn, OrographicContext, OrographicRow,
+    sample_orographic_precip_stencil_mm,
 };
 use crate::error::EngineError;
-use crate::grid::{BilinearStencil, BilinearX, EARTH_RADIUS_M, Grid, to_f32};
+use crate::grid::{BilinearStencil, Grid, to_f32};
 use crate::hydrology::{
     HydrologyConfig, HydrologyMaps, OpenWaterClimate, OutletCut, WaterBalanceGrids,
     WaterBalanceSpinup, route_hydrology_from_water_balance,
@@ -36,6 +37,9 @@ pub struct EditProducts {
     pub classification: ClassificationMaps,
     /// Edit-grid soil moisture, lakes, and river network.
     pub hydrology: HydrologyMaps,
+    /// Balance of the orographic rain modulation over the grid the climate was downscaled on, for
+    /// [`MoistureClimate::sample_precip_point_mm`](crate::MoistureClimate::sample_precip_point_mm).
+    pub orographic_budget: OrographicBudget,
 }
 
 /// Edit-grid products after the shared 12-month streaming pass but before hydrology routing.
@@ -47,6 +51,7 @@ pub struct EditProducts {
 pub struct EditClimatePass {
     classification: ClassificationMaps,
     water_balance: WaterBalanceGrids,
+    orographic_budget: OrographicBudget,
     cfg: HydrologyConfig,
     outlet_cuts: Vec<OutletCut>,
     downscaled_months: Option<DownscaledMonths>,
@@ -118,6 +123,7 @@ impl EditClimatePass {
         Ok(EditProducts {
             classification: self.classification,
             hydrology,
+            orographic_budget: self.orographic_budget,
         })
     }
 }
@@ -186,34 +192,38 @@ fn run_edit_pass(
         edit_effective_elev_m.height(),
     );
     let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
+    let orographic_budget = climate.moisture.orographic_budget(edit_effective_elev_m)?;
+    let columns: Vec<_> = (0..w)
+        .map(|x| {
+            OrographicColumn::new(
+                &climate.sim_elevation_m,
+                orographic_budget.month(0),
+                edit_effective_elev_m.lon_deg(x),
+            )
+        })
+        .collect();
     let evaluator = CellEvaluator {
         climate,
         edit_effective_elev_m,
-        orographic: OrographicContext::new(
-            edit_effective_elev_m.dy_m().max(25_000.0),
+        orographic: OrographicContext::for_edit_grid(
+            edit_effective_elev_m,
             climate.moisture.orographic_params,
         ),
+        orographic_budget,
         cfg,
         inv_soil_norm: 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0)),
         radiation_by_row: radiation_by_row_mj_m2_day(h, &spinup.dec_by_month),
         spinup,
     };
-    let sim_xs: Vec<_> = (0..w)
-        .map(|x| {
-            let lon_deg = edit_effective_elev_m.lon_deg(x);
-            (lon_deg, climate.sim_elevation_m.bilinear_x(lon_deg))
-        })
-        .collect();
-
     let mut rasters = PassRasters::new(w * h, keep_months);
     rasters
         .rows_mut(w)
         .into_par_iter()
         .enumerate()
-        .for_each(|(y, mut row)| evaluator.eval_row(y, &sim_xs, &mut row));
+        .for_each(|(y, mut row)| evaluator.eval_row(y, &columns, &mut row));
 
     let open_water = OpenWaterClimate::new(climate, evaluator.radiation_by_row);
-    rasters.into_pass(w, h, open_water, *cfg)
+    rasters.into_pass(w, h, open_water, evaluator.orographic_budget, *cfg)
 }
 
 /// Output rasters of the edit pass, filled one row at a time in parallel.
@@ -304,6 +314,7 @@ impl PassRasters {
         w: usize,
         h: usize,
         open_water: OpenWaterClimate,
+        orographic_budget: OrographicBudget,
         cfg: HydrologyConfig,
     ) -> Result<EditClimatePass, EngineError> {
         let downscaled_months = if self.months.is_empty() {
@@ -334,6 +345,7 @@ impl PassRasters {
                 mean_soil_moisture: Grid::from_vec(w, h, self.mean_soil_moisture)?,
                 open_water: Some(open_water),
             },
+            orographic_budget,
             cfg,
             outlet_cuts: Vec::new(),
             downscaled_months,
@@ -346,6 +358,7 @@ struct CellEvaluator<'a> {
     climate: &'a SimClimate,
     edit_effective_elev_m: &'a Grid<f32>,
     orographic: OrographicContext,
+    orographic_budget: OrographicBudget,
     cfg: &'a HydrologyConfig,
     /// Scales a 12-month storage sum (`mm`) to mean soil moisture (`0..=1`).
     inv_soil_norm: f64,
@@ -354,27 +367,19 @@ struct CellEvaluator<'a> {
 }
 
 impl CellEvaluator<'_> {
-    /// Evaluates edit-grid row `y`; `sim_xs` holds each column's longitude and sim-grid stencil.
-    fn eval_row(&self, y: usize, sim_xs: &[(f64, BilinearX)], row: &mut PassRow<'_>) {
-        let lat_deg = self.edit_effective_elev_m.lat_deg(y);
-        let cos_lat = lat_deg.to_radians().cos().max(0.08);
-        let dlon_per_m = 180.0 / (std::f64::consts::PI * EARTH_RADIUS_M) / cos_lat;
-        let sim_y = self.climate.sim_elevation_m.bilinear_y(lat_deg);
-
-        for (x, &(lon_deg, sim_x)) in sim_xs.iter().enumerate() {
+    /// Evaluates edit-grid row `y`.
+    fn eval_row(&self, y: usize, columns: &[OrographicColumn], row: &mut PassRow<'_>) {
+        let geo = OrographicRow::new(
+            &self.climate.sim_elevation_m,
+            self.orographic_budget.month(0),
+            self.edit_effective_elev_m.lat_deg(y),
+        );
+        for (x, &column) in columns.iter().enumerate() {
             let elev_m = *self.edit_effective_elev_m.get(x, y);
-            let sim_stencil = BilinearStencil { x: sim_x, y: sim_y };
+            let cell = geo.cell(column, f64::from(elev_m));
             if elev_m < 0.0 {
-                self.eval_ocean_cell(x, sim_stencil, elev_m, row);
+                self.eval_ocean_cell(x, cell.sim_stencil, elev_m, row);
             } else {
-                let cell = OrographicCellGeo {
-                    sim_stencil,
-                    lat_deg,
-                    lon_deg,
-                    cos_lat,
-                    dlon_per_m,
-                    elev_m: f64::from(elev_m),
-                };
                 self.eval_land_cell((x, y), cell, elev_m, row);
             }
         }
@@ -431,12 +436,8 @@ impl CellEvaluator<'_> {
                     .temperature
                     .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
             let precip_mm = sample_orographic_precip_stencil_mm(
-                &OrographicFields {
-                    precip_synoptic_mm: &moisture.precip_synoptic_monthly_mm[m],
-                    wind_u_mps: &moisture.transport_wind_u_monthly_mps[m],
-                    wind_v_mps: &moisture.transport_wind_v_monthly_mps[m],
-                    edit_effective_elev_m: self.edit_effective_elev_m,
-                },
+                &moisture.orographic_fields(m, self.edit_effective_elev_m),
+                self.orographic_budget.month(m),
                 cell,
                 &self.orographic,
             );
