@@ -337,7 +337,8 @@ export interface GlobalErosionConfig {
   deposition_fraction: number;
   uplift_preservation: number;
   protect_ocean: boolean;
-  use_simulated_rain: boolean;
+  wear_coasts: boolean;
+  use_simulated_weather: boolean;
   seed: number;
 }
 
@@ -373,7 +374,7 @@ export interface GlobalErosionSummary {
   mean_abs_delta_m: number;
   max_incision_m: number;
   max_deposition_m: number;
-  used_simulated_rain: boolean;
+  used_simulated_weather: boolean;
 }
 
 export interface ErosionRunResult {

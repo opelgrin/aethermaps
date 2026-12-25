@@ -421,7 +421,7 @@ mod tests {
             )
             .expect("erosion succeeds");
         assert!(progress_count >= 6);
-        assert!(res.summary.used_simulated_rain);
+        assert!(res.summary.used_simulated_weather);
         assert!(res.meta.undo_depth > 0);
         assert!(res.meta.simulation_stale);
 

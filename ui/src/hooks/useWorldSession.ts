@@ -1013,9 +1013,9 @@ export function useWorldSession({
         setLastErosionSummary(result.summary);
         await reloadElevation(session, activeLayerRef.current === "elevation");
 
-        const rainLabel = result.summary.used_simulated_rain ? "rain-weighted" : "uniform";
+        const weatherLabel = result.summary.used_simulated_weather ? "simulated weather" : "uniform weather";
         onShowToast(
-          `Eroded terrain (${Math.round(result.summary.elapsed_ms)} ms · ${rainLabel})`,
+          `Eroded terrain (${Math.round(result.summary.elapsed_ms)} ms · ${weatherLabel})`,
         );
       } catch (err) {
         if (!isCancelledError(err) && session === worldSessionRef.current) {

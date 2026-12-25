@@ -330,7 +330,7 @@ fn render_engine() -> String {
         let c = preset.config();
         let _ = writeln!(
             out,
-            "  {key}: {{ iterations: {}, hydraulic_strength: {}, thermal_strength: {}, talus_angle_deg: {}, deposition_fraction: {}, uplift_preservation: {}, protect_ocean: {}, use_simulated_rain: {}, seed: {} }},",
+            "  {key}: {{ iterations: {}, hydraulic_strength: {}, thermal_strength: {}, talus_angle_deg: {}, deposition_fraction: {}, uplift_preservation: {}, protect_ocean: {}, wear_coasts: {}, use_simulated_weather: {}, seed: {} }},",
             c.iterations,
             c.hydraulic_strength,
             c.thermal_strength,
@@ -338,7 +338,8 @@ fn render_engine() -> String {
             c.deposition_fraction,
             c.uplift_preservation,
             c.protect_ocean,
-            c.use_simulated_rain,
+            c.wear_coasts,
+            c.use_simulated_weather,
             c.seed,
         );
     }

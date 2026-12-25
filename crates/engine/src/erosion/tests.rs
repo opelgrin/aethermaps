@@ -7,8 +7,8 @@ use crate::noise::SphericalNoise;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
 use super::{
-    ErosionObserver, ErosionPreset, GlobalErosionConfig, NoopErosionObserver, SphericalD8Geometry,
-    erode_global,
+    ErosionObserver, ErosionPreset, ErosionWeather, GlobalErosionConfig, NoopErosionObserver,
+    SphericalD8Geometry, erode_global,
 };
 
 fn total_spherical_volume(grid: &Grid<f32>) -> f64 {
@@ -116,7 +116,8 @@ fn pure_thermal_erosion_conserves_spherical_volume_and_reduces_max_slope() {
         deposition_fraction: 0.0,
         uplift_preservation: 0.0,
         protect_ocean: true,
-        use_simulated_rain: false,
+        wear_coasts: false,
+        use_simulated_weather: false,
         seed: 7,
     };
     let summary = erode_global(&mut grid, 0.0, &cfg, None, &mut NoopErosionObserver)
@@ -159,7 +160,9 @@ fn thermal_creep_spreads_equally_far_at_every_resolution() {
     };
     let [coarse, fine] = [1024, 2048].map(|width| {
         let cone = island_grid(width, |x_km, y_km| {
-            100.0 + (500.0 - x_km.hypot(y_km)).max(0.0) * 16.0
+            // Smooth enough for both grids: neither can hold a sharp peak or foot.
+            let from_peak = (x_km.hypot(y_km) / 500.0).min(1.0) * std::f64::consts::PI;
+            100.0 + 4_000.0 * (1.0 + from_peak.cos())
         });
         mean_abs(&averaged_change(&cone, &eroded(&cone, &cfg)), |_, _| true)
     });
@@ -326,7 +329,7 @@ fn global_erosion_is_deterministic_finite_and_protects_ocean() {
     );
     assert!(sa.mean_abs_delta_m > 5.0);
     assert!(sa.max_incision_m > 50.0);
-    assert!(!sa.used_simulated_rain);
+    assert!(!sa.used_simulated_weather);
     assert!((sa.mean_abs_delta_m - sb.mean_abs_delta_m).abs() < 1.0e-9);
 
     // Ocean cells strictly unchanged when protect_ocean = true.
@@ -364,18 +367,25 @@ fn climate_rain_weighting_carves_wet_side_deeper_than_dry_side() {
         deposition_fraction: 0.0,
         uplift_preservation: 0.0,
         protect_ocean: true,
-        use_simulated_rain: true,
+        wear_coasts: false,
+        use_simulated_weather: true,
         seed: 42,
+    };
+    let calm = || std::array::from_fn(|_| Grid::new(16, 8, 0.0_f32).expect("wind"));
+    let weather = ErosionWeather {
+        runoff_mm: rain,
+        wind_u_monthly_mps: calm(),
+        wind_v_monthly_mps: calm(),
     };
     let summary = erode_global(
         &mut wet_dry,
         0.0,
         &cfg,
-        Some(&rain),
+        Some(&weather),
         &mut NoopErosionObserver,
     )
     .expect("rain-weighted erosion");
-    assert!(summary.used_simulated_rain);
+    assert!(summary.used_simulated_weather);
 
     let mut west_incision = 0.0_f64;
     let mut east_incision = 0.0_f64;
@@ -414,21 +424,133 @@ fn antimeridian_erosion_is_longitudinally_periodic() {
         }
     }
 
-    let cfg = ErosionPreset::Mature.config();
-    erode_global(&mut g_prime, 0.0, &cfg, None, &mut NoopErosionObserver).expect("prime");
-    erode_global(&mut g_anti, 0.0, &cfg, None, &mut NoopErosionObserver).expect("anti");
-
-    for y in 0..h {
-        for x in 0..w {
-            let shifted_x = (x + w / 2) % w;
-            let a = *g_prime.get(shifted_x, y);
-            let b = *g_anti.get(x, y);
-            assert!(
-                (a - b).abs() < 1.0e-3,
-                "longitude periodicity broken at ({x}, {y}): {a} vs {b}"
-            );
+    // Rivers that share a bank take turns in raster order, so copies of the island may settle
+    // sediment a little differently. Everything else must match exactly.
+    for (deposition_fraction, tolerance_m) in [(0.0, 1.0e-3), (0.35, 2.0)] {
+        let cfg = GlobalErosionConfig {
+            deposition_fraction,
+            ..ErosionPreset::Mature.config()
+        };
+        let [prime, anti] = [&g_prime, &g_anti].map(|island| eroded(island, &cfg));
+        for y in 0..h {
+            for x in 0..w {
+                let a = *prime.get((x + w / 2) % w, y);
+                let b = *anti.get(x, y);
+                assert!(
+                    (a - b).abs() < tolerance_m,
+                    "longitude periodicity broken at ({x}, {y}): {a} vs {b}"
+                );
+            }
         }
     }
+}
+
+/// Steady wind blowing towards the east, everywhere and all year.
+fn westerlies(terrain: &Grid<f32>) -> ErosionWeather {
+    let wind = |mps: f32| std::array::from_fn(|_| Grid::new(16, 8, mps).expect("wind"));
+    ErosionWeather {
+        runoff_mm: terrain.map(|_| 500.0),
+        wind_u_monthly_mps: wind(8.0),
+        wind_v_monthly_mps: wind(0.0),
+    }
+}
+
+/// Low continent, 6000 km wide, in a deep ocean.
+fn lowland(width: usize) -> Grid<f32> {
+    island_grid(width, |x_km, y_km| {
+        if x_km.abs() < 3_000.0 && y_km.abs() < 2_000.0 {
+            20.0
+        } else {
+            -3_000.0
+        }
+    })
+}
+
+/// Land area (`m²`) that became sea, west and east of the prime meridian.
+fn drowned_m2(before: &Grid<f32>, after: &Grid<f32>) -> [f64; 2] {
+    let mut area = [0.0; 2];
+    for y in 0..before.height() {
+        for x in 0..before.width() {
+            if *before.get(x, y) >= 0.0 && *after.get(x, y) < 0.0 {
+                area[usize::from(before.lon_deg(x) > 0.0)] += before.cell_area_m2(y);
+            }
+        }
+    }
+    area
+}
+
+const WAVES_ONLY: GlobalErosionConfig = GlobalErosionConfig {
+    iterations: 20,
+    hydraulic_strength: 1.0,
+    thermal_strength: 0.0,
+    talus_angle_deg: 3.0,
+    deposition_fraction: 0.35,
+    uplift_preservation: 0.0,
+    protect_ocean: true,
+    wear_coasts: true,
+    use_simulated_weather: true,
+    seed: 1,
+};
+
+#[test]
+fn waves_wear_the_shore_that_faces_the_wind() {
+    let before = lowland(512);
+    let mut after = before.clone();
+    let weather = westerlies(&before);
+    erode_global(
+        &mut after,
+        0.0,
+        &WAVES_ONLY,
+        Some(&weather),
+        &mut NoopErosionObserver,
+    )
+    .expect("erosion");
+    let [windward, sheltered] = drowned_m2(&before, &after);
+    assert!(
+        windward > 2.0 * sheltered && windward > 0.0,
+        "{windward} m² drowned to windward, {sheltered} m² in the lee"
+    );
+}
+
+#[test]
+fn shores_stay_in_place_without_waves() {
+    let before = lowland(512);
+    let still = GlobalErosionConfig {
+        wear_coasts: false,
+        ..WAVES_ONLY
+    };
+    let after = eroded(&before, &still);
+    for (&before, &after) in before.as_slice().iter().zip(after.as_slice()) {
+        assert_eq!(before >= 0.0, after >= 0.0, "{before} m became {after} m");
+    }
+}
+
+/// Waves work on the edit grid where that is finer than the rivers' cells.
+#[test]
+fn waves_drown_as_much_land_at_every_size() {
+    let [medium, large] = [2048, 4096].map(|width| {
+        let before = lowland(width);
+        let [west, east] = drowned_m2(&before, &eroded(&before, &WAVES_ONLY));
+        west + east
+    });
+    assert!(
+        (0.6..1.6).contains(&(large / medium)),
+        "{medium} m² drowned at 2048 columns, {large} m² at 4096"
+    );
+}
+
+#[test]
+fn runoff_of_another_size_is_refused() {
+    let mut terrain = lowland(256);
+    let weather = westerlies(&lowland(128));
+    let result = erode_global(
+        &mut terrain,
+        0.0,
+        &WAVES_ONLY,
+        Some(&weather),
+        &mut NoopErosionObserver,
+    );
+    assert!(matches!(result, Err(EngineError::InvalidDimensions { .. })));
 }
 
 #[test]

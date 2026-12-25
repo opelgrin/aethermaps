@@ -265,8 +265,8 @@ export const EROSION_PARAM_LIMITS = {
 } as const;
 
 export const EROSION_PRESETS = {
-  subtle: { iterations: 8, hydraulic_strength: 0.32, thermal_strength: 0.25, talus_angle_deg: 2.2, deposition_fraction: 0.3, uplift_preservation: 0.3, protect_ocean: true, use_simulated_rain: true, seed: 42 },
-  mature: { iterations: 16, hydraulic_strength: 0.55, thermal_strength: 0.42, talus_angle_deg: 1.6, deposition_fraction: 0.35, uplift_preservation: 0.28, protect_ocean: true, use_simulated_rain: true, seed: 42 },
-  alpine: { iterations: 22, hydraulic_strength: 0.78, thermal_strength: 0.26, talus_angle_deg: 2.8, deposition_fraction: 0.25, uplift_preservation: 0.45, protect_ocean: true, use_simulated_rain: true, seed: 42 },
-  ancient: { iterations: 32, hydraulic_strength: 0.65, thermal_strength: 0.78, talus_angle_deg: 0.9, deposition_fraction: 0.45, uplift_preservation: 0.1, protect_ocean: true, use_simulated_rain: true, seed: 42 },
+  subtle: { iterations: 8, hydraulic_strength: 0.32, thermal_strength: 0.25, talus_angle_deg: 2.2, deposition_fraction: 0.3, uplift_preservation: 0.3, protect_ocean: true, wear_coasts: true, use_simulated_weather: true, seed: 42 },
+  mature: { iterations: 16, hydraulic_strength: 0.55, thermal_strength: 0.42, talus_angle_deg: 1.6, deposition_fraction: 0.35, uplift_preservation: 0.28, protect_ocean: true, wear_coasts: true, use_simulated_weather: true, seed: 42 },
+  alpine: { iterations: 22, hydraulic_strength: 0.78, thermal_strength: 0.26, talus_angle_deg: 2.8, deposition_fraction: 0.25, uplift_preservation: 0.45, protect_ocean: true, wear_coasts: true, use_simulated_weather: true, seed: 42 },
+  ancient: { iterations: 32, hydraulic_strength: 0.65, thermal_strength: 0.78, talus_angle_deg: 0.9, deposition_fraction: 0.45, uplift_preservation: 0.1, protect_ocean: true, wear_coasts: true, use_simulated_weather: true, seed: 42 },
 } as const;

@@ -9,7 +9,6 @@
 //! removed. No height limit is imposed: mountains stop rising where flow and erosion carry rock
 //! away as fast as plates supply it.
 
-mod diffusion;
 mod refine;
 mod rock;
 #[cfg(test)]
@@ -18,7 +17,7 @@ mod tests;
 use rayon::prelude::*;
 
 use crate::d8::d8_neighbor_indices;
-use crate::erosion::ErosionStep;
+use crate::erosion::{ErosionStep, FLEXURE_M, RIVER_GRID_HEIGHT, SETTLING, Sphere, WAVE_CUT_M};
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::math::smoothstep;
@@ -30,12 +29,11 @@ use super::provinces::CrustSample;
 use super::random::Fractal;
 use super::sphere::{km_to_rad, weighted_quantile};
 use super::{LAND_M_PER_KM, TectonicWorld, cell_center};
-use diffusion::Sphere;
 use refine::FineCrust;
 
 /// Height of the history grid (`2048 x 1024`, cells of about 20 km). Rivers lie at least a few
 /// cells apart, so coarser cells fill plains with ridges and valleys much wider than real ones.
-const HISTORY_HEIGHT: usize = 1024;
+const HISTORY_HEIGHT: usize = RIVER_GRID_HEIGHT;
 /// Duration of the simulated uplift history (`Myr`).
 const HISTORY_MYR: f64 = 30.0;
 /// Time step of the history (`Myr`).
@@ -64,8 +62,6 @@ const FLOW_REF_ELEVATION_M: f64 = 5_000.0;
 const FLOW_REF_M2_PER_YR: f64 = 3.0e4;
 /// Stress exponent of crustal flow: flow is negligible under hills and rapid under high plateaus.
 const FLOW_EXPONENT: i32 = 5;
-/// Distance (`m`) over which the stiff outer crust spreads the rebound from erosion.
-const FLEXURE_M: f64 = 90_000.0;
 /// Share of eroded thickness that rises back: `2800 / 3300`.
 const REBOUND: f64 = 0.8485;
 
@@ -240,7 +236,8 @@ impl TectonicWorld {
                     surface.sea_level_m + LOWSTAND_M
                 },
                 duration_myr: STEP_MYR,
-                deposit: true,
+                settling: SETTLING,
+                wave_cut_m: WAVE_CUT_M,
             };
             let mut lost_m = rivers.erode(&mut surface.elevation_m, &step);
             rebound(&mut surface, &mut lost_m, &sphere);

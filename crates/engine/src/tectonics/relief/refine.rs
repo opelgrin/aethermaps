@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::{ErosionStep, SphericalD8Geometry};
+use crate::erosion::{ErosionStep, SphericalD8Geometry, WAVE_CUT_M, local_relief, standing_relief};
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
@@ -17,8 +17,6 @@ const ROUNDS: u32 = 8;
 const SETUP_SHARE: f64 = 0.1;
 /// Duration of one round (`Myr`). Small valleys adjust quickly, so little time is needed.
 const ROUND_MYR: f64 = 0.4;
-/// Relief (`m`) too small to tell worn crust from crust that was always level.
-const LEVEL_GROUND_M: f64 = 1.0;
 /// Initial roughness that guides new valleys, relative to the relief around a cell.
 const ROUGHNESS: f64 = 0.35;
 /// Spacing of new valleys in cells of the finer grid.
@@ -62,7 +60,8 @@ impl TectonicWorld {
             // The large drowned valleys come from the coarser grid.
             sea_level_m,
             duration_myr: ROUND_MYR,
-            deposit: false,
+            settling: 0.0,
+            wave_cut_m: WAVE_CUT_M,
         };
         let coarse_cells = SphericalD8Geometry::from_grid(coarse);
         round_done(SETUP_SHARE)?;
@@ -99,12 +98,7 @@ impl TectonicWorld {
             wavelength_rad: 5.0 * coarse_cell_rad,
             gain: 0.6,
         });
-        let now = local_relief(coarse, f32::NEG_INFINITY)?;
-        let own = local_relief(coarse_base, f32::NEG_INFINITY)?;
-        let standing = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
-            let [now, own] = [&now, &own].map(|g| f64::from(*g.get(x, y)) + LEVEL_GROUND_M);
-            to_f32((now / own).min(1.0))
-        })?;
+        let standing = standing_relief(coarse, coarse_base, f32::NEG_INFINITY)?;
         Ok((0..w * h)
             .into_par_iter()
             .map(|i| {
@@ -145,21 +139,6 @@ impl TectonicWorld {
         });
         fine
     }
-}
-
-/// Difference between the highest and lowest cell around each cell (`m`). Ground below `floor_m`
-/// counts as level.
-fn local_relief(grid: &Grid<f32>, floor_m: f32) -> Result<Grid<f32>, EngineError> {
-    Grid::from_par_fn(grid.width(), grid.height(), |x, y| {
-        let (x, y) = (x.cast_signed(), y.cast_signed());
-        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
-            let e = grid.get_wrapped(x + dx, y + dy).max(floor_m);
-            low = low.min(e);
-            high = high.max(e);
-        }
-        high - low
-    })
 }
 
 /// Shifts land in `fine` smoothly until its average over every coarse cell matches `coarse`. Cells

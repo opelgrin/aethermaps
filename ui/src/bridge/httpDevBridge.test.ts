@@ -392,7 +392,7 @@ describe("HttpDevBridge", () => {
         mean_abs_delta_m: 52.3,
         max_incision_m: 1420.0,
         max_deposition_m: 380.0,
-        used_simulated_rain: true,
+        used_simulated_weather: true,
       },
     };
     const p1: ErosionProgress = {

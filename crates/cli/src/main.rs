@@ -16,12 +16,12 @@ use std::time::Instant;
 use aether_engine::{
     Biome, BundleEncoding, BundleResolution, ClassificationMaps, DEFAULT_EDIT_HEIGHT,
     DEFAULT_EDIT_WIDTH, DEFAULT_SIM_HEIGHT, DEFAULT_SIM_WIDTH, EditProducts, ErosionPreset,
-    ExportFormat, ExportMonthlyLayer, ExportOverlayConfig, ExportRequest, GeoCropBounds, Grid,
-    HydrologyConfig, HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver, NoopObserver,
-    PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver, SimProgress, SimStage,
-    SyntheticWorldKind, WorldElevation, WorldSimOptions, WorldSimulation, WorldState,
-    classify_sim_grid, erode_global, generate_procedural_world, generate_synthetic_world,
-    koppen_agreement, simulate_world,
+    ErosionWeather, ExportFormat, ExportMonthlyLayer, ExportOverlayConfig, ExportRequest,
+    GeoCropBounds, Grid, HydrologyConfig, HydrologyMaps, KoppenClass, LayerId, NoopErosionObserver,
+    NoopObserver, PlanetParams, SEAWATER_FREEZING_C, SimClimate, SimConfig, SimObserver,
+    SimProgress, SimStage, SyntheticWorldKind, WorldElevation, WorldSimOptions, WorldSimulation,
+    WorldState, classify_sim_grid, erode_global, generate_procedural_world,
+    generate_synthetic_world, koppen_agreement, simulate_world,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -444,20 +444,24 @@ fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> R
             &params,
             &WorldSimOptions::new(sim_cfg),
         )?;
-        for (preset_slug, preset, use_rain) in [
-            ("mature_rain", ErosionPreset::Mature, true),
-            ("alpine_rain", ErosionPreset::Alpine, true),
+        let weather = ErosionWeather {
+            runoff_mm: before_run.hydro.annual_runoff_mm.clone(),
+            wind_u_monthly_mps: before_run.climate.atmosphere.wind_u_monthly_mps.clone(),
+            wind_v_monthly_mps: before_run.climate.atmosphere.wind_v_monthly_mps.clone(),
+        };
+        for (preset_slug, preset, use_weather) in [
+            ("mature_weather", ErosionPreset::Mature, true),
+            ("alpine_weather", ErosionPreset::Alpine, true),
             ("ancient_uniform", ErosionPreset::Ancient, false),
         ] {
             let mut eroded_grid = world.sculpted_grid().clone();
             let mut cfg = preset.config();
-            cfg.use_simulated_rain = use_rain;
-            let rain_ref = use_rain.then_some(&before_run.hydro.annual_runoff_mm);
+            cfg.use_simulated_weather = use_weather;
             let summary = erode_global(
                 &mut eroded_grid,
                 params.sea_level_offset_m,
                 &cfg,
-                rain_ref,
+                Some(&weather),
                 &mut NoopErosionObserver,
             )?;
             let eroded_world = WorldElevation::new(eroded_grid)?;
@@ -476,13 +480,13 @@ fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> R
                 edit_height
             );
             let subtitle = format!(
-                "ITERS={} | TIME={:.0}MS | MEAN |DH|={:.1}M | MAX CUT={:.0}M | MAX DEP={:.0}M | RAIN={}",
+                "ITERS={} | TIME={:.0}MS | MEAN |DH|={:.1}M | MAX CUT={:.0}M | MAX DEP={:.0}M | WEATHER={}",
                 summary.iterations,
                 summary.elapsed_ms,
                 summary.mean_abs_delta_m,
                 summary.max_incision_m,
                 summary.max_deposition_m,
-                if summary.used_simulated_rain {
+                if summary.used_simulated_weather {
                     "SIM"
                 } else {
                     "UNIFORM"

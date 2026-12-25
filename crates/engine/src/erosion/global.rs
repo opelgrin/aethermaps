@@ -1,4 +1,4 @@
-//! Global planetary hydraulic (Braun & Willett 2013 Fastscape) + thermal erosion solver.
+//! Global erosion pass: rivers, floodplains, landslides, waves, and rebound.
 
 use std::time::Instant;
 
@@ -9,241 +9,160 @@ use crate::grid::{Grid, to_f32};
 use crate::sculpt::{MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
 use super::config::{
-    BASE_ERODIBILITY_M, DEFAULT_RAIN_REF_MM, ErosionObserver, ErosionProgress, GlobalErosionConfig,
-    GlobalErosionSummary, ISOSTATIC_COAST_TAPER_M, MAX_DEPOSIT_PER_STEP_M, MIN_COAST_LAND_M,
-    NO_RECEIVER, RAIN_WEIGHT_CAP, RAIN_WEIGHT_FLOOR, STREAM_POWER_M, STREAM_POWER_REF_AREA_M2,
-    THERMAL_DIFFUSIVITY_M2, VALLEY_WIDTH_M,
+    DEFAULT_RAIN_REF_MM, ErosionObserver, ErosionProgress, ErosionWeather, FLEXURE_M,
+    GROUND_PER_MYR, GlobalErosionConfig, GlobalErosionSummary, ITERATION_MYR, RAIN_WEIGHT_CAP,
+    RAIN_WEIGHT_FLOOR, THERMAL_DIFFUSIVITY_M2, USUAL_DEPOSITION, VALLEY_WIDTH_M,
 };
-use super::drainage::{DrainageNetwork, SphericalD8Geometry};
-use super::flow_width::FlowWindow;
+use super::diffusion::Sphere;
+use super::drainage::SphericalD8Geometry;
+use super::rivers::{ErosionStep, Rivers, SETTLING};
+use super::shores::wear_shores;
 use super::thermal::step_thermal_talus;
+use super::work_grid::{WorkGrid, keep_land};
 
-/// Computes normalized per-cell rainfall erosion weights (`[RAIN_WEIGHT_FLOOR, RAIN_WEIGHT_CAP]`).
-fn build_rain_weights(
-    eff_elev_m: &[f32],
-    geom: &SphericalD8Geometry,
-    rainfall_mm: Option<&Grid<f32>>,
-) -> (Vec<f32>, bool) {
-    let n = eff_elev_m.len();
-    let Some(rain_grid) = rainfall_mm else {
-        return (vec![1.0_f32; n], false);
-    };
-    if rain_grid.len() != n {
-        return (vec![1.0_f32; n], false);
-    }
-
-    let rain_s = rain_grid.as_slice();
-    let mut sum_weighted = 0.0_f64;
-    let mut sum_area = 0.0_f64;
-    for (idx, (&elev, &r)) in eff_elev_m.iter().zip(rain_s).enumerate() {
-        if elev >= 0.0 && r.is_finite() && r > 0.0 {
-            let area = geom.row_area_m2[idx / geom.w];
-            sum_weighted += f64::from(r) * area;
-            sum_area += area;
+/// Rain relative to the average over land (`RAIN_WEIGHT_FLOOR..=RAIN_WEIGHT_CAP`).
+fn rain_weights(elevation_m: &Grid<f32>, runoff_mm: &Grid<f32>) -> Grid<f32> {
+    let w = elevation_m.width();
+    let (mut sum, mut area) = (0.0_f64, 0.0_f64);
+    let cells = elevation_m.as_slice().iter().zip(runoff_mm.as_slice());
+    for (i, (&e, &rain)) in cells.enumerate() {
+        if e >= 0.0 && rain.is_finite() && rain > 0.0 {
+            let cell_m2 = elevation_m.cell_area_m2(i / w);
+            sum += f64::from(rain) * cell_m2;
+            area += cell_m2;
         }
     }
-    let rain_ref = if sum_area > 0.0 && sum_weighted / sum_area > 10.0 {
-        sum_weighted / sum_area
+    let usual_mm = if area > 0.0 && sum / area > 10.0 {
+        sum / area
     } else {
         DEFAULT_RAIN_REF_MM
     };
-
-    let inv_ref = 1.0 / rain_ref;
-    let weights = rain_s
-        .par_iter()
-        .map(|&r| {
-            let norm = if r.is_finite() && r > 0.0 {
-                f64::from(r) * inv_ref
-            } else {
-                0.0
-            };
-            let w_val = (RAIN_WEIGHT_FLOOR + (1.0 - RAIN_WEIGHT_FLOOR) * norm)
-                .clamp(RAIN_WEIGHT_FLOOR, RAIN_WEIGHT_CAP);
-            to_f32(w_val)
-        })
-        .collect();
-    (weights, true)
+    runoff_mm.map(|&rain| {
+        let relative = if rain.is_finite() {
+            f64::from(rain).max(0.0) / usual_mm
+        } else {
+            0.0
+        };
+        to_f32(
+            (RAIN_WEIGHT_FLOOR + (1.0 - RAIN_WEIGHT_FLOOR) * relative)
+                .clamp(RAIN_WEIGHT_FLOOR, RAIN_WEIGHT_CAP),
+        )
+    })
 }
 
-/// Reusable scratch buffers for [`erode_global`] so iterations allocate zero memory.
-struct ErosionScratch {
-    flow: DrainageNetwork,
-    gathered_m2: Vec<f32>,
-    incised_m: Vec<f32>,
-    sediment_m3: Vec<f32>,
-    thermal_buf: Vec<f32>,
+/// Terrain and rivers on river-sized cells while a pass runs.
+struct Pass<'a> {
+    config: &'a GlobalErosionConfig,
+    /// Raster of river-sized cells.
+    raster: &'a Grid<f32>,
+    rivers: Rivers,
+    crust: Sphere,
+    /// Height of every merged cell (`m`).
+    cells_m: Vec<f64>,
 }
 
-impl ErosionScratch {
-    fn new(n: usize) -> Self {
+impl<'a> Pass<'a> {
+    fn new(raster: &'a Grid<f32>, config: &'a GlobalErosionConfig) -> Self {
+        let geom = SphericalD8Geometry::from_grid(raster);
+        let cells_m = geom.merge(raster.as_slice());
+        let ground = vec![GROUND_PER_MYR; geom.cell_count()];
         Self {
-            flow: DrainageNetwork::new(n),
-            gathered_m2: vec![0.0; n],
-            incised_m: vec![0.0; n],
-            sediment_m3: vec![0.0; n],
-            thermal_buf: vec![0.0; n],
+            config,
+            raster,
+            rivers: Rivers::new(geom, ground, VALLEY_WIDTH_M),
+            crust: Sphere::new(raster),
+            cells_m,
         }
     }
-}
 
-/// Applies Braun & Willett (2013) implicit stream-power incision (downstream → upstream),
-/// returning `(sum_incised_volume_m3, sum_land_area_m2)` for optional isostatic rebound.
-fn apply_stream_power_incision(
-    eff_m: &mut [f32],
-    geom: &SphericalD8Geometry,
-    config: &GlobalErosionConfig,
-    scratch: &mut ErosionScratch,
-) -> (f64, f64) {
-    scratch.incised_m.fill(0.0);
-    let k_step_m = BASE_ERODIBILITY_M * f64::from(config.hydraulic_strength);
-    let inv_ref_area = 1.0 / STREAM_POWER_REF_AREA_M2;
-    let mut sum_incised_area_m3 = 0.0_f64;
-    let mut sum_land_area_m2 = 0.0_f64;
+    fn set_rain(&mut self, rain: &Grid<f32>) {
+        let rain = self.rivers.geom().merge(rain.as_slice());
+        self.rivers.set_rain(rain.into_iter().map(to_f32).collect());
+    }
 
-    for &u_u32 in scratch.flow.order.iter().rev() {
-        let u = u_u32 as usize;
-        let rec = scratch.flow.receiver[u];
-        if rec == NO_RECEIVER {
-            continue;
-        }
-        let r = rec as usize;
-        let h_u = eff_m[u];
-        let h_r = if config.protect_ocean && eff_m[r] < 0.0 {
-            MIN_COAST_LAND_M.min(h_u)
-        } else {
-            eff_m[r]
+    /// Rivers, landslides, and rebound of one iteration.
+    fn step(&mut self) {
+        let config = self.config;
+        let step = ErosionStep {
+            sea_level_m: 0.0,
+            duration_myr: ITERATION_MYR * f64::from(config.hydraulic_strength),
+            wave_cut_m: 0.0,
+            settling: SETTLING * f64::from(config.deposition_fraction) / USUAL_DEPOSITION,
         };
+        let lost_m = self.rivers.carve(&mut self.cells_m, &step);
+        self.creep();
+        self.rebound(&lost_m);
+    }
 
-        let area_u = geom.cell_area_m2(u);
-        sum_land_area_m2 += area_u;
-
-        if h_u > h_r {
-            let q_norm =
-                (f64::from(scratch.gathered_m2[u]).max(0.0) * inv_ref_area).powf(STREAM_POWER_M);
-            let dist_m = f64::from(scratch.flow.receiver_dist_m[u]).max(1.0);
-            let factor = (k_step_m * q_norm) / dist_m;
-            let h_new = to_f32((f64::from(h_u) + factor * f64::from(h_r)) / (1.0 + factor));
-            let dh = (h_u - h_new).max(0.0);
-            eff_m[u] = h_new;
-            scratch.incised_m[u] = dh;
-            sum_incised_area_m3 += f64::from(dh) * area_u;
+    /// Lets steep ground slide and creep downhill.
+    fn creep(&mut self) {
+        let strength = f64::from(self.config.thermal_strength);
+        if strength <= 0.0 {
+            return;
+        }
+        let mut cells_m: Vec<f32> = self.cells_m.iter().map(|&e| to_f32(e)).collect();
+        let before = cells_m.clone();
+        step_thermal_talus(
+            &mut cells_m,
+            self.rivers.geom(),
+            f64::from(self.config.talus_angle_deg).to_radians().tan(),
+            strength * THERMAL_DIFFUSIVITY_M2,
+            self.config.protect_ocean,
+            &mut vec![0.0; before.len()],
+        );
+        for ((e, after), before) in self.cells_m.iter_mut().zip(&cells_m).zip(&before) {
+            *e += f64::from(after - before);
         }
     }
 
-    (sum_incised_area_m3, sum_land_area_m2)
-}
-
-/// Deposits a fraction of incised fluvial sediment along low-slope plains, piedmonts, and pits.
-fn apply_alluvial_deposition(
-    eff_m: &mut [f32],
-    geom: &SphericalD8Geometry,
-    config: &GlobalErosionConfig,
-    scratch: &mut ErosionScratch,
-) {
-    if config.deposition_fraction <= 1.0e-4 {
-        return;
-    }
-    scratch.sediment_m3.fill(0.0);
-    let dep_frac = f64::from(config.deposition_fraction);
-    let alluvial_slope_ref = 0.008_f64;
-
-    for &u_u32 in &scratch.flow.order {
-        let u = u_u32 as usize;
-        let area_u = geom.cell_area_m2(u);
-        let incoming =
-            f64::from(scratch.sediment_m3[u]) + f64::from(scratch.incised_m[u]) * area_u * dep_frac;
-
-        let rec = scratch.flow.receiver[u];
-        if rec == NO_RECEIVER {
-            continue;
+    /// Raises the surface where erosion unloaded the crust and lowers it under new sediment.
+    fn rebound(&mut self, lost_m: &[f64]) {
+        let share = f64::from(self.config.uplift_preservation);
+        if share <= 0.0 {
+            return;
         }
-        let r = rec as usize;
-        let h_u = eff_m[u];
-        let h_r = if config.protect_ocean && eff_m[r] < 0.0 {
-            0.0_f32
-        } else {
-            eff_m[r]
-        };
-        let dist_m = f64::from(scratch.flow.receiver_dist_m[u]).max(1.0);
-        let slope = f64::from(h_u - h_r) / dist_m;
-
-        let mut remaining = incoming;
-        if incoming > 0.0 && (!config.protect_ocean || h_u >= 0.0) {
-            if slope <= 0.0 {
-                let headroom_m = f64::from((h_r - h_u).min(MAX_DEPOSIT_PER_STEP_M)).max(0.0);
-                let avail_m = (incoming / area_u).min(headroom_m * 0.5);
-                if avail_m > 0.0 {
-                    eff_m[u] = h_u + to_f32(avail_m);
-                    remaining = (incoming - avail_m * area_u).max(0.0);
-                }
-            } else if slope < alluvial_slope_ref {
-                let flat_factor = 1.0 - (slope / alluvial_slope_ref);
-                let deposit_ratio = (0.35 * flat_factor * flat_factor).clamp(0.0, 0.35);
-                let dep_m = ((incoming * deposit_ratio) / area_u)
-                    .min(f64::from(MAX_DEPOSIT_PER_STEP_M))
-                    .min(f64::from(h_u - h_r).max(0.0) * 0.25 + 15.0);
-                if dep_m > 0.0 {
-                    eff_m[u] = h_u + to_f32(dep_m);
-                    remaining = (incoming - dep_m * area_u).max(0.0);
-                }
-            }
-        }
-
-        if scratch.flow.receiver[r] != NO_RECEIVER {
-            scratch.sediment_m3[r] += to_f32(remaining);
+        let mut raised_m = self.to_raster(lost_m);
+        self.crust
+            .diffuse(&mut raised_m, &|_| FLEXURE_M * FLEXURE_M);
+        for (e, raised) in self
+            .cells_m
+            .iter_mut()
+            .zip(self.rivers.geom().merge(&raised_m))
+        {
+            *e += share * raised;
         }
     }
-}
 
-/// Applies optional Airy-style isostatic uplift tapered cleanly to zero at coasts.
-fn apply_isostatic_rebound(
-    eff_m: &mut [f32],
-    uplift_preservation: f32,
-    sum_incised_area_m3: f64,
-    sum_land_area_m2: f64,
-) {
-    if uplift_preservation <= 1.0e-4 || sum_land_area_m2 <= 0.0 || sum_incised_area_m3 <= 0.0 {
-        return;
+    fn to_raster(&self, cells: &[f64]) -> Vec<f64> {
+        let geom = self.rivers.geom();
+        (0..self.raster.len())
+            .into_par_iter()
+            .map(|i| geom.interpolate(cells, i))
+            .collect()
     }
-    let mean_incised_m = sum_incised_area_m3 / sum_land_area_m2;
-    let rebound_m = to_f32(mean_incised_m * f64::from(uplift_preservation));
-    if rebound_m > 1.0e-4 {
-        eff_m.par_iter_mut().for_each(|elev| {
-            if *elev > 0.0 {
-                let taper = (*elev / ISOSTATIC_COAST_TAPER_M).clamp(0.0, 1.0);
-                *elev += rebound_m * taper;
-            }
-        });
-    }
-}
 
-/// Runs one coupled Fastscape fluvial incision + alluvial deposition + isostatic rebound step.
-fn step_fluvial_fastscape(
-    eff_m: &mut [f32],
-    geom: &SphericalD8Geometry,
-    rain_weights: &[f32],
-    config: &GlobalErosionConfig,
-    window: &mut FlowWindow,
-    scratch: &mut ErosionScratch,
-) {
-    scratch
-        .flow
-        .route(eff_m, geom, rain_weights, config.protect_ocean);
-    window.gather(
-        geom,
-        &scratch.flow.drainage_m2,
-        &scratch.flow.receiver,
-        &scratch.flow.receiver_dist_m,
-        &mut scratch.gathered_m2,
-    );
-    let (sum_incised_m3, sum_land_m2) = apply_stream_power_incision(eff_m, geom, config, scratch);
-    apply_alluvial_deposition(eff_m, geom, config, scratch);
-    apply_isostatic_rebound(
-        eff_m,
-        config.uplift_preservation,
-        sum_incised_m3,
-        sum_land_m2,
-    );
+    /// Heights after the pass (`m`).
+    fn finish(self) -> Result<Grid<f32>, EngineError> {
+        let before_m = self.rivers.geom().merge(self.raster.as_slice());
+        let changes = self.cells_m.iter().zip(before_m);
+        let change_m: Vec<f64> = changes.map(|(after, before)| after - before).collect();
+        let change_m = self.to_raster(&change_m);
+        let raster = self.raster.as_slice().iter().zip(change_m);
+        Grid::from_vec(
+            self.raster.width(),
+            self.raster.height(),
+            raster
+                .map(|(&before, change)| {
+                    let after = to_f32(f64::from(before) + change);
+                    if before < 0.0 {
+                        after
+                    } else {
+                        keep_land(before, after)
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Writes clamped sculpted elevation back into `sculpted_m` and aggregates summary diagnostics.
@@ -285,42 +204,15 @@ fn finalize_global_erosion(
     (mean_abs_delta_m, max_incision_m, max_deposition_m)
 }
 
-/// Carries the change of every merged cell over to the raster.
-fn apply_cell_changes(
-    eff_m: &mut [f32],
-    before_m: &[f32],
-    after_m: &[f32],
-    geom: &SphericalD8Geometry,
-    config: &GlobalErosionConfig,
-) {
-    let change_m: Vec<f64> = after_m
-        .iter()
-        .zip(before_m)
-        .map(|(&after, &before)| f64::from(after) - f64::from(before))
-        .collect();
-    eff_m.par_iter_mut().enumerate().for_each(|(idx, e)| {
-        let (cell, merged) = geom.cell_at(idx);
-        if merged == 1 {
-            *e = after_m[cell];
-        } else if !config.protect_ocean {
-            *e += to_f32(geom.interpolate(&change_m, idx));
-        } else if *e >= 0.0 {
-            // Land stays land where a merged cell straddles a shore.
-            *e = (*e + to_f32(geom.interpolate(&change_m, idx))).max(MIN_COAST_LAND_M.min(*e));
-        }
-    });
-}
-
-/// Runs a deterministic global hydraulic + thermal erosion pass on `sculpted_m` in place.
+/// Runs a deterministic pass of rivers, landslides, waves, and rebound on `sculpted_m` in place.
 ///
-/// Operates on effective elevation (`sculpted_m - sea_level_offset_m`), optionally weighting
-/// fluvial incision by `rainfall_mm` (e.g. cached annual runoff or precipitation in `mm/yr`),
-/// and writes clamped sculpted elevation back into `sculpted_m`.
+/// With [`GlobalErosionConfig::use_simulated_weather`], `weather` says where rivers and waves are
+/// strong. Its runoff must have the size of `sculpted_m`.
 pub fn erode_global(
     sculpted_m: &mut Grid<f32>,
     sea_level_offset_m: f32,
     config: &GlobalErosionConfig,
-    rainfall_mm: Option<&Grid<f32>>,
+    weather: Option<&ErosionWeather>,
     observer: &mut dyn ErosionObserver,
 ) -> Result<GlobalErosionSummary, EngineError> {
     config.validate()?;
@@ -329,34 +221,26 @@ pub fn erode_global(
             context: "erode_global sea_level_offset_m",
         });
     }
+    if let Some(runoff) = weather.map(|w| &w.runoff_mm)
+        && (runoff.width(), runoff.height()) != (sculpted_m.width(), sculpted_m.height())
+    {
+        return Err(EngineError::InvalidDimensions {
+            width: runoff.width(),
+            height: runoff.height(),
+        });
+    }
     if observer.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
 
     let started = Instant::now();
-    let geom = SphericalD8Geometry::from_grid(sculpted_m);
-    let mut eff_m: Vec<f32> = sculpted_m
-        .as_slice()
-        .par_iter()
-        .map(|&s| s - sea_level_offset_m)
-        .collect();
-    let initial_eff_m = eff_m.clone();
-    let merge = |raster: &[f32]| geom.merge(raster).into_iter().map(to_f32).collect();
-    let mut cells_m: Vec<f32> = merge(&eff_m);
-    let initial_cells_m = cells_m.clone();
-
-    let effective_rain = config.use_simulated_rain.then_some(rainfall_mm).flatten();
-    let (rain_weights, used_simulated_rain) = build_rain_weights(&eff_m, &geom, effective_rain);
-    let rain_weights: Vec<f32> = merge(&rain_weights);
-
-    let talus_tan = f64::from(config.talus_angle_deg).to_radians().tan();
-    let creep_diffusivity_m2 = f64::from(config.thermal_strength) * THERMAL_DIFFUSIVITY_M2;
-    let run_hydraulic = config.hydraulic_strength > 1.0e-4;
-    let run_thermal = config.thermal_strength > 1.0e-4;
-    let mut scratch = ErosionScratch::new(geom.cell_count());
-    let mut window = FlowWindow::new(&geom, VALLEY_WIDTH_M, |idx| {
-        !config.protect_ocean || initial_cells_m[idx] >= 0.0
-    });
+    let initial_m = sculpted_m.map(|&e| e - sea_level_offset_m);
+    let work = WorkGrid::new(&initial_m)?;
+    let mut pass = Pass::new(&work.before_m, config);
+    let weather = weather.filter(|_| config.use_simulated_weather);
+    if let Some(weather) = weather {
+        pass.set_rain(&work.resample(&rain_weights(&initial_m, &weather.runoff_mm))?);
+    }
 
     for iter in 0..config.iterations {
         if observer.is_cancelled() {
@@ -368,37 +252,31 @@ pub fn erode_global(
             fraction: iter as f32 / config.iterations as f32,
             message: format!("Eroding terrain ({}/{})…", iter + 1, config.iterations),
         });
-
-        if run_hydraulic {
-            step_fluvial_fastscape(
-                &mut cells_m,
-                &geom,
-                &rain_weights,
-                config,
-                &mut window,
-                &mut scratch,
-            );
-        }
-        if run_thermal {
-            step_thermal_talus(
-                &mut cells_m,
-                &geom,
-                talus_tan,
-                creep_diffusivity_m2,
-                config.protect_ocean,
-                &mut scratch.thermal_buf,
-            );
-        }
+        pass.step();
     }
 
-    if observer.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
+    let mut carved_m = pass.finish()?;
+    let mut wear = |terrain_m: &mut Grid<f32>| {
+        let shores = config.wear_coasts && config.hydraulic_strength > 0.0;
+        shores
+            .then(|| wear_shores(terrain_m, config, weather, observer))
+            .transpose()
+    };
+    let eroded_m = if work.edit_is_finer() {
+        let mut eroded_m = work.finish(&carved_m, None, config.protect_ocean)?;
+        wear(&mut eroded_m)?;
+        eroded_m
+    } else {
+        let wave_cut_m = wear(&mut carved_m)?;
+        work.finish(&carved_m, wave_cut_m.as_ref(), config.protect_ocean)?
+    };
 
-    apply_cell_changes(&mut eff_m, &initial_cells_m, &cells_m, &geom, config);
-
-    let (mean_abs_delta_m, max_incision_m, max_deposition_m) =
-        finalize_global_erosion(sculpted_m, &eff_m, &initial_eff_m, sea_level_offset_m);
+    let (mean_abs_delta_m, max_incision_m, max_deposition_m) = finalize_global_erosion(
+        sculpted_m,
+        eroded_m.as_slice(),
+        initial_m.as_slice(),
+        sea_level_offset_m,
+    );
 
     observer.on_progress(ErosionProgress {
         iteration: config.iterations,
@@ -413,6 +291,6 @@ pub fn erode_global(
         mean_abs_delta_m,
         max_incision_m,
         max_deposition_m,
-        used_simulated_rain,
+        used_simulated_weather: weather.is_some(),
     })
 }

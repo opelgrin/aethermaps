@@ -8,7 +8,9 @@ use crate::climate::{SimClimate, SimConfig, SimObserver, SimProgress, SimStage};
 use crate::coupled::{WorldSimOptions, WorldSimulation, simulate_world};
 use crate::edit_products::EditProducts;
 use crate::elevation::WorldElevation;
-use crate::erosion::{ErosionObserver, GlobalErosionConfig, GlobalErosionSummary, erode_global};
+use crate::erosion::{
+    ErosionObserver, ErosionWeather, GlobalErosionConfig, GlobalErosionSummary, erode_global,
+};
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
@@ -72,7 +74,7 @@ pub struct ErosionSnapshot {
     pub(super) sculpted_m: Grid<f32>,
     pub(super) sea_level_offset_m: f32,
     pub(super) config: GlobalErosionConfig,
-    pub(super) rainfall_mm: Option<Grid<f32>>,
+    pub(super) weather: Option<ErosionWeather>,
     pub(super) terrain_revision: u64,
 }
 
@@ -89,7 +91,7 @@ pub struct ErosionOutput {
 pub struct ErosionRunResult {
     /// Updated world metadata (bumped `terrain_revision`, `can_undo = true`, `simulation_stale = true`).
     pub meta: WorldMeta,
-    /// Diagnostic erosion summary (incision/deposition/timing/rain-weighting).
+    /// Diagnostic erosion summary (incision/deposition/timing/weather).
     pub summary: GlobalErosionSummary,
 }
 
@@ -103,7 +105,7 @@ pub fn execute_global_erosion(
         &mut eroded_sculpted_m,
         snapshot.sea_level_offset_m,
         &snapshot.config,
-        snapshot.rainfall_mm.as_ref(),
+        snapshot.weather.as_ref(),
         observer,
     )?;
     Ok(ErosionOutput {

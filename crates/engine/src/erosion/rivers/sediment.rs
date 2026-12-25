@@ -4,7 +4,7 @@ use super::super::config::NO_RECEIVER;
 use super::{ErosionStep, Rivers};
 
 /// How readily rivers drop their load (dimensionless `G` of Davy & Lague 2009).
-const SETTLING: f64 = 1.0;
+pub(crate) const SETTLING: f64 = 1.0;
 /// Bank height (`m`) that a river wears back as fast as it would lower its bed. Real rivers move
 /// sideways far faster than they cut down, and this sets how wide their plains become.
 const BANK_M: f64 = 50.0;
@@ -26,7 +26,7 @@ impl Rivers {
             }
 
             let hollow_m = f64::from(self.flow.filled_elev[u] - self.above_sea_m[u]).max(0.0);
-            let along_river_m = self.settling_m(u, load);
+            let along_river_m = self.settling_m(u, load, step);
             let mut settled_m = hollow_m.max(along_river_m).min(load / area);
             if on_land {
                 // A river that rises above its lowest bank leaves its bed.
@@ -48,9 +48,9 @@ impl Rivers {
     }
 
     /// Thickness (`m`) that river `u` drops along its course out of `load` (`m³`).
-    fn settling_m(&self, u: usize, load: f64) -> f64 {
+    fn settling_m(&self, u: usize, load: f64, step: &ErosionStep) -> f64 {
         let area = self.geom.cell_area_m2(u);
-        SETTLING * load / f64::from(self.flow.drainage_m2[u]).max(area)
+        step.settling * load / f64::from(self.flow.drainage_m2[u]).max(area)
     }
 
     /// Lowest ground (`m`) beside river `u`, other than where it flows to.
@@ -85,7 +85,7 @@ impl Rivers {
                 banks += 1.0;
             }
         });
-        let settling = self.settling_m(u, load);
+        let settling = self.settling_m(u, load, step);
         let working = settling + lost_m[u].max(0.0);
         if banks == 0.0 || working <= 0.0 {
             return 0.0;

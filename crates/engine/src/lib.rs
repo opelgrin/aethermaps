@@ -54,8 +54,8 @@ pub use edit_products::{
 };
 pub use elevation::WorldElevation;
 pub use erosion::{
-    ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, GlobalErosionConfig,
-    GlobalErosionSummary, NoopErosionObserver, erode_global,
+    ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, ErosionWeather,
+    GlobalErosionConfig, GlobalErosionSummary, NoopErosionObserver, erode_global,
 };
 pub use error::{CODE_BAD_REQUEST, CODE_INTERNAL, CODE_NOT_FOUND, EngineError, ErrorPayload};
 pub use export::{

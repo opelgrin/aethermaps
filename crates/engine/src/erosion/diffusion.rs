@@ -6,7 +6,7 @@ use crate::grid::Grid;
 
 /// Row geometry of a latitude-longitude grid.
 #[derive(Debug, Clone)]
-pub(super) struct Sphere {
+pub(crate) struct Sphere {
     w: usize,
     h: usize,
     dy_m: f64,
@@ -17,7 +17,7 @@ pub(super) struct Sphere {
 }
 
 impl Sphere {
-    pub(super) fn new(grid: &Grid<f32>) -> Self {
+    pub(crate) fn new(grid: &Grid<f32>) -> Self {
         let (w, h) = (grid.width(), grid.height());
         let equator_m = 2.0 * h as f64 * grid.dy_m() / w as f64;
         let edge = |y: usize| {
@@ -41,7 +41,7 @@ impl Sphere {
     ///
     /// Solves along parallels, then along meridians. Both solves are implicit, so the narrow cells
     /// near the poles need no special treatment and any `spread_m2` is stable.
-    pub(super) fn diffuse(&self, field: &mut [f64], spread_m2: &(impl Fn(usize) -> f64 + Sync)) {
+    pub(crate) fn diffuse(&self, field: &mut [f64], spread_m2: &(impl Fn(usize) -> f64 + Sync)) {
         let w = self.w;
         field.par_chunks_exact_mut(w).enumerate().for_each_init(
             Solver::default,

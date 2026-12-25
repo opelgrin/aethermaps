@@ -22,7 +22,7 @@ use crate::climate::{
     check_month,
 };
 use crate::elevation::WorldElevation;
-use crate::erosion::{ErosionObserver, GlobalErosionConfig};
+use crate::erosion::{ErosionObserver, ErosionWeather, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::export::{
     CachedEditClimate, ExportBytesResult, ExportReport, ExportRequest, ExportSource,
@@ -335,7 +335,7 @@ impl WorldState {
         self.bookmarks.clear();
     }
 
-    /// Snapshots immutable terrain and optional cached runoff so [`execute_global_erosion`] can run
+    /// Snapshots immutable terrain and optional cached weather so [`execute_global_erosion`] can run
     /// without holding any lock on `self`.
     pub fn prepare_global_erosion(
         &self,
@@ -343,20 +343,20 @@ impl WorldState {
     ) -> Result<ErosionSnapshot, EngineError> {
         config.validate()?;
         let sculpted_m = self.elevation.sculpted_grid().clone();
-        let rainfall_mm = if config.use_simulated_rain {
-            self.cache.as_ref().and_then(|cache| {
-                let runoff = &cache.edit_products.hydrology.annual_runoff_mm;
-                (runoff.width() == sculpted_m.width() && runoff.height() == sculpted_m.height())
-                    .then(|| runoff.clone())
-            })
-        } else {
-            None
-        };
+        let weather = self
+            .cache
+            .as_ref()
+            .filter(|_| config.use_simulated_weather)
+            .map(|cache| ErosionWeather {
+                runoff_mm: cache.edit_products.hydrology.annual_runoff_mm.clone(),
+                wind_u_monthly_mps: cache.climate.atmosphere.wind_u_monthly_mps.clone(),
+                wind_v_monthly_mps: cache.climate.atmosphere.wind_v_monthly_mps.clone(),
+            });
         Ok(ErosionSnapshot {
             sculpted_m,
             sea_level_offset_m: self.params.sea_level_offset_m,
             config,
-            rainfall_mm,
+            weather,
             terrain_revision: self.terrain_revision,
         })
     }

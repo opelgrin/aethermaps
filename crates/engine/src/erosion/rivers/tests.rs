@@ -7,7 +7,8 @@ const H: usize = 64;
 const STEP: ErosionStep = ErosionStep {
     sea_level_m: 0.0,
     duration_myr: 0.5,
-    deposit: true,
+    settling: SETTLING,
+    wave_cut_m: WAVE_CUT_M,
 };
 
 /// Rivers in uniform soft rock on `2H x H` cells.
@@ -142,8 +143,9 @@ fn open_water_is_wide_on_oceans_and_narrow_in_closed_seas() {
     let around = |x: usize| {
         let is_sea = |i: usize| land[rivers.geom.cell_at(i).0] < 0.0;
         rivers
+            .coasts
             .open_water
-            .around(&rivers.geom, EQUATOR * 2 * FINE_H + x, is_sea)
+            .around(&rivers.geom, EQUATOR * 2 * FINE_H + x, is_sea, None)
     };
     let (ocean, coast, closed) = (around(100), around(200), around(221));
     assert!((ocean - 2.0).abs() < 1.0e-9, "open ocean scores {ocean}");
@@ -152,6 +154,11 @@ fn open_water_is_wide_on_oceans_and_narrow_in_closed_seas() {
         "a straight coast scores {coast}"
     );
     assert!(closed < 0.5 * coast, "a closed sea scores {closed}");
+}
+
+fn wear(rivers: &Rivers, elevation_m: &mut [f64], lost_m: &mut [f64]) {
+    let (geom, rock) = (&rivers.geom, &rivers.erodibility);
+    rivers.coasts.wear(geom, rock, elevation_m, lost_m, &STEP);
 }
 
 #[test]
@@ -163,7 +170,7 @@ fn waves_wear_open_shores_down_to_their_base_and_nothing_else() {
     let before = coasts(&rivers);
     let mut after = before.clone();
     let mut lost_m = vec![0.0; before.len()];
-    rivers.wear_coasts(&mut after, &mut lost_m, &STEP);
+    wear(&rivers, &mut after, &mut lost_m);
     for ((b, a), lost) in before.iter().zip(&after).zip(&lost_m) {
         assert!((b - a - lost).abs() < 1.0e-9);
     }
@@ -179,7 +186,7 @@ fn waves_wear_open_shores_down_to_their_base_and_nothing_else() {
     assert_eq!(cut(100, EQUATOR), 0.0, "waves reached the deep sea floor");
 
     for _ in 0..100 {
-        rivers.wear_coasts(&mut after, &mut lost_m, &STEP);
+        wear(&rivers, &mut after, &mut lost_m);
     }
     for (&before, &after) in before.iter().zip(&after) {
         assert!(after >= before.min(-40.0), "cut from {before} to {after} m");

@@ -87,7 +87,8 @@ export const ErosionPopover = memo(function ErosionPopover({
     onChangeConfig({
       ...presetCfg,
       protect_ocean: config.protect_ocean,
-      use_simulated_rain: config.use_simulated_rain,
+      wear_coasts: config.wear_coasts,
+      use_simulated_weather: config.use_simulated_weather,
       seed: config.seed,
     });
   };
@@ -239,32 +240,44 @@ export const ErosionPopover = memo(function ErosionPopover({
         <section aria-label="Erosion Options" className="flex flex-col gap-1.5 border-t border-line pt-2.5">
           <label
             className={`flex items-start gap-2 rounded-sm border px-2 py-1.5 text-[11px] transition ${
-              hasSimulation && config.use_simulated_rain
+              hasSimulation && config.use_simulated_weather
                 ? "border-verdigris-line bg-verdigris-soft/50 text-ink"
                 : "border-line bg-sunken/50 text-ink-muted"
             } ${!hasSimulation ? "opacity-65" : "cursor-pointer"}`}
           >
             <input
               type="checkbox"
-              data-testid="erosion-rain-toggle"
-              checked={config.use_simulated_rain && hasSimulation}
+              data-testid="erosion-weather-toggle"
+              checked={config.use_simulated_weather && hasSimulation}
               disabled={!hasSimulation || busy}
-              onChange={(e) => updateField("use_simulated_rain", e.target.checked)}
+              onChange={(e) => updateField("use_simulated_weather", e.target.checked)}
               className="mt-0.5 accent-verdigris"
             />
             <span className="flex flex-col gap-0.5">
               <span className="flex items-center gap-1 font-medium text-ink">
                 <CloudRain className="h-3 w-3 text-verdigris" />
-                Weight by simulated rain
+                Use simulated rain and wind
               </span>
               <span className="text-[10px] text-ink-subtle">
                 {!hasSimulation
-                  ? "Simulate climate first to weight erosion by rainfall"
+                  ? "Simulate the climate first to use its weather"
                   : simStale
-                    ? "Uses cached runoff from last climate run"
-                    : "Wet windward slopes carve deeper valleys"}
+                    ? "Uses the weather of the last climate run"
+                    : "Rain drives rivers, wind drives waves"}
               </span>
             </span>
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 px-1 text-[11px] text-ink-muted hover:text-ink">
+            <input
+              type="checkbox"
+              data-testid="erosion-coasts-toggle"
+              checked={config.wear_coasts}
+              disabled={busy}
+              onChange={(e) => updateField("wear_coasts", e.target.checked)}
+              className="accent-brass"
+            />
+            <span>Let waves wear down coasts</span>
           </label>
 
           <label className="flex cursor-pointer items-center gap-2 px-1 text-[11px] text-ink-muted hover:text-ink">
@@ -276,7 +289,7 @@ export const ErosionPopover = memo(function ErosionPopover({
               onChange={(e) => updateField("protect_ocean", e.target.checked)}
               className="accent-brass"
             />
-            <span>Protect ocean bathymetry</span>
+            <span>Protect the sea floor</span>
           </label>
         </section>
       </div>
@@ -335,7 +348,7 @@ export const ErosionPopover = memo(function ErosionPopover({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-ink-subtle">
-                {lastSummary.used_simulated_rain ? "Rain-weighted" : "Uniform rain"} · ⌘Z to undo
+                {lastSummary.used_simulated_weather ? "Simulated weather" : "Uniform weather"} · ⌘Z to undo
               </span>
               {hasSimulation && simStale && (
                 <button

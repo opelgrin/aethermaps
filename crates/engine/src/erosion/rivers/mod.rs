@@ -12,7 +12,8 @@ use crate::grid::to_f32;
 use super::drainage::{DrainageNetwork, SphericalD8Geometry};
 use super::flow_width::FlowWindow;
 use super::thermal::thermal_talus_pass;
-use coast::OpenWater;
+pub(crate) use coast::{Coasts, WAVE_CUT_M, Waves};
+pub(crate) use sediment::SETTLING;
 
 /// Erodibility (`1/Myr`) of the hardest shield rock, for `E = K √A S`.
 pub(crate) const HARD_ROCK_PER_MYR: f64 = 0.02;
@@ -30,8 +31,11 @@ pub(crate) struct ErosionStep {
     /// Level the rivers drain to (`m`).
     pub(crate) sea_level_m: f64,
     pub(crate) duration_myr: f64,
-    /// Whether rivers also build floodplains and fill hollows.
-    pub(crate) deposit: bool,
+    /// How readily rivers drop their load, usually [`SETTLING`]. Rivers with a settling of zero carry
+    /// all of it to the sea and build no floodplains.
+    pub(crate) settling: f64,
+    /// Strength of waves, usually [`WAVE_CUT_M`].
+    pub(crate) wave_cut_m: f64,
 }
 
 /// River network of one grid with its rock properties.
@@ -47,7 +51,7 @@ pub(crate) struct Rivers {
     gathered_m2: Vec<f32>,
     /// Total height change of every cell so far (`m`).
     carved_m: Vec<f64>,
-    open_water: OpenWater,
+    coasts: Coasts,
 }
 
 impl Rivers {
@@ -63,13 +67,18 @@ impl Rivers {
             flow: DrainageNetwork::new(n),
             erodibility,
             carved_m: vec![0.0; n],
-            open_water: OpenWater::new(&geom),
+            coasts: Coasts::new(&geom),
             geom,
             valley_width_m,
             above_sea_m: vec![0.0; n],
             rain: vec![1.0; n],
             gathered_m2: vec![0.0; n],
         }
+    }
+
+    /// Weights every merged cell by its rain, relative to usual rain.
+    pub(crate) fn set_rain(&mut self, rain: Vec<f32>) {
+        self.rain = rain;
     }
 
     /// Erodes `elevation_m` and returns the net rock removed per raster cell (`m`, negative where
@@ -111,6 +120,21 @@ impl Rivers {
 
     /// [`Self::erode`] on merged cells.
     pub(crate) fn erode_cells(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+        let mut lost_m = self.carve(elevation_m, step);
+        self.slide(elevation_m, step.sea_level_m);
+        self.coasts.wear(
+            &self.geom,
+            &self.erodibility,
+            elevation_m,
+            &mut lost_m,
+            step,
+        );
+        lost_m
+    }
+
+    /// Lets rivers cut their beds and spread sediment. Returns the net rock removed per merged cell
+    /// (`m`, negative where sediment settled).
+    pub(crate) fn carve(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
         self.above_sea_m
             .par_iter_mut()
             .zip(&*elevation_m)
@@ -125,11 +149,9 @@ impl Rivers {
             &mut self.gathered_m2,
         );
         let mut lost_m = self.incise(elevation_m, step);
-        if step.deposit {
+        if step.settling > 0.0 {
             self.settle(elevation_m, &mut lost_m, step);
         }
-        self.slide(elevation_m, step.sea_level_m);
-        self.wear_coasts(elevation_m, &mut lost_m, step);
         lost_m
     }
 
