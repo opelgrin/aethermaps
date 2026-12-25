@@ -16,14 +16,8 @@ pub(super) const EARTH_REF_TILT_DEG: f64 = 23.44;
 /// rainforest belt closer to the geographic equator, keeping `~20°–25°` subtropical deserts
 /// (Atacama, Namib, Sahara) inside the subsidence belt during summer solstice.
 pub(super) const THERMAL_EQUATOR_MIGRATION_FACTOR: f64 = 0.22;
-/// Uniform lower-tropospheric Ekman drag (`s⁻¹`) for mid-latitude moisture transport winds.
+/// Uniform lower-tropospheric Ekman drag (`s⁻¹`) for moisture transport winds.
 pub(super) const FREE_TROP_DRAG_INV_S: f64 = 3.6e-5;
-/// Additional equatorial convective momentum damping (`s⁻¹`, cumulus friction near `f → 0`)
-/// preventing continental cross-equatorial pressure gradients from driving unphysical `7+ m/s`
-/// dry-hemisphere gales across equatorial rainforests.
-pub(super) const EQUATORIAL_CUMULUS_DRAG_INV_S: f64 = 3.2e-5;
-/// Latitudinal Gaussian half-width (`deg`) of equatorial cumulus momentum damping.
-pub(super) const EQUATORIAL_DRAG_HALF_WIDTH_DEG: f64 = 12.0;
 /// Cross-isobar frictional fraction for column-moisture-weighted transport winds (`H_E / H_q`).
 ///
 /// Water vapor extends over a deeper scale height (`~2.2 km`) than the frictional Ekman layer

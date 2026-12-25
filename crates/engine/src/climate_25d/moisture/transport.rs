@@ -10,8 +10,7 @@ use crate::math::sigmoid_tanh;
 use crate::spherical_pde::SphericalGeometry;
 
 use super::config::{
-    COLUMN_CROSS_ISOBAR_SCALE, EARTH_REF_TILT_DEG, EQUATORIAL_CUMULUS_DRAG_INV_S,
-    EQUATORIAL_DRAG_HALF_WIDTH_DEG, FREE_TROP_DRAG_INV_S, FREE_TROP_MAX_WIND_MPS,
+    COLUMN_CROSS_ISOBAR_SCALE, EARTH_REF_TILT_DEG, FREE_TROP_DRAG_INV_S, FREE_TROP_MAX_WIND_MPS,
     Moisture25dConfig, THERMAL_EQUATOR_MIGRATION_FACTOR,
 };
 
@@ -112,7 +111,6 @@ pub(super) struct TransportWindInputs<'a> {
     pub(super) geom: &'a SphericalGeometry,
     pub(super) p_sfc_pa: &'a [f32],
     pub(super) row_regimes: &'a [ZonalRegimeWeights],
-    pub(super) free_trop_kappa: &'a [f64],
     pub(super) dec_rad: f64,
     pub(super) atm_cfg: &'a Atmosphere25dConfig,
     pub(super) cfg: &'a Moisture25dConfig,
@@ -127,24 +125,6 @@ pub(super) struct TransportWinds {
     pub(super) wind_div: Vec<f64>,
     pub(super) p_sfc_mean_pa: f64,
     pub(super) p_trop_mean_pa: f64,
-}
-
-/// Builds the zonally uniform lower-tropospheric Ekman drag field (`s⁻¹`) with added cumulus
-/// momentum damping near the equator (`|lat| ≲ 12°`) where `f → 0`.
-pub(super) fn build_free_trop_drag(geom: &SphericalGeometry) -> Vec<f64> {
-    let w = geom.width();
-    let h = geom.height();
-    let mut kappa = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let lat_deg = geom.lat_rad(y).to_degrees();
-        let eq_drag = EQUATORIAL_CUMULUS_DRAG_INV_S
-            * (-(lat_deg / EQUATORIAL_DRAG_HALF_WIDTH_DEG).powi(2)).exp();
-        let k_row = FREE_TROP_DRAG_INV_S + eq_drag;
-        for _ in 0..w {
-            kappa.push(k_row);
-        }
-    }
-    kappa
 }
 
 /// Derives smooth lower-tropospheric (~850 hPa) steering pressure `P_trop`, column-moisture-weighted
@@ -183,7 +163,7 @@ pub(super) fn compute_transport_winds(
     let (u_q, v_q) = solve_ekman_winds_scaled(
         inputs.geom,
         &p_trop_grid,
-        inputs.free_trop_kappa,
+        FREE_TROP_DRAG_INV_S,
         COLUMN_CROSS_ISOBAR_SCALE,
         FREE_TROP_MAX_WIND_MPS,
     )?;

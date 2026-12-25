@@ -5,6 +5,7 @@
 
 pub mod atmosphere;
 pub mod lake_surface;
+mod land_equilibrium;
 pub mod moisture;
 pub mod ocean;
 pub mod temperature;
@@ -20,6 +21,7 @@ use crate::params::PlanetParams;
 use crate::spherical_pde::SphericalGeometry;
 
 use lake_surface::LakeSurface;
+use land_equilibrium::LandEquilibrium;
 
 pub use atmosphere::{Atmosphere25dConfig, STANDARD_SEA_LEVEL_PRESSURE_PA};
 pub use lake_surface::Lake25dConfig;
@@ -117,13 +119,21 @@ pub fn simulate_climate_with_config(
 
     let ocean =
         ocean::solve_ocean_stage(&geom, &ocean_mask, params, &solver_config.ocean, observer)?;
-    let atmosphere = atmosphere::solve_atmosphere_stage(
+    let land_equilibrium = LandEquilibrium::new(
         &geom,
-        &sim_elevation_m,
-        &ocean_mask,
-        &ocean,
         params,
-        &solver_config.atmosphere,
+        &solver_config.temperature.land_radiative_params(),
+    );
+    let atmosphere = atmosphere::solve_atmosphere_stage(
+        &atmosphere::AtmosphereStageInputs {
+            geom: &geom,
+            sim_elevation_m: &sim_elevation_m,
+            ocean_mask: &ocean_mask,
+            ocean: &ocean,
+            params,
+            cfg: &solver_config.atmosphere,
+            land_equilibrium: &land_equilibrium,
+        },
         observer,
     )?;
     let temperature = temperature::solve_temperature_stage(
@@ -133,7 +143,7 @@ pub fn simulate_climate_with_config(
             ocean_mask: &ocean_mask,
             ocean: &ocean,
             atmosphere: &atmosphere,
-            params,
+            land_equilibrium: &land_equilibrium,
             cfg: &solver_config.temperature,
             lakes: None,
         },
@@ -205,6 +215,11 @@ pub fn resolve_climate_with_lakes(
         solver_config.temperature.sea_ice_insulation_factor,
         &solver_config.lakes,
     );
+    let land_equilibrium = LandEquilibrium::new(
+        &geom,
+        params,
+        &solver_config.temperature.land_radiative_params(),
+    );
 
     let temperature = temperature::solve_temperature_stage(
         &temperature::TemperatureStageInputs {
@@ -213,7 +228,7 @@ pub fn resolve_climate_with_lakes(
             ocean_mask: &ocean_mask,
             ocean: &ocean,
             atmosphere: &atmosphere,
-            params,
+            land_equilibrium: &land_equilibrium,
             cfg: &solver_config.temperature,
             lakes: Some(&lake_surface),
         },

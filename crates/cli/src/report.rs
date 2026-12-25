@@ -81,6 +81,21 @@ pub(crate) struct WorldReport {
     pub pressure_max_hpa: f32,
     #[serde(default)]
     pub max_wind_speed_mps: f32,
+    /// Jan/Jul mean near-surface wind speed over equatorial land (`|lat| <= 5°`, `m/s`).
+    #[serde(default)]
+    pub eq_land_wind_mps: f64,
+    /// Jan/Jul mean Stage 4 transport wind speed over equatorial land (`|lat| <= 5°`, `m/s`).
+    #[serde(default)]
+    pub eq_land_transport_wind_mps: f64,
+    /// Jan/Jul mean near-surface wind speed over equatorial ocean (`|lat| <= 5°`, `m/s`).
+    #[serde(default)]
+    pub eq_ocean_wind_mps: f64,
+    /// Jan/Jul mean near-surface wind speed over mid-latitude land (`35° <= |lat| <= 55°`, `m/s`).
+    #[serde(default)]
+    pub midlat_land_wind_mps: f64,
+    /// Jan/Jul mean near-surface wind speed over mid-latitude ocean (`35° <= |lat| <= 55°`, `m/s`).
+    #[serde(default)]
+    pub midlat_ocean_wind_mps: f64,
     #[serde(default)]
     pub temp_min_c: f32,
     #[serde(default)]
