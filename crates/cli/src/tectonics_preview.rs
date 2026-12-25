@@ -83,6 +83,7 @@ struct Rendered {
 }
 
 pub(crate) fn run(args: &TectonicsPreviewArgs) -> Result<()> {
+    ensure!(args.seeds > 0, "--seeds must be at least 1");
     fs::create_dir_all(&args.out)
         .with_context(|| format!("failed to create {}", args.out.display()))?;
     let archetypes: Vec<Archetype> = Archetype::ALL
@@ -367,6 +368,16 @@ fn coast_length_km(grid: &Grid<f32>) -> f64 {
 /// Share of the globe where the majority of `fine` cells inside a `coarse` cell disagree with it.
 fn land_disagreement(coarse: &Grid<f32>, fine: &Grid<f32>) -> f64 {
     let ratio = fine.width() / coarse.width();
+    assert!(
+        ratio > 0
+            && fine.width() == coarse.width() * ratio
+            && fine.height() == coarse.height() * ratio,
+        "fine grid ({}x{}) must be an integer multiple of coarse grid ({}x{})",
+        fine.width(),
+        fine.height(),
+        coarse.width(),
+        coarse.height()
+    );
     let (mut wrong, mut total) = (0.0, 0.0);
     for y in 0..coarse.height() {
         for x in 0..coarse.width() {
@@ -385,10 +396,14 @@ fn land_disagreement(coarse: &Grid<f32>, fine: &Grid<f32>) -> f64 {
 
 /// Picks three well-separated spots with a long coastline for close-ups.
 fn coastal_centers(grid: &Grid<f32>) -> Vec<(f64, f64)> {
-    let block = grid.width() / 32;
+    let block = (grid.width() / 32).max(1);
+    let bx_count = grid.width() / block;
+    let by_count = grid.height() / block;
+    let by_start = (by_count / 8).min(by_count);
+    let by_end = by_count.saturating_sub(by_start).max(by_start);
     let mut spots: Vec<(usize, f64, f64)> = Vec::new();
-    for by in 2..14 {
-        for bx in 0..32 {
+    for by in by_start..by_end {
+        for bx in 0..bx_count {
             let edges = (0..block * block)
                 .filter(|k| {
                     let (x, y) = (bx * block + k % block, by * block + k / block);

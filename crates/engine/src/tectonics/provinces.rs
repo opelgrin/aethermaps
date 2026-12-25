@@ -304,7 +304,13 @@ impl CrustColumn {
 
     fn interior(&self, layout: &PlateLayout, fragment: usize, q: Vec3, rims: &[f64]) -> Interior {
         let own = &self.members[fragment];
-        let mut nearest = (f64::INFINITY, 0);
+        if own.is_empty() {
+            return Interior {
+                thickness_km: PLATFORM_CRUST_KM,
+                ..Interior::default()
+            };
+        }
+        let mut nearest = (f64::INFINITY, own[0]);
         let mut second = f64::INFINITY;
         for (&rim, &c) in rims.iter().zip(own) {
             if rim < nearest.0 {
@@ -325,10 +331,13 @@ impl CrustColumn {
             ..Interior::default()
         };
         for &(a, b, index) in &self.joins[fragment] {
+            let (Some(&rim_a), Some(&rim_b)) = (rims.get(a), rims.get(b)) else {
+                continue;
+            };
             let suture = &layout.sutures[index];
             // Belts fade out where a third block comes between the two that built them.
-            let between = 1.0 - smoothstep(0.0, 0.07, rims[a].min(rims[b]) - nearest.0);
-            let across = 0.5 * (rims[a] - rims[b]);
+            let between = 1.0 - smoothstep(0.0, 0.07, rim_a.min(rim_b) - nearest.0);
+            let across = 0.5 * (rim_a - rim_b);
             let belt = between * bump(across, SUTURE_REACH_RAD);
             if belt <= 0.0 {
                 continue;

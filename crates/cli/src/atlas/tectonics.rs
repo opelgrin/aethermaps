@@ -8,7 +8,7 @@ use aether_engine::palette::{
 };
 use aether_engine::tectonics::{BoundaryKind, LayoutMaps, Province, TectonicWorld, lat_lon_deg};
 use aether_engine::{EARTH_RADIUS_M, Grid, wrap_lon_deg};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use image::{Rgba, RgbaImage};
 
 use super::{
@@ -48,13 +48,18 @@ pub(crate) struct LayoutView<'a> {
 
 const POLES_SUBTITLE: &str = "LEFT = NORTH POLE | RIGHT = SOUTH POLE | OUT TO 50 DEG";
 
-fn new_sheet(rows: u32, title: &str, subtitle: &str) -> RgbaImage {
-    let width = MARGIN * 2 + PANEL_W * COLUMNS + GUTTER * (COLUMNS - 1);
+fn new_sheet_cols(columns: u32, rows: u32, title: &str, subtitle: &str) -> RgbaImage {
+    let cols = columns.max(1);
+    let width = MARGIN * 2 + PANEL_W * cols + GUTTER * (cols - 1);
     let height = MARGIN * 2 + HEADER_H + PANEL_H * rows + GUTTER * (rows - 1);
     let mut img = RgbaImage::from_pixel(width, height, BG_COLOR);
     draw_text(&mut img, MARGIN, MARGIN, title, 2, TEXT_PRIMARY);
     draw_text(&mut img, MARGIN, MARGIN + 24, subtitle, 1, TEXT_MUTED);
     img
+}
+
+fn new_sheet(rows: u32, title: &str, subtitle: &str) -> RgbaImage {
+    new_sheet_cols(COLUMNS, rows, title, subtitle)
 }
 
 fn save(img: &RgbaImage, out: &Path) -> Result<()> {
@@ -338,8 +343,14 @@ pub(crate) fn render_resolution_sheet(
 ) -> Result<()> {
     /// Width of the region shown (`deg` of longitude); the height is half of it.
     const SPAN_DEG: f64 = 50.0;
-    let mut img = new_sheet(
-        u32::try_from(centers.len()).unwrap_or(1),
+    ensure!(
+        !levels.is_empty(),
+        "resolution sheet requires at least one level"
+    );
+    let cols = u32::try_from(levels.len())?;
+    let mut img = new_sheet_cols(
+        cols,
+        u32::try_from(centers.len()).unwrap_or(1).max(1),
         title,
         "EACH ROW SHOWS ONE REGION AT INCREASING RESOLUTION",
     );

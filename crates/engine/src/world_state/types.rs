@@ -288,15 +288,23 @@ pub fn generate_terrain_preview_wire(req: &TerrainPreviewRequest) -> Result<Vec<
 }
 
 fn check_preview_size(width: usize, height: usize) -> Result<(), EngineError> {
-    if (16..=512).contains(&width) && (8..=256).contains(&height) {
-        return Ok(());
+    if !(16..=512).contains(&width) {
+        return Err(EngineError::InvalidParameter {
+            name: "preview_width",
+            value: width as f32,
+            min: 16.0,
+            max: 512.0,
+        });
     }
-    Err(EngineError::InvalidParameter {
-        name: "preview_size",
-        value: width as f32,
-        min: 16.0,
-        max: 512.0,
-    })
+    if !(8..=256).contains(&height) {
+        return Err(EngineError::InvalidParameter {
+            name: "preview_height",
+            value: height as f32,
+            min: 8.0,
+            max: 256.0,
+        });
+    }
+    Ok(())
 }
 
 /// Request for a quick look at the plate layout a tectonic world will be built from.

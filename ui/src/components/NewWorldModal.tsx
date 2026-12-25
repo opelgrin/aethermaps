@@ -75,15 +75,15 @@ interface NewWorldModalProps {
   onOpenProject: () => void;
   /** Progress of the world being created, once the engine has started on it. */
   buildProgress: WorldBuildProgress | null;
-  onCancelBuild: () => void;
+  onCancelBuild: () => Promise<boolean>;
   onPreviewTerrain: (req: TerrainPreviewRequest) => Promise<LayerRaster>;
   onPreviewLayout: (req: LayoutPreviewRequest) => Promise<LayoutPreview>;
-  onCreateWorld: (spec: NewWorldSpec, options: NewProjectOptions) => Promise<void>;
+  onCreateWorld: (spec: NewWorldSpec, options: NewProjectOptions) => Promise<boolean>;
   onImportHeightmap: (
     pngBytes: ArrayBuffer,
     cfg: HeightmapImportConfig,
     options: ImportProjectOptions,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 const RESOLUTIONS: readonly { width: number; height: number; label: string; hint: string }[] = [
@@ -240,6 +240,7 @@ export function NewWorldModal({
     };
 
     try {
+      let replaced = false;
       if (tab === "blank") {
         const blankDepthM = parseElevationInput(
           blankDepthText,
@@ -252,20 +253,26 @@ export function NewWorldModal({
           );
           return;
         }
-        await onCreateWorld({ ...common, mode: "blank_ocean", depth_m: blankDepthM }, options);
+        replaced = await onCreateWorld(
+          { ...common, mode: "blank_ocean", depth_m: blankDepthM },
+          options,
+        );
       } else if (tab === "tectonic") {
         if (!tectonicParams) {
           setLocalError(SEED_ERROR);
           return;
         }
-        await onCreateWorld({ ...common, mode: "tectonic", tectonics: tectonicParams }, options);
+        replaced = await onCreateWorld(
+          { ...common, mode: "tectonic", tectonics: tectonicParams },
+          options,
+        );
       } else if (tab === "procedural") {
         const seed = parseSeed(proceduralForm.seedText);
         if (seed === null) {
           setLocalError(SEED_ERROR);
           return;
         }
-        await onCreateWorld(
+        replaced = await onCreateWorld(
           {
             ...common,
             ...terrainForArchetype(
@@ -316,7 +323,7 @@ export function NewWorldModal({
           setLocalError("Min Depth must be strictly lower than Max Peak.");
           return;
         }
-        await onImportHeightmap(
+        replaced = await onImportHeightmap(
           importForm.pngBytes,
           {
             name: resolvedName,
@@ -330,7 +337,9 @@ export function NewWorldModal({
           { ...options, simGrid, params: initialParams },
         );
       }
-      closeDialog();
+      if (replaced) {
+        closeDialog();
+      }
     } catch (err) {
       // After a cancel the dialog stays open with every setting as it was.
       if (!hasErrorCode(err, ERROR_CODES.cancelled)) {

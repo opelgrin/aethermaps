@@ -128,10 +128,15 @@ impl<'a> Pass<'a> {
         self.rivers
             .geom()
             .merge_into(&raised_m, &mut self.raised_merged_m);
+        let protect_ocean = self.config.protect_ocean;
         self.cells_m
             .par_iter_mut()
             .zip(&self.raised_merged_m)
-            .for_each(|(e, &raised)| *e += share * raised);
+            .for_each(|(e, &raised)| {
+                if !protect_ocean || *e >= 0.0 {
+                    *e += share * raised;
+                }
+            });
     }
 
     /// Heights after the pass (`m`), plus the work grid's D8 geometry for optional reuse by waves.

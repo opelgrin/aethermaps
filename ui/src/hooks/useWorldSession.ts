@@ -758,9 +758,13 @@ export function useWorldSession({
 
   /** Shared create/import flow: guard dirty state, replace the world, reset the session. */
   const replaceWorld = useCallback(
-    async (create: () => Promise<WorldMeta>, verb: string, autoSimulate: boolean) => {
+    async (
+      create: () => Promise<WorldMeta>,
+      verb: string,
+      autoSimulate: boolean,
+    ): Promise<boolean> => {
       if (!(await confirmDiscardIfDirty("replace the current world"))) {
-        return;
+        return false;
       }
       setCreatingWorld(true);
       setWorldBuildProgress(null);
@@ -782,6 +786,7 @@ export function useWorldSession({
             pinnedPoint: null,
           });
         }
+        return true;
       } finally {
         setCreatingWorld(false);
       }
@@ -790,7 +795,7 @@ export function useWorldSession({
   );
 
   const handleCreateWorld = useCallback(
-    (spec: NewWorldSpec, options: NewProjectOptions) =>
+    (spec: NewWorldSpec, options: NewProjectOptions): Promise<boolean> =>
       replaceWorld(
         () => bridge.createWorld(spec, setWorldBuildProgress),
         "Created",
@@ -798,16 +803,22 @@ export function useWorldSession({
       ),
     [bridge, replaceWorld],
   );
-  const handleCancelCreateWorld = useCallback(async () => {
+  const handleCancelCreateWorld = useCallback(async (): Promise<boolean> => {
     try {
       await bridge.cancelCreateWorld();
+      return true;
     } catch (err) {
       reportError(err);
+      return false;
     }
   }, [bridge, reportError]);
 
   const handleImportHeightmap = useCallback(
-    (pngBytes: ArrayBuffer, cfg: HeightmapImportConfig, options: ImportProjectOptions) =>
+    (
+      pngBytes: ArrayBuffer,
+      cfg: HeightmapImportConfig,
+      options: ImportProjectOptions,
+    ): Promise<boolean> =>
       replaceWorld(
         async () => {
           await bridge.importHeightmap(pngBytes, cfg);

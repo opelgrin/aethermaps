@@ -760,7 +760,7 @@ export function App() {
           onClose={() => setNewWorldOpen(false)}
           onOpenProject={handleOpenProject}
           buildProgress={session.worldBuildProgress}
-          onCancelBuild={() => void session.handleCancelCreateWorld()}
+          onCancelBuild={session.handleCancelCreateWorld}
           onPreviewTerrain={previewTerrain}
           onPreviewLayout={previewLayout}
           onCreateWorld={session.handleCreateWorld}

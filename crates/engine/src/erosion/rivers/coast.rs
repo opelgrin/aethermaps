@@ -41,7 +41,21 @@ impl Waves {
         north_mps: &[Grid<f32>],
         is_sea: impl Fn(f64, f64) -> bool,
     ) -> Result<Self, EngineError> {
+        if east_mps.is_empty() || east_mps.len() != north_mps.len() {
+            return Err(EngineError::InvalidDimensions {
+                width: east_mps.len(),
+                height: north_mps.len(),
+            });
+        }
         let (w, h) = (east_mps[0].width(), east_mps[0].height());
+        for grid in east_mps.iter().chain(north_mps.iter()) {
+            if (grid.width(), grid.height()) != (w, h) {
+                return Err(EngineError::InvalidDimensions {
+                    width: grid.width(),
+                    height: grid.height(),
+                });
+            }
+        }
         let from = (0..DIRECTIONS)
             .map(|direction| {
                 let (east, north) = heading(direction).sin_cos();

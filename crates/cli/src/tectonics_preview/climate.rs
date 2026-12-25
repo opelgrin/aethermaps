@@ -7,7 +7,7 @@ use aether_engine::{
     CustomTerrainParams, Grid, PlanetParams, SimConfig, WorldElevation, WorldSimOptions,
     generate_procedural_world,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 use crate::atlas::{AtlasSummary, render_world_atlas};
 use crate::{WorldRun, run_world, summarize_world};
@@ -20,10 +20,13 @@ const SAME_RIVER_CELLS: isize = 2;
 /// Simulates one world at every edit resolution in `levels`, coarsest first, and writes the atlases.
 /// Main rivers at finer resolutions are compared with the first one.
 pub(crate) fn preview(slug: &str, seed: u64, levels: Vec<Grid<f32>>, out: &Path) -> Result<()> {
+    if levels.is_empty() {
+        return Ok(());
+    }
     let mut runs = Vec::new();
     for level in levels {
         let name = format!("{slug}_{}", level.width());
-        runs.push(simulate(&name, seed, level, out)?);
+        runs.push(simulate(&name, "tectonic", seed, level, out)?);
     }
     let coarse = &runs[0].hydro.discharge_m3ps;
     for finer in &runs[1..] {
@@ -42,15 +45,21 @@ pub(crate) fn preview(slug: &str, seed: u64, levels: Vec<Grid<f32>>, out: &Path)
 pub(crate) fn preview_noise(out: &Path) -> Result<()> {
     const SEED: u64 = 1;
     let noise = generate_procedural_world(1024, 512, SEED, &CustomTerrainParams::default())?;
-    simulate("noise", SEED, noise.effective_grid(0.0), out).map(|_| ())
+    simulate("noise", "procedural", SEED, noise.effective_grid(0.0), out).map(|_| ())
 }
 
-fn simulate(name: &str, seed: u64, elevation_m: Grid<f32>, out: &Path) -> Result<WorldRun> {
+fn simulate(
+    name: &str,
+    kind: &str,
+    seed: u64,
+    elevation_m: Grid<f32>,
+    out: &Path,
+) -> Result<WorldRun> {
     let options = WorldSimOptions::new(SimConfig::default());
     let world = WorldElevation::new(elevation_m)?;
     let run = run_world(Instant::now(), &world, &PlanetParams::default(), &options)?;
     let file = format!("{name}_atlas.png");
-    let report = summarize_world(name, "tectonic", Some(seed), &run, &file);
+    let report = summarize_world(name, kind, Some(seed), &run, &file);
     render_world_atlas(
         &run,
         &AtlasSummary {
@@ -80,6 +89,12 @@ fn simulate(name: &str, seed: u64, elevation_m: Grid<f32>, out: &Path) -> Result
 /// Largest value of `fine` within each cell of a `w x h` grid.
 fn strongest(fine: &Grid<f32>, w: usize, h: usize) -> Result<Grid<f32>> {
     let step = fine.width() / w;
+    ensure!(
+        step > 0 && fine.width() == w * step && fine.height() == h * step,
+        "fine grid ({}x{}) must be an integer multiple of ({w}x{h})",
+        fine.width(),
+        fine.height()
+    );
     Ok(Grid::from_par_fn(w, h, |x, y| {
         (0..step * step)
             .map(|k| *fine.get(step * x + k % step, step * y + k / step))

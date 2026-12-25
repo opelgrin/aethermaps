@@ -28,13 +28,17 @@ impl<'a> WorkGrid<'a> {
     /// Grids smaller than half of [`RIVER_GRID_HEIGHT`] only double: finer cells would hold nothing
     /// but interpolation.
     pub(super) fn new(edit_m: &'a Grid<f32>) -> Result<Self, EngineError> {
-        let h = RIVER_GRID_HEIGHT.min(2 * edit_m.height());
-        let before_m = if h > edit_m.height() {
+        let (ew, eh) = (edit_m.width(), edit_m.height());
+        let h = RIVER_GRID_HEIGHT.min(2 * eh);
+        let w = (ew * h / eh).max(1);
+        let before_m = if 2 * eh <= RIVER_GRID_HEIGHT {
             subdivide(edit_m)?
-        } else if h == edit_m.height() && 2 * h == edit_m.width() {
+        } else if h == eh && w == ew {
             edit_m.clone()
+        } else if h < eh && w <= ew {
+            edit_m.downsample_elevation_for_sim(w, h, 0.0)?
         } else {
-            edit_m.downsample_elevation_for_sim(2 * h, h, 0.0)?
+            resize(edit_m, w, h)?
         };
         Ok(Self { edit_m, before_m })
     }
@@ -100,7 +104,7 @@ impl<'a> WorkGrid<'a> {
 
 /// Brings `field` to `w x h` cells: averages of its own cells, or values between them on finer grids.
 fn resize(field: &Grid<f32>, w: usize, h: usize) -> Result<Grid<f32>, EngineError> {
-    if h <= field.height() {
+    if w <= field.width() && h <= field.height() {
         return field.downsample_area_weighted(w, h);
     }
     Grid::from_par_fn(w, h, |x, y| {

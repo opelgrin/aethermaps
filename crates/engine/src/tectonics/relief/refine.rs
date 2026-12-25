@@ -11,6 +11,7 @@ use crate::noise::SphericalNoise;
 
 use super::super::provinces::CrustSample;
 use super::super::random::{Fractal, salts};
+use super::super::sphere::{lat_lon_deg, walk};
 use super::super::{GridCoords, TectonicWorld};
 
 /// Rounds of carving.
@@ -119,18 +120,23 @@ impl TectonicWorld {
             .flat_map_iter(|(y, fine_row)| {
                 let coords = &coords;
                 let standing = &standing;
-                let cos_lat = coords.cos_lat(y).max(coarse_cell_rad);
                 fine_row.iter().enumerate().map(move |(x, &fine_elev)| {
-                    let p = self.globe.apply_inverse(coords.unit_vec(x, y));
+                    let center = coords.unit_vec(x, y);
+                    let p = self.globe.apply_inverse(center);
                     let [north, east] = bends
                         .map(|f| BEND_CELLS * coarse_cell_rad * f.sample(p, 0, 3, coarse_cell_rad));
                     let (lat, lon) = coords.lat_lon_deg(x, y);
-                    // Near a pole a sideways step spans many degrees of longitude.
-                    let across = east / cos_lat;
-                    let shifted = coarse.sample_bicubic(
-                        (lat + north.to_degrees()).clamp(-90.0, 90.0),
-                        lon + across.to_degrees(),
-                    );
+                    let step_rad = north.hypot(east);
+                    let (shifted_lat, shifted_lon) = if step_rad > 1.0e-12 {
+                        let east_dir = coords.east_dir(x);
+                        let north_dir = coords.north_dir(x, y);
+                        let dir = [0, 1, 2]
+                            .map(|k| (north * north_dir[k] + east * east_dir[k]) / step_rad);
+                        lat_lon_deg(walk(center, dir, step_rad))
+                    } else {
+                        (lat, lon)
+                    };
+                    let shifted = coarse.sample_bicubic(shifted_lat, shifted_lon);
                     let crust_detail = fine_elev - coarse_base.sample_bicubic(lat, lon);
                     f64::from(shifted)
                         + f64::from(standing.sample_bilinear(lat, lon)) * f64::from(crust_detail)
@@ -203,6 +209,15 @@ fn restore_means(
     /// Smooth shifts overlap neighbouring cells, so a second pass is needed.
     const PASSES: u32 = 2;
     let (cw, w, h) = (coarse.width(), 2 * coarse.width(), 2 * coarse.height());
+    // Area weights for each coarse row's pair of fine rows, matching `downsample_area_weighted`.
+    let row_weights: Vec<(f64, f64)> = (0..coarse.height())
+        .map(|y| {
+            let w0 = lat_deg_for_row(2 * y, h).to_radians().cos().max(0.0);
+            let w1 = lat_deg_for_row(2 * y + 1, h).to_radians().cos().max(0.0);
+            let sum = (w0 + w1).max(1.0e-12);
+            (0.5 * w0 / sum, 0.5 * w1 / sum)
+        })
+        .collect();
     for _ in 0..PASSES {
         scratch
             .error
@@ -210,13 +225,15 @@ fn restore_means(
             .par_chunks_exact_mut(cw)
             .enumerate()
             .for_each(|(y, row)| {
+                let (w0, w1) = row_weights[y];
                 for (x, slot) in row.iter_mut().enumerate() {
                     let cells = [0, 1, 2, 3]
                         .map(|k| fine[fine_cells.cell_at((2 * y + k / 2) * w + 2 * x + k % 2).0]);
                     *slot = if cells.iter().any(|&e| e < sea_level_m) {
                         0.0
                     } else {
-                        *coarse.get(x, y) - to_f32(0.25 * cells.iter().sum::<f64>())
+                        let mean = w0 * (cells[0] + cells[1]) + w1 * (cells[2] + cells[3]);
+                        *coarse.get(x, y) - to_f32(mean)
                     };
                 }
             });

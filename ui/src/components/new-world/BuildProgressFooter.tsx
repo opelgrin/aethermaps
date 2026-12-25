@@ -6,7 +6,7 @@ import { ProgressBar } from "../ui/ProgressBar";
 
 interface BuildProgressFooterProps {
   progress: WorldBuildProgress;
-  onCancel: () => void;
+  onCancel: () => Promise<boolean>;
 }
 
 /** Replaces the dialog buttons while a world is being created. */
@@ -49,7 +49,9 @@ export function BuildProgressFooter({ progress, onCancel }: BuildProgressFooterP
         disabled={cancelling}
         onClick={() => {
           setCancelling(true);
-          onCancel();
+          void onCancel().then((ok) => {
+            if (!ok) setCancelling(false);
+          });
         }}
         className="rounded-sm border border-line-strong bg-panel-raised px-3 py-1.5 font-medium text-ink transition hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
       >

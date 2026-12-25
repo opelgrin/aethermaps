@@ -424,9 +424,16 @@ impl GridCoords {
         (self.lat_deg[y], self.lon_deg[x])
     }
 
-    /// `cos(lat)` of row `y`.
+    /// Local unit east tangent at column `x`.
     #[inline]
-    pub(super) fn cos_lat(&self, y: usize) -> f64 {
-        self.cos_lat[y]
+    pub(super) fn east_dir(&self, x: usize) -> Vec3 {
+        [-self.sin_lon[x], self.cos_lon[x], 0.0]
+    }
+
+    /// Local unit north tangent at cell `(x, y)`.
+    #[inline]
+    pub(super) fn north_dir(&self, x: usize, y: usize) -> Vec3 {
+        let s = self.sin_lat[y];
+        [-s * self.cos_lon[x], -s * self.sin_lon[x], self.cos_lat[y]]
     }
 }

@@ -65,12 +65,17 @@ fn measure(name: String, elevation: &Grid<f32>) -> ReliefStats {
             .map_or(0.0, |l| l.0)
     };
     let (deepest_m, peak_m) = elevation.min_max();
+    let lowland = if land.is_empty() {
+        0.0
+    } else {
+        1.0 - share_above(200.0)
+    };
     ReliefStats {
         name,
         ocean_fraction: ocean_area / (ocean_area + land_area),
         peak_m,
         land_percentiles_m: [0.5, 0.9, 0.99].map(percentile),
-        lowland: 1.0 - share_above(200.0),
+        lowland,
         above_1000_m: share_above(1000.0),
         above_2000_m: share_above(2000.0),
         above_4000_m: share_above(4000.0),

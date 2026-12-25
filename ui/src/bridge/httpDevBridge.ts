@@ -292,13 +292,24 @@ async function* readLines(resp: Response): AsyncGenerator<string> {
   if (resp.body) {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
-    while (true) {
-      const { value, done } = await reader.read();
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      if (done) break;
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      yield* lines.filter((line) => line.trim().length > 0);
+    let finished = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        if (done) {
+          finished = true;
+          break;
+        }
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        yield* lines.filter((line) => line.trim().length > 0);
+      }
+    } finally {
+      if (!finished) {
+        await reader.cancel().catch(() => {});
+      }
+      reader.releaseLock();
     }
   } else {
     buffer = await resp.text();

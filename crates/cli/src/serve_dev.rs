@@ -487,6 +487,7 @@ fn write_stream_head(writer: &mut impl Write) -> io::Result<()> {
     write!(writer, "Content-Type: application/x-ndjson\r\n")?;
     write!(writer, "Cache-Control: no-store\r\n")?;
     write!(writer, "Transfer-Encoding: chunked\r\n")?;
+    write!(writer, "Connection: close\r\n")?;
     for (name, value) in CORS_HEADERS {
         write!(writer, "{name}: {value}\r\n")?;
     }
@@ -580,13 +581,9 @@ fn read_binary_body(
 fn read_json_body<T: for<'de> Deserialize<'de>>(
     request: &mut Request,
 ) -> std::result::Result<T, HttpError> {
-    let hint = request.body_length().unwrap_or(0).min(8 * 1024 * 1024);
-    let mut body = String::with_capacity(hint);
-    request
-        .as_reader()
-        .read_to_string(&mut body)
-        .map_err(|err| bad_request(format!("failed to read request body: {err}")))?;
-    serde_json::from_str(&body).map_err(|err| bad_request(format!("invalid JSON body: {err}")))
+    const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+    let bytes = read_binary_body(request, MAX_JSON_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|err| bad_request(format!("invalid JSON body: {err}")))
 }
 
 fn split_url(url: &str) -> (&str, Option<&str>) {
