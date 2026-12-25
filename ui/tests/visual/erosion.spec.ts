@@ -24,13 +24,13 @@ test.describe("Hydraulic & Thermal Erosion (Global Pass & Brush)", () => {
     // 1. Open Global Erosion popover via `E` hotkey
     await page.keyboard.press("e");
     await expect(page.getByTestId("erosion-popover")).toBeVisible();
-    await expect(page.getByTestId("erosion-rain-toggle")).toBeDisabled();
+    await expect(page.getByTestId("erosion-weather-toggle")).toBeDisabled();
 
-    // Select Alpine preset and apply global erosion (uniform rain before first sim)
+    // Select Alpine preset and apply global erosion (uniform weather before first sim)
     await page.getByTestId("erosion-preset-alpine").click();
     await page.getByTestId("run-erosion-btn").click();
     await expect(page.getByTestId("erosion-summary")).toBeVisible({ timeout: 20_000 });
-    await expect(page.getByTestId("erosion-summary")).toContainText("Uniform rain");
+    await expect(page.getByTestId("erosion-summary")).toContainText("Uniform weather");
     await expect(page.getByTestId("undo-btn")).toBeEnabled();
 
     await page.screenshot({
@@ -82,12 +82,12 @@ test.describe("Hydraulic & Thermal Erosion (Global Pass & Brush)", () => {
 
     await page.getByTestId("toggle-erosion-btn").click();
     await expect(page.getByTestId("erosion-popover")).toBeVisible();
-    await expect(page.getByTestId("erosion-rain-toggle")).toBeEnabled();
-    await expect(page.getByTestId("erosion-rain-toggle")).toBeChecked();
+    await expect(page.getByTestId("erosion-weather-toggle")).toBeEnabled();
+    await expect(page.getByTestId("erosion-weather-toggle")).toBeChecked();
 
     await page.getByTestId("erosion-preset-subtle").click();
     await page.getByTestId("run-erosion-btn").click();
-    await expect(page.getByTestId("erosion-summary")).toContainText("Rain-weighted", {
+    await expect(page.getByTestId("erosion-summary")).toContainText("Simulated weather", {
       timeout: 20_000,
     });
     await expect(page.getByTestId("erosion-resimulate-btn")).toBeVisible();

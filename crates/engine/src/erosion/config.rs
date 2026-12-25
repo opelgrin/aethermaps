@@ -2,23 +2,29 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::climate::{AtmosphereClimate, MONTHS_PER_YEAR};
 use crate::error::EngineError;
-use crate::grid::EARTH_RADIUS_M;
+use crate::grid::Grid;
 use crate::params::BoundedParam;
 use crate::sculpt::{BrushFalloff, BrushLock};
 
-/// Earth radius in kilometers for brush distance math.
-pub(super) const EARTH_RADIUS_KM: f64 = EARTH_RADIUS_M * 1.0e-3;
 /// Sentinel indicating no downstream D8 receiver (ocean cell or global sink).
-pub(super) const NO_RECEIVER: u32 = u32::MAX;
-/// Physical reference drainage basin area (`50,000 km²` in `m²`) for resolution-independent
-/// stream-power scaling (`(A / A_ref)^m`).
-pub(super) const STREAM_POWER_REF_AREA_M2: f64 = 5.0e10;
-/// Stream-power area exponent `m` (standard Hack/fluvial geomorphology value `0.5`).
-pub(super) const STREAM_POWER_M: f64 = 0.5;
-/// Base physical knickpoint retreat length scale (`m` per iteration at `A = A_ref`, `strength = 1`).
-pub(super) const BASE_ERODIBILITY_M: f64 = 12_500.0;
-/// Maximum thermal creep transfer rate per iteration (`<= 0.45` ensures unconditional stability).
+pub(crate) const NO_RECEIVER: u32 = u32::MAX;
+/// Width (`m`) over which the flow down a slope gathers into one valley. Narrower valleys would
+/// line up with the cells of the grid.
+pub(super) const VALLEY_WIDTH_M: f64 = 40_000.0;
+/// Erodibility of the ground (`1/Myr`), halfway between shield rock and loose sediment. The tool
+/// cannot know the rock under a painted or imported map.
+pub(super) const GROUND_PER_MYR: f64 = 0.13;
+/// Time that one iteration at full hydraulic strength stands for (`Myr`).
+pub(super) const ITERATION_MYR: f64 = 0.35;
+/// Deposition setting at which rivers drop their load as readily as real ones.
+pub(super) const USUAL_DEPOSITION: f64 = 0.35;
+/// Distance (`m`) over which the stiff outer crust spreads the rebound from erosion.
+pub(crate) const FLEXURE_M: f64 = 90_000.0;
+/// Talus-creep diffusivity (`m²` per iteration, per D8 neighbor pair, at `thermal_strength = 1`).
+pub(super) const THERMAL_DIFFUSIVITY_M2: f64 = 8.0e7;
+/// Maximum thermal creep transfer rate per pass (`<= 0.45` ensures unconditional stability).
 pub(super) const MAX_THERMAL_RATE: f64 = 0.42;
 /// Minimum rainfall erosion weight floor so arid mountain belts still form wadis/canyons.
 pub(super) const RAIN_WEIGHT_FLOOR: f64 = 0.18;
@@ -26,12 +32,8 @@ pub(super) const RAIN_WEIGHT_FLOOR: f64 = 0.18;
 pub(super) const RAIN_WEIGHT_CAP: f64 = 4.0;
 /// Fallback reference annual runoff (`mm/yr`) if a rain grid has negligible wet land.
 pub(super) const DEFAULT_RAIN_REF_MM: f64 = 350.0;
-/// Reference elevation scale (`m`) over which isostatic uplift tapers smoothly to zero at coasts.
-pub(super) const ISOSTATIC_COAST_TAPER_M: f32 = 450.0;
-/// Maximum elevation deposit per cell per iteration (`m`) to keep alluvial fans smooth.
-pub(super) const MAX_DEPOSIT_PER_STEP_M: f32 = 180.0;
-/// Minimum elevation (`m`) preserved on coastal land cells during terrestrial erosion so
-/// base-level incision approaches sea level smoothly without creating flat `0.0 m` coastal slabs.
+/// Lowest height (`m`) of land that waves did not reach. Rivers grade it towards the sea without
+/// leaving flats at exactly sea level.
 pub(super) const MIN_COAST_LAND_M: f32 = 2.5;
 /// Coastal elevation band (`m`) over which brush hydraulic incision tapers smoothly to zero.
 pub(super) const BRUSH_COAST_TAPER_M: f64 = 80.0;
@@ -77,8 +79,8 @@ impl ErosionPreset {
                 deposition_fraction: 0.30,
                 uplift_preservation: 0.30,
                 protect_ocean: true,
-                use_simulated_rain: true,
-                seed: 42,
+                wear_coasts: true,
+                use_simulated_weather: true,
             },
             Self::Mature => GlobalErosionConfig {
                 iterations: 16,
@@ -88,8 +90,8 @@ impl ErosionPreset {
                 deposition_fraction: 0.35,
                 uplift_preservation: 0.28,
                 protect_ocean: true,
-                use_simulated_rain: true,
-                seed: 42,
+                wear_coasts: true,
+                use_simulated_weather: true,
             },
             Self::Alpine => GlobalErosionConfig {
                 iterations: 22,
@@ -99,8 +101,8 @@ impl ErosionPreset {
                 deposition_fraction: 0.25,
                 uplift_preservation: 0.45,
                 protect_ocean: true,
-                use_simulated_rain: true,
-                seed: 42,
+                wear_coasts: true,
+                use_simulated_weather: true,
             },
             Self::Ancient => GlobalErosionConfig {
                 iterations: 32,
@@ -110,8 +112,8 @@ impl ErosionPreset {
                 deposition_fraction: 0.45,
                 uplift_preservation: 0.10,
                 protect_ocean: true,
-                use_simulated_rain: true,
-                seed: 42,
+                wear_coasts: true,
+                use_simulated_weather: true,
             },
         }
     }
@@ -129,16 +131,18 @@ pub struct GlobalErosionConfig {
     pub thermal_strength: f32,
     /// Physical macro-scale talus repose angle (`deg`, `0.3..=15.0`).
     pub talus_angle_deg: f32,
-    /// Fraction of incised fluvial sediment deposited onto low-slope plains & basins (`0.0..=1.0`).
+    /// How readily rivers drop sediment on plains and in hollows (`0.0..=1.0`): `0.35` is usual, and
+    /// at zero they carry all of it to the sea.
     pub deposition_fraction: f32,
-    /// Isostatic relief preservation factor (`0.0..=1.0`): lifts divides slightly as valleys carve.
+    /// Share of the eroded thickness that rises back as the crust rebounds (`0.0..=1.0`).
     pub uplift_preservation: f32,
-    /// When `true`, underwater ocean cells (`effective_elevation_m < 0`) remain strictly untouched.
+    /// When `true`, the sea floor (`effective_elevation_m < 0`) remains strictly untouched.
     pub protect_ocean: bool,
-    /// When `true` and a cached climate simulation exists, weight fluvial erosion by simulated runoff.
-    pub use_simulated_rain: bool,
-    /// Explicit deterministic seed for tie-breaking.
-    pub seed: u64,
+    /// Whether waves wear down shores. Otherwise the coastline stays exactly where it is.
+    pub wear_coasts: bool,
+    /// When `true` and a cached climate simulation exists, simulated runoff drives the rivers and
+    /// simulated wind drives the waves.
+    pub use_simulated_weather: bool,
 }
 
 impl Default for GlobalErosionConfig {
@@ -168,8 +172,8 @@ impl GlobalErosionConfig {
             deposition_fraction,
             uplift_preservation,
             protect_ocean: _,
-            use_simulated_rain: _,
-            seed: _,
+            wear_coasts: _,
+            use_simulated_weather: _,
         } = *self;
         let param = |name, value, min, max| BoundedParam {
             name,
@@ -210,6 +214,29 @@ impl GlobalErosionConfig {
         self.bounded_fields()
             .into_iter()
             .try_for_each(BoundedParam::check)
+    }
+}
+
+/// Weather of a finished climate simulation, as far as it shapes the ground.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ErosionWeather {
+    /// Annual runoff on the grid to erode (`mm/yr`).
+    pub runoff_mm: Grid<f32>,
+    /// Eastward wind of every month (`m/s`), on any grid.
+    pub wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Northward wind of every month (`m/s`), on the same grid.
+    pub wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+}
+
+impl ErosionWeather {
+    /// Copies what erosion needs: annual runoff on the grid to erode (`mm/yr`) and monthly winds.
+    #[must_use]
+    pub fn new(runoff_mm: &Grid<f32>, atmosphere: &AtmosphereClimate) -> Self {
+        Self {
+            runoff_mm: runoff_mm.clone(),
+            wind_u_monthly_mps: atmosphere.wind_u_monthly_mps.clone(),
+            wind_v_monthly_mps: atmosphere.wind_v_monthly_mps.clone(),
+        }
     }
 }
 
@@ -256,8 +283,8 @@ pub struct GlobalErosionSummary {
     pub max_incision_m: f32,
     /// Peak upward alluvial/talus deposition across the grid (`m`, `>= 0`).
     pub max_deposition_m: f32,
-    /// Whether cached climate runoff/precipitation weighting was applied.
-    pub used_simulated_rain: bool,
+    /// Whether simulated runoff and wind drove the pass.
+    pub used_simulated_weather: bool,
 }
 
 /// Parameters for a single local erosion brush stamp.

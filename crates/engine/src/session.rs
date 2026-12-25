@@ -11,16 +11,20 @@ use crate::climate::{SimConfig, SimObserver, SimProgress};
 use crate::erosion::{ErosionObserver, ErosionProgress, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::params::PlanetParams;
+use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 use crate::world_state::{
-    ErosionRunResult, SimProgressEvent, SimSummary, WorldState, execute_global_erosion,
-    execute_simulation,
+    ErosionRunResult, NewWorldSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    build_world, execute_global_erosion, execute_simulation,
 };
 
-/// Authoritative world plus a simulation generation counter used for cooperative cancellation.
+/// Authoritative world plus the generation counters used for cooperative cancellation.
 #[derive(Debug)]
 pub struct WorldSession {
     world: Mutex<WorldState>,
     sim_generation: AtomicU64,
+    /// Counts world builds. They are separate from simulations because the open world stays usable
+    /// until a build finishes.
+    build_generation: AtomicU64,
 }
 
 impl WorldSession {
@@ -30,6 +34,7 @@ impl WorldSession {
         Self {
             world: Mutex::new(world),
             sim_generation: AtomicU64::new(0),
+            build_generation: AtomicU64::new(0),
         }
     }
 
@@ -41,10 +46,6 @@ impl WorldSession {
         self.sim_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn is_current(&self, generation: u64) -> bool {
-        self.sim_generation.load(Ordering::Acquire) == generation
-    }
-
     /// Runs `f` with exclusive access to the world without affecting in-flight simulations.
     pub fn with_world<T>(
         &self,
@@ -53,14 +54,52 @@ impl WorldSession {
         f(&mut *self.lock()?)
     }
 
-    /// Cancels any in-flight simulation, then runs a terrain-replacing mutation (brush, undo/redo,
-    /// new world, import, project load) with exclusive access to the world.
+    /// Cancels any in-flight simulation, then runs a terrain-changing mutation (brush, undo/redo) with exclusive access to the world.
     pub fn mutate_terrain<T>(
         &self,
         f: impl FnOnce(&mut WorldState) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         self.bump_generation();
         self.with_world(f)
+    }
+
+    /// Replaces the open world with another one that is at hand (import, project load), cancelling
+    /// any in-flight simulation or world build.
+    pub fn replace_world<T>(
+        &self,
+        f: impl FnOnce(&mut WorldState) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        self.cancel_world_build();
+        self.mutate_terrain(f)
+    }
+
+    /// Stops an in-flight [`Self::create_world`]; the open world stays as it is.
+    pub fn cancel_world_build(&self) {
+        self.build_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Generates a world and replaces the open one with it, superseding any earlier build.
+    ///
+    /// The open world stays available, and its simulations keep running, until the new one is
+    /// ready. A cancelled build returns [`EngineError::Cancelled`] and changes nothing.
+    pub fn create_world(
+        &self,
+        spec: &NewWorldSpec,
+        on_progress: impl FnMut(WorldBuildProgress),
+    ) -> Result<WorldMeta, EngineError> {
+        let mut observer = SessionObserver {
+            latest: &self.build_generation,
+            generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
+            on_progress,
+        };
+        let built = build_world(spec, &mut observer)?;
+        self.with_world(|w| {
+            if observer.is_superseded() {
+                return Err(EngineError::Cancelled);
+            }
+            self.bump_generation();
+            Ok(w.commit_world(built))
+        })
     }
 
     /// Runs a full simulation, superseding any earlier in-flight run.
@@ -77,13 +116,13 @@ impl WorldSession {
         // Snapshot immutable terrain/config under a short lock so compute runs lock-free.
         let snapshot = self.with_world(|w| w.prepare_simulation(params, sim_config))?;
         let mut observer = SessionObserver {
-            session: self,
+            latest: &self.sim_generation,
             generation,
             on_progress,
         };
         let output = execute_simulation(&snapshot, &mut observer)?;
         self.with_world(|w| {
-            if !self.is_current(generation) {
+            if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
             Ok(w.commit_simulation(output))
@@ -99,14 +138,14 @@ impl WorldSession {
     ) -> Result<ErosionRunResult, EngineError> {
         let generation = self.bump_generation();
         let snapshot = self.with_world(|w| w.prepare_global_erosion(config))?;
-        let mut observer = SessionErosionObserver {
-            session: self,
+        let mut observer = SessionObserver {
+            latest: &self.sim_generation,
             generation,
             on_progress,
         };
-        let output = execute_global_erosion(&snapshot, &mut observer)?;
+        let output = execute_global_erosion(snapshot, &mut observer)?;
         self.with_world(|w| {
-            if !self.is_current(generation) {
+            if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
             w.commit_global_erosion(output)
@@ -114,45 +153,64 @@ impl WorldSession {
     }
 }
 
-struct SessionErosionObserver<'a, F> {
-    session: &'a WorldSession,
+/// Forwards progress of one run until a newer one supersedes it.
+struct SessionObserver<'a, F> {
+    /// Counter that every newer run advances.
+    latest: &'a AtomicU64,
     generation: u64,
     on_progress: F,
 }
 
-impl<F: FnMut(ErosionProgress)> ErosionObserver for SessionErosionObserver<'_, F> {
-    fn on_progress(&mut self, progress: ErosionProgress) {
-        if !self.is_cancelled() {
+impl<F> SessionObserver<'_, F> {
+    fn is_superseded(&self) -> bool {
+        self.latest.load(Ordering::Acquire) != self.generation
+    }
+
+    fn forward<P>(&mut self, progress: P)
+    where
+        F: FnMut(P),
+    {
+        if !self.is_superseded() {
             (self.on_progress)(progress);
         }
     }
+}
+
+impl<F: FnMut(WorldBuildProgress)> WorldBuildObserver for SessionObserver<'_, F> {
+    fn on_progress(&mut self, progress: WorldBuildProgress) {
+        self.forward(progress);
+    }
 
     fn is_cancelled(&self) -> bool {
-        !self.session.is_current(self.generation)
+        self.is_superseded()
     }
 }
 
-struct SessionObserver<'a, F> {
-    session: &'a WorldSession,
-    generation: u64,
-    on_progress: F,
+impl<F: FnMut(ErosionProgress)> ErosionObserver for SessionObserver<'_, F> {
+    fn on_progress(&mut self, progress: ErosionProgress) {
+        self.forward(progress);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.is_superseded()
+    }
 }
 
 impl<F: FnMut(SimProgressEvent)> SimObserver for SessionObserver<'_, F> {
     fn on_progress(&mut self, progress: SimProgress) {
-        if !self.is_cancelled() {
-            (self.on_progress)(SimProgressEvent::from(progress));
-        }
+        self.forward(SimProgressEvent::from(progress));
     }
 
     fn is_cancelled(&self) -> bool {
-        !self.session.is_current(self.generation)
+        self.is_superseded()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tectonics::TectonicParams;
+    use crate::world_state::NewWorldTerrain;
 
     fn small_session() -> WorldSession {
         WorldSession::new(
@@ -197,6 +255,89 @@ mod tests {
                 .with_world(|w| Ok(w.meta().has_simulation))
                 .expect("meta")
         );
+    }
+
+    fn build_spec(terrain: NewWorldTerrain, width: usize) -> NewWorldSpec {
+        NewWorldSpec {
+            terrain,
+            width,
+            height: width / 2,
+            sim_width: None,
+            sim_height: None,
+            params: None,
+        }
+    }
+
+    #[test]
+    fn cancelled_or_failed_builds_leave_the_open_world_untouched() {
+        let session = small_session();
+        let open_world = || {
+            session
+                .with_world(|w| {
+                    Ok((
+                        w.meta(),
+                        w.layer_wire_bytes(crate::LayerId::Elevation, None),
+                    ))
+                })
+                .expect("open world")
+        };
+        let before = open_world();
+        let tectonic = |width| {
+            let terrain = NewWorldTerrain::Tectonic {
+                name: "Unwanted".to_string(),
+                tectonics: TectonicParams::default(),
+            };
+            build_spec(terrain, width)
+        };
+
+        let result = session.create_world(&tectonic(1024), |_| session.cancel_world_build());
+        assert_eq!(result, Err(EngineError::Cancelled));
+        assert_eq!(open_world(), before);
+
+        // Generators without intermediate steps are dropped when they finish.
+        let noise = NewWorldTerrain::Procedural {
+            name: "Unwanted".to_string(),
+            seed: 3,
+            custom: None,
+        };
+        let result = session.create_world(&build_spec(noise, 64), |_| {
+            session.replace_world(|_| Ok(())).expect("project load");
+        });
+        assert_eq!(result, Err(EngineError::Cancelled));
+        assert_eq!(open_world(), before);
+
+        let result = session.create_world(&tectonic(64), |_| {});
+        assert!(matches!(result, Err(EngineError::InvalidDimensions { .. })));
+        assert_eq!(open_world(), before);
+    }
+
+    #[test]
+    fn simulations_survive_a_cancelled_build_but_not_a_finished_one() {
+        for finish in [false, true] {
+            let session = small_session();
+            let terrain = NewWorldTerrain::BlankOcean {
+                name: "Next".to_string(),
+                depth_m: None,
+            };
+            let spec = build_spec(terrain, 32);
+            let mut built = false;
+            let result = session.run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                |_| {
+                    if !built {
+                        built = true;
+                        let created = session.create_world(&spec, |_| {
+                            if !finish {
+                                session.cancel_world_build();
+                            }
+                        });
+                        assert_eq!(created.is_ok(), finish);
+                    }
+                },
+            );
+            assert_eq!(result.is_ok(), !finish);
+        }
     }
 
     #[test]
@@ -275,7 +416,7 @@ mod tests {
             )
             .expect("erosion succeeds");
         assert!(progress_count >= 6);
-        assert!(res.summary.used_simulated_rain);
+        assert!(res.summary.used_simulated_weather);
         assert!(res.meta.undo_depth > 0);
         assert!(res.meta.simulation_stale);
 

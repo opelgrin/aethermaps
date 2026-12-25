@@ -242,6 +242,65 @@ pub const BIOME_COLORS: [[u8; 3]; 15] = [
     [142, 136, 148], // 14 ALPINE
 ];
 
+/// Geological province colours, indexed by [`crate::tectonics::Province`] discriminant.
+pub const PROVINCE_COLORS: [[u8; 3]; 12] = [
+    [22, 48, 92],    // Ocean floor
+    [168, 200, 150], // Continental margin
+    [206, 120, 128], // Ancient shield
+    [214, 204, 150], // Interior plain
+    [240, 230, 176], // Sedimentary basin
+    [150, 112, 84],  // Ancient range
+    [190, 156, 96],  // Highland
+    [226, 92, 48],   // Rift valley
+    [96, 60, 68],    // Young range
+    [138, 98, 128],  // Plateau
+    [142, 186, 104], // Foreland lowland
+    [232, 64, 92],   // Volcanic islands
+];
+
+/// Tectonic plate colours; plates beyond the table start over.
+pub const PLATE_COLORS: [[u8; 3]; 18] = [
+    [214, 120, 92],
+    [108, 168, 214],
+    [150, 190, 96],
+    [206, 170, 84],
+    [156, 122, 200],
+    [92, 186, 166],
+    [214, 134, 178],
+    [170, 150, 124],
+    [82, 120, 190],
+    [78, 150, 110],
+    [150, 92, 110],
+    [120, 130, 74],
+    [70, 150, 180],
+    [180, 104, 60],
+    [120, 96, 160],
+    [96, 110, 130],
+    [186, 186, 130],
+    [140, 70, 80],
+];
+
+/// Plate boundary colours, in the order of [`crate::tectonics::BoundaryKind::ALL`].
+pub const BOUNDARY_COLORS: [[u8; 3]; 3] = [
+    [255, 214, 92],  // Spreading
+    [255, 76, 76],   // Closing
+    [226, 232, 240], // Sliding or slow
+];
+
+/// Colour that plates fade towards under water, so that continents stay readable.
+pub const PLATE_SEA_RGB: [u8; 3] = [14, 24, 44];
+/// Share of [`PLATE_SEA_RGB`] in plates under water.
+pub const PLATE_SEA_BLEND: f32 = 0.55;
+/// Share of black along the coasts of a plate layout.
+pub const LAYOUT_COAST_BLEND: f32 = 0.6;
+
+/// Tables of the plate layout preview, by the name used in the generated UI module.
+pub const LAYOUT_TABLES: [(&str, &[[u8; 3]]); 3] = [
+    ("PROVINCE_COLORS", &PROVINCE_COLORS),
+    ("PLATE_COLORS", &PLATE_COLORS),
+    ("BOUNDARY_COLORS", &BOUNDARY_COLORS),
+];
+
 /// Every continuous ramp, by the name used in the generated UI module.
 pub const RAMPS: [(&str, &[Stop]); 8] = [
     ("OCEAN_TINT_STOPS", &OCEAN_TINT_STOPS),
@@ -358,6 +417,21 @@ pub const fn biome_color(id: u8) -> [u8; 3] {
     categorical_color(&BIOME_COLORS, id)
 }
 
+/// Geological province colour for a `Province` discriminant.
+#[must_use]
+pub const fn province_color(id: u8) -> [u8; 3] {
+    categorical_color(&PROVINCE_COLORS, id)
+}
+
+/// Plate boundary colour for a `BoundaryKind` discriminant (`1..=3`).
+#[must_use]
+pub const fn boundary_color(id: u8) -> [u8; 3] {
+    if id == 0 {
+        return OCEAN_FILL_RGB;
+    }
+    categorical_color(&BOUNDARY_COLORS, id - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +444,7 @@ mod tests {
             assert_eq!(biome_color(id), pick(&BIOME_COLORS));
             assert_eq!(koppen_color(id), pick(&KOPPEN_COLORS));
             assert_eq!(zone_color(id), pick(&ZONE_COLORS));
+            assert_eq!(province_color(id), pick(&PROVINCE_COLORS));
         }
         assert_eq!(biome_color(0), OCEAN_FILL_RGB);
         assert_eq!(koppen_color(31), OCEAN_FILL_RGB);

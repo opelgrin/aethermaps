@@ -8,18 +8,21 @@ use crate::climate::{SimClimate, SimConfig, SimObserver, SimProgress, SimStage};
 use crate::coupled::{WorldSimOptions, WorldSimulation, simulate_world};
 use crate::edit_products::EditProducts;
 use crate::elevation::WorldElevation;
-use crate::erosion::{ErosionObserver, GlobalErosionConfig, GlobalErosionSummary, erode_global};
+use crate::erosion::{
+    ErosionObserver, ErosionWeather, GlobalErosionConfig, GlobalErosionSummary, erode_global,
+};
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
+use crate::world_build::WorldBuildObserver;
 
 use super::cache::{SimulationCache, caches_all_months};
-use super::types::{SimSummary, WorldMeta};
+use super::types::{NewWorldSpec, SimSummary, WorldMeta, build_terrain_elevation};
 
 /// Immutable inputs snapshotted from [`WorldState`] so a climate + hydrology simulation can run
 /// on a worker thread without holding the session lock.
 #[derive(Debug, Clone)]
-pub struct SimulationSnapshot {
+pub(crate) struct SimulationSnapshot {
     pub(super) elevation: WorldElevation,
     pub(super) params: PlanetParams,
     pub(super) sim_config: SimConfig,
@@ -31,7 +34,7 @@ pub struct SimulationSnapshot {
 /// Completed climate + hydrology outputs produced by [`execute_simulation`] ready to commit back
 /// into [`WorldState::commit_simulation`].
 #[derive(Debug)]
-pub struct SimulationOutput {
+pub(crate) struct SimulationOutput {
     pub(super) summary: SimSummary,
     pub(super) params: PlanetParams,
     pub(super) sim_config: SimConfig,
@@ -40,19 +43,44 @@ pub struct SimulationOutput {
     pub(super) cache: SimulationCache,
 }
 
+/// Generated world ready to replace the active one through [`WorldState::commit_world`].
+#[derive(Debug)]
+pub(crate) struct BuiltWorld {
+    pub(super) name: String,
+    pub(super) elevation: WorldElevation,
+    pub(super) params: PlanetParams,
+    pub(super) sim_config: SimConfig,
+}
+
+/// Generates the world described by `spec` without touching any session.
+pub(crate) fn build_world(
+    spec: &NewWorldSpec,
+    observer: &mut dyn WorldBuildObserver,
+) -> Result<BuiltWorld, EngineError> {
+    let params = spec.params.unwrap_or_default();
+    params.validate()?;
+    let sim_config = SimConfig::from_optional(spec.sim_width, spec.sim_height)?.unwrap_or_default();
+    Ok(BuiltWorld {
+        name: spec.terrain.world_name(),
+        elevation: build_terrain_elevation(&spec.terrain, spec.width, spec.height, observer)?,
+        params,
+        sim_config,
+    })
+}
+
 /// Immutable inputs snapshotted from [`WorldState`] so [`execute_global_erosion`] runs lock-free.
 #[derive(Debug, Clone)]
-pub struct ErosionSnapshot {
+pub(crate) struct ErosionSnapshot {
     pub(super) sculpted_m: Grid<f32>,
     pub(super) sea_level_offset_m: f32,
     pub(super) config: GlobalErosionConfig,
-    pub(super) rainfall_mm: Option<Grid<f32>>,
+    pub(super) weather: Option<ErosionWeather>,
     pub(super) terrain_revision: u64,
 }
 
 /// Completed lock-free global erosion outputs ready to commit into [`WorldState`].
 #[derive(Debug)]
-pub struct ErosionOutput {
+pub(crate) struct ErosionOutput {
     pub(super) eroded_sculpted_m: Grid<f32>,
     pub(super) summary: GlobalErosionSummary,
     pub(super) terrain_revision: u64,
@@ -63,25 +91,24 @@ pub struct ErosionOutput {
 pub struct ErosionRunResult {
     /// Updated world metadata (bumped `terrain_revision`, `can_undo = true`, `simulation_stale = true`).
     pub meta: WorldMeta,
-    /// Diagnostic erosion summary (incision/deposition/timing/rain-weighting).
+    /// Diagnostic erosion summary (incision/deposition/timing/weather).
     pub summary: GlobalErosionSummary,
 }
 
 /// Executes [`erode_global`] on an immutable [`ErosionSnapshot`] without holding any session lock.
-pub fn execute_global_erosion(
-    snapshot: &ErosionSnapshot,
+pub(crate) fn execute_global_erosion(
+    mut snapshot: ErosionSnapshot,
     observer: &mut dyn ErosionObserver,
 ) -> Result<ErosionOutput, EngineError> {
-    let mut eroded_sculpted_m = snapshot.sculpted_m.clone();
     let summary = erode_global(
-        &mut eroded_sculpted_m,
+        &mut snapshot.sculpted_m,
         snapshot.sea_level_offset_m,
         &snapshot.config,
-        snapshot.rainfall_mm.as_ref(),
+        snapshot.weather.as_ref(),
         observer,
     )?;
     Ok(ErosionOutput {
-        eroded_sculpted_m,
+        eroded_sculpted_m: snapshot.sculpted_m,
         summary,
         terrain_revision: snapshot.terrain_revision,
     })
@@ -89,7 +116,7 @@ pub fn execute_global_erosion(
 
 /// Executes the full 5-stage climate, classification, and hydrology simulation on an immutable
 /// [`SimulationSnapshot`] without holding any shared state lock.
-pub fn execute_simulation(
+pub(crate) fn execute_simulation(
     snapshot: &SimulationSnapshot,
     observer: &mut dyn SimObserver,
 ) -> Result<SimulationOutput, EngineError> {

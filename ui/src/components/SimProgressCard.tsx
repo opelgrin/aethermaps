@@ -2,6 +2,7 @@ import { memo, useEffect, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 
 import type { SimProgress, SimStage } from "../bridge";
+import { ProgressBar } from "./ui/ProgressBar";
 
 /** Delay before the card appears, so that quick runs don't flash it. */
 const SHOW_DELAY_MS = 300;
@@ -50,18 +51,8 @@ export const SimProgressCard = memo(function SimProgressCard({ progress }: SimPr
         </span>
         <span className="font-mono text-[10px] text-ink-muted tabular-nums">{percent}%</span>
       </div>
-      <div
-        role="progressbar"
-        aria-label="Simulation progress"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-        className="mt-1.5 h-1 overflow-hidden rounded-full bg-sunken"
-      >
-        <div
-          className="h-full rounded-full bg-brass transition-[width] duration-300"
-          style={{ width: `${percent}%` }}
-        />
+      <div className="mt-1.5">
+        <ProgressBar label="Simulation progress" percent={percent} />
       </div>
       {/* Non-breaking space keeps the card height steady before the first stage arrives. */}
       <div className="mt-1 text-[10px] text-ink-subtle">

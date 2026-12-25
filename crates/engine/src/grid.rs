@@ -6,6 +6,8 @@ use crate::error::EngineError;
 
 /// Mean Earth radius in meters (`6,371 km`).
 pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
+/// The same radius in kilometers, for map distances.
+pub(crate) const EARTH_RADIUS_KM: f64 = EARTH_RADIUS_M * 1.0e-3;
 
 /// Earth sidereal rotation rate `Ω` (`rad/s`).
 pub(crate) const EARTH_OMEGA_RAD_PER_S: f64 = 7.292_115e-5;

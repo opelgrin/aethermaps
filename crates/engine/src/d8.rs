@@ -1,9 +1,6 @@
 //! D8 grid topology shared by river routing and erosion: wrapped neighbors, spherical step
 //! distances, and the Priority-Flood queue.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use crate::grid::Grid;
 
 /// 8-connected D8 neighbor offsets `(dx, dy)` in clockwise order starting from North.
@@ -19,6 +16,22 @@ pub const D8_OFFSETS: [(isize, isize); 8] = [
     (-1, 0),  // 6: W
     (-1, -1), // 7: NW
 ];
+
+/// Spherical step distances (`m`) to each of the 8 D8 neighbors for one row.
+pub(crate) fn d8_row_distances(dx_row: f64, dx_north: f64, dx_south: f64, dy_m: f64) -> [f64; 8] {
+    let diag_n = dx_north.hypot(dy_m);
+    let diag_s = dx_south.hypot(dy_m);
+    [
+        dy_m,   // 0: N
+        diag_n, // 1: NE
+        dx_row, // 2: E
+        diag_s, // 3: SE
+        dy_m,   // 4: S
+        diag_s, // 5: SW
+        dx_row, // 6: W
+        diag_n, // 7: NW
+    ]
+}
 
 /// Precomputed spherical step distances (`m`) to each of the 8 D8 neighbors, per row.
 pub(crate) fn precompute_row_d8_distances<T>(grid: &Grid<T>) -> Vec<[f64; 8]> {
@@ -37,18 +50,7 @@ pub(crate) fn precompute_row_d8_distances<T>(grid: &Grid<T>) -> Vec<[f64; 8]> {
             } else {
                 dx_row
             };
-            let diag_n = dx_n.hypot(dy_m);
-            let diag_s = dx_s.hypot(dy_m);
-            [
-                dy_m,   // 0: N
-                diag_n, // 1: NE
-                dx_row, // 2: E
-                diag_s, // 3: SE
-                dy_m,   // 4: S
-                diag_s, // 5: SW
-                dx_row, // 6: W
-                diag_n, // 7: NW
-            ]
+            d8_row_distances(dx_row, dx_n, dx_s, dy_m)
         })
         .collect()
 }
@@ -157,21 +159,69 @@ impl FloodEntry {
     }
 }
 
-/// Priority-Flood min-queue: pops the lowest cell first, and the lowest index among equals.
+/// Priority-Flood 4-ary min-queue: pops the lowest cell first, and the lowest index among equals.
+///
+/// A 4-ary heap halves tree depth and improves cache locality over a binary heap when routing
+/// millions of cells at `4096×2048`.
 #[derive(Debug, Default)]
-pub(crate) struct FloodQueue(BinaryHeap<Reverse<FloodEntry>>);
+pub(crate) struct FloodQueue(Vec<u64>);
 
 impl FloodQueue {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
     pub(crate) fn push(&mut self, elev_m: f32, idx: u32) {
-        self.0.push(Reverse(FloodEntry::new(elev_m, idx)));
+        let entry = FloodEntry::new(elev_m, idx).0;
+        let mut i = self.0.len();
+        self.0.push(entry);
+        while i > 0 {
+            let parent = (i - 1) >> 2;
+            let parent_val = self.0[parent];
+            if entry >= parent_val {
+                break;
+            }
+            self.0[i] = parent_val;
+            i = parent;
+        }
+        self.0[i] = entry;
     }
 
     /// Removes and returns the lowest `(elev_m, idx)`.
+    #[inline]
     pub(crate) fn pop(&mut self) -> Option<(f32, u32)> {
-        self.0.pop().map(|Reverse(entry)| entry.unpack())
+        let top = *self.0.first()?;
+        let last = self.0.pop()?;
+        let len = self.0.len();
+        if len > 0 {
+            let mut i = 0;
+            loop {
+                let first = (i << 2) + 1;
+                if first >= len {
+                    break;
+                }
+                let end = (first + 4).min(len);
+                let mut best = first;
+                let mut best_val = self.0[first];
+                for (offset, &v) in self.0[first + 1..end].iter().enumerate() {
+                    if v < best_val {
+                        best = first + 1 + offset;
+                        best_val = v;
+                    }
+                }
+                if last <= best_val {
+                    break;
+                }
+                self.0[i] = best_val;
+                i = best;
+            }
+            self.0[i] = last;
+        }
+        Some(FloodEntry(top).unpack())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }

@@ -210,6 +210,7 @@ Earth reference validation stays anchored at the default `180×90` sim grid (`fi
 ### IPC & State Ownership
 - **Rust (`src-tauri`)** owns the authoritative `WorldState` (edit elevation buffer, brush undo stack, planetary params, simulation cache, downscaled layer cache, hydrology graph).
 - **Binary IPC (never JSON for grids):** Map rasters transfer as raw `Float32Array` / `Uint8Array` bytes via Tauri raw binary `Response` (or custom `aether://` asset protocol). Metadata, brush strokes, and point queries use small typed JSON commands.
+- **World creation:** New worlds are generated without holding the session lock, with progress events (named stage, `step`, `fraction`, `message`). The open project stays usable and is replaced only when the new world is complete, so cancelling or a failure leaves it untouched. Opening or importing another project cancels a running build.
 - **Background execution:** Simulation and hydrology run on a dedicated Rust worker thread (`rayon` internally for multi-core speed) emitting progress events (`stage`, `fraction`, `message`) with cancellation support if the user edits terrain mid-run.
 
 ### TypeScript `EngineBridge` Abstraction
@@ -237,7 +238,7 @@ export interface EngineBridge {
 - **3D Globe Preview Toggle:** Read-only spherical mesh in WebGL2 reusing the **exact same GPU textures** (orbit camera to inspect poles, ocean connectivity, and global circulation without equirectangular distortion).
 
 ### Terrain Sculpting & Project Format
-- **Starting states:** Blank Ocean, Procedural Generator (FBM + ridged multifractal mountain chains, deterministic seed), or 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry).
+- **Starting states:** Blank Ocean, Procedural Generator (FBM + ridged multifractal mountain chains, deterministic seed), Plate Tectonics (beta: plates, crust history, uplift, and river erosion, with a live layout preview), or 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry).
 - **6 Core Brushes:** `Raise`, `Lower`, `Set Altitude`, `Flatten / Plateau`, `Smooth`, `Mountain Ridge` (directional/ridged noise stamp). Configurable radius, falloff curve, strength, and optional land-only/ocean-only lock. Snapshot/tile-based Undo/Redo stack (≥ 50 steps).
 - **Inspection UI:** Map-first layout (collapsible left tool/param sidebar, collapsible right inspector/legend, bottom 12-month timeline scrubber). Hover readout (`lat, lon, altitude, active layer value`); click-pin opens an **annual climograph** (Walter-Lieth temperature curve + monthly precip bars + Köppen/Biome badge + elevation/river readout).
 - **Project File (`.aether`):** Zip archive containing `manifest.json` (schema version, `engine_id`/`engine_version`, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).

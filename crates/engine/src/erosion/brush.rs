@@ -1,41 +1,13 @@
 //! Interactive spherical erosion brush: local hydraulic droplet incision and thermal talus creep.
 
-use crate::d8::D8_OFFSETS;
-use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::d8::{D8_OFFSETS, d8_row_distances};
+use crate::grid::{EARTH_RADIUS_KM, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::noise::{SPLITMIX64_STEP, SplitMix64};
 use crate::sculpt::{BrushLock, MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
 use super::config::{
-    BRUSH_COAST_TAPER_M, EARTH_RADIUS_KM, ErosionBrushMode, ErosionBrushParams, MAX_THERMAL_RATE,
-    MIN_COAST_LAND_M,
+    BRUSH_COAST_TAPER_M, ErosionBrushMode, ErosionBrushParams, MAX_THERMAL_RATE, MIN_COAST_LAND_M,
 };
-
-/// Fast deterministic `SplitMix64` PRNG for repeatable hydraulic brush droplets.
-#[derive(Debug, Clone, Copy)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    #[inline]
-    const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform `f64` in `[0.0, 1.0)`.
-    #[inline]
-    fn next_f64(&mut self) -> f64 {
-        const INV: f64 = 1.0 / ((1_u64 << 53) as f64);
-        ((self.next_u64() >> 11) as f64) * INV
-    }
-}
 
 /// Contiguous `±180°`-wrapped local patch with spherical weights and metric steps.
 struct BrushPatch {
@@ -488,7 +460,7 @@ fn run_brush_droplets(patch: &mut BrushPatch, params: ErosionBrushParams) {
         reason = "quantized lat/lon degrees fit trivially in i64"
     )]
     let lon_q = (params.lon_deg * 1_000.0).round() as i64;
-    let mixed_seed = params.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mixed_seed = params.seed.wrapping_mul(SPLITMIX64_STEP)
         ^ lat_q.cast_unsigned().wrapping_mul(0xBF58_476D_1CE4_E5B9)
         ^ lon_q.cast_unsigned().wrapping_mul(0x94D0_49BB_1331_11EB);
     let mut rng = SplitMix64::new(mixed_seed);
@@ -531,11 +503,8 @@ fn run_brush_thermal(patch: &mut BrushPatch, talus_tan: f64, rate: f64, iteratio
         return;
     }
     let coeff = rate / 8.0;
-    let mut src = vec![0.0_f32; pw * ph];
-
-    for _ in 0..iterations {
-        src.copy_from_slice(&patch.eff);
-        for ly in 0..ph {
+    let row_dists: Vec<[f64; 8]> = (0..ph)
+        .map(|ly| {
             let dx_row = patch.row_dx_m[ly];
             let dx_n = if ly > 0 {
                 f64::midpoint(dx_row, patch.row_dx_m[ly - 1])
@@ -547,16 +516,14 @@ fn run_brush_thermal(patch: &mut BrushPatch, talus_tan: f64, rate: f64, iteratio
             } else {
                 dx_row
             };
-            let dists = [
-                patch.dy_m,
-                dx_n.hypot(patch.dy_m),
-                dx_row,
-                dx_s.hypot(patch.dy_m),
-                patch.dy_m,
-                dx_s.hypot(patch.dy_m),
-                dx_row,
-                dx_n.hypot(patch.dy_m),
-            ];
+            d8_row_distances(dx_row, dx_n, dx_s, patch.dy_m)
+        })
+        .collect();
+    let mut src = vec![0.0_f32; pw * ph];
+
+    for _ in 0..iterations {
+        src.copy_from_slice(&patch.eff);
+        for (ly, dists) in row_dists.iter().enumerate() {
             let row_off = ly * pw;
 
             for lx in 0..pw {

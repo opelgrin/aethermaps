@@ -26,7 +26,8 @@ test.describe("Metric & Imperial Display Units", () => {
     // The shared dev server may still have the previous test’s simulated timeline.
     const created = page.waitForResponse("**/api/world/new");
     await page.getByTestId("welcome-sample-cordillera").click();
-    await created;
+    // The response streams progress; it ends once the new world is in place.
+    await (await created).finished();
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome", { timeout: 30_000 });
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
 

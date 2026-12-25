@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { DEFAULT_GLOBAL_EROSION_CONFIG, DEFAULT_PLANET_PARAMS } from "../bridge";
+import { BridgeError, DEFAULT_GLOBAL_EROSION_CONFIG, DEFAULT_PLANET_PARAMS } from "../bridge";
 import type {
   EngineBridge,
   ErosionRunResult,
@@ -65,6 +65,7 @@ function createBridge() {
       Promise.resolve({ min_discharge_m3ps: 0, max_discharge_m3ps: 0, polylines: [] }),
     ),
     createWorld: vi.fn(() => Promise.resolve({ ...META, name: "Replacement" })),
+    cancelCreateWorld: vi.fn(() => Promise.resolve()),
     confirmDiscardChanges: vi.fn(() => Promise.resolve(true)),
     setPlanetParams: vi.fn<EngineBridge["setPlanetParams"]>(() => Promise.resolve(META)),
     runSimulation: vi.fn(() => deferred<SimSummary>().promise),
@@ -197,5 +198,43 @@ describe("useWorldSession engine runs with a pending parameter edit", () => {
     await act(async () => void erode());
     await act(async () => createWorld(true));
     expect(bridge.runSimulation).toHaveBeenCalledTimes(1);
+  });
+
+  it("auto-simulates a new world once the old simulation has been stopped", async () => {
+    const old = deferred<SimSummary>();
+    bridge.runSimulation.mockReturnValueOnce(old.promise);
+    await act(async () => void simulate());
+    await act(async () => void createWorld(true));
+    expect(session.meta?.name).toBe("Replacement");
+    expect(bridge.runSimulation).toHaveBeenCalledTimes(1);
+
+    await act(async () => old.reject(new BridgeError("cancelled", "superseded")));
+    expect(bridge.runSimulation).toHaveBeenCalledTimes(2);
+    expect(session.errorMessage).toBeNull();
+  });
+
+  it("keeps the open world and its simulation when world creation is cancelled", async () => {
+    const old = deferred<SimSummary>();
+    bridge.runSimulation.mockReturnValueOnce(old.promise);
+    await act(async () => void simulate());
+    const build = deferred<WorldMeta>();
+    bridge.createWorld.mockReturnValueOnce(build.promise);
+
+    let failure: unknown = null;
+    await act(async () => {
+      void createWorld(true).catch((err: unknown) => {
+        failure = err;
+      });
+    });
+    expect(session.creatingWorld).toBe(true);
+    await act(async () => session.handleCancelCreateWorld());
+    expect(bridge.cancelCreateWorld).toHaveBeenCalledTimes(1);
+    await act(async () => build.reject(new BridgeError("cancelled", "cancelled")));
+
+    expect(failure).toBeInstanceOf(BridgeError);
+    expect(session.creatingWorld).toBe(false);
+    expect(session.meta?.name).toBe("Cordillera");
+    expect(session.simRunning).toBe(true);
+    expect(session.errorMessage).toBeNull();
   });
 });

@@ -11,6 +11,10 @@ export const SEA_ICE_THRESHOLD_C = -1.75;
 export const DISCHARGE_LOG10_MAX = 5.2;
 export const PRECIP_MONTHLY_SCALE = 12;
 export const RUNOFF_PRECIP_SCALE = 1.5;
+/** Plate layout preview: colour and share of water over plates, and share of black on coasts. */
+export const PLATE_SEA_RGB: Rgb = [14, 24, 44];
+export const PLATE_SEA_BLEND = 0.55;
+export const LAYOUT_COAST_BLEND = 0.6;
 
 export const OCEAN_TINT_STOPS: readonly Stop[] = [
   [-6000, [11, 27, 56]],
@@ -158,6 +162,51 @@ export const ZONE_COLORS: readonly Rgb[] = [
   [42, 118, 138], // 12
   [168, 176, 184], // 13
   [236, 242, 248], // 14
+];
+
+/** Plate layout preview colours, in engine order. */
+export const PROVINCE_COLORS: readonly Rgb[] = [
+  [22, 48, 92], // 0
+  [168, 200, 150], // 1
+  [206, 120, 128], // 2
+  [214, 204, 150], // 3
+  [240, 230, 176], // 4
+  [150, 112, 84], // 5
+  [190, 156, 96], // 6
+  [226, 92, 48], // 7
+  [96, 60, 68], // 8
+  [138, 98, 128], // 9
+  [142, 186, 104], // 10
+  [232, 64, 92], // 11
+];
+
+/** Plate layout preview colours, in engine order. */
+export const PLATE_COLORS: readonly Rgb[] = [
+  [214, 120, 92], // 0
+  [108, 168, 214], // 1
+  [150, 190, 96], // 2
+  [206, 170, 84], // 3
+  [156, 122, 200], // 4
+  [92, 186, 166], // 5
+  [214, 134, 178], // 6
+  [170, 150, 124], // 7
+  [82, 120, 190], // 8
+  [78, 150, 110], // 9
+  [150, 92, 110], // 10
+  [120, 130, 74], // 11
+  [70, 150, 180], // 12
+  [180, 104, 60], // 13
+  [120, 96, 160], // 14
+  [96, 110, 130], // 15
+  [186, 186, 130], // 16
+  [140, 70, 80], // 17
+];
+
+/** Plate layout preview colours, in engine order. */
+export const BOUNDARY_COLORS: readonly Rgb[] = [
+  [255, 214, 92], // 0
+  [255, 76, 76], // 1
+  [226, 232, 240], // 2
 ];
 
 /** Engine-evaluated `[input, rgb]` pairs; `colorscales.test.ts` checks the UI sampler against them. */

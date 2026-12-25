@@ -25,8 +25,10 @@ pub mod sculpt;
 pub mod session;
 mod solar;
 pub mod spherical_pde;
+pub mod tectonics;
 pub mod terrain;
 mod water_balance;
+pub mod world_build;
 pub mod world_state;
 
 pub use classification::{
@@ -52,8 +54,8 @@ pub use edit_products::{
 };
 pub use elevation::WorldElevation;
 pub use erosion::{
-    ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, GlobalErosionConfig,
-    GlobalErosionSummary, NoopErosionObserver, erode_global,
+    ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, ErosionWeather,
+    GlobalErosionConfig, GlobalErosionSummary, NoopErosionObserver, erode_global,
 };
 pub use error::{CODE_BAD_REQUEST, CODE_INTERNAL, CODE_NOT_FOUND, EngineError, ErrorPayload};
 pub use export::{
@@ -88,11 +90,13 @@ pub use spherical_pde::{
 pub use terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
+pub use world_build::{
+    NoopWorldBuildObserver, WorldBuildObserver, WorldBuildProgress, WorldBuildStage,
+};
 pub use world_state::{
-    CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot, LAYER_WIRE_HEADER_BYTES,
-    LayerId, NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, SimulationOutput,
-    SimulationSnapshot, TerrainPreviewRequest, WorldMeta, WorldState, execute_global_erosion,
-    execute_simulation, generate_terrain_preview_wire,
+    CellClimateReport, ErosionRunResult, LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest,
+    NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, TerrainPreviewRequest, WorldMeta,
+    WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

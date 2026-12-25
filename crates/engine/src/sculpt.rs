@@ -12,13 +12,11 @@ use serde::{Deserialize, Serialize};
 use crate::erosion::{ErosionBrushMode, ErosionBrushParams, apply_erosion_brush};
 use crate::error::EngineError;
 use crate::grid::{
-    EARTH_RADIUS_M, Grid, extend_f32_slice_le_bytes, lat_deg_for_row, lon_deg_for_col, to_f32,
+    EARTH_RADIUS_KM, Grid, extend_f32_slice_le_bytes, lat_deg_for_row, lon_deg_for_col, to_f32,
     wrap_lon_deg,
 };
 use crate::noise::SphericalNoise;
 
-/// Earth radius in kilometers for brush radius math.
-const EARTH_RADIUS_KM: f64 = EARTH_RADIUS_M * 1.0e-3;
 /// Minimum allowed sculpted elevation (`m`).
 pub const MIN_SCULPT_ELEVATION_M: f32 = -9_500.0;
 /// Maximum allowed sculpted elevation (`m`).
