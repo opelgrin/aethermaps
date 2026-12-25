@@ -7,7 +7,8 @@ use crate::params::PlanetParams;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
 use super::forcing::{
-    budyko_recycle_fraction, relative_humidity_condensation_factor, split_recycling_rates,
+    budyko_recycle_fraction, local_condensation_rate, relative_humidity_condensation_factor,
+    split_recycling_rates,
 };
 use super::orography::{OrographicFields, downscale_orographic_precip_month_mm};
 
@@ -289,13 +290,13 @@ fn split_recycling_rates_satisfies_m_matrix_floor_without_land_convergence_infla
     for &gamma_base in &[2.0e-7, 1.5e-6, 5.0e-6] {
         for &conv in &[0.0, 5.0e-7, 3.0e-6, 1.0e-5] {
             let (net_ocean, rec_ocean) =
-                split_recycling_rates(gamma_base, 1.0, conv, conv, 0.0, conv_gain);
+                split_recycling_rates(gamma_base, conv, conv, 0.0, conv_gain);
             assert_eq!(rec_ocean, 0.0);
             let tot_ocean = net_ocean + rec_ocean;
 
             for &r in &[0.2, 0.5, 0.72] {
                 let (net_land, rec_land) =
-                    split_recycling_rates(gamma_base, 1.0, conv, conv, r, conv_gain);
+                    split_recycling_rates(gamma_base, conv, conv, r, conv_gain);
                 let floor = conv * 1.05 + 1.0e-7;
                 assert!(
                     net_land >= floor - 1.0e-18,
@@ -442,6 +443,25 @@ fn narrow_sculpted_ridge_casts_smooth_non_striped_rain_shadow() {
         max_echo_dip < 150.0 * 0.04,
         "detected discrete-ray echo stripes in downwind rain shadow: max_echo_dip={max_echo_dip:.1} mm"
     );
+}
+
+#[test]
+fn humid_air_never_condenses_more_than_saturated_ascent_on_slopes() {
+    let gamma_orog = 1.0e-5;
+    let slope_rate = |rh| {
+        let rh_factor = relative_humidity_condensation_factor(rh * 20.0, 20.0);
+        local_condensation_rate(0.0, gamma_orog, rh_factor)
+    };
+    let mut previous = 0.0;
+    for rh in [0.1, 0.3, 0.55, 0.8, 1.0, 1.5] {
+        let rate = slope_rate(rh);
+        assert!(
+            rate >= previous && rate <= gamma_orog,
+            "slope rainout {rate} at RH {rh} exceeds the saturated rate {gamma_orog}"
+        );
+        previous = rate;
+    }
+    assert!(slope_rate(0.2) < 0.5 * gamma_orog, "dry air rains out less");
 }
 
 #[test]
