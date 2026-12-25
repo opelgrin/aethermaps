@@ -19,6 +19,11 @@ const PLATFORM_CRUST_KM: f64 = 34.0;
 const SHELF_BREAK_CRUST_KM: f64 = 28.5;
 /// Extra thickness of bare ancient shields (`km`).
 const SHIELD_KM: f64 = 2.2;
+/// Unevenness of inland crust that nothing disturbed since the shields formed, relative to worked
+/// crust. Such crust has cooled and lies under level sediment.
+const UNDISTURBED_UNEVENNESS: f64 = 0.35;
+/// Broad upwarp or sag from which crust counts as fully worked (`km`).
+const FULL_WARP_KM: f64 = 4.0;
 /// Thickness added by a mature arc (`km`).
 const ARC_KM: f64 = 19.0;
 /// Thickness added by a single large volcano (`km`).
@@ -157,6 +162,15 @@ struct Interior {
     age_ma: f64,
 }
 
+impl Interior {
+    /// Natural unevenness of the crust, `1.0` where belts, rifts, or warping worked all of it.
+    fn unevenness(&self) -> f64 {
+        let warped = (self.upland + self.sag) / FULL_WARP_KM;
+        let worked = (self.ancient + self.rift + warped).min(1.0);
+        UNDISTURBED_UNEVENNESS + (1.0 - UNDISTURBED_UNEVENNESS) * worked
+    }
+}
+
 /// `1.0` at zero distance, smoothly reaching `0.0` at `reach`.
 fn bump(distance: f64, reach: f64) -> f64 {
     let s = 1.0 - (distance / reach).powi(2);
@@ -247,10 +261,12 @@ impl CrustColumn {
         let s = margin_rad / taper;
         let slope = smoothstep(0.0, 0.28, s);
         let shelf = smoothstep(0.12, 1.0, s);
+        // Margins were stretched and broken when the ocean opened, so only inland crust is calm.
+        let unevenness = 1.0 - shelf * (1.0 - interior.unevenness());
         let thickness_km = OCEANIC_CRUST_KM
             + (SHELF_BREAK_CRUST_KM - OCEANIC_CRUST_KM) * slope
             + (interior.thickness_km - SHELF_BREAK_CRUST_KM) * shelf
-            + irregularity_km * slope * (1.0 - 0.35 * shelf);
+            + irregularity_km * unevenness * slope * (1.0 - 0.35 * shelf);
         Column {
             thickness_km,
             continental: slope,

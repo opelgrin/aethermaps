@@ -247,6 +247,37 @@ fn continents_have_varied_interiors() {
     }
 }
 
+/// Typical thickness (`km`) of the crust's bumps below about 1000 km wide in `province`.
+fn unevenness_km(world: &TectonicWorld, province: Province) -> f64 {
+    const BROAD: f64 = 0.16;
+    const POINTS: u32 = 40_000;
+    let mut rng = Rng::new(1, 0x6275_6d70);
+    let (mut sum, mut count) = (0.0, 0.0);
+    for _ in 0..POINTS {
+        let p = rng.point();
+        let fine = world.sample(p, FINE);
+        if fine.province == province {
+            sum += (fine.thickness_km - world.sample(p, BROAD).thickness_km).powi(2);
+            count += 1.0;
+        }
+    }
+    (sum / f64::max(count, 1.0)).sqrt()
+}
+
+#[test]
+fn undisturbed_plains_are_calmer_than_worn_mountain_belts() {
+    for archetype in Archetype::ALL {
+        let world = world(archetype, 1);
+        let shield = unevenness_km(&world, Province::Shield);
+        let belt = unevenness_km(&world, Province::AncientRange);
+        assert!(shield > 0.0, "{archetype:?} has perfectly smooth shields");
+        assert!(
+            shield < 0.4 * belt,
+            "{archetype:?}: shields vary by {shield} km, old belts by {belt} km"
+        );
+    }
+}
+
 #[test]
 fn every_corner_of_the_controls_works() {
     let base = Archetype::Dispersed.params();
