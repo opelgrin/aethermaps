@@ -149,6 +149,7 @@ export function buildStreamlineGeometry(
 }
 
 interface TracePoint {
+  /** Unwrapped longitude: continuous along the trace, so it may run past ±180°. */
   lon: number;
   lat: number;
   speed: number;
@@ -179,7 +180,7 @@ function integrateStreamline(
 
     // RK2 midpoint step in geographic degrees with spherical 1/cos(lat) longitude scaling
     const cos1 = Math.max(Math.cos(lat * DEG_TO_RAD), 0.18);
-    const midLon = wrapLonDeg(lon + ((u1 / s1) * stepDeg * 0.5) / cos1);
+    const midLon = lon + ((u1 / s1) * stepDeg * 0.5) / cos1;
     const midLat = Math.max(-85, Math.min(85, lat + (v1 / s1) * stepDeg * 0.5));
 
     const [u2, v2] = sampleVectorBilinear(uGrid, vGrid, width, height, midLat, midLon);
@@ -189,7 +190,7 @@ function integrateStreamline(
     }
 
     const cos2 = Math.max(Math.cos(midLat * DEG_TO_RAD), 0.18);
-    const nextLon = wrapLonDeg(lon + ((u2 / s2) * stepDeg) / cos2);
+    const nextLon = lon + ((u2 / s2) * stepDeg) / cos2;
     const nextLat = Math.max(-86, Math.min(86, lat + (v2 / s2) * stepDeg));
 
     if (Math.abs(nextLat) >= 85.8) {
@@ -214,8 +215,6 @@ function emitStreamlineSegments(
     const a = trace[i];
     const b = trace[i + 1];
     if (!a || !b) continue;
-    // Skip antimeridian jump cleanly
-    if (Math.abs(b.lon - a.lon) > 180) continue;
 
     const fracA = i / (n - 1);
     const fracB = (i + 1) / (n - 1);
@@ -251,7 +250,7 @@ function emitStreamlineSegments(
   // Add a crisp arrowhead triangle at the streamline tip
   const tail = trace[n - 2];
   const tip = trace[n - 1];
-  if (tail && tip && Math.abs(tip.lon - tail.lon) < 180) {
+  if (tail && tip) {
     const tan = normalizedTangent(tail.lon, tail.lat, tip.lon, tip.lat);
     const perp = computePerpDeg(tan[0], tan[1], tip.lat);
     const cosTip = Math.max(Math.cos(tip.lat * DEG_TO_RAD), 0.25);
