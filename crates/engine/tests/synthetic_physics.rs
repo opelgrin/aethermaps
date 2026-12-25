@@ -10,9 +10,9 @@
 //! world following the guidelines in `docs/TESTING.md`.
 
 use aether_engine::{
-    Climate25dConfig, Grid, LakeKind, NoopObserver, PlanetParams, SimConfig, WorldElevation,
-    WorldSimOptions, WorldSimulation, compute_edit_products, lat_deg_for_row, lon_deg_for_col,
-    resolve_climate_with_lakes, simulate_climate, simulate_world,
+    Biome, Climate25dConfig, Grid, KoppenClass, LakeKind, NoopObserver, PlanetParams, SimConfig,
+    WorldElevation, WorldSimOptions, WorldSimulation, compute_edit_products, lat_deg_for_row,
+    lon_deg_for_col, resolve_climate_with_lakes, simulate_climate, simulate_world,
 };
 
 fn build_aqua_planet(w: usize, h: usize) -> WorldElevation {
@@ -504,5 +504,84 @@ fn a_second_lake_feedback_pass_changes_little() {
     assert!(
         first > 0.0 && second.abs() < 0.4 * first,
         "lake feedback should converge: evaporation {evap_m3ps:.0?} m3/s"
+    );
+}
+
+#[test]
+fn equatorial_highland_has_no_hemisphere_seam_or_spurious_mediterranean_biome() {
+    // Asymmetric continent extending further north (-18°..+45° lat) with a uniform 2400 m
+    // highland plateau across the equator (-6°..+6° lat, -25°..+25° lon). The northern landmass
+    // shifts the ITCZ unevenly between solstices; a latitude-gated summer rule would flip Cw <-> Cs
+    // across y = h/2 - 1 vs y = h/2 and paint a straight Mediterranean band south of the equator.
+    let (w, h) = (128, 64);
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if !(-18.0..=45.0).contains(&lat) || !(-45.0..=45.0).contains(&lon) {
+            return -3_500.0_f32;
+        }
+        if (-6.0..=6.0).contains(&lat) && (-25.0..=25.0).contains(&lon) {
+            2_400.0_f32
+        } else {
+            250.0_f32
+        }
+    })
+    .expect("valid equatorial highland dimensions");
+    let world = WorldElevation::new(grid).expect("finite equatorial highland grid");
+    let params = PlanetParams::default();
+    let sim =
+        simulate_climate(&world, &params, &SimConfig::new(90, 45), &mut NoopObserver).unwrap();
+    let eff = world.effective_grid(params.sea_level_offset_m);
+    let cls = compute_edit_products(&sim, &eff, &params)
+        .unwrap()
+        .classification;
+
+    let y_n = h / 2 - 1;
+    let y_s = h / 2;
+    let mut plateau_cols = 0_usize;
+    let mut temperate_cols = 0_usize;
+    for x in 0..w {
+        let lon = eff.lon_deg(x);
+        if !(-22.0..=22.0).contains(&lon) {
+            continue;
+        }
+        plateau_cols += 1;
+        let kn = KoppenClass::from_id(*cls.koppen.get(x, y_n)).unwrap();
+        let ks = KoppenClass::from_id(*cls.koppen.get(x, y_s)).unwrap();
+        let bn = Biome::from_id(*cls.biome.get(x, y_n)).unwrap();
+        let bs = Biome::from_id(*cls.biome.get(x, y_s)).unwrap();
+        if matches!(
+            kn,
+            KoppenClass::Csa
+                | KoppenClass::Csb
+                | KoppenClass::Csc
+                | KoppenClass::Cwa
+                | KoppenClass::Cwb
+                | KoppenClass::Cwc
+                | KoppenClass::Cfa
+                | KoppenClass::Cfb
+                | KoppenClass::Cfc
+        ) {
+            temperate_cols += 1;
+        }
+        assert_ne!(
+            bn,
+            Biome::Mediterranean,
+            "spurious equatorial Mediterranean north of equator at lon={lon:.1} (K={kn:?})"
+        );
+        assert_ne!(
+            bs,
+            Biome::Mediterranean,
+            "spurious equatorial Mediterranean south of equator at lon={lon:.1} (K={ks:?})"
+        );
+        assert_eq!(
+            bn, bs,
+            "unexpected biome split across lat=0° on uniform equatorial highland at lon={lon:.1}"
+        );
+    }
+    assert!(plateau_cols > 10);
+    assert!(
+        temperate_cols > 5,
+        "expected temperate (Group C) highland cells on the 2400 m equatorial plateau, got {temperate_cols}/{plateau_cols}"
     );
 }

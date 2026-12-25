@@ -614,6 +614,58 @@ pub struct KoppenAgreement {
     pub tolerant_koppen_cell_frac: f64,
 }
 
+/// Minimum temperature excess (`°C`) of the driest summer month over the wettest winter month
+/// required for a `Cs*` climate to classify as ecological [`Biome::Mediterranean`].
+///
+/// Ecological Mediterranean chaparral requires genuine warm-dry / cool-wet seasonality (even
+/// mild coastal regimes like San Francisco, Valparaíso, or Cape Town have `+6` to `+10 °C`;
+/// Seville exceeds `+15 °C`). Isothermal or bimodal equatorial highlands — where equinoxes are
+/// warm and wet while solstices are cool and dry — have near-zero or negative contrast and
+/// support montane forest rather than Mediterranean scrub.
+const MEDITERRANEAN_MIN_DRY_WARMTH_C: f32 = 2.0;
+
+/// Per-half-year temperature and precipitation summary (`AMJJAS` or `ONDJFM`).
+#[derive(Debug, Clone, Copy)]
+struct HalfYearStats {
+    t_sum: f32,
+    p_sum: f32,
+    p_min: f32,
+    p_max: f32,
+    /// Temperature (`°C`) of the driest month in this half-year.
+    t_at_p_min: f32,
+    /// Temperature (`°C`) of the wettest month in this half-year.
+    t_at_p_max: f32,
+}
+
+impl Default for HalfYearStats {
+    fn default() -> Self {
+        Self {
+            t_sum: 0.0,
+            p_sum: 0.0,
+            p_min: f32::INFINITY,
+            p_max: f32::NEG_INFINITY,
+            t_at_p_min: 0.0,
+            t_at_p_max: 0.0,
+        }
+    }
+}
+
+impl HalfYearStats {
+    #[inline]
+    fn push(&mut self, temp_c: f32, precip_mm: f32) {
+        self.t_sum += temp_c;
+        self.p_sum += precip_mm;
+        if precip_mm < self.p_min {
+            self.p_min = precip_mm;
+            self.t_at_p_min = temp_c;
+        }
+        if precip_mm > self.p_max {
+            self.p_max = precip_mm;
+            self.t_at_p_max = temp_c;
+        }
+    }
+}
+
 /// Compact per-cell seasonal climate summary accumulated across 12 monthly passes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SeasonalStats {
@@ -623,12 +675,10 @@ pub(crate) struct SeasonalStats {
     months_ge_10c: u8,
     p_total: f32,
     p_min: f32,
-    p_summer: f32,
-    p_winter: f32,
-    p_sdry: f32,
-    p_swet: f32,
-    p_wdry: f32,
-    p_wwet: f32,
+    /// April–September (`months 3..=8`).
+    amjjas: HalfYearStats,
+    /// October–March (`months 0..=2` and `9..=11`).
+    ondjfm: HalfYearStats,
 }
 
 impl Default for SeasonalStats {
@@ -640,19 +690,15 @@ impl Default for SeasonalStats {
             months_ge_10c: 0,
             p_total: 0.0,
             p_min: f32::INFINITY,
-            p_summer: 0.0,
-            p_winter: 0.0,
-            p_sdry: f32::INFINITY,
-            p_swet: 0.0,
-            p_wdry: f32::INFINITY,
-            p_wwet: 0.0,
+            amjjas: HalfYearStats::default(),
+            ondjfm: HalfYearStats::default(),
         }
     }
 }
 
 impl SeasonalStats {
     #[inline]
-    pub(crate) fn push_month(&mut self, temp_c: f32, precip_mm: f32, is_summer_half: bool) {
+    pub(crate) fn push_month(&mut self, month: usize, temp_c: f32, precip_mm: f32) {
         let p = precip_mm.max(0.0);
         self.t_sum += temp_c;
         self.t_min = self.t_min.min(temp_c);
@@ -662,14 +708,10 @@ impl SeasonalStats {
         }
         self.p_total += p;
         self.p_min = self.p_min.min(p);
-        if is_summer_half {
-            self.p_summer += p;
-            self.p_sdry = self.p_sdry.min(p);
-            self.p_swet = self.p_swet.max(p);
+        if (3..=8).contains(&month) {
+            self.amjjas.push(temp_c, p);
         } else {
-            self.p_winter += p;
-            self.p_wdry = self.p_wdry.min(p);
-            self.p_wwet = self.p_wwet.max(p);
+            self.ondjfm.push(temp_c, p);
         }
     }
 
@@ -677,34 +719,46 @@ impl SeasonalStats {
     fn mean_annual_temp_c(&self) -> f32 {
         self.t_sum / MONTHS_PER_YEAR as f32
     }
-}
 
-impl SeasonalStats {
-    /// Accumulates 12 monthly temperatures (`°C`) and precipitations (`mm/month`) at `lat_deg`.
-    fn from_months(
-        temps_c: &[f32; MONTHS_PER_YEAR],
-        precips_mm: &[f32; MONTHS_PER_YEAR],
-        lat_deg: f64,
-    ) -> Self {
+    /// Returns `(summer, winter)` following Peel et al. (2007):
+    /// summer is the warmer six-month period of `AMJJAS` (`3..=8`) and `ONDJFM` (`9..=11, 0..=2`).
+    #[inline]
+    fn summer_winter(&self) -> (HalfYearStats, HalfYearStats) {
+        if self.amjjas.t_sum >= self.ondjfm.t_sum {
+            (self.amjjas, self.ondjfm)
+        } else {
+            (self.ondjfm, self.amjjas)
+        }
+    }
+
+    /// Temperature excess (`°C`) of the driest summer month over the wettest winter month.
+    ///
+    /// Strongly positive in true Mediterranean regimes (warm dry summer, cool wet winter) and
+    /// near-zero or negative in isothermal/bimodal equatorial highlands (cool dry solstices,
+    /// warm wet equinoxes).
+    #[inline]
+    fn dry_summer_warmth_c(&self) -> f32 {
+        let (summer, winter) = self.summer_winter();
+        summer.t_at_p_min - winter.t_at_p_max
+    }
+
+    /// Accumulates 12 monthly temperatures (`°C`) and precipitations (`mm/month`).
+    fn from_months(temps_c: &[f32; MONTHS_PER_YEAR], precips_mm: &[f32; MONTHS_PER_YEAR]) -> Self {
         let mut stats = Self::default();
         for month in 0..MONTHS_PER_YEAR {
-            stats.push_month(
-                temps_c[month],
-                precips_mm[month],
-                is_summer_month(month, lat_deg),
-            );
+            stats.push_month(month, temps_c[month], precips_mm[month]);
         }
         stats
     }
 }
 
 /// Fills Köppen, zone, and biome rasters in parallel for a `w × h` grid, classifying every cell
-/// for which `stats_at(y, idx)` yields seasonal statistics (land) and leaving others `0` (ocean).
+/// for which `stats_at(idx)` yields seasonal statistics (land) and leaving others `0` (ocean).
 fn emit_classification_maps(
     w: usize,
     h: usize,
     elev_s: &[f32],
-    stats_at: impl Fn(usize, usize) -> Option<SeasonalStats> + Sync,
+    stats_at: impl Fn(usize) -> Option<SeasonalStats> + Sync,
 ) -> Result<ClassificationMaps, EngineError> {
     let n = w * h;
     let mut koppen_out = vec![0_u8; n];
@@ -720,7 +774,7 @@ fn emit_classification_maps(
             let row_off = y * w;
             for x in 0..w {
                 let idx = row_off + x;
-                let Some(stats) = stats_at(y, idx) else {
+                let Some(stats) = stats_at(idx) else {
                     continue;
                 };
                 let k = classify_koppen_from_stats(&stats);
@@ -738,51 +792,35 @@ fn emit_classification_maps(
     })
 }
 
-/// Returns `true` if `month` (`0..12`) falls in the local high-sun ("summer") half of the year.
-///
-/// Northern hemisphere (`lat_deg >= 0.0`): April–September (`3..=8`).
-/// Southern hemisphere (`lat_deg < 0.0`): October–March (`0..=2` and `9..=11`).
-#[inline]
-#[must_use]
-pub(crate) const fn is_summer_month(month: usize, lat_deg: f64) -> bool {
-    let nh_summer = month >= 3 && month <= 8;
-    if lat_deg >= 0.0 {
-        nh_summer
-    } else {
-        !nh_summer
-    }
-}
-
 /// Classifies a single land cell into its 30-class [`KoppenClass`] from 12 monthly temperatures
-/// (`°C`), 12 monthly precipitations (`mm/month`), and latitude (`deg`, for hemisphere season).
+/// (`°C`) and 12 monthly precipitations (`mm/month`).
 ///
-/// Follows the classic Köppen-Geiger / Peel et al. (2007) hierarchy (`E` → `B` → `A` → `C`/`D`)
-/// with the standard `-3 °C` temperate/continental (`C`/`D`) coldest-month boundary matching
+/// Follows the classic Köppen-Geiger / Peel et al. (2007) hierarchy (`E` → `B` → `A` → `C`/`D`),
+/// defining summer (winter) as the warmer (cooler) six-month period of `AMJJAS` and `ONDJFM` with
+/// the standard `-3 °C` temperate/continental (`C`/`D`) coldest-month boundary matching
 /// `fixtures/earth_koppen_180x90.png`.
 #[must_use]
 pub fn classify_koppen(
     temps_c: &[f32; MONTHS_PER_YEAR],
     precips_mm: &[f32; MONTHS_PER_YEAR],
-    lat_deg: f64,
 ) -> KoppenClass {
-    classify_koppen_from_stats(&SeasonalStats::from_months(temps_c, precips_mm, lat_deg))
+    classify_koppen_from_stats(&SeasonalStats::from_months(temps_c, precips_mm))
 }
 
 /// Classifies a single land cell into its 14-class ecological [`Biome`] from its [`KoppenClass`],
-/// 12 monthly temperatures (`°C`), 12 monthly precipitations (`mm/month`), latitude (`deg`), and
-/// effective elevation (`m`, `>= 0.0`).
+/// 12 monthly temperatures (`°C`), 12 monthly precipitations (`mm/month`), and effective elevation
+/// (`m`, `>= 0.0`).
 #[must_use]
 pub fn classify_biome(
     koppen: KoppenClass,
     temps_c: &[f32; MONTHS_PER_YEAR],
     precips_mm: &[f32; MONTHS_PER_YEAR],
-    lat_deg: f64,
     elev_m: f32,
 ) -> Biome {
     if matches!(koppen, KoppenClass::Ocean) || elev_m < 0.0 {
         return Biome::Ocean;
     }
-    let stats = SeasonalStats::from_months(temps_c, precips_mm, lat_deg);
+    let stats = SeasonalStats::from_months(temps_c, precips_mm);
     classify_biome_from_stats(koppen, &stats, elev_m)
 }
 
@@ -801,10 +839,12 @@ pub(crate) fn classify_koppen_from_stats(s: &SeasonalStats) -> KoppenClass {
         };
     }
 
+    let (summer, winter) = s.summer_winter();
+
     // 2. Group B — Arid (Peel/Beck precipitation threshold P_th in mm/yr)
-    let p_th = if map > 0.0 && s.p_summer >= 0.7 * map {
+    let p_th = if map > 0.0 && summer.p_sum >= 0.7 * map {
         20.0 * mat + 280.0
-    } else if map > 0.0 && s.p_winter >= 0.7 * map {
+    } else if map > 0.0 && winter.p_sum >= 0.7 * map {
         20.0 * mat
     } else {
         20.0 * mat + 140.0
@@ -836,11 +876,11 @@ pub(crate) fn classify_koppen_from_stats(s: &SeasonalStats) -> KoppenClass {
     let is_temperate = t_cold > -3.0;
 
     // Precipitation seasonality subtype (`s` dry summer, `w` dry winter, `f` without dry season)
-    let dry_summer = s.p_sdry < 40.0 && s.p_sdry < s.p_wwet / 3.0;
-    let dry_winter = s.p_wdry < s.p_swet / 10.0;
+    let dry_summer = summer.p_min < 40.0 && summer.p_min < winter.p_max / 3.0;
+    let dry_winter = winter.p_min < summer.p_max / 10.0;
     let precip_sub = match (dry_summer, dry_winter) {
         (true, true) => {
-            if s.p_winter >= s.p_summer {
+            if winter.p_sum >= summer.p_sum {
                 's'
             } else {
                 'w'
@@ -955,7 +995,7 @@ pub(crate) fn classify_biome_from_stats(
         | KoppenClass::Cfc
         | KoppenClass::Cwa
         | KoppenClass::Cwb
-        | KoppenClass::Cwc => classify_temperate_biome(koppen, map, t_hot, elev_m),
+        | KoppenClass::Cwc => classify_temperate_biome(koppen, s, map, t_hot, elev_m),
         KoppenClass::Dsc
         | KoppenClass::Dsd
         | KoppenClass::Dwc
@@ -977,14 +1017,21 @@ pub(crate) fn classify_biome_from_stats(
     }
 }
 
-fn classify_temperate_biome(koppen: KoppenClass, map: f32, t_hot: f32, elev_m: f32) -> Biome {
+fn classify_temperate_biome(
+    koppen: KoppenClass,
+    s: &SeasonalStats,
+    map: f32,
+    t_hot: f32,
+    elev_m: f32,
+) -> Biome {
     if elev_m >= 2_800.0 && t_hot < 14.0 {
         return Biome::Alpine;
     }
     if matches!(
         koppen,
         KoppenClass::Csa | KoppenClass::Csb | KoppenClass::Csc
-    ) {
+    ) && s.dry_summer_warmth_c() >= MEDITERRANEAN_MIN_DRY_WARMTH_C
+    {
         if matches!(koppen, KoppenClass::Csb | KoppenClass::Csc) && map >= 1_400.0 && t_hot < 22.0 {
             Biome::TemperateRainforest
         } else {
@@ -992,7 +1039,10 @@ fn classify_temperate_biome(koppen: KoppenClass, map: f32, t_hot: f32, elev_m: f
         }
     } else if map >= 1_500.0 && t_hot < 24.0 {
         Biome::TemperateRainforest
-    } else if matches!(koppen, KoppenClass::Cfc | KoppenClass::Cwc) {
+    } else if matches!(
+        koppen,
+        KoppenClass::Cfc | KoppenClass::Cwc | KoppenClass::Csc
+    ) {
         Biome::BorealForest
     } else {
         Biome::TemperateDeciduousForest
@@ -1023,16 +1073,15 @@ pub fn classify_sim_grid(climate: &SimClimate) -> Result<ClassificationMaps, Eng
     let h = climate.sim_elevation_m.height();
     let mask_s = climate.ocean_mask.as_slice();
 
-    emit_classification_maps(w, h, climate.sim_elevation_m.as_slice(), |y, idx| {
+    emit_classification_maps(w, h, climate.sim_elevation_m.as_slice(), |idx| {
         if mask_s[idx] != 0 {
             return None;
         }
-        let lat_deg = climate.sim_elevation_m.lat_deg(y);
         let mut stats = SeasonalStats::default();
         for month in 0..MONTHS_PER_YEAR {
             let t_c = climate.temperature.surface_temp_monthly_c[month].as_slice()[idx];
             let p_mm = climate.moisture.precip_synoptic_monthly_mm[month].as_slice()[idx];
-            stats.push_month(t_c, p_mm, is_summer_month(month, lat_deg));
+            stats.push_month(month, t_c, p_mm);
         }
         Some(stats)
     })
@@ -1140,7 +1189,7 @@ mod tests {
     #[test]
     fn koppen_rules_cover_major_climate_archetypes_and_hemisphere_seasonality() {
         // Af: Amazon equatorial rainforest
-        let af = classify_koppen(&[26.5; 12], &[220.0; 12], -3.0);
+        let af = classify_koppen(&[26.5; 12], &[220.0; 12]);
         assert_eq!(af, KoppenClass::Af);
         assert_eq!(af.zone(), ClimateZone::TropicalWet);
 
@@ -1148,16 +1197,13 @@ mod tests {
         let aw_p = [
             2.0, 2.0, 5.0, 15.0, 40.0, 180.0, 240.0, 210.0, 140.0, 60.0, 15.0, 5.0,
         ];
-        assert_eq!(classify_koppen(&[24.0; 12], &aw_p, 18.5), KoppenClass::Aw);
+        assert_eq!(classify_koppen(&[24.0; 12], &aw_p), KoppenClass::Aw);
 
         // BWh: Sahara hot desert
         let sahara_t = [
             14.0, 17.0, 21.0, 26.0, 31.0, 36.0, 38.5, 37.0, 33.0, 27.0, 20.0, 15.0,
         ];
-        assert_eq!(
-            classify_koppen(&sahara_t, &[1.0; 12], 27.0),
-            KoppenClass::BWh
-        );
+        assert_eq!(classify_koppen(&sahara_t, &[1.0; 12]), KoppenClass::BWh);
 
         // BWk: Gobi cold desert
         let gobi_t = [
@@ -1166,7 +1212,7 @@ mod tests {
         let gobi_p = [
             2.0, 2.0, 4.0, 8.0, 12.0, 22.0, 27.0, 24.0, 14.0, 8.0, 4.0, 2.0,
         ];
-        assert_eq!(classify_koppen(&gobi_t, &gobi_p, 43.6), KoppenClass::BWk);
+        assert_eq!(classify_koppen(&gobi_t, &gobi_p), KoppenClass::BWk);
 
         // Csa: Northern Hemisphere Mediterranean (dry summer Jul, wet winter Jan)
         let med_t = [
@@ -1175,46 +1221,102 @@ mod tests {
         let med_p = [
             70.0, 60.0, 50.0, 45.0, 25.0, 8.0, 2.0, 3.0, 20.0, 60.0, 75.0, 80.0,
         ];
-        assert_eq!(classify_koppen(&med_t, &med_p, 37.4), KoppenClass::Csa);
+        assert_eq!(classify_koppen(&med_t, &med_p), KoppenClass::Csa);
+        assert_eq!(
+            classify_biome(KoppenClass::Csa, &med_t, &med_p, 150.0),
+            Biome::Mediterranean
+        );
 
-        // Same monthly precip/temp shifted 6 months in Southern Hemisphere -> also Csa!
+        // Same monthly precip/temp shifted 6 months in Southern Hemisphere -> also Csa / Mediterranean!
         let mut sh_t = [0.0; 12];
         let mut sh_p = [0.0; 12];
         for m in 0..12 {
             sh_t[(m + 6) % 12] = med_t[m];
             sh_p[(m + 6) % 12] = med_p[m];
         }
-        assert_eq!(classify_koppen(&sh_t, &sh_p, -33.5), KoppenClass::Csa);
+        assert_eq!(classify_koppen(&sh_t, &sh_p), KoppenClass::Csa);
+        assert_eq!(
+            classify_biome(KoppenClass::Csa, &sh_t, &sh_p, 150.0),
+            Biome::Mediterranean
+        );
+
+        // Mild coastal Mediterranean (~4 °C half-year contrast, San Francisco / Valparaíso-like)
+        // still classifies as Csb / Biome::Mediterranean.
+        let coastal_med_t = [
+            10.5, 11.5, 12.5, 13.5, 15.0, 16.5, 17.5, 17.8, 17.5, 15.5, 13.0, 11.0,
+        ];
+        assert_eq!(classify_koppen(&coastal_med_t, &med_p), KoppenClass::Csb);
+        assert_eq!(
+            classify_biome(KoppenClass::Csb, &coastal_med_t, &med_p, 100.0),
+            Biome::Mediterranean
+        );
 
         // Cfb: Paris oceanic
         let paris_t = [
             4.5, 5.2, 8.3, 11.2, 15.0, 18.0, 19.8, 19.5, 16.5, 12.4, 7.8, 5.1,
         ];
-        assert_eq!(
-            classify_koppen(&paris_t, &[60.0; 12], 48.9),
-            KoppenClass::Cfb
-        );
+        assert_eq!(classify_koppen(&paris_t, &[60.0; 12]), KoppenClass::Cfb);
 
         // Dfc: Subarctic Yakutsk-like (coldest > -38°C) and Dfd (coldest < -38°C)
         let sub_t = [
             -35.0, -30.0, -18.0, -5.0, 6.0, 14.0, 18.0, 14.0, 6.0, -6.0, -22.0, -32.0,
         ];
-        assert_eq!(classify_koppen(&sub_t, &[35.0; 12], 62.0), KoppenClass::Dfc);
+        assert_eq!(classify_koppen(&sub_t, &[35.0; 12]), KoppenClass::Dfc);
         let mut extreme_t = sub_t;
         extreme_t[0] = -41.0;
-        assert_eq!(
-            classify_koppen(&extreme_t, &[35.0; 12], 62.0),
-            KoppenClass::Dfd
-        );
+        assert_eq!(classify_koppen(&extreme_t, &[35.0; 12]), KoppenClass::Dfd);
 
         // ET (Tundra) vs EF (Ice cap)
+        assert_eq!(classify_koppen(&[4.0; 12], &[25.0; 12]), KoppenClass::Et);
+        assert_eq!(classify_koppen(&[-10.0; 12], &[10.0; 12]), KoppenClass::Ef);
+    }
+
+    #[test]
+    fn equatorial_highland_avoids_latitude_seam_and_spurious_mediterranean_biome() {
+        // Bimodal equatorial highland (equinox warm/wet peaks, drier Dec-Feb solstice trough)
+        // where AMJJAS is slightly warmer than ONDJFM (~0.6 °C contrast): both sides of the
+        // equator classify purely from monthly temperatures (Cwb -> TemperateDeciduousForest).
+        let t_amjjas_warmer = [
+            8.0, 9.8, 13.0, 14.8, 12.6, 10.2, 9.4, 10.6, 13.2, 14.8, 12.0, 9.0,
+        ];
+        let p_bimodal = [
+            7.0, 15.0, 74.0, 188.0, 148.0, 54.0, 45.0, 56.0, 173.0, 153.0, 44.0, 10.5,
+        ];
+        let k_cwb = classify_koppen(&t_amjjas_warmer, &p_bimodal);
+        assert_eq!(k_cwb, KoppenClass::Cwb);
         assert_eq!(
-            classify_koppen(&[4.0; 12], &[25.0; 12], 70.0),
-            KoppenClass::Et
+            classify_biome(k_cwb, &t_amjjas_warmer, &p_bimodal, 2_700.0),
+            Biome::TemperateDeciduousForest
         );
+
+        // Even when ONDJFM edges out AMJJAS by a fraction of a degree (~0.2 °C), strict Peel
+        // Köppen yields Csa/Csb (like Quito, Ecuador), but the biome stays forested instead of
+        // jumping to Mediterranean chaparral on an isothermal equatorial mountain.
+        let t_ondjfm_slightly_warmer = [
+            17.5, 19.1, 22.1, 23.4, 21.1, 18.3, 17.4, 19.0, 21.9, 23.6, 21.3, 18.4,
+        ];
+        let k_csa = classify_koppen(&t_ondjfm_slightly_warmer, &p_bimodal);
+        assert_eq!(k_csa, KoppenClass::Csa);
         assert_eq!(
-            classify_koppen(&[-10.0; 12], &[10.0; 12], -80.0),
-            KoppenClass::Ef
+            classify_biome(k_csa, &t_ondjfm_slightly_warmer, &p_bimodal, 1_500.0),
+            Biome::TemperateDeciduousForest
+        );
+
+        // Bimodal equatorial highland with >2 °C half-year asymmetry (AMJJAS warmer than ONDJFM
+        // because Jan is cooler than Jul) whose driest AMJJAS month (Jul, 13.3 °C) is still
+        // cooler than its wettest ONDJFM equinox month (Oct, 17.9 °C): cool-dry / warm-wet is
+        // the inverse of Mediterranean, so the biome remains forested.
+        let t_bimodal_asymmetric = [
+            10.0, 11.9, 15.7, 18.4, 16.6, 14.1, 13.3, 14.7, 17.3, 17.9, 14.5, 11.1,
+        ];
+        let p_jul_dry = [
+            30.0, 45.0, 110.0, 170.0, 120.0, 42.0, 25.0, 48.0, 155.0, 165.0, 80.0, 35.0,
+        ];
+        let k_csb = classify_koppen(&t_bimodal_asymmetric, &p_jul_dry);
+        assert_eq!(k_csb, KoppenClass::Csb);
+        assert_eq!(
+            classify_biome(k_csb, &t_bimodal_asymmetric, &p_jul_dry, 2_400.0),
+            Biome::TemperateDeciduousForest
         );
     }
 
@@ -1247,11 +1349,11 @@ mod tests {
         ];
         let p = [40.0; 12];
         assert_eq!(
-            classify_biome(KoppenClass::Et, &cold_t, &p, 70.0, 150.0),
+            classify_biome(KoppenClass::Et, &cold_t, &p, 150.0),
             Biome::Tundra
         );
         assert_eq!(
-            classify_biome(KoppenClass::Et, &cold_t, &p, 35.0, 3_600.0),
+            classify_biome(KoppenClass::Et, &cold_t, &p, 3_600.0),
             Biome::Alpine
         );
     }
