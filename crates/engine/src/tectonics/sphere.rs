@@ -1,5 +1,6 @@
 //! Unit-sphere vectors, rotations, and an equiangular cubed-sphere sampler.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Cartesian vector; positions are unit vectors.
@@ -186,7 +187,8 @@ impl SphereMesh {
 
 /// Value below which `quantile` of the total weight lies.
 pub(super) fn weighted_quantile(mut samples: Vec<(f64, f64)>, quantile: f64) -> f64 {
-    samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // Ties are ordered by weight as well, so threads cannot change the running sum.
+    samples.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let total: f64 = samples.iter().map(|&(_, w)| w).sum();
     let target = quantile.clamp(0.0, 1.0) * total;
     let mut cum = 0.0;

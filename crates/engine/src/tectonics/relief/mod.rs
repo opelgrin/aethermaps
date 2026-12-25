@@ -40,8 +40,8 @@ const HISTORY_HEIGHT: usize = 1024;
 const HISTORY_MYR: f64 = 30.0;
 /// Time step of the history (`Myr`).
 const STEP_MYR: f64 = 0.5;
-/// Sea level of the ice age that ends the history, relative to today (`m`). Flooding afterwards
-/// drowns the lower valleys.
+/// Sea level of the ice age that ends the history, relative to the level before it (`m`). Flooding
+/// afterwards drowns the lower valleys.
 const LOWSTAND_M: f64 = -110.0;
 /// Time rivers spend cutting down to the ice-age shore (`Myr`): long enough for the lower reaches of
 /// large rivers only.
@@ -79,11 +79,14 @@ pub struct ReliefMaps {
     pub elevation_m: Grid<f32>,
 }
 
-/// Terrain while it is being shaped, with heights relative to today's sea level.
+/// Terrain while it is being shaped.
 struct Surface {
     elevation_m: Vec<f64>,
     /// Crust thickness averaged over valleys and ridges (`km`).
     crust_km: Vec<f64>,
+    /// Level that covers the requested share of the surface (`m`). Rivers drain to it, so plains
+    /// grade to the shores of the finished map.
+    sea_level_m: f64,
 }
 
 impl TectonicWorld {
@@ -135,9 +138,9 @@ impl TectonicWorld {
         let w = 2 * h;
         let samples = self.sample_grid(w, h);
         let base = self.elevation_grid(&samples, w, h)?;
-        let carved = self.run_history(&samples, &base, progress)?;
-        let mut raw = Grid::from_vec(w, h, carved.iter().map(|&e| to_f32(e)).collect())?;
-        let sea_level_m = self.flooded_sea_level(&raw);
+        let carved = self.run_history(&samples, &base, progress)?.elevation_m;
+        let sea_level_m = self.flooded_sea_level(&carved, &base);
+        let mut raw = Grid::from_vec(w, h, carved.into_iter().map(to_f32).collect())?;
         silt_up_hollows(&mut raw, to_f32(sea_level_m));
 
         let mut finished = |share| {
@@ -166,7 +169,7 @@ impl TectonicWorld {
         /// Silting shrinks the sea slightly, which raises its level; this settles at once.
         const ROUNDS: u32 = 2;
         for _ in 0..ROUNDS {
-            let sea_level_m = to_f32(self.flooded_sea_level(&terrain));
+            let sea_level_m = to_f32(self.flooded_sea_level(terrain.as_slice(), &terrain));
             terrain = terrain.map(|&e| e - sea_level_m);
             silt_up_hollows(&mut terrain, 0.0);
         }
@@ -185,13 +188,13 @@ impl TectonicWorld {
         Grid::from_vec(w, h, elevation.collect())
     }
 
-    /// Simulates uplift, crustal flow, erosion, and rebound; returns heights (`m`).
+    /// Simulates uplift, crustal flow, erosion, and rebound.
     fn run_history(
         &self,
         samples: &[CrustSample],
         base: &Grid<f32>,
         progress: &mut Progress<'_>,
-    ) -> Result<Vec<f64>, EngineError> {
+    ) -> Result<Surface, EngineError> {
         let sphere = Sphere::new(base);
         let mut rivers = Rivers::new(base, samples, 0.0, self.layout.params.detail_seed, |i| {
             self.globe
@@ -223,6 +226,7 @@ impl TectonicWorld {
                 .iter()
                 .map(|s| s.thickness_km - s.growing_km)
                 .collect(),
+            sea_level_m: 0.0,
         };
         let mut time_myr = 0.0;
         while time_myr < HISTORY_MYR {
@@ -231,11 +235,12 @@ impl TectonicWorld {
                 format!("{time_myr:.0} of {HISTORY_MYR:.0} million years"),
             )?;
             self.thicken(&mut surface, samples, &sphere);
+            surface.sea_level_m = self.flooded_sea_level(&surface.elevation_m, base);
             let step = ErosionStep {
                 sea_level_m: if time_myr < HISTORY_MYR - LOWSTAND_MYR {
-                    0.0
+                    surface.sea_level_m
                 } else {
-                    LOWSTAND_M
+                    surface.sea_level_m + LOWSTAND_M
                 },
                 duration_myr: STEP_MYR,
                 deposit: true,
@@ -246,7 +251,7 @@ impl TectonicWorld {
             progress.history_done(STEP_MYR / HISTORY_MYR);
         }
         rivers.blend_merged_cells(&mut surface.elevation_m);
-        Ok(surface.elevation_m)
+        Ok(surface)
     }
 
     /// Adds crust along active boundaries and lets high ground spread under its own weight.
@@ -277,14 +282,18 @@ impl TectonicWorld {
         }
     }
 
-    /// Height that leaves the requested share of the finished surface under water (`m`).
-    fn flooded_sea_level(&self, elevation: &Grid<f32>) -> f64 {
-        let w = elevation.width();
-        let samples = elevation
-            .as_slice()
-            .iter()
+    /// Height that leaves the requested share of the surface under water (`m`). `heights` holds one
+    /// value per cell of `grid`.
+    fn flooded_sea_level<T: Copy + Sync + Into<f64>>(
+        &self,
+        heights: &[T],
+        grid: &Grid<f32>,
+    ) -> f64 {
+        let w = grid.width();
+        let samples = heights
+            .par_iter()
             .enumerate()
-            .map(|(i, &e)| (f64::from(e), elevation.cell_area_m2(i / w)))
+            .map(|(i, &e)| (e.into(), grid.cell_area_m2(i / w)))
             .collect();
         weighted_quantile(samples, f64::from(self.layout.params.ocean_fraction))
     }

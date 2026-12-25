@@ -44,6 +44,7 @@ fn spread_range(height_m: f64) -> (f64, usize) {
             .map(|e| world.sea_level_crust_km() + e / LAND_M_PER_KM)
             .collect(),
         elevation_m: height,
+        sea_level_m: 0.0,
     };
     let sphere = Sphere::new(&grid);
     for _ in 0..20 {
@@ -76,6 +77,7 @@ fn eroded_crust_rebounds_by_its_buoyant_share() {
     let mut surface = Surface {
         elevation_m: vec![1_000.0; n],
         crust_km: vec![40.0; n],
+        sea_level_m: 0.0,
     };
     rebound(&mut surface, &mut vec![100.0; n], &Sphere::new(&grid));
     for (e, t) in surface.elevation_m.iter().zip(&surface.crust_km) {
@@ -96,6 +98,27 @@ fn only_small_hollows_silt_up() {
     silt_up_hollows(&mut grid, 0.0);
     assert!(*grid.get(200, 64) > 0.0, "a pond of one cell is still wet");
     assert!(*grid.get(30, 60) < 0.0, "the sea was filled in");
+}
+
+#[test]
+fn rivers_drain_to_the_shores_of_the_finished_map() {
+    const H: usize = 256;
+    let gaps_m = Archetype::ALL.map(|archetype| {
+        let world = TectonicWorld::generate(&archetype.params()).expect("valid parameters");
+        let samples = world.sample_grid(2 * H, H);
+        let base = world.elevation_grid(&samples, 2 * H, H).expect("valid");
+        let surface = world
+            .run_history(
+                &samples,
+                &base,
+                &mut Progress::new(&mut NoopWorldBuildObserver),
+            )
+            .expect("not cancelled");
+        world.flooded_sea_level(&surface.elevation_m, &base) - surface.sea_level_m
+    });
+    // The last ice age lowers the shelves a little; a sea fixed at the start ends 15 m off.
+    let mean_m = gaps_m.iter().map(|g| g.abs()).sum::<f64>() / gaps_m.len() as f64;
+    assert!(mean_m < 8.0, "the sea moved by {gaps_m:?} m at the end");
 }
 
 #[test]
