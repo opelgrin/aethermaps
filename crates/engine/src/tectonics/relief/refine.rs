@@ -2,7 +2,9 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::{ErosionStep, SphericalD8Geometry, WAVE_CUT_M, local_relief, standing_relief};
+use crate::erosion::{
+    Coasts, ErosionStep, SphericalD8Geometry, WAVE_CUT_M, local_relief, standing_relief,
+};
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
@@ -55,26 +57,32 @@ impl TectonicWorld {
             .downsample_area_weighted(coarse.width(), coarse.height())?;
         let mut fine = self.roughen(target, &local_relief(coarse, 0.0)?);
 
-        let mut rivers = self.rivers(fine_base, crust.samples, VALLEY_CELLS * fine_base.dy_m());
+        // The history already built the floodplains.
+        let mut rivers = self.rivers(
+            fine_base,
+            crust.samples,
+            VALLEY_CELLS * fine_base.dy_m(),
+            0.0,
+        );
+        let coasts = Coasts::new(rivers.geom(), WAVE_CUT_M, None);
         let step = ErosionStep {
             // The large drowned valleys come from the coarser grid.
             sea_level_m,
             duration_myr: ROUND_MYR,
-            settling: 0.0,
-            wave_cut_m: WAVE_CUT_M,
         };
         let coarse_cells = SphericalD8Geometry::from_grid(coarse);
         round_done(SETUP_SHARE)?;
         let before = rivers.geom().merge(&fine);
         let mut cells = before.clone();
         for _ in 0..ROUNDS {
-            rivers.erode_cells(&mut cells, &step);
+            rivers.erode_cells(&mut cells, &coasts, &step);
             restore_means(&mut cells, rivers.geom(), &kept, &coarse_cells, sea_level_m)?;
             round_done((1.0 - SETUP_SHARE) / f64::from(ROUNDS))?;
         }
-        for (cell, before) in cells.iter_mut().zip(&before) {
-            *cell -= before;
-        }
+        cells
+            .par_iter_mut()
+            .zip(&before)
+            .for_each(|(cell, before)| *cell -= before);
         let geom = rivers.geom();
         fine.par_iter_mut()
             .enumerate()
@@ -92,7 +100,7 @@ impl TectonicWorld {
         fine_base: &Grid<f32>,
     ) -> Result<Vec<f64>, EngineError> {
         let (w, h) = (fine_base.width(), fine_base.height());
-        let coarse_cell_rad = std::f64::consts::PI / coarse.height() as f64;
+        let coarse_cell_rad = coarse.dlat_rad();
         let bends = [0x6265_6e64, 0x7475_726e].map(|stream| Fractal {
             noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(stream)),
             wavelength_rad: 5.0 * coarse_cell_rad,
@@ -172,11 +180,13 @@ fn restore_means(
             .into_par_iter()
             .map(|i| error.sample_bilinear(lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w)))
             .collect();
-        for (e, shift) in fine.iter_mut().zip(fine_cells.merge(&shift)) {
-            if *e >= sea_level_m {
-                *e += shift;
-            }
-        }
+        fine.par_iter_mut()
+            .zip(fine_cells.merge(&shift))
+            .for_each(|(e, shift)| {
+                if *e >= sea_level_m {
+                    *e += shift;
+                }
+            });
     }
     Ok(())
 }

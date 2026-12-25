@@ -53,6 +53,9 @@ impl Default for TectonicParams {
 }
 
 impl TectonicParams {
+    /// Largest supported [`Self::craton_count`].
+    pub(super) const MAX_CRATONS: u32 = 28;
+
     /// Every bounded control with its supported range, in declaration order.
     #[must_use]
     pub fn bounded_fields(&self) -> [BoundedParam; 14] {
@@ -85,7 +88,7 @@ impl TectonicParams {
         [
             param("ocean_fraction", ocean_fraction, 0.40, 0.92),
             count("continent_count", continent_count, 1.0, 8.0),
-            count("craton_count", craton_count, 8.0, 28.0),
+            count("craton_count", craton_count, 8.0, Self::MAX_CRATONS as f32),
             count("microcontinent_count", microcontinent_count, 0.0, 12.0),
             param("drift_deg", drift_deg, 0.0, 90.0),
             count("collision_count", collision_count, 0.0, 6.0),

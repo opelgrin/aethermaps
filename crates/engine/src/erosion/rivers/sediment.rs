@@ -1,6 +1,5 @@
 //! Sediment on its way to the sea: banks, river beds, and floodplains.
 
-use super::super::config::NO_RECEIVER;
 use super::{ErosionStep, Rivers};
 
 /// How readily rivers drop their load (dimensionless `G` of Davy & Lague 2009).
@@ -26,7 +25,7 @@ impl Rivers {
             }
 
             let hollow_m = f64::from(self.flow.filled_elev[u] - self.above_sea_m[u]).max(0.0);
-            let along_river_m = self.settling_m(u, load, step);
+            let along_river_m = self.settling_m(u, load);
             let mut settled_m = hollow_m.max(along_river_m).min(load / area);
             if on_land {
                 // A river that rises above its lowest bank leaves its bed.
@@ -40,17 +39,14 @@ impl Rivers {
                 load -= self.flood_plain(u, load, along_river_m, elevation_m, lost_m);
             }
 
-            let receiver = self.flow.receiver[u];
-            if receiver != NO_RECEIVER {
-                load_m3[receiver as usize] += load.max(0.0);
-            }
+            load_m3[self.flow.receiver[u] as usize] += load.max(0.0);
         }
     }
 
     /// Thickness (`m`) that river `u` drops along its course out of `load` (`m³`).
-    fn settling_m(&self, u: usize, load: f64, step: &ErosionStep) -> f64 {
+    fn settling_m(&self, u: usize, load: f64) -> f64 {
         let area = self.geom.cell_area_m2(u);
-        step.settling * load / f64::from(self.flow.drainage_m2[u]).max(area)
+        self.settling * load / f64::from(self.flow.drainage_m2[u]).max(area)
     }
 
     /// Lowest ground (`m`) beside river `u`, other than where it flows to.
@@ -85,7 +81,7 @@ impl Rivers {
                 banks += 1.0;
             }
         });
-        let settling = self.settling_m(u, load, step);
+        let settling = self.settling_m(u, load);
         let working = settling + lost_m[u].max(0.0);
         if banks == 0.0 || working <= 0.0 {
             return 0.0;

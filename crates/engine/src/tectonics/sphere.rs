@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub(super) type Vec3 = [f64; 3];
 
 /// Mean Earth radius (`km`), used to convert between arc length and angle.
-pub(super) const RADIUS_KM: f64 = crate::grid::EARTH_RADIUS_M * 1.0e-3;
+pub(super) use crate::grid::EARTH_RADIUS_KM as RADIUS_KM;
 
 /// Converts a surface distance (`km`) into an arc angle (`rad`).
 pub(super) const fn km_to_rad(km: f64) -> f64 {
@@ -52,6 +52,18 @@ pub(super) fn unit(a: Vec3) -> Vec3 {
     } else {
         [0.0, 0.0, 1.0]
     }
+}
+
+/// Unit vector halfway between two others.
+#[inline]
+pub(super) fn midpoint(a: Vec3, b: Vec3) -> Vec3 {
+    unit(add_scaled(a, b, 1.0))
+}
+
+/// Latitude and longitude (`deg`) of the direction `p`, which may have any length.
+#[must_use]
+pub fn lat_lon_deg([x, y, z]: [f64; 3]) -> (f64, f64) {
+    (z.atan2(x.hypot(y)).to_degrees(), y.atan2(x).to_degrees())
 }
 
 /// Great-circle angle (`rad`) between two unit vectors, accurate at every separation.

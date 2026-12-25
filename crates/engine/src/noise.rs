@@ -197,9 +197,38 @@ fn grad_dot(hash: u64, dx: f64, dy: f64, dz: f64) -> f64 {
     g[0] * dx + g[1] * dy + g[2] * dz
 }
 
+/// Increment between successive `SplitMix64` states.
+pub(crate) const SPLITMIX64_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Fast deterministic `SplitMix64` generator.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    pub(crate) const fn next_u64(&mut self) -> u64 {
+        let draw = splitmix64(self.state);
+        self.state = self.state.wrapping_add(SPLITMIX64_STEP);
+        draw
+    }
+
+    /// Uniform `f64` in `[0.0, 1.0)`.
+    #[inline]
+    pub(crate) fn next_f64(&mut self) -> f64 {
+        const INV: f64 = 1.0 / ((1_u64 << 53) as f64);
+        ((self.next_u64() >> 11) as f64) * INV
+    }
+}
+
 #[inline]
 pub(crate) const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = x.wrapping_add(SPLITMIX64_STEP);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)

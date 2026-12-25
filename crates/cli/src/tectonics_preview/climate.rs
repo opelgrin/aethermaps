@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::time::Instant;
 
-use aether_engine::tectonics::TectonicWorld;
 use aether_engine::{
     CustomTerrainParams, Grid, PlanetParams, SimConfig, WorldElevation, WorldSimOptions,
     generate_procedural_world,
@@ -18,21 +17,13 @@ const MAIN_RIVER_M3PS: f32 = 2_000.0;
 /// Distance in reference cells within which a river counts as the same one.
 const SAME_RIVER_CELLS: isize = 2;
 
-/// Simulates `world` and writes its atlas; with `resolutions`, also compares main rivers at
-/// every edit resolution with the reference one.
-pub(crate) fn preview(
-    slug: &str,
-    seed: u64,
-    world: &TectonicWorld,
-    resolutions: bool,
-    out: &Path,
-) -> Result<()> {
-    let mut levels = world.build_relief()?;
-    levels.truncate(if resolutions { levels.len() } else { 1 });
+/// Simulates one world at every edit resolution in `levels`, coarsest first, and writes the atlases.
+/// Main rivers at finer resolutions are compared with the first one.
+pub(crate) fn preview(slug: &str, seed: u64, levels: Vec<Grid<f32>>, out: &Path) -> Result<()> {
     let mut runs = Vec::new();
     for level in levels {
-        let name = format!("{slug}_{}", level.elevation_m.width());
-        runs.push(simulate(&name, seed, level.elevation_m, out)?);
+        let name = format!("{slug}_{}", level.width());
+        runs.push(simulate(&name, seed, level, out)?);
     }
     let coarse = &runs[0].hydro.discharge_m3ps;
     for finer in &runs[1..] {

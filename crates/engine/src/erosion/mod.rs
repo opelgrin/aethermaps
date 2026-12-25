@@ -38,6 +38,6 @@ pub(crate) use diffusion::Sphere;
 pub(crate) use drainage::SphericalD8Geometry;
 pub use global::erode_global;
 pub(crate) use rivers::{
-    ErosionStep, HARD_ROCK_PER_MYR, Rivers, SETTLING, SOFT_ROCK_PER_MYR, WAVE_CUT_M,
+    Coasts, ErosionStep, HARD_ROCK_PER_MYR, Rivers, SETTLING, SOFT_ROCK_PER_MYR, WAVE_CUT_M,
 };
 pub(crate) use work_grid::{RIVER_GRID_HEIGHT, local_relief, standing_relief};

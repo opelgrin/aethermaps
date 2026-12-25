@@ -17,9 +17,6 @@ pub enum WorldBuildStage {
 }
 
 impl WorldBuildStage {
-    /// Stages of a tectonic world, in order.
-    pub const TECTONIC: [Self; 3] = [Self::Layout, Self::Mountains, Self::Valleys];
-
     /// Short human-readable label for progress bars.
     #[must_use]
     pub const fn label(self) -> &'static str {

@@ -11,7 +11,7 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::atlas::tectonics::{
-    SheetKind, SheetPanel, render_pole_sheet, render_resolution_sheet, render_sheet,
+    LayoutView, SheetKind, SheetPanel, render_pole_sheet, render_resolution_sheet, render_sheet,
 };
 
 mod climate;
@@ -113,22 +113,19 @@ pub(crate) fn run(args: &TectonicsPreviewArgs) -> Result<()> {
         if args.resolutions {
             compare_resolutions(archetype, &rendered[0].world, args)?;
         }
+        let first = &rendered[0];
+        let mut first_levels = None;
         if args.relief {
             let worlds: Vec<_> = rendered
                 .iter()
                 .map(|r| (r.metrics.seed, &r.world))
                 .collect();
-            relief::preview(archetype.slug(), &worlds, args.resolutions, &args.out)?;
+            first_levels = relief::preview(archetype.slug(), &worlds, args.resolutions, &args.out)?;
         }
         if args.climate {
-            let first = &rendered[0];
-            climate::preview(
-                archetype.slug(),
-                first.metrics.seed,
-                &first.world,
-                args.resolutions,
-                &args.out,
-            )?;
+            let mut levels = first_levels.map_or_else(|| first.world.build_relief(), Ok)?;
+            levels.truncate(if args.resolutions { levels.len() } else { 1 });
+            climate::preview(archetype.slug(), first.metrics.seed, levels, &args.out)?;
         }
         report.extend(rendered.into_iter().map(|r| r.metrics));
     }
@@ -165,13 +162,15 @@ fn write_sheets(
     args: &TectonicsPreviewArgs,
 ) -> Result<()> {
     let slug = archetype.slug();
-    let panels: Vec<SheetPanel<'_>> = rendered
+    let panels: Vec<SheetPanel<LayoutView<'_>>> = rendered
         .iter()
         .map(|r| {
             let m = &r.metrics;
             SheetPanel {
-                world: &r.world,
-                maps: &r.maps,
+                content: LayoutView {
+                    world: &r.world,
+                    maps: &r.maps,
+                },
                 title: format!("SEED {}", m.seed),
                 caption: format!(
                     "OCEAN {:.0}% | {} CONTINENTS | {} ISLANDS | LARGEST {:.0}% | INLAND SEA {:.1}%",

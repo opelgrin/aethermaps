@@ -4,17 +4,20 @@ use super::super::{Archetype, TectonicParams};
 use super::*;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 
-/// Relief with a history grid `h` cells high, coarser than usual to keep tests quick.
-fn relief(params: &TectonicParams, h: usize) -> Vec<ReliefMaps> {
+/// Terrain at three sizes, smallest first, with a history grid `h` cells high: coarser than usual to
+/// keep tests quick.
+fn relief(params: &TectonicParams, h: usize) -> [Grid<f32>; 3] {
     let mut observer = NoopWorldBuildObserver;
-    TectonicWorld::generate(params)
-        .expect("parameters are within bounds")
-        .build_relief_from(h, &mut Progress::new(&mut observer))
-        .expect("valid dimensions")
+    let world = TectonicWorld::generate(params).expect("parameters are within bounds");
+    let finest = world
+        .build_finest(h, &mut Progress::new(&mut observer))
+        .expect("valid dimensions");
+    let averaged = |h: usize| world.averaged(&finest, h).expect("valid dimensions");
+    [averaged(h / 2), averaged(h), finest]
 }
 
-fn ocean_share(map: &ReliefMaps) -> f64 {
-    map.elevation_m.area_weighted_fraction(|e| e < 0.0)
+fn ocean_share(map: &Grid<f32>) -> f64 {
+    map.area_weighted_fraction(|e| e < 0.0)
 }
 
 /// Peak height and width above half of it, in cells, of a range of the given height (`m`) that
@@ -125,7 +128,7 @@ fn rivers_drain_to_the_shores_of_the_finished_map() {
 fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
     let params = Archetype::Colliding.params();
     let levels = relief(&params, 256);
-    let [coarse, fine] = [&levels[1], &levels[2]];
+    let [_, coarse, fine] = &levels;
     for map in &levels {
         let share = ocean_share(map);
         assert!(
@@ -133,25 +136,24 @@ fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
             "asked for {} ocean, got {share}",
             params.ocean_fraction
         );
-        assert!(map.elevation_m.as_slice().iter().all(|e| e.is_finite()));
+        assert!(map.as_slice().iter().all(|e| e.is_finite()));
     }
 
-    let (w, h) = (coarse.elevation_m.width(), coarse.elevation_m.height());
+    let (w, h) = (coarse.width(), coarse.height());
     let averaged = fine
-        .elevation_m
         .downsample_elevation_for_sim(w, h, 0.0)
         .expect("valid dimensions");
     let (mut moved, mut land, mut error2, mut detail2) = (0.0, 0.0, 0.0, 0.0);
     for y in 0..h {
         let area = averaged.cell_area_m2(y) / averaged.cell_area_m2(h / 2);
         for x in 0..w {
-            let (a, c) = (*averaged.get(x, y), *coarse.elevation_m.get(x, y));
+            let (a, c) = (*averaged.get(x, y), *coarse.get(x, y));
             if (a >= 0.0) != (c >= 0.0) {
                 moved += area;
             } else if c >= 0.0 {
                 land += area;
                 error2 += area * f64::from(a - c).powi(2);
-                let within = f64::from(*fine.elevation_m.get(2 * x, 2 * y) - a);
+                let within = f64::from(*fine.get(2 * x, 2 * y) - a);
                 detail2 += area * within * within;
             }
         }
@@ -218,8 +220,8 @@ fn extreme_controls_give_sound_terrain() {
         },
     ];
     for params in corners {
-        let map = relief(&params, 128).remove(0);
-        let (deepest, peak) = map.elevation_m.min_max();
+        let [map, ..] = relief(&params, 128);
+        let (deepest, peak) = map.min_max();
         assert!(peak.is_finite() && peak < 10_000.0, "peak {peak} m");
         assert!(deepest.is_finite() && deepest > -13_000.0, "{deepest} m");
         assert!((ocean_share(&map) - f64::from(params.ocean_fraction)).abs() < 0.005);
@@ -252,7 +254,7 @@ fn builds_report_steady_progress_and_stop_when_cancelled() {
         };
         let mut progress = Progress::new(&mut watcher);
         progress.layout_done();
-        let result = world.build_relief_from(64, &mut progress);
+        let result = world.build_finest(64, &mut progress);
         (result, watcher.seen)
     };
 
@@ -273,12 +275,12 @@ fn builds_report_steady_progress_and_stop_when_cancelled() {
 
 #[test]
 fn only_edit_sizes_are_built() {
-    for (width, position) in [(1024, 0), (2048, 1), (4096, 2)] {
-        assert_eq!(TectonicWorld::edit_size(width, width / 2), Ok(position));
+    for width in [1024, 2048, 4096] {
+        assert_eq!(TectonicWorld::check_edit_size(width, width / 2), Ok(()));
     }
     for (width, height) in [(512, 256), (1024, 1024), (1500, 750), (8192, 4096)] {
         assert_eq!(
-            TectonicWorld::edit_size(width, height),
+            TectonicWorld::check_edit_size(width, height),
             Err(EngineError::InvalidDimensions { width, height })
         );
     }

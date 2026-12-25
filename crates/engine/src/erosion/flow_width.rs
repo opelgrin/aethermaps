@@ -12,33 +12,65 @@ use rayon::prelude::*;
 use crate::grid::to_f32;
 
 use super::config::NO_RECEIVER;
-use super::drainage::SphericalD8Geometry;
+use super::drainage::{DrainageNetwork, SphericalD8Geometry};
 
-/// Square `width_m × width_m` land-only averaging window centred on each cell.
-pub(crate) struct FlowWindow {
+/// Drainage area (`m²`) of every merged cell, gathered over a square land-only window centred on it.
+///
+/// The window is `min_width_m` wide, or one cell on grids too coarse to resolve it. `is_land`
+/// selects the merged cells that carry discharge.
+///
+/// A D8 step of length `d` crosses a cell along a strip of width `cell area / d`, so discharge per
+/// unit width times cell area is `drainage × d`.
+pub(crate) fn gather_flow(
+    geom: &SphericalD8Geometry,
+    min_width_m: f64,
+    is_land: impl Fn(usize) -> bool + Sync,
+    flow: &DrainageNetwork,
+) -> Vec<f32> {
+    let window = FlowWindow::new(geom, min_width_m);
+    let land_area_m2 = window.sum(geom, |idx| {
+        if is_land(geom.cell_at(idx).0) {
+            geom.row_area_m2[idx / geom.w]
+        } else {
+            0.0
+        }
+    });
+    // The window works on the raster, over which a merged cell spreads its flow evenly.
+    let mut gathered_m2 = window.sum(geom, |idx| {
+        let (cell, merged) = geom.cell_at(idx);
+        if flow.receiver[cell] == NO_RECEIVER {
+            0.0
+        } else {
+            f64::from(flow.drainage_m2[cell]) * f64::from(flow.receiver_dist_m[cell])
+                / merged as f64
+        }
+    });
+    let width_m = to_f32(window.width_m);
+    gathered_m2
+        .par_iter_mut()
+        .zip(&land_area_m2)
+        .for_each(|(sum, &land_m2)| {
+            *sum = if land_m2 > 0.0 {
+                width_m * (*sum / land_m2)
+            } else {
+                0.0
+            };
+        });
+    geom.merge(&gathered_m2).into_iter().map(to_f32).collect()
+}
+
+/// Square averaging window centred on each raster cell.
+struct FlowWindow {
     width_m: f64,
     /// Row offsets the window overlaps, with the covered fraction of each row (`0..=1`).
     row_coverage: Vec<(isize, f32)>,
     /// Zonal half-width of the window in cells, per row (at most half the parallel).
     row_half_cells: Vec<f64>,
-    /// Land area inside the window around each cell (`m²`).
-    land_area_m2: Vec<f32>,
-    /// Zonal window sums, reused between iterations.
-    zonal_sums: Vec<f32>,
-    /// Result per raster cell, reused between iterations.
-    gathered_m2: Vec<f32>,
 }
 
 impl FlowWindow {
-    /// Builds the window for `geom`; `is_land` selects the cells that carry discharge.
-    ///
-    /// The width is `min_width_m`, or one cell on grids too coarse to resolve it.
-    pub(crate) fn new(
-        geom: &SphericalD8Geometry,
-        min_width_m: f64,
-        is_land: impl Fn(usize) -> bool + Sync,
-    ) -> Self {
-        let dy_m = geom.row_d8_dist[0][0];
+    fn new(geom: &SphericalD8Geometry, min_width_m: f64) -> Self {
+        let dy_m = geom.dy_m();
         let width_m = geom
             .row_d8_dist
             .iter()
@@ -60,77 +92,19 @@ impl FlowWindow {
             .iter()
             .map(|dists| (0.5 * width_m / dists[2]).min(max_half_cells))
             .collect();
-
-        let mut window = Self {
+        Self {
             width_m,
             row_coverage,
             row_half_cells,
-            land_area_m2: Vec::new(),
-            zonal_sums: vec![0.0; geom.w * geom.h],
-            gathered_m2: vec![0.0; geom.w * geom.h],
-        };
-        let mut land_area_m2 = vec![0.0; geom.w * geom.h];
-        window.sum_into(geom, &mut land_area_m2, |idx| {
-            if is_land(geom.cell_at(idx).0) {
-                geom.row_area_m2[idx / geom.w]
-            } else {
-                0.0
-            }
-        });
-        window.land_area_m2 = land_area_m2;
-        window
-    }
-
-    /// Writes the drainage area (`m²`) gathered over the window width into `gathered_m2`.
-    ///
-    /// A D8 step of length `d` crosses a cell along a strip of width `cell area / d`, so discharge
-    /// per unit width times cell area is `drainage × d`.
-    pub(crate) fn gather(
-        &mut self,
-        geom: &SphericalD8Geometry,
-        drainage_m2: &[f32],
-        receiver: &[u32],
-        receiver_dist_m: &[f32],
-        gathered_m2: &mut [f32],
-    ) {
-        // The window works on the raster, over which a merged cell spreads its flow evenly.
-        let mut gathered = std::mem::take(&mut self.gathered_m2);
-        self.sum_into(geom, &mut gathered, |idx| {
-            let (cell, merged) = geom.cell_at(idx);
-            if receiver[cell] == NO_RECEIVER {
-                0.0
-            } else {
-                f64::from(drainage_m2[cell]) * f64::from(receiver_dist_m[cell]) / merged as f64
-            }
-        });
-        let width_m = to_f32(self.width_m);
-        gathered
-            .par_iter_mut()
-            .zip(&self.land_area_m2)
-            .for_each(|(sum, &land_m2)| {
-                *sum = if land_m2 > 0.0 {
-                    width_m * (*sum / land_m2)
-                } else {
-                    0.0
-                };
-            });
-        for (out, mean) in gathered_m2.iter_mut().zip(geom.merge(&gathered)) {
-            *out = to_f32(mean);
         }
-        self.gathered_m2 = gathered;
     }
 
-    /// Sums `value(idx)` over the window around every cell, counting partly covered cells by their
-    /// covered fraction. Wraps in longitude and stops at the poles.
-    fn sum_into(
-        &mut self,
-        geom: &SphericalD8Geometry,
-        out: &mut [f32],
-        value: impl Fn(usize) -> f64 + Sync,
-    ) {
+    /// Sums `value(idx)` over the window around every raster cell, counting partly covered cells by
+    /// their covered fraction. Wraps in longitude and stops at the poles.
+    fn sum(&self, geom: &SphericalD8Geometry, value: impl Fn(usize) -> f64 + Sync) -> Vec<f32> {
         let (w, h) = (geom.w, geom.h);
-        let row_half_cells = &self.row_half_cells;
-        self.zonal_sums
+        let mut zonal_sums = vec![0.0_f32; w * h];
+        zonal_sums
             .par_chunks_exact_mut(w)
             .enumerate()
             .for_each_init(
@@ -139,7 +113,7 @@ impl FlowWindow {
                     for x in 0..w {
                         prefix[x + 1] = prefix[x] + value(y * w + x);
                     }
-                    let half = row_half_cells[y];
+                    let half = self.row_half_cells[y];
                     for (x, sum) in row.iter_mut().enumerate() {
                         let center = x as f64 + 0.5;
                         *sum = to_f32(
@@ -150,13 +124,11 @@ impl FlowWindow {
                 },
             );
 
-        let zonal_sums = &self.zonal_sums;
-        let row_coverage = &self.row_coverage;
+        let mut out = vec![0.0_f32; w * h];
         out.par_chunks_exact_mut(w)
             .enumerate()
             .for_each(|(y, row)| {
-                row.fill(0.0);
-                for &(offset, covered) in row_coverage {
+                for &(offset, covered) in &self.row_coverage {
                     let Some(ny) = y.checked_add_signed(offset).filter(|&ny| ny < h) else {
                         continue;
                     };
@@ -165,6 +137,7 @@ impl FlowWindow {
                     }
                 }
             });
+        out
     }
 }
 

@@ -8,7 +8,8 @@ use crate::noise::SphericalNoise;
 use super::boundaries::Influence;
 use super::crust::{ALL_OCTAVES, quiet_margin_rad, rim_distance};
 use super::layout::PlateLayout;
-use super::random::Fractal;
+use super::params::TectonicParams;
+use super::random::{Fractal, NO_BAND_LIMIT_RAD};
 use super::sphere::{Vec3, angle, km_to_rad};
 
 /// Oceanic crust thickness (`km`).
@@ -73,8 +74,8 @@ const MARGIN_SOFTNESS: f64 = 0.4;
 /// Softness lost where cold, rigid shield lies bare.
 const SHIELD_STIFFNESS: f64 = 0.75;
 
-/// Upper bound on the blocks of one fragment, set by the `craton_count` range.
-const MAX_BLOCKS: usize = 32;
+/// Upper bound on the blocks of one fragment.
+const MAX_BLOCKS: usize = TectonicParams::MAX_CRATONS as usize;
 
 /// Geological province: the broad character of the crust at a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -266,7 +267,8 @@ impl CrustColumn {
         let irregularity_km = self.irregularity_km(q, min_wavelength_rad);
         let active = active_margin / (active_margin + 0.35);
         // Shelves widen and pinch out along the same coast.
-        let width = (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, 1.0e-9)).clamp(0.3, 2.0);
+        let width =
+            (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, NO_BAND_LIMIT_RAD)).clamp(0.3, 2.0);
         let quiet = self.quiet_taper_rad * width;
         let taper = quiet + (km_to_rad(ACTIVE_TAPER_KM).min(quiet) - quiet) * active;
         let s = margin_rad / taper;
@@ -351,10 +353,14 @@ impl CrustColumn {
         let arc = 1.0 - (-effect.arc).exp();
         let volcanic_km = ARC_KM * arc + VOLCANO_KM * volcano * (1.0 - 0.8 * c);
         // Volcanic crust gets the same natural irregularity as continents, in proportion.
-        let ragged = self.irregularity_km(p, min_wavelength_rad)
-            * 1.6
-            * (1.0 - c)
-            * (volcanic_km / 14.0).min(1.0);
+        let ragged = if c < 1.0 && volcanic_km > 0.0 {
+            self.irregularity_km(p, min_wavelength_rad)
+                * 1.6
+                * (1.0 - c)
+                * (volcanic_km / 14.0).min(1.0)
+        } else {
+            0.0
+        };
         let collision = 1.0 - (-1.3 * effect.collision).exp();
         let plateau = 1.0 - (-effect.plateau).exp();
         let trench = 1.0 - (-effect.trench).exp();

@@ -18,12 +18,13 @@ const ROCK_VARIETY: f64 = 2.2;
 
 impl TectonicWorld {
     /// Rivers on the cells of `grid`, in the rock given by `samples`, with valleys at least
-    /// `valley_width_m` apart.
+    /// `valley_width_m` apart. `settling` says how readily they drop their load.
     pub(super) fn rivers(
         &self,
         grid: &Grid<f32>,
         samples: &[CrustSample],
         valley_width_m: f64,
+        settling: f64,
     ) -> Rivers {
         let (w, h) = (grid.width(), grid.height());
         let rock_bodies = Fractal {
@@ -31,7 +32,7 @@ impl TectonicWorld {
             wavelength_rad: 0.08,
             gain: 0.85,
         };
-        let min_wavelength_rad = 2.0 * std::f64::consts::PI / h as f64;
+        let min_wavelength_rad = 2.0 * grid.dlat_rad();
         let hardness = (HARD_ROCK_PER_MYR / SOFT_ROCK_PER_MYR).ln();
         let erodibility: Vec<f64> = samples
             .par_iter()
@@ -45,6 +46,6 @@ impl TectonicWorld {
             .collect();
         let geom = SphericalD8Geometry::from_grid(grid);
         let erodibility = geom.merge(&erodibility);
-        Rivers::new(geom, erodibility, valley_width_m)
+        Rivers::new(geom, erodibility, valley_width_m, settling)
     }
 }

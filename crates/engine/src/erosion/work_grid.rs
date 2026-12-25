@@ -5,7 +5,7 @@
 //! result, and larger ones keep their own fine detail on top of it.
 
 use crate::error::EngineError;
-use crate::grid::{Grid, to_f32};
+use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 
 use super::config::MIN_COAST_LAND_M;
 
@@ -37,13 +37,7 @@ impl<'a> WorkGrid<'a> {
 
     /// Brings `field`, given on the edit grid, to river-sized cells.
     pub(super) fn resample(&self, field: &Grid<f32>) -> Result<Grid<f32>, EngineError> {
-        let (w, h) = (self.before_m.width(), self.before_m.height());
-        if h <= field.height() {
-            return field.downsample_area_weighted(w, h);
-        }
-        Grid::from_par_fn(w, h, |x, y| {
-            field.sample_bilinear(self.before_m.lat_deg(y), self.before_m.lon_deg(x))
-        })
+        resize(field, self.before_m.width(), self.before_m.height())
     }
 
     /// Whether the edit grid is finer than river-sized cells.
@@ -60,22 +54,13 @@ impl<'a> WorkGrid<'a> {
         protect_ocean: bool,
     ) -> Result<Grid<f32>, EngineError> {
         let (w, h) = (self.edit_m.width(), self.edit_m.height());
-        let resize = |field: &Grid<f32>| {
-            if self.edit_is_finer() {
-                Grid::from_par_fn(w, h, |x, y| {
-                    field.sample_bilinear(self.edit_m.lat_deg(y), self.edit_m.lon_deg(x))
-                })
-            } else {
-                field.downsample_area_weighted(w, h)
-            }
-        };
         let mut change_m = after_m.clone();
         let changes = change_m.as_mut_slice().iter_mut();
         for (change, before) in changes.zip(self.before_m.as_slice()) {
             *change -= before;
         }
-        let change_m = resize(&change_m)?;
-        let wave_cut_m = wave_cut_m.map(resize).transpose()?;
+        let change_m = resize(&change_m, w, h)?;
+        let wave_cut_m = wave_cut_m.map(|cut_m| resize(cut_m, w, h)).transpose()?;
         let worn_m = self
             .edit_is_finer()
             .then(|| self.worn_detail_m(after_m))
@@ -106,6 +91,16 @@ impl<'a> WorkGrid<'a> {
             (1.0 - left.sample_bilinear(lat, lon)) * detail
         })
     }
+}
+
+/// Brings `field` to `w x h` cells: averages of its own cells, or values between them on finer grids.
+fn resize(field: &Grid<f32>, w: usize, h: usize) -> Result<Grid<f32>, EngineError> {
+    if h <= field.height() {
+        return field.downsample_area_weighted(w, h);
+    }
+    Grid::from_par_fn(w, h, |x, y| {
+        field.sample_bilinear(lat_deg_for_row(y, h), lon_deg_for_col(x, w))
+    })
 }
 
 /// Height after rivers worked on land that stood at `before_m`: they never lower it into the sea.

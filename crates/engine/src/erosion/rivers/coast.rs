@@ -102,7 +102,7 @@ pub(super) struct OpenWater {
 
 impl OpenWater {
     pub(super) fn new(geom: &SphericalD8Geometry) -> Self {
-        let cell_m = geom.row_d8_dist[0][0];
+        let cell_m = geom.dy_m();
         let mut looks_m = Vec::new();
         let mut distance_m = 1.5 * cell_m;
         while distance_m < FULL_FETCH_M {
@@ -181,15 +181,19 @@ fn look_target(w: usize, h: usize, y: usize, heading: f64, distance_m: f64) -> (
 /// Shores and shallows of one grid, and the waves that reach them.
 pub(crate) struct Coasts {
     pub(super) open_water: OpenWater,
+    /// Strength of waves, usually [`WAVE_CUT_M`].
+    wave_cut_m: f64,
     /// Wind-driven waves; without them, waves are alike everywhere.
-    pub(crate) waves: Option<Waves>,
+    waves: Option<Waves>,
 }
 
 impl Coasts {
-    pub(crate) fn new(geom: &SphericalD8Geometry) -> Self {
+    /// `wave_cut_m` is usually [`WAVE_CUT_M`]. Without `waves`, they are alike everywhere.
+    pub(crate) fn new(geom: &SphericalD8Geometry, wave_cut_m: f64, waves: Option<Waves>) -> Self {
         Self {
             open_water: OpenWater::new(geom),
-            waves: None,
+            wave_cut_m,
+            waves,
         }
     }
 
@@ -227,7 +231,7 @@ impl Coasts {
                         .around(geom, geom.raster_index(u), is_sea, self.waves.as_ref());
                 // Once for how often waves arrive, once for how much of the cell they reach.
                 let exposure = (wet / all).powi(2) * around;
-                let cut = (erodibility[u] * step.wave_cut_m * step.duration_myr * exposure)
+                let cut = (erodibility[u] * self.wave_cut_m * step.duration_myr * exposure)
                     .min(*e - base_m);
                 *e -= cut;
                 *lost += cut;

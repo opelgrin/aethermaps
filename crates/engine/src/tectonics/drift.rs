@@ -1,7 +1,6 @@
 //! Moves the fragments of the assembled crust to their present positions.
 
-use super::crust::{OutlineWarp, fragment_margin};
-use super::layout::Craton;
+use super::crust::AssembledCrust;
 use super::params::TectonicParams;
 use super::random::Rng;
 use super::sphere::{Rotation, Vec3, add_scaled, angle, cross, tangent_towards, unit};
@@ -59,16 +58,14 @@ pub(super) struct MovedFragment {
 /// Drifts every fragment apart, then drives the requested number back together.
 pub(super) fn drift_fragments(
     shapes: &[FragmentShape],
-    cratons: &[Craton],
-    rim: f64,
-    warp: &OutlineWarp,
+    crust: &AssembledCrust,
     params: &TectonicParams,
 ) -> Vec<MovedFragment> {
     let mut rng = Rng::new(params.layout_seed, 4);
     let mut moved = spread(shapes, params, &mut rng);
     let overlap = |moved: &[MovedFragment], mover: usize, target: usize| {
         overlap_fraction(&shapes[mover], moved, mover, target, |q| {
-            fragment_margin(cratons, rim, target, warp.coarse(q)) > 0.0
+            crust.margin(target, crust.warp.coarse(q)) > 0.0
         })
     };
     collide(&mut moved, shapes, params, &mut rng, overlap);

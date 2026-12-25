@@ -9,9 +9,10 @@ use rayon::prelude::*;
 
 use crate::grid::to_f32;
 
+use super::config::MAX_THERMAL_RATE;
 use super::drainage::{DrainageNetwork, SphericalD8Geometry};
-use super::flow_width::FlowWindow;
-use super::thermal::thermal_talus_pass;
+use super::flow_width::gather_flow;
+use super::thermal::Talus;
 pub(crate) use coast::{Coasts, WAVE_CUT_M, Waves};
 pub(crate) use sediment::SETTLING;
 
@@ -25,17 +26,13 @@ const STEEPEST_SLOPE: f64 = 0.036;
 const SLOPE_REF_M: f64 = 40_000.0;
 /// Landslide rounds per erosion step.
 const SLIDE_PASSES: u32 = 4;
-/// One step of river work.
+
+/// Time that rivers and waves work at one sea level.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ErosionStep {
     /// Level the rivers drain to (`m`).
     pub(crate) sea_level_m: f64,
     pub(crate) duration_myr: f64,
-    /// How readily rivers drop their load, usually [`SETTLING`]. Rivers with a settling of zero carry
-    /// all of it to the sea and build no floodplains.
-    pub(crate) settling: f64,
-    /// Strength of waves, usually [`WAVE_CUT_M`].
-    pub(crate) wave_cut_m: f64,
 }
 
 /// River network of one grid with its rock properties.
@@ -46,33 +43,36 @@ pub(crate) struct Rivers {
     erodibility: Vec<f64>,
     /// Width over which slope runoff gathers (`m`).
     valley_width_m: f64,
+    /// How readily rivers drop their load, usually [`SETTLING`]. Rivers with a settling of zero carry
+    /// all of it to the sea and build no floodplains.
+    settling: f64,
     above_sea_m: Vec<f32>,
     rain: Vec<f32>,
     gathered_m2: Vec<f32>,
     /// Total height change of every cell so far (`m`).
     carved_m: Vec<f64>,
-    coasts: Coasts,
 }
 
 impl Rivers {
     /// Rivers whose valleys are at least `valley_width_m` apart, or one cell if that is wider, in
-    /// rock of the given erodibility (`1/Myr`, per merged cell).
+    /// rock of the given erodibility (`1/Myr`, per merged cell). `settling` is usually [`SETTLING`].
     pub(crate) fn new(
         geom: SphericalD8Geometry,
         erodibility: Vec<f64>,
         valley_width_m: f64,
+        settling: f64,
     ) -> Self {
         let n = geom.cell_count();
         Self {
             flow: DrainageNetwork::new(n),
             erodibility,
             carved_m: vec![0.0; n],
-            coasts: Coasts::new(&geom),
             geom,
             valley_width_m,
+            settling,
             above_sea_m: vec![0.0; n],
             rain: vec![1.0; n],
-            gathered_m2: vec![0.0; n],
+            gathered_m2: Vec::new(),
         }
     }
 
@@ -81,12 +81,17 @@ impl Rivers {
         self.rain = rain;
     }
 
-    /// Erodes `elevation_m` and returns the net rock removed per raster cell (`m`, negative where
-    /// sediment settled).
-    pub(crate) fn erode(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+    /// Lets rivers, landslides, and waves erode `elevation_m`. Returns the net rock removed per
+    /// raster cell (`m`, negative where sediment settled).
+    pub(crate) fn erode(
+        &mut self,
+        elevation_m: &mut [f64],
+        coasts: &Coasts,
+        step: &ErosionStep,
+    ) -> Vec<f64> {
         let before_m = self.geom.merge(elevation_m);
         let mut cells_m = before_m.clone();
-        let lost_m = self.erode_cells(&mut cells_m, step);
+        let lost_m = self.erode_cells(&mut cells_m, coasts, step);
         for ((change, before), carved) in cells_m.iter_mut().zip(&before_m).zip(&mut self.carved_m)
         {
             *change -= before;
@@ -119,10 +124,15 @@ impl Rivers {
     }
 
     /// [`Self::erode`] on merged cells.
-    pub(crate) fn erode_cells(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+    pub(crate) fn erode_cells(
+        &mut self,
+        elevation_m: &mut [f64],
+        coasts: &Coasts,
+        step: &ErosionStep,
+    ) -> Vec<f64> {
         let mut lost_m = self.carve(elevation_m, step);
         self.slide(elevation_m, step.sea_level_m);
-        self.coasts.wear(
+        coasts.wear(
             &self.geom,
             &self.erodibility,
             elevation_m,
@@ -140,46 +150,29 @@ impl Rivers {
             .zip(&*elevation_m)
             .for_each(|(out, &e)| *out = to_f32(e - step.sea_level_m));
         let above_sea = &self.above_sea_m;
-        self.flow.route(above_sea, &self.geom, &self.rain, true);
-        FlowWindow::new(&self.geom, self.valley_width_m, |i| above_sea[i] >= 0.0).gather(
+        self.flow.route(above_sea, &self.geom, &self.rain);
+        self.gathered_m2 = gather_flow(
             &self.geom,
-            &self.flow.drainage_m2,
-            &self.flow.receiver,
-            &self.flow.receiver_dist_m,
-            &mut self.gathered_m2,
+            self.valley_width_m,
+            |i| above_sea[i] >= 0.0,
+            &self.flow,
         );
         let mut lost_m = self.incise(elevation_m, step);
-        if step.settling > 0.0 {
+        if self.settling > 0.0 {
             self.settle(elevation_m, &mut lost_m, step);
         }
         lost_m
     }
 
     /// Landslides: moves rock downhill wherever the ground stands too steeply.
-    fn slide(&mut self, elevation_m: &mut [f64], sea_level_m: f64) {
-        let cell_m = self.geom.row_d8_dist[0][0];
-        let slope = STEEPEST_SLOPE * (SLOPE_REF_M / cell_m).sqrt();
-        let above_sea = &mut self.above_sea_m;
-        above_sea
-            .par_iter_mut()
-            .zip(&*elevation_m)
-            .for_each(|(out, &e)| *out = to_f32(e - sea_level_m));
-        let before = above_sea.clone();
-        for _ in 0..SLIDE_PASSES {
-            thermal_talus_pass(
-                above_sea,
-                &self.geom,
-                slope,
-                1.0,
-                true,
-                &mut self.gathered_m2,
-            );
-        }
-        elevation_m
-            .par_iter_mut()
-            .zip(&*above_sea)
-            .zip(&before)
-            .for_each(|((e, &after), &before)| *e += f64::from(after - before));
+    fn slide(&self, elevation_m: &mut [f64], sea_level_m: f64) {
+        let landslides = Talus {
+            slope: STEEPEST_SLOPE * (SLOPE_REF_M / self.geom.dy_m()).sqrt(),
+            rate: MAX_THERMAL_RATE,
+            passes: SLIDE_PASSES,
+            protect_ocean: true,
+        };
+        landslides.relax(elevation_m, sea_level_m, &self.geom);
     }
 
     /// Implicit stream-power incision, downstream to upstream.

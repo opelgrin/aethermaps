@@ -287,6 +287,13 @@ pub const BOUNDARY_COLORS: [[u8; 3]; 3] = [
     [226, 232, 240], // Sliding or slow
 ];
 
+/// Colour that plates fade towards under water, so that continents stay readable.
+pub const PLATE_SEA_RGB: [u8; 3] = [14, 24, 44];
+/// Share of [`PLATE_SEA_RGB`] in plates under water.
+pub const PLATE_SEA_BLEND: f32 = 0.55;
+/// Share of black along the coasts of a plate layout.
+pub const LAYOUT_COAST_BLEND: f32 = 0.6;
+
 /// Tables of the plate layout preview, by the name used in the generated UI module.
 pub const LAYOUT_TABLES: [(&str, &[[u8; 3]]); 3] = [
     ("PROVINCE_COLORS", &PROVINCE_COLORS),

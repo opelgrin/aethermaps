@@ -2,18 +2,17 @@ import type { LayoutPreview } from "../../bridge";
 import { sampleRamp } from "../../lib/colorscales";
 import {
   BOUNDARY_COLORS,
+  LAYOUT_COAST_BLEND,
   OCEAN_TINT_STOPS,
   PLATE_COLORS,
+  PLATE_SEA_BLEND,
+  PLATE_SEA_RGB,
   PROVINCE_COLORS,
   type Rgb,
 } from "../../lib/palette.generated";
 
 export type ClassView = "provinces" | "plates";
 
-/** Darkens plates under water, so that continents stay readable. */
-const SEA_RGB: Rgb = [14, 24, 44];
-const SEA_BLEND = 0.55;
-const COAST_BLEND = 0.6;
 const NO_COLOR: Rgb = [0, 0, 0];
 
 function mix(a: Rgb, b: Rgb, t: number): Rgb {
@@ -35,7 +34,7 @@ export function classViewPixels(
     let rgb: Rgb;
     if (view === "plates") {
       const hue = PLATE_COLORS[(plate[i] ?? 0) % PLATE_COLORS.length] ?? NO_COLOR;
-      rgb = land ? hue : mix(hue, SEA_RGB, SEA_BLEND);
+      rgb = land ? hue : mix(hue, PLATE_SEA_RGB, PLATE_SEA_BLEND);
     } else {
       rgb = land
         ? (PROVINCE_COLORS[province[i] ?? 0] ?? NO_COLOR)
@@ -52,7 +51,7 @@ export function classViewPixels(
       const south = i + width < width * height ? i + width : i;
       const north = i >= width ? i - width : i;
       if (![west, east, north, south].every(isLand)) {
-        rgb = mix(rgb, NO_COLOR, COAST_BLEND);
+        rgb = mix(rgb, NO_COLOR, LAYOUT_COAST_BLEND);
       }
     }
     out.set([rgb[0], rgb[1], rgb[2], 255], i * 4);

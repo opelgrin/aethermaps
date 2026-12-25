@@ -5,37 +5,31 @@ use rayon::prelude::*;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 
-use super::config::{
-    ErosionObserver, ErosionWeather, GROUND_PER_MYR, GlobalErosionConfig, ITERATION_MYR,
-};
+use super::config::{ErosionObserver, ErosionWeather, GROUND_PER_MYR, GlobalErosionConfig};
 use super::drainage::SphericalD8Geometry;
 use super::rivers::{Coasts, ErosionStep, WAVE_CUT_M, Waves};
 use super::work_grid::RIVER_GRID_HEIGHT;
 
-/// Lets waves wear the shores of `terrain_m` for as long as rivers worked on the land. Returns the
-/// rock they took from every cell (`m`).
+/// Lets waves wear the shores of `terrain_m`, one `step` for every iteration of the rivers. Returns
+/// the rock they took from every cell (`m`).
 ///
 /// Rivers run on cells of one size, but waves need every island and inlet of the map: on coarser
 /// cells they would miss small islands and leave bars in front of drowned land.
 pub(super) fn wear_shores(
     terrain_m: &mut Grid<f32>,
     config: &GlobalErosionConfig,
+    step: &ErosionStep,
     weather: Option<&ErosionWeather>,
     observer: &mut dyn ErosionObserver,
 ) -> Result<Grid<f32>, EngineError> {
     let (w, h) = (terrain_m.width(), terrain_m.height());
     let geom = SphericalD8Geometry::from_grid(terrain_m);
-    let mut coasts = Coasts::new(&geom);
-    coasts.waves = weather
+    let waves = weather
         .map(|weather| waves(weather, terrain_m))
         .transpose()?;
-    let step = ErosionStep {
-        sea_level_m: 0.0,
-        duration_myr: ITERATION_MYR * f64::from(config.hydraulic_strength),
-        settling: 0.0,
-        // The same waves cut through a narrower cell in less time.
-        wave_cut_m: WAVE_CUT_M * h as f64 / RIVER_GRID_HEIGHT as f64,
-    };
+    // The same waves cut through a narrower cell in less time.
+    let wave_cut_m = WAVE_CUT_M * h as f64 / RIVER_GRID_HEIGHT as f64;
+    let coasts = Coasts::new(&geom, wave_cut_m, waves);
     let ground = vec![GROUND_PER_MYR; geom.cell_count()];
     let mut cells_m = geom.merge(terrain_m.as_slice());
     let mut cut_m = vec![0.0; cells_m.len()];
@@ -43,13 +37,10 @@ pub(super) fn wear_shores(
         if observer.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        coasts.wear(&geom, &ground, &mut cells_m, &mut cut_m, &step);
+        coasts.wear(&geom, &ground, &mut cells_m, &mut cut_m, step);
     }
 
-    let cut_m: Vec<f32> = (0..w * h)
-        .into_par_iter()
-        .map(|i| to_f32(geom.interpolate(&cut_m, i)))
-        .collect();
+    let cut_m: Vec<f32> = geom.to_raster(&cut_m).into_par_iter().map(to_f32).collect();
     for (e, cut) in terrain_m.as_mut_slice().iter_mut().zip(&cut_m) {
         if *e >= 0.0 || !config.protect_ocean {
             *e -= cut;

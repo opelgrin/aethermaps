@@ -19,10 +19,10 @@ use aether_engine::{
 };
 
 use aether_engine::palette::{
-    CATEGORICAL_TABLES, DISCHARGE_LOG10_MAX, LAYOUT_TABLES, OCEAN_FILL_RGB, PRECIP_MONTHLY_SCALE,
-    RAMPS, RUNOFF_PRECIP_SCALE, SEA_ICE_THRESHOLD_C, SST_ICE_RGB, discharge_color, elevation_color,
-    precip_annual_color, precip_monthly_color, runoff_color, soil_moisture_color, sst_color,
-    temperature_color,
+    CATEGORICAL_TABLES, DISCHARGE_LOG10_MAX, LAYOUT_COAST_BLEND, LAYOUT_TABLES, OCEAN_FILL_RGB,
+    PLATE_SEA_BLEND, PLATE_SEA_RGB, PRECIP_MONTHLY_SCALE, RAMPS, RUNOFF_PRECIP_SCALE,
+    SEA_ICE_THRESHOLD_C, SST_ICE_RGB, discharge_color, elevation_color, precip_annual_color,
+    precip_monthly_color, runoff_color, soil_moisture_color, sst_color, temperature_color,
 };
 use anyhow::{Context, Result, bail};
 
@@ -148,6 +148,15 @@ fn render_palette() -> String {
     let _ = writeln!(
         out,
         "export const RUNOFF_PRECIP_SCALE = {RUNOFF_PRECIP_SCALE};"
+    );
+
+    let _ = writeln!(
+        out,
+        "/** Plate layout preview: colour and share of water over plates, and share of black on coasts. */\n\
+         export const PLATE_SEA_RGB: Rgb = {};\n\
+         export const PLATE_SEA_BLEND = {PLATE_SEA_BLEND};\n\
+         export const LAYOUT_COAST_BLEND = {LAYOUT_COAST_BLEND};",
+        rgb(PLATE_SEA_RGB)
     );
 
     for (name, stops) in RAMPS {

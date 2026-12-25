@@ -17,7 +17,9 @@ mod tests;
 use rayon::prelude::*;
 
 use crate::d8::d8_neighbor_indices;
-use crate::erosion::{ErosionStep, FLEXURE_M, RIVER_GRID_HEIGHT, SETTLING, Sphere, WAVE_CUT_M};
+use crate::erosion::{
+    Coasts, ErosionStep, FLEXURE_M, RIVER_GRID_HEIGHT, SETTLING, Sphere, WAVE_CUT_M,
+};
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::math::smoothstep;
@@ -68,13 +70,6 @@ const REBOUND: f64 = 0.8485;
 /// Share of the detail stage's run time spent on sampling the crust. Only progress reports use this.
 const SAMPLING_SHARE: f64 = 0.5;
 
-/// Finished terrain at one resolution.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReliefMaps {
-    /// Elevation relative to sea level (`m`).
-    pub elevation_m: Grid<f32>,
-}
-
 /// Terrain while it is being shaped.
 struct Surface {
     elevation_m: Vec<f64>,
@@ -85,43 +80,57 @@ struct Surface {
     sea_level_m: f64,
 }
 
+/// What the uplift history leaves for the finer grid.
+struct History {
+    /// Height of the crust before mountains and erosion (`m`).
+    base: Grid<f32>,
+    /// Height after the history (`m`).
+    terrain: Grid<f32>,
+    /// Final sea level on the scale of both (`m`).
+    sea_level_m: f64,
+}
+
 impl TectonicWorld {
-    /// Builds finished terrain at every edit size, smallest first: `1024 x 512`, `2048 x 1024`,
-    /// and `4096 x 2048`.
-    pub fn build_relief(&self) -> Result<Vec<ReliefMaps>, EngineError> {
-        self.build_relief_with(&mut Progress::new(&mut NoopWorldBuildObserver))
+    /// Heights of the edit grids, smallest first; each is twice as wide.
+    const EDIT_HEIGHTS: [usize; 3] = [HISTORY_HEIGHT / 2, HISTORY_HEIGHT, 2 * HISTORY_HEIGHT];
+
+    /// Builds finished terrain (`m` relative to sea level) at every edit size, smallest first:
+    /// `1024 x 512`, `2048 x 1024`, and `4096 x 2048`.
+    pub fn build_relief(&self) -> Result<Vec<Grid<f32>>, EngineError> {
+        let mut observer = NoopWorldBuildObserver;
+        let finest = self.build_finest(HISTORY_HEIGHT, &mut Progress::new(&mut observer))?;
+        let [small, medium, _] = Self::EDIT_HEIGHTS;
+        Ok(vec![
+            self.averaged(&finest, small)?,
+            self.averaged(&finest, medium)?,
+            finest,
+        ])
     }
 
-    /// Position of the edit size `width x height` in the maps of [`Self::build_relief`].
-    pub(super) fn edit_size(width: usize, height: usize) -> Result<usize, EngineError> {
-        [HISTORY_HEIGHT / 2, HISTORY_HEIGHT, 2 * HISTORY_HEIGHT]
-            .iter()
-            .position(|&h| height == h && width == 2 * h)
-            .ok_or(EngineError::InvalidDimensions { width, height })
+    /// Rejects grids that [`Self::build_terrain`] cannot make.
+    pub(super) fn check_edit_size(width: usize, height: usize) -> Result<(), EngineError> {
+        if Self::EDIT_HEIGHTS.contains(&height) && width == 2 * height {
+            return Ok(());
+        }
+        Err(EngineError::InvalidDimensions { width, height })
     }
 
-    /// [`Self::build_relief`] with progress reports and cancellation.
-    pub(super) fn build_relief_with(
+    /// Builds finished terrain on the edit grid with `height` rows.
+    pub(super) fn build_terrain(
         &self,
+        height: usize,
         progress: &mut Progress<'_>,
-    ) -> Result<Vec<ReliefMaps>, EngineError> {
-        self.build_relief_from(HISTORY_HEIGHT, progress)
+    ) -> Result<Grid<f32>, EngineError> {
+        let finest = self.build_finest(HISTORY_HEIGHT, progress)?;
+        if height == finest.height() {
+            return Ok(finest);
+        }
+        self.averaged(&finest, height)
     }
 
-    /// [`Self::build_relief`] with a history grid of `2h x h` cells, half the finest size.
-    fn build_relief_from(
-        &self,
-        h: usize,
-        progress: &mut Progress<'_>,
-    ) -> Result<Vec<ReliefMaps>, EngineError> {
-        let finest = self.build_finest(h, progress)?;
-        let averaged = |h: usize| -> Result<ReliefMaps, EngineError> {
-            let map = finest
-                .elevation_m
-                .downsample_elevation_for_sim(2 * h, h, 0.0)?;
-            Ok(self.flood(map))
-        };
-        Ok(vec![averaged(h / 2)?, averaged(h)?, finest])
+    /// Averages finished terrain over the cells of a coarser grid with `h` rows.
+    fn averaged(&self, finest: &Grid<f32>, h: usize) -> Result<Grid<f32>, EngineError> {
+        Ok(self.flood(finest.downsample_elevation_for_sim(2 * h, h, 0.0)?))
     }
 
     /// Runs the history on `2h x h` cells and adds the detail of a grid twice as fine.
@@ -129,39 +138,57 @@ impl TectonicWorld {
         &self,
         h: usize,
         progress: &mut Progress<'_>,
-    ) -> Result<ReliefMaps, EngineError> {
+    ) -> Result<Grid<f32>, EngineError> {
         progress.begin(WorldBuildStage::Mountains, "")?;
-        let w = 2 * h;
-        let samples = self.sample_grid(w, h);
-        let base = self.elevation_grid(&samples, w, h)?;
-        let carved = self.run_history(&samples, &base, progress)?.elevation_m;
-        let sea_level_m = self.flooded_sea_level(&carved, &base);
-        let mut raw = Grid::from_vec(w, h, carved.into_iter().map(to_f32).collect())?;
-        silt_up_hollows(&mut raw, to_f32(sea_level_m));
+        let History {
+            base,
+            terrain,
+            sea_level_m,
+        } = self.finished_history(h, progress)?;
 
         let mut finished = |share| {
             progress.detail_done(share);
             progress.begin(WorldBuildStage::Valleys, "")
         };
         finished(0.0)?;
-        let (w, h) = (2 * w, 2 * h);
+        let (w, h) = (4 * h, 2 * h);
         let samples = self.sample_grid(w, h);
         finished(SAMPLING_SHARE)?;
         let fine_base = self.elevation_grid(&samples, w, h)?;
-        let target = self.bend_courses(&raw, &base, &fine_base)?;
+        let target = self.bend_courses(&terrain, &base, &fine_base)?;
         let crust = FineCrust {
             base: &fine_base,
             samples: &samples,
         };
-        let mut fine = self.refine(&raw, target, &crust, sea_level_m, |share| {
+        let mut fine = self.refine(&terrain, target, &crust, sea_level_m, |share| {
             finished((1.0 - SAMPLING_SHARE) * share)
         })?;
         silt_up_hollows(&mut fine, to_f32(sea_level_m));
         Ok(self.flood(fine))
     }
 
+    /// Runs the history on `2h x h` cells and floods what it left.
+    fn finished_history(
+        &self,
+        h: usize,
+        progress: &mut Progress<'_>,
+    ) -> Result<History, EngineError> {
+        let w = 2 * h;
+        let samples = self.sample_grid(w, h);
+        let base = self.elevation_grid(&samples, w, h)?;
+        let carved = self.run_history(&samples, &base, progress)?.elevation_m;
+        let sea_level_m = self.flooded_sea_level(&carved, &base);
+        let mut terrain = Grid::from_vec(w, h, carved.into_iter().map(to_f32).collect())?;
+        silt_up_hollows(&mut terrain, to_f32(sea_level_m));
+        Ok(History {
+            base,
+            terrain,
+            sea_level_m,
+        })
+    }
+
     /// Measures heights from the sea level that covers the requested share of `terrain`.
-    fn flood(&self, mut terrain: Grid<f32>) -> ReliefMaps {
+    fn flood(&self, mut terrain: Grid<f32>) -> Grid<f32> {
         /// Silting shrinks the sea slightly, which raises its level; this settles at once.
         const ROUNDS: u32 = 2;
         for _ in 0..ROUNDS {
@@ -169,19 +196,7 @@ impl TectonicWorld {
             terrain = terrain.map(|&e| e - sea_level_m);
             silt_up_hollows(&mut terrain, 0.0);
         }
-        ReliefMaps {
-            elevation_m: terrain,
-        }
-    }
-
-    fn elevation_grid(
-        &self,
-        samples: &[CrustSample],
-        w: usize,
-        h: usize,
-    ) -> Result<Grid<f32>, EngineError> {
-        let elevation = samples.par_iter().map(|s| to_f32(self.elevation_m(s)));
-        Grid::from_vec(w, h, elevation.collect())
+        terrain
     }
 
     /// Simulates uplift, crustal flow, erosion, and rebound.
@@ -192,8 +207,8 @@ impl TectonicWorld {
         progress: &mut Progress<'_>,
     ) -> Result<Surface, EngineError> {
         let sphere = Sphere::new(base);
-        let mut rivers = self.rivers(base, samples, 0.0);
-        let cell_rad = std::f64::consts::PI / base.height() as f64;
+        let mut rivers = self.rivers(base, samples, 0.0, SETTLING);
+        let coasts = Coasts::new(rivers.geom(), WAVE_CUT_M, None);
         let inherited = Fractal {
             noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x696e_6865)),
             wavelength_rad: km_to_rad(INHERITED_WAVELENGTH_KM),
@@ -202,7 +217,7 @@ impl TectonicWorld {
         let mut surface = Surface {
             elevation_m: base
                 .as_slice()
-                .iter()
+                .par_iter()
                 .zip(samples)
                 .enumerate()
                 .map(|(i, (&e, s))| {
@@ -210,7 +225,7 @@ impl TectonicWorld {
                     let p = self
                         .globe
                         .apply_inverse(cell_center(i, base.width(), base.height()));
-                    let uneven = INHERITED_ROUGHNESS_M * inherited.sample(p, 0, 4, cell_rad);
+                    let uneven = INHERITED_ROUGHNESS_M * inherited.sample(p, 0, 4, base.dlat_rad());
                     // Shores keep the outline of the layout.
                     ground + uneven * smoothstep(0.0, 400.0, ground)
                 })
@@ -236,10 +251,8 @@ impl TectonicWorld {
                     surface.sea_level_m + LOWSTAND_M
                 },
                 duration_myr: STEP_MYR,
-                settling: SETTLING,
-                wave_cut_m: WAVE_CUT_M,
             };
-            let mut lost_m = rivers.erode(&mut surface.elevation_m, &step);
+            let mut lost_m = rivers.erode(&mut surface.elevation_m, &coasts, &step);
             rebound(&mut surface, &mut lost_m, &sphere);
             time_myr += STEP_MYR;
             progress.history_done(STEP_MYR / HISTORY_MYR);
@@ -253,27 +266,27 @@ impl TectonicWorld {
         let supply = SUPPLY_FACTOR * STEP_MYR / HISTORY_MYR;
         let mut crust: Vec<f64> = surface
             .crust_km
-            .iter()
+            .par_iter()
             .zip(samples)
             .map(|(t, s)| t + supply * s.growing_km)
             .collect();
         let spread: Vec<f64> = crust
-            .iter()
+            .par_iter()
             .map(|&t| {
                 let height = self.base_elevation_m(t).max(0.0) / FLOW_REF_ELEVATION_M;
                 FLOW_REF_M2_PER_YR * height.powi(FLOW_EXPONENT) * STEP_MYR * 1.0e6
             })
             .collect();
         sphere.diffuse(&mut crust, &|i| spread[i]);
-        for ((elevation, old), new) in surface
+        surface
             .elevation_m
-            .iter_mut()
+            .par_iter_mut()
             .zip(&mut surface.crust_km)
             .zip(crust)
-        {
-            *elevation += LAND_M_PER_KM * (new - *old);
-            *old = new;
-        }
+            .for_each(|((elevation, old), new)| {
+                *elevation += LAND_M_PER_KM * (new - *old);
+                *old = new;
+            });
     }
 
     /// Height that leaves the requested share of the surface under water (`m`). `heights` holds one
@@ -284,10 +297,11 @@ impl TectonicWorld {
         grid: &Grid<f32>,
     ) -> f64 {
         let w = grid.width();
+        let row_area_m2: Vec<f64> = (0..grid.height()).map(|y| grid.cell_area_m2(y)).collect();
         let samples = heights
             .par_iter()
             .enumerate()
-            .map(|(i, &e)| (e.into(), grid.cell_area_m2(i / w)))
+            .map(|(i, &e)| (e.into(), row_area_m2[i / w]))
             .collect();
         weighted_quantile(samples, f64::from(self.layout.params.ocean_fraction))
     }
@@ -296,15 +310,15 @@ impl TectonicWorld {
 /// Raises the surface where erosion unloaded the crust. `lost_m` is net rock removed (`m`).
 fn rebound(surface: &mut Surface, lost_m: &mut [f64], sphere: &Sphere) {
     sphere.diffuse(lost_m, &|_| FLEXURE_M * FLEXURE_M);
-    for ((elevation, crust), lost) in surface
+    surface
         .elevation_m
-        .iter_mut()
+        .par_iter_mut()
         .zip(&mut surface.crust_km)
         .zip(lost_m)
-    {
-        *elevation += REBOUND * *lost;
-        *crust -= *lost * 1.0e-3;
-    }
+        .for_each(|((elevation, crust), lost)| {
+            *elevation += REBOUND * *lost;
+            *crust -= *lost * 1.0e-3;
+        });
 }
 
 /// Raises small bodies of water that are cut off from the sea to just above it: rivers fill such

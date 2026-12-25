@@ -41,11 +41,10 @@ pub use boundaries::{BoundaryKind, BoundarySegment};
 pub use layout::{Craton, Fragment, Hotspot, Plate, PlateLayout, Suture, Warping};
 pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
-pub use relief::ReliefMaps;
-pub use sphere::Rotation;
+pub use sphere::{Rotation, lat_lon_deg};
 
 use boundaries::{Ground, InfluenceField, trace_boundaries};
-use crust::{OutlineWarp, fragment_margin};
+use crust::{AssembledCrust, OutlineWarp};
 use plates::PlateMap;
 use progress::Progress;
 use provinces::{Column, CrustColumn};
@@ -72,17 +71,12 @@ pub fn generate_tectonic_world(
     observer: &mut dyn WorldBuildObserver,
 ) -> Result<WorldElevation, EngineError> {
     params.validate()?;
-    let size = TectonicWorld::edit_size(width, height)?;
+    TectonicWorld::check_edit_size(width, height)?;
     let mut progress = Progress::new(observer);
     progress.begin(WorldBuildStage::Layout, "")?;
     let world = TectonicWorld::generate(params)?;
     progress.layout_done();
-    WorldElevation::new(
-        world
-            .build_relief_with(&mut progress)?
-            .swap_remove(size)
-            .elevation_m,
-    )
+    WorldElevation::new(world.build_terrain(height, &mut progress)?)
 }
 
 /// Rasterized layout. All grids share the same dimensions.
@@ -90,8 +84,6 @@ pub fn generate_tectonic_world(
 pub struct LayoutMaps {
     /// Height at which the crust floats relative to sea level (`m`), before mountains and erosion.
     pub base_elevation_m: Grid<f32>,
-    /// Crust thickness (`km`).
-    pub crust_thickness_km: Grid<f32>,
     /// [`Province`] discriminants.
     pub province: Grid<u8>,
     /// Plate indices.
@@ -105,7 +97,6 @@ pub struct LayoutMaps {
 pub struct TectonicWorld {
     layout: PlateLayout,
     globe: Rotation,
-    warp: OutlineWarp,
     plates: PlateMap,
     column: CrustColumn,
     segments: Vec<BoundarySegment>,
@@ -129,8 +120,13 @@ impl TectonicWorld {
             params.detail_seed,
             f64::from(params.coastline_detail),
         );
-        let plates = PlateMap::new(&layout, warp);
-        let segments = trace_boundaries(&plates, &layout.plates);
+        let crust = AssembledCrust {
+            cratons: layout.cratons.clone(),
+            rim_offset_rad: layout.rim_offset_rad,
+            warp,
+        };
+        let plates = PlateMap::new(crust, &layout.fragments, layout.plates.clone());
+        let segments = trace_boundaries(&plates);
         let column = CrustColumn::new(&layout);
         let tilt_axis = f64::from(params.globe_tilt_lon_deg + 90.0).to_radians();
         let globe = Rotation::about(
@@ -143,7 +139,6 @@ impl TectonicWorld {
             seafloor,
             layout,
             globe,
-            warp,
             plates,
             column,
             segments,
@@ -151,11 +146,9 @@ impl TectonicWorld {
         };
         world.influence = InfluenceField::new(
             &world.segments,
-            &world.layout.plates,
-            &world.layout.hotspots,
+            &world.layout,
             &world.plates,
             &world.seafloor,
-            params.layout_seed,
             |p| {
                 let column = world.crust_column(p, 0.0, 0.03);
                 Ground {
@@ -199,8 +192,7 @@ impl TectonicWorld {
     }
 
     /// Height (`m`) at which crust of `thickness_km` floats relative to sea level.
-    #[must_use]
-    pub fn base_elevation_m(&self, thickness_km: f64) -> f64 {
+    fn base_elevation_m(&self, thickness_km: f64) -> f64 {
         let extra = thickness_km - self.sea_level_crust_km;
         extra
             * if extra >= 0.0 {
@@ -217,8 +209,7 @@ impl TectonicWorld {
     }
 
     /// Plate at unit vector `p`.
-    #[must_use]
-    pub fn plate_at(&self, p: [f64; 3]) -> usize {
+    fn plate_at(&self, p: [f64; 3]) -> usize {
         self.plates.plate_at(self.globe.apply_inverse(p))
     }
 
@@ -237,16 +228,8 @@ impl TectonicWorld {
             let plate = self.plate_at(cell_center(i, width, height)) as u8;
             plate
         };
-        let map = |value: fn(&Self, &CrustSample) -> f64| {
-            Grid::from_vec(
-                width,
-                height,
-                samples.par_iter().map(|s| to_f32(value(self, s))).collect(),
-            )
-        };
         Ok(LayoutMaps {
-            base_elevation_m: map(Self::elevation_m)?,
-            crust_thickness_km: map(|_, s| s.thickness_km)?,
+            base_elevation_m: self.elevation_grid(&samples, width, height)?,
             province: Grid::from_vec(
                 width,
                 height,
@@ -267,13 +250,22 @@ impl TectonicWorld {
         let cell_rad = std::f64::consts::PI / height as f64;
         for segment in &self.segments {
             for p in segment.points(0.5 * cell_rad) {
-                let [x, y, z] = self.globe.apply(p);
-                let (lat, lon) = (z.atan2(x.hypot(y)), y.atan2(x));
-                let (col, row) = grid.nearest_cell(lat.to_degrees(), lon.to_degrees());
+                let (lat, lon) = lat_lon_deg(self.globe.apply(p));
+                let (col, row) = grid.nearest_cell(lat, lon);
                 *grid.get_mut(col, row) = segment.kind() as u8;
             }
         }
         Ok(grid)
+    }
+
+    fn elevation_grid(
+        &self,
+        samples: &[CrustSample],
+        width: usize,
+        height: usize,
+    ) -> Result<Grid<f32>, EngineError> {
+        let elevation = samples.par_iter().map(|s| to_f32(self.elevation_m(s)));
+        Grid::from_vec(width, height, elevation.collect())
     }
 
     /// Crust at every cell center, with irregularity down to two cells.
@@ -287,7 +279,7 @@ impl TectonicWorld {
 
     fn sample_untilted(&self, p: Vec3, min_wavelength_rad: f64) -> CrustSample {
         // Arcs, volcanoes, and ranges get the same ragged outlines as coasts.
-        let ragged = self.warp.refine(p, p, min_wavelength_rad);
+        let ragged = self.plates.crust().warp.refine(p, p, min_wavelength_rad);
         let effect = self.influence.at(ragged);
         let column = self.crust_column(p, effect.active_margin, min_wavelength_rad);
         let floor_lift_m = if column.continental() < 1.0 {
@@ -301,20 +293,19 @@ impl TectonicWorld {
 
     /// Continental column at `p`, or ocean floor where there is none.
     fn crust_column(&self, p: Vec3, active_margin: f64, min_wavelength_rad: f64) -> Column {
-        let layout = &self.layout;
+        let (layout, crust) = (&self.layout, self.plates.crust());
         let mut best = Column::ocean();
         for (i, fragment) in layout.fragments.iter().enumerate() {
             if self.plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
                 continue;
             }
             let q = fragment.rotation.apply_inverse(p);
-            let coarse = self.warp.coarse(q);
-            let margin = |at: Vec3| fragment_margin(&layout.cratons, layout.rim_offset_rad, i, at);
-            if margin(coarse) < -FINE_WARP_BOUND_RAD {
+            let coarse = crust.warp.coarse(q);
+            if crust.margin(i, coarse) < -FINE_WARP_BOUND_RAD {
                 continue;
             }
-            let refined = self.warp.refine(q, coarse, min_wavelength_rad);
-            let inside = margin(refined);
+            let refined = crust.warp.refine(q, coarse, min_wavelength_rad);
+            let inside = crust.margin(i, refined);
             if inside <= 0.0 {
                 continue;
             }

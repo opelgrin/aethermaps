@@ -35,6 +35,8 @@ struct CellRow {
     count: usize,
     /// Raster cells per merged cell.
     merged: usize,
+    /// Distances to the neighbours of a merged cell (`m`), where the rows beside it merge alike.
+    dist_m: [f64; 8],
 }
 
 /// Fewest cells around the parallel next to a pole.
@@ -46,6 +48,7 @@ const WIDEST_MERGED_CELL: f64 = std::f64::consts::SQRT_2;
 impl SphericalD8Geometry {
     pub(crate) fn from_grid(grid: &Grid<f32>) -> Self {
         let (w, h) = (grid.width(), grid.height());
+        let row_d8_dist = precompute_row_d8_distances(grid);
         let mut start = 0;
         let rows: Vec<CellRow> = (0..h)
             .map(|y| {
@@ -60,6 +63,7 @@ impl SphericalD8Geometry {
                     start,
                     count: w / merged,
                     merged,
+                    dist_m: merged_distances(&row_d8_dist, y, merged),
                 };
                 start += row.count;
                 row
@@ -75,11 +79,16 @@ impl SphericalD8Geometry {
         Self {
             w,
             h,
-            row_d8_dist: precompute_row_d8_distances(grid),
+            row_d8_dist,
             row_area_m2: (0..h).map(|y| grid.cell_area_m2(y)).collect(),
             rows,
             row_of_cell,
         }
+    }
+
+    /// Height of every cell (`m`).
+    pub(crate) fn dy_m(&self) -> f64 {
+        self.row_d8_dist[0][0]
     }
 
     /// Number of merged cells.
@@ -145,6 +154,14 @@ impl SphericalD8Geometry {
         field[row.start + left] * (1.0 - t) + field[row.start + right] * t
     }
 
+    /// [`Self::interpolate`] at every raster cell.
+    pub(crate) fn to_raster(&self, field: &[f64]) -> Vec<f64> {
+        (0..self.w * self.h)
+            .into_par_iter()
+            .map(|idx| self.interpolate(field, idx))
+            .collect()
+    }
+
     /// Calls `visit(neighbor, distance_m)` for every cell that touches `cell`, corners included.
     #[inline]
     pub(crate) fn for_each_neighbor(&self, cell: usize, mut visit: impl FnMut(usize, f64)) {
@@ -153,31 +170,20 @@ impl SphericalD8Geometry {
         let k = cell - row.start;
         let above = y.checked_sub(1).map(|n| &self.rows[n]);
         let below = self.rows.get(y + 1);
-        let dists = &self.row_d8_dist[y];
         if [above, below]
             .iter()
             .flatten()
             .all(|n| n.count == row.count)
         {
-            for (dir, &dist_m) in dists.iter().enumerate() {
+            for (dir, &dist_m) in row.dist_m.iter().enumerate() {
                 let Some((nx, ny)) = d8_neighbor(k, y, dir, row.count, self.h) else {
                     continue;
-                };
-                let dist_m = if row.merged == 1 {
-                    dist_m
-                } else {
-                    let (dx, dy) = D8_OFFSETS[dir];
-                    self.step_m(
-                        y,
-                        y.saturating_add_signed(dy),
-                        dx.unsigned_abs() * row.merged,
-                    )
                 };
                 visit(self.rows[ny].start + nx, dist_m);
             }
             return;
         }
-        let east_m = dists[2] * row.merged as f64;
+        let east_m = row.dist_m[2];
         visit(
             row.start + if k + 1 == row.count { 0 } else { k + 1 },
             east_m,
@@ -200,30 +206,42 @@ impl SphericalD8Geometry {
                 let n = j.rem_euclid(other.count.cast_signed()).cast_unsigned();
                 visit(
                     other.start + n,
-                    self.half_step_m(y, ny, shift.unsigned_abs()),
+                    half_step_m(&self.row_d8_dist, y, ny, shift.unsigned_abs()),
                 );
             }
         }
     }
-
-    /// Distance (`m`) between rows `y` and `ny` with centers `columns` raster cells apart.
-    fn step_m(&self, y: usize, ny: usize, columns: usize) -> f64 {
-        self.half_step_m(y, ny, 2 * columns)
-    }
-
-    fn half_step_m(&self, y: usize, ny: usize, half_columns: usize) -> f64 {
-        let dx_m = f64::midpoint(self.row_d8_dist[y][2], self.row_d8_dist[ny][2]);
-        let north_m = if y == ny { 0.0 } else { self.row_d8_dist[y][0] };
-        (0.5 * half_columns as f64 * dx_m).hypot(north_m)
-    }
 }
+
+/// Distances (`m`) from a cell of row `y` to its eight neighbours when `merged` raster cells form
+/// one cell in all three rows.
+fn merged_distances(row_d8_dist: &[[f64; 8]], y: usize, merged: usize) -> [f64; 8] {
+    if merged == 1 {
+        return row_d8_dist[y];
+    }
+    D8_OFFSETS.map(|(dx, dy)| {
+        // Steps across a pole are never taken.
+        let ny = y.saturating_add_signed(dy).min(row_d8_dist.len() - 1);
+        half_step_m(row_d8_dist, y, ny, 2 * dx.unsigned_abs() * merged)
+    })
+}
+
+/// Distance (`m`) between rows `y` and `ny` with centers `half_columns` half raster cells apart.
+fn half_step_m(row_d8_dist: &[[f64; 8]], y: usize, ny: usize, half_columns: usize) -> f64 {
+    let dx_m = f64::midpoint(row_d8_dist[y][2], row_d8_dist[ny][2]);
+    let north_m = if y == ny { 0.0 } else { row_d8_dist[y][0] };
+    (0.5 * half_columns as f64 * dx_m).hypot(north_m)
+}
+
+/// Rank of a cell that the flood has not reached yet.
+const NOT_FLOODED: u32 = u32::MAX;
 
 /// Drainage network of one surface; buffers are reused between iterations.
 pub(crate) struct DrainageNetwork {
     /// Surface with depressions filled to their spill level (`m`).
     pub(crate) filled_elev: Vec<f32>,
+    /// Order in which the flood reached each cell, zero where rivers end.
     flood_rank: Vec<u32>,
-    visited: Vec<u8>,
     /// Downstream neighbor of each cell, or [`NO_RECEIVER`].
     pub(crate) receiver: Vec<u32>,
     /// Distance to the receiver (`m`).
@@ -239,8 +257,7 @@ impl DrainageNetwork {
     pub(crate) fn new(n: usize) -> Self {
         Self {
             filled_elev: vec![0.0; n],
-            flood_rank: vec![0; n],
-            visited: vec![0; n],
+            flood_rank: vec![NOT_FLOODED; n],
             receiver: vec![NO_RECEIVER; n],
             receiver_dist_m: vec![1.0; n],
             donor_count: vec![0; n],
@@ -249,18 +266,17 @@ impl DrainageNetwork {
         }
     }
 
-    /// Routes water over `eff_m`. With `protect_ocean`, cells below `0.0` are the sea that all
-    /// rivers end in; otherwise everything drains to the lowest cell.
+    /// Routes water over `eff_m`. Cells below `0.0` are the sea that all rivers end in; without any,
+    /// everything drains to the lowest cell.
     pub(crate) fn route(
         &mut self,
         eff_m: &[f32],
         geom: &SphericalD8Geometry,
         rain_weights: &[f32],
-        protect_ocean: bool,
     ) {
-        priority_flood_order(eff_m, geom, protect_ocean, self);
-        assign_d8_receivers(eff_m, geom, protect_ocean, self);
-        build_topological_order(eff_m, protect_ocean, self);
+        priority_flood_order(eff_m, geom, self);
+        assign_d8_receivers(geom, self);
+        build_topological_order(self);
         accumulate_drainage_area(geom, rain_weights, self);
     }
 }
@@ -269,83 +285,59 @@ impl DrainageNetwork {
 fn seed_priority_flood(
     eff_m: &[f32],
     geom: &SphericalD8Geometry,
-    protect_ocean: bool,
     flow: &mut DrainageNetwork,
 ) -> FloodQueue {
     let mut heap = FloodQueue::default();
     let mut has_ocean = false;
+    let mut lowest = (0_usize, f32::INFINITY);
 
-    if protect_ocean {
-        for (idx, &elev) in eff_m.iter().enumerate() {
-            if elev < 0.0 {
-                has_ocean = true;
-                flow.visited[idx] = 1;
-                flow.flood_rank[idx] = 0;
-                let mut touches_land = false;
-                geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
-                if touches_land {
-                    heap.push(0.0, cell_u32(idx));
-                }
+    for (idx, &elev) in eff_m.iter().enumerate() {
+        if elev < lowest.1 {
+            lowest = (idx, elev);
+        }
+        if elev < 0.0 {
+            has_ocean = true;
+            flow.flood_rank[idx] = 0;
+            let mut touches_land = false;
+            geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
+            if touches_land {
+                heap.push(0.0, cell_u32(idx));
             }
         }
     }
 
     if !has_ocean {
-        let mut min_idx = 0_usize;
-        let mut min_elev = f32::INFINITY;
-        for (idx, &elev) in eff_m.iter().enumerate() {
-            if elev < min_elev {
-                min_elev = elev;
-                min_idx = idx;
-            }
-        }
-        flow.visited[min_idx] = 1;
-        flow.flood_rank[min_idx] = 0;
-        heap.push(min_elev, cell_u32(min_idx));
+        flow.flood_rank[lowest.0] = 0;
+        heap.push(lowest.1, cell_u32(lowest.0));
     }
 
     heap
 }
 
 /// Barnes (2014) Priority-Flood pass filling depressions and assigning strict monotone `flood_rank`.
-fn priority_flood_order(
-    eff_m: &[f32],
-    geom: &SphericalD8Geometry,
-    protect_ocean: bool,
-    flow: &mut DrainageNetwork,
-) {
-    flow.visited.fill(0);
+fn priority_flood_order(eff_m: &[f32], geom: &SphericalD8Geometry, flow: &mut DrainageNetwork) {
     flow.filled_elev.copy_from_slice(eff_m);
-    flow.flood_rank.fill(u32::MAX);
+    flow.flood_rank.fill(NOT_FLOODED);
 
-    let mut heap = seed_priority_flood(eff_m, geom, protect_ocean, flow);
+    let mut heap = seed_priority_flood(eff_m, geom, flow);
     let mut rank_counter = 1_u32;
 
     while let Some((u_fill, u_idx)) = heap.pop() {
-        let u = u_idx as usize;
-        geom.for_each_neighbor(u, |v, _| {
-            if flow.visited[v] != 0 {
+        geom.for_each_neighbor(u_idx as usize, |v, _| {
+            if flow.flood_rank[v] != NOT_FLOODED {
                 return;
             }
-            flow.visited[v] = 1;
             let fill_v = eff_m[v].max(u_fill);
             flow.filled_elev[v] = fill_v;
             flow.flood_rank[v] = rank_counter;
-            rank_counter = rank_counter.saturating_add(1);
+            rank_counter += 1;
             heap.push(fill_v, cell_u32(v));
         });
     }
-
-    debug_assert_eq!(flow.filled_elev.len(), eff_m.len());
 }
 
 /// Selects each active cell's steepest-descent D8 receiver on `(filled_elev, flood_rank)`.
-fn assign_d8_receivers(
-    eff_m: &[f32],
-    geom: &SphericalD8Geometry,
-    protect_ocean: bool,
-    flow: &mut DrainageNetwork,
-) {
+fn assign_d8_receivers(geom: &SphericalD8Geometry, flow: &mut DrainageNetwork) {
     let filled = &flow.filled_elev;
     let rank = &flow.flood_rank;
 
@@ -356,7 +348,7 @@ fn assign_d8_receivers(
         .for_each(|(idx, (receiver, receiver_dist_m))| {
             *receiver = NO_RECEIVER;
             *receiver_dist_m = 1.0;
-            if (protect_ocean && eff_m[idx] < 0.0) || rank[idx] == 0 {
+            if rank[idx] == 0 {
                 return;
             }
             let f_self = filled[idx];
@@ -385,41 +377,33 @@ fn assign_d8_receivers(
 }
 
 /// Builds an `O(N)` Kahn topological ordering (`flow.order`, upstream → downstream).
-fn build_topological_order(eff_m: &[f32], protect_ocean: bool, flow: &mut DrainageNetwork) {
-    let n = eff_m.len();
+fn build_topological_order(flow: &mut DrainageNetwork) {
     flow.donor_count.fill(0);
-    for &rec in &flow.receiver {
-        if rec != NO_RECEIVER {
-            let r = rec as usize;
-            if flow.receiver[r] != NO_RECEIVER || !protect_ocean || eff_m[r] >= 0.0 {
-                flow.donor_count[r] = flow.donor_count[r].saturating_add(1);
-            }
+    for &receiver in &flow.receiver {
+        if receiver != NO_RECEIVER {
+            let donors = &mut flow.donor_count[receiver as usize];
+            *donors = donors.saturating_add(1);
         }
     }
 
     flow.order.clear();
-    for idx in 0..n {
-        if flow.receiver[idx] != NO_RECEIVER && flow.donor_count[idx] == 0 {
+    for (idx, &receiver) in flow.receiver.iter().enumerate() {
+        if receiver != NO_RECEIVER && flow.donor_count[idx] == 0 {
             flow.order.push(cell_u32(idx));
         }
     }
 
     let mut head = 0_usize;
     while head < flow.order.len() {
-        let u = flow.order[head] as usize;
+        let receiver = flow.receiver[flow.order[head] as usize];
         head += 1;
-        let rec = flow.receiver[u];
-        if rec == NO_RECEIVER {
-            continue;
-        }
-        let r = rec as usize;
+        let r = receiver as usize;
         if flow.receiver[r] == NO_RECEIVER {
             continue;
         }
-        let next = flow.donor_count[r].saturating_sub(1);
-        flow.donor_count[r] = next;
-        if next == 0 {
-            flow.order.push(rec);
+        flow.donor_count[r] = flow.donor_count[r].saturating_sub(1);
+        if flow.donor_count[r] == 0 {
+            flow.order.push(receiver);
         }
     }
 }
@@ -439,9 +423,7 @@ fn accumulate_drainage_area(
     }
     for &u_u32 in &flow.order {
         let u = u_u32 as usize;
-        let rec = flow.receiver[u];
-        if rec != NO_RECEIVER {
-            flow.drainage_m2[rec as usize] += flow.drainage_m2[u];
-        }
+        let receiver = flow.receiver[u] as usize;
+        flow.drainage_m2[receiver] += flow.drainage_m2[u];
     }
 }

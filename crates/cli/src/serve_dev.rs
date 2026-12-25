@@ -1,6 +1,7 @@
 //! Local binary HTTP dev bridge (`aether-cli serve-dev`) exposing the real Rust [`WorldState`]
 //! for browser development and headless Playwright visual verification.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,10 +13,9 @@ use std::thread;
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
-    ErosionProgress, ErosionRunResult, ExportRequest, GlobalErosionConfig, HeightmapImportConfig,
-    LayerId, LayoutPreviewRequest, NewWorldSpec, NoopObserver, PlanetParams, SimConfig,
-    SimProgressEvent, SimSummary, SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark,
-    WorldBuildProgress, WorldMeta, WorldSession, WorldState, generate_layout_preview_wire,
+    ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId, LayoutPreviewRequest,
+    NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SyntheticWorldKind, TerrainPreviewRequest,
+    ViewportBookmark, WorldSession, WorldState, generate_layout_preview_wire,
     generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
@@ -108,28 +108,22 @@ struct SetBookmarksRequest {
     bookmarks: Vec<ViewportBookmark>,
 }
 
+/// One NDJSON line of a run that reports progress `P` and ends with a result `R`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum SimStreamLine {
-    Progress { progress: SimProgressEvent },
-    Complete { summary: SimSummary },
-    Error { code: &'static str, error: String },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ErosionStreamLine {
-    Progress { progress: ErosionProgress },
-    Complete { result: ErosionRunResult },
-    Error { code: &'static str, error: String },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WorldBuildStreamLine {
-    Progress { progress: WorldBuildProgress },
-    Complete { meta: WorldMeta },
-    Error { code: &'static str, error: String },
+enum StreamLine<P, R> {
+    Progress {
+        progress: P,
+    },
+    Complete {
+        /// The result under the field name that the endpoint gives it.
+        #[serde(flatten)]
+        result: BTreeMap<&'static str, R>,
+    },
+    Error {
+        code: &'static str,
+        error: String,
+    },
 }
 
 /// Handler failure mapped onto an HTTP status + JSON `{error, code}` body.
@@ -428,84 +422,60 @@ fn handle_layer(layer_name: &str, query: Option<&str>, session: &WorldSession) -
     Ok(binary_octet_response(wire))
 }
 
+/// Streams the progress of `run`, then its result as field `result_name`.
+fn stream_run<P: Serialize, R: Serialize>(
+    request: Request,
+    result_name: &'static str,
+    run: impl FnOnce(&mut dyn FnMut(P)) -> Result<R, EngineError>,
+) {
+    // Write errors mean the client went away; the run still completes and updates the session.
+    let mut writer = request.into_writer();
+    let _ = write_stream_head(&mut writer);
+    let result = run(&mut |progress| {
+        let _ = write_stream_line(&mut writer, &StreamLine::<P, R>::Progress { progress });
+    });
+    let last = match result {
+        Ok(result) => StreamLine::<P, R>::Complete {
+            result: BTreeMap::from([(result_name, result)]),
+        },
+        Err(err) => StreamLine::Error {
+            code: err.code(),
+            error: err.to_string(),
+        },
+    };
+    let _ = write_stream_line(&mut writer, &last);
+    let _ = write_stream_end(&mut writer);
+}
+
 fn handle_simulate(mut request: Request, session: &WorldSession) {
     let parsed = read_json_body::<ParamsRequest>(&mut request).and_then(|req| {
         let sim_config = SimConfig::from_optional(req.sim_width, req.sim_height)?;
         Ok((req.params, sim_config))
     });
-    let (params, sim_config) = match parsed {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            respond(request, error_response(&err));
-            return;
-        }
-    };
-
-    // Write errors mean the client went away; the run still completes and updates the session.
-    let mut writer = request.into_writer();
-    let _ = write_stream_head(&mut writer);
-    let result = session.run_simulation(params, sim_config, |progress| {
-        let _ = write_stream_line(&mut writer, &SimStreamLine::Progress { progress });
-    });
-    let last = match result {
-        Ok(summary) => SimStreamLine::Complete { summary },
-        Err(err) => SimStreamLine::Error {
-            code: err.code(),
-            error: err.to_string(),
-        },
-    };
-    let _ = write_stream_line(&mut writer, &last);
-    let _ = write_stream_end(&mut writer);
+    match parsed {
+        Ok((params, sim_config)) => stream_run(request, "summary", |on_progress| {
+            session.run_simulation(params, sim_config, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
 }
 
 fn handle_create_world(mut request: Request, session: &WorldSession) {
-    let spec = match read_json_body::<NewWorldSpec>(&mut request) {
-        Ok(spec) => spec,
-        Err(err) => {
-            respond(request, error_response(&err));
-            return;
-        }
-    };
-
-    let mut writer = request.into_writer();
-    let _ = write_stream_head(&mut writer);
-    let result = session.create_world(&spec, |progress| {
-        let _ = write_stream_line(&mut writer, &WorldBuildStreamLine::Progress { progress });
-    });
-    let last = match result {
-        Ok(meta) => WorldBuildStreamLine::Complete { meta },
-        Err(err) => WorldBuildStreamLine::Error {
-            code: err.code(),
-            error: err.to_string(),
-        },
-    };
-    let _ = write_stream_line(&mut writer, &last);
-    let _ = write_stream_end(&mut writer);
+    match read_json_body::<NewWorldSpec>(&mut request) {
+        Ok(spec) => stream_run(request, "meta", |on_progress| {
+            session.create_world(&spec, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
 }
 
 fn handle_erode(mut request: Request, session: &WorldSession) {
-    let config = match read_json_body::<GlobalErosionConfig>(&mut request) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            respond(request, error_response(&err));
-            return;
-        }
-    };
-
-    let mut writer = request.into_writer();
-    let _ = write_stream_head(&mut writer);
-    let result = session.run_global_erosion(config, |progress| {
-        let _ = write_stream_line(&mut writer, &ErosionStreamLine::Progress { progress });
-    });
-    let last = match result {
-        Ok(result) => ErosionStreamLine::Complete { result },
-        Err(err) => ErosionStreamLine::Error {
-            code: err.code(),
-            error: err.to_string(),
-        },
-    };
-    let _ = write_stream_line(&mut writer, &last);
-    let _ = write_stream_end(&mut writer);
+    match read_json_body::<GlobalErosionConfig>(&mut request) {
+        Ok(config) => stream_run(request, "result", |on_progress| {
+            session.run_global_erosion(config, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
 }
 
 /// Writes the status line and headers of a chunked NDJSON response.
@@ -846,13 +816,15 @@ mod tests {
                 PlanetParams::default(),
                 Some(SimConfig::new(36, 18)),
                 |progress| {
-                    write_stream_line(&mut wire, &SimStreamLine::Progress { progress })
+                    write_stream_line(&mut wire, &StreamLine::<_, ()>::Progress { progress })
                         .expect("progress");
                 },
             )
             .expect("simulation succeeds");
-        write_stream_line(&mut wire, &SimStreamLine::Complete { summary })
-            .expect("write complete line");
+        let complete = StreamLine::<(), _>::Complete {
+            result: BTreeMap::from([("summary", summary)]),
+        };
+        write_stream_line(&mut wire, &complete).expect("write complete line");
 
         // Every line leaves as its own flushed chunk, so progress arrives while the run is live.
         let ndjson: String = wire.flushed.iter().map(|chunk| chunk_body(chunk)).collect();
@@ -866,6 +838,7 @@ mod tests {
             lines.last().and_then(|v| v["type"].as_str()),
             Some("complete")
         );
+        assert!(lines.last().is_some_and(|v| v["summary"].is_object()));
 
         let biome = session
             .with_world(|w| w.layer_wire_bytes(LayerId::Biome, None))
@@ -908,7 +881,7 @@ mod tests {
         let err = EngineError::Cancelled;
         write_stream_line(
             &mut wire,
-            &SimStreamLine::Error {
+            &StreamLine::<(), ()>::Error {
                 code: err.code(),
                 error: err.to_string(),
             },

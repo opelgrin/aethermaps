@@ -8,12 +8,13 @@ use rayon::prelude::*;
 use crate::math::{smoothstep, softplus_pos};
 use crate::noise::SphericalNoise;
 
-use super::layout::{Hotspot, Plate};
+use super::layout::{Hotspot, Plate, PlateLayout};
 use super::plates::{PlateMap, trench_squeeze, velocity_cm_yr};
-use super::random::{Fractal, Rng};
+use super::random::{Fractal, NO_BAND_LIMIT_RAD, Rng};
 use super::seafloor::Seafloor;
 use super::sphere::{
-    RADIUS_KM, Rotation, SphereMesh, Vec3, angle, cross, dot, km_to_rad, norm, sub, unit, walk,
+    RADIUS_KM, Rotation, SphereMesh, Vec3, angle, cross, dot, km_to_rad, midpoint, norm, sub, unit,
+    walk,
 };
 
 /// Quads per cube face for tracing boundaries (about 80 km).
@@ -95,8 +96,7 @@ impl BoundarySegment {
     }
 
     fn middle(&self) -> Vec3 {
-        let [a, b] = self.ends;
-        unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]])
+        midpoint(self.ends[0], self.ends[1])
     }
 
     fn length_rad(&self) -> f64 {
@@ -105,7 +105,7 @@ impl BoundarySegment {
 }
 
 /// Traces every plate boundary at sub-cell accuracy.
-pub(super) fn trace_boundaries(map: &PlateMap, plates: &[Plate]) -> Vec<BoundarySegment> {
+pub(super) fn trace_boundaries(map: &PlateMap) -> Vec<BoundarySegment> {
     let mesh = SphereMesh::new(TRACE_MESH_N);
     let ids: Vec<usize> = mesh.vertices.par_iter().map(|&p| map.plate_at(p)).collect();
     let mixed: Vec<[usize; 3]> = mesh
@@ -114,13 +114,12 @@ pub(super) fn trace_boundaries(map: &PlateMap, plates: &[Plate]) -> Vec<Boundary
         .collect();
     mixed
         .par_iter()
-        .flat_map_iter(|tri| trace_triangle(map, plates, &mesh.vertices, &ids, *tri))
+        .flat_map_iter(|tri| trace_triangle(map, &mesh.vertices, &ids, *tri))
         .collect()
 }
 
 fn trace_triangle(
     map: &PlateMap,
-    plates: &[Plate],
     vertices: &[Vec3],
     ids: &[usize],
     [a, b, c]: [usize; 3],
@@ -131,7 +130,7 @@ fn trace_triangle(
         .map(|(i, j)| {
             let (mut lo, mut hi) = (vertices[i], vertices[j]);
             for _ in 0..10 {
-                let mid = unit([lo[0] + hi[0], lo[1] + hi[1], lo[2] + hi[2]]);
+                let mid = midpoint(lo, hi);
                 if map.plate_at(mid) == ids[i] {
                     lo = mid;
                 } else {
@@ -142,7 +141,7 @@ fn trace_triangle(
         })
         .collect();
     let segment = |from: Vec3, to: Vec3, i: usize, j: usize| {
-        measure(from, to, [ids[i], ids[j]], vertices[j], plates)
+        measure(from, to, [ids[i], ids[j]], vertices[j], &map.plates)
     };
     match crossings[..] {
         [(p, i, j), (q, _, _)] => vec![segment(p, q, i, j)],
@@ -166,13 +165,13 @@ fn measure(
     inside_second: Vec3,
     plates: &[Plate],
 ) -> BoundarySegment {
-    let middle = unit([from[0] + to[0], from[1] + to[1], from[2] + to[2]]);
+    let middle = midpoint(from, to);
     let mut normal = unit(cross(middle, sub(to, from)));
     if dot(normal, sub(inside_second, middle)) < 0.0 {
         normal = normal.map(|c| -c);
     }
     let [first, second] = sides.map(|p| plates[p].angular_velocity);
-    let relative = cross(sub(second, first), middle).map(|c| c * RADIUS_KM / 10.0);
+    let relative = velocity_cm_yr(sub(second, first), middle);
     let along = cross(middle, normal);
     BoundarySegment {
         ends: [from, to],
@@ -371,26 +370,27 @@ impl InfluenceField {
     /// a point before boundaries act on it.
     pub(super) fn new(
         segments: &[BoundarySegment],
-        plates: &[Plate],
-        hotspots: &[Hotspot],
+        layout: &PlateLayout,
         map: &PlateMap,
         seafloor: &Seafloor,
-        layout_seed: u64,
         ground: impl Fn(Vec3) -> Ground + Sync,
     ) -> Self {
-        let mut bumps: Vec<Bump> = segments
+        let seed = layout.params.layout_seed;
+        let sites: Vec<Site<'_>> = segments
             .par_iter()
-            .flat_map_iter(|s| {
-                let trench = Subduction::new(s, plates, layout_seed, seafloor);
-                segment_bumps(s, &trench, layout_seed, &ground)
+            .map(|s| {
+                let trench = Subduction::new(s, &layout.plates, seed, seafloor);
+                Site::new(s, trench, seed, &ground)
             })
             .collect();
-        bumps.extend(arc_volcanoes(segments, layout_seed, &ground, |s| {
-            Subduction::new(s, plates, layout_seed, seafloor)
-        }));
-        for (i, hotspot) in hotspots.iter().enumerate() {
-            let mut rng = Rng::new(layout_seed, 100 + i as u64);
-            bumps.extend(hotspot_chain(hotspot, plates, map, &mut rng));
+        let mut bumps: Vec<Bump> = sites
+            .par_iter()
+            .flat_map_iter(|site| site.bumps(&ground))
+            .collect();
+        bumps.extend(arc_volcanoes(&sites, seed));
+        for (i, hotspot) in layout.hotspots.iter().enumerate() {
+            let mut rng = Rng::new(seed, 100 + i as u64);
+            bumps.extend(hotspot_chain(hotspot, map, &mut rng));
         }
         let bins = bin_bumps(&bumps);
         Self { bumps, bins }
@@ -459,15 +459,24 @@ fn bin_of(p: Vec3) -> usize {
 
 fn bin_bumps(bumps: &[Bump]) -> Vec<Vec<u32>> {
     /// Farthest any point of a lookup cell lies from its center (`rad`).
-    const BIN_RADIUS_RAD: f64 = 0.05;
+    const BIN_RADIUS_RAD: f64 = 1.2 / INDEX_MESH_N as f64;
+    // Squared chords compare like angles, without an arcsine for every pair.
+    let reach2: Vec<f64> = bumps
+        .iter()
+        .map(|b| (2.0 * f64::midpoint(b.reach_rad, BIN_RADIUS_RAD).sin()).powi(2))
+        .collect();
     SphereMesh::new(INDEX_MESH_N)
         .cells()
         .par_iter()
         .map(|&(center, _)| {
             (0_u32..)
                 .zip(bumps)
-                .filter(|(_, b)| angle(center, b.center) < b.reach_rad + BIN_RADIUS_RAD)
-                .map(|(i, _)| i)
+                .zip(&reach2)
+                .filter(|&((_, b), &reach2)| {
+                    let offset = sub(center, b.center);
+                    dot(offset, offset) < reach2
+                })
+                .map(|((i, _), _)| i)
                 .collect()
         })
         .collect()
@@ -496,7 +505,7 @@ fn arc_maturity(p: Vec3, seed: u64) -> f64 {
         wavelength_rad: 0.40,
         gain: 0.5,
     };
-    (0.65 + 2.6 * variation.sample(p, 0, 2, 1.0e-9)).clamp(0.05, 1.8)
+    (0.65 + 2.6 * variation.sample(p, 0, 2, NO_BAND_LIMIT_RAD)).clamp(0.05, 1.8)
 }
 
 /// Whether the second plate rides over the first; fixed per plate pair so polarity never flips
@@ -515,70 +524,92 @@ fn second_overrides(sides: [usize; 2], plates: &[Plate], seed: u64) -> bool {
     }
 }
 
-fn segment_bumps(
-    s: &BoundarySegment,
-    trench: &Subduction,
-    seed: u64,
-    ground: &impl Fn(Vec3) -> Ground,
-) -> Vec<Bump> {
-    let strength = closing_strength(s.convergence_cm_yr);
-    let middle = s.middle();
-    let probe = |km: f64| ground(walk(middle, trench.normal, km_to_rad(km)));
-    let (over, under) = (probe(200.0).continental, probe(-200.0).continental);
-    let pressing = strength * under * over;
-    let maturity = arc_maturity(middle, seed);
-    // Crust that the front of the range is about to ride over.
-    let softness = f64::midpoint(probe(-250.0).softness, probe(-450.0).softness);
+/// One boundary piece with the ground around it.
+struct Site<'a> {
+    segment: &'a BoundarySegment,
+    middle: Vec3,
+    trench: Subduction,
+    /// Dimensionless closing rate.
+    strength: f64,
+    /// How far an arc here has grown.
+    maturity: f64,
+    /// How continental the crust of the lower and of the overriding plate is (`0.0..=1.0`).
+    under: f64,
+    over: f64,
+}
 
-    [(FAULT, sliding_strength(s)), (COLLISION_PLATEAU, pressing)]
+impl<'a> Site<'a> {
+    fn new(
+        segment: &'a BoundarySegment,
+        trench: Subduction,
+        seed: u64,
+        ground: &impl Fn(Vec3) -> Ground,
+    ) -> Self {
+        let middle = segment.middle();
+        let [under, over] = [-200.0, 200.0]
+            .map(|km| ground(walk(middle, trench.normal, km_to_rad(km))).continental);
+        Self {
+            segment,
+            middle,
+            trench,
+            strength: closing_strength(segment.convergence_cm_yr),
+            maturity: arc_maturity(middle, seed),
+            under,
+            over,
+        }
+    }
+
+    /// Everything the boundary builds here except separate volcanoes.
+    fn bumps(&self, ground: &impl Fn(Vec3) -> Ground) -> Vec<Bump> {
+        let across = |km: f64| walk(self.middle, self.trench.normal, km_to_rad(km));
+        let pressing = self.strength * self.under * self.over;
+        // Crust that the front of the range is about to ride over.
+        let [near, far] = [-250.0, -450.0].map(|km| ground(across(km)).softness);
+        let softness = f64::midpoint(near, far);
+        let sinking = self.strength * (1.0 - self.under);
+
+        [
+            (FAULT, sliding_strength(self.segment)),
+            (COLLISION_PLATEAU, pressing),
+        ]
         .into_iter()
-        .chain(collision_belt(pressing, strength, softness))
-        .chain(trench.effects(strength * (1.0 - under), maturity, over))
+        .chain(collision_belt(pressing, self.strength, softness))
+        .chain(self.trench.effects(sinking, self.maturity, self.over))
         .filter(|&(_, amount)| amount > 1.0e-4)
         .map(|(p, amount)| {
             let reach_rad = km_to_rad(p.reach_km);
             Bump {
-                center: walk(middle, trench.normal, km_to_rad(p.offset_km)),
+                center: across(p.offset_km),
                 reach_rad,
                 // Integrating the bump along a straight boundary gives `reach * 32 / 35`.
-                weight: amount * s.length_rad() / (reach_rad * 32.0 / 35.0),
+                weight: amount * self.segment.length_rad() / (reach_rad * 32.0 / 35.0),
                 effect: p.effect,
             }
         })
         .collect()
+    }
 }
 
 /// Scatters separate volcanoes along arcs, so island arcs are chains instead of walls.
-fn arc_volcanoes(
-    segments: &[BoundarySegment],
-    seed: u64,
-    ground: &impl Fn(Vec3) -> Ground,
-    subduction: impl Fn(&BoundarySegment) -> Subduction,
-) -> Vec<Bump> {
+fn arc_volcanoes(sites: &[Site<'_>], seed: u64) -> Vec<Bump> {
     /// Mean spacing of volcanic centers along strike (`rad`).
     const SPACING_RAD: f64 = km_to_rad(115.0);
     let mut rng = Rng::new(seed, 9);
     let mut volcanoes = Vec::new();
-    for s in segments {
-        let hit = rng.range(0.0, 1.0) < s.length_rad() / SPACING_RAD;
+    for site in sites {
+        let hit = rng.range(0.0, 1.0) < site.segment.length_rad() / SPACING_RAD;
         let size = rng.range(0.0, 1.0);
         let across_km = rng.range(-70.0, 70.0);
         let reach_km = rng.range(90.0, 200.0);
-        if !hit {
-            continue;
-        }
-        let trench = subduction(s);
-        let center = walk(
-            s.middle(),
-            trench.normal,
-            km_to_rad(trench.arc_km + across_km),
-        );
-        let under = ground(walk(s.middle(), trench.normal, km_to_rad(-200.0))).continental;
-        let maturity = arc_maturity(s.middle(), seed);
-        let weight = closing_strength(s.convergence_cm_yr) * (1.0 - under) * maturity * size * 1.8;
-        if weight > 0.05 {
+        let (trench, maturity) = (&site.trench, site.maturity);
+        let weight = site.strength * (1.0 - site.under) * maturity * size * 1.8;
+        if hit && weight > 0.05 {
             volcanoes.push(Bump {
-                center,
+                center: walk(
+                    site.middle,
+                    trench.normal,
+                    km_to_rad(trench.arc_km + across_km),
+                ),
                 reach_rad: km_to_rad(reach_km * (0.7 + 0.5 * maturity)),
                 weight,
                 effect: Effect::Volcano,
@@ -589,12 +620,12 @@ fn arc_volcanoes(
 }
 
 /// Volcanoes carried away from a hotspot by the plate above it, shrinking as they age and sink.
-fn hotspot_chain(hotspot: &Hotspot, plates: &[Plate], map: &PlateMap, rng: &mut Rng) -> Vec<Bump> {
+fn hotspot_chain(hotspot: &Hotspot, map: &PlateMap, rng: &mut Rng) -> Vec<Bump> {
     /// Age at which an extinct volcano has sunk below the waves (`Myr`).
     const LIFETIME_MYR: f64 = 32.0;
     const SPACING_KM: f64 = 170.0;
     let plate = map.plate_at(hotspot.center);
-    let omega = plates[plate].angular_velocity;
+    let omega = map.plates[plate].angular_velocity;
     let rate = norm(omega);
     let speed_km_myr = (norm(cross(omega, hotspot.center)) * RADIUS_KM).max(8.0);
 

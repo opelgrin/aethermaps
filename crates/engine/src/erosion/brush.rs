@@ -1,41 +1,13 @@
 //! Interactive spherical erosion brush: local hydraulic droplet incision and thermal talus creep.
 
 use crate::d8::D8_OFFSETS;
-use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::grid::{EARTH_RADIUS_KM, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
+use crate::noise::SplitMix64;
 use crate::sculpt::{BrushLock, MAX_SCULPT_ELEVATION_M, MIN_SCULPT_ELEVATION_M};
 
 use super::config::{
-    BRUSH_COAST_TAPER_M, EARTH_RADIUS_KM, ErosionBrushMode, ErosionBrushParams, MAX_THERMAL_RATE,
-    MIN_COAST_LAND_M,
+    BRUSH_COAST_TAPER_M, ErosionBrushMode, ErosionBrushParams, MAX_THERMAL_RATE, MIN_COAST_LAND_M,
 };
-
-/// Fast deterministic `SplitMix64` PRNG for repeatable hydraulic brush droplets.
-#[derive(Debug, Clone, Copy)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    #[inline]
-    const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform `f64` in `[0.0, 1.0)`.
-    #[inline]
-    fn next_f64(&mut self) -> f64 {
-        const INV: f64 = 1.0 / ((1_u64 << 53) as f64);
-        ((self.next_u64() >> 11) as f64) * INV
-    }
-}
 
 /// Contiguous `±180°`-wrapped local patch with spherical weights and metric steps.
 struct BrushPatch {

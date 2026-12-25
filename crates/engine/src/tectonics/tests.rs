@@ -317,10 +317,10 @@ fn every_corner_of_the_controls_works() {
         let world = generate(params);
         let maps = world.rasterize(360, 180).expect("valid dimensions");
         assert!(
-            maps.crust_thickness_km
+            maps.base_elevation_m
                 .as_slice()
                 .iter()
-                .all(|t| t.is_finite())
+                .all(|e| e.is_finite())
         );
         assert!((ocean_share(&maps) - f64::from(params.ocean_fraction)).abs() < 0.012);
         let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 8);

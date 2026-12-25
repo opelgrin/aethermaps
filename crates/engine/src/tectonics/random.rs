@@ -1,31 +1,22 @@
 //! Deterministic random draws and band-limited fractal noise.
 
-use crate::noise::{SphericalNoise, splitmix64};
+use crate::noise::{SPLITMIX64_STEP, SphericalNoise, SplitMix64, splitmix64};
 
 use super::sphere::{Vec3, add_scaled, cross, unit};
 
-/// Small counter-based generator; one stream per purpose keeps layouts stable when code changes.
+/// Random draws; one stream per purpose keeps layouts stable when code changes.
 #[derive(Debug, Clone)]
-pub(super) struct Rng {
-    state: u64,
-}
+pub(super) struct Rng(SplitMix64);
 
 impl Rng {
     pub(super) const fn new(seed: u64, stream: u64) -> Self {
-        Self {
-            state: splitmix64(seed ^ splitmix64(stream)),
-        }
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        splitmix64(self.state)
+        let start = splitmix64(seed ^ splitmix64(stream));
+        Self(SplitMix64::new(start.wrapping_add(SPLITMIX64_STEP)))
     }
 
     /// Uniform draw in `[lo, hi)`.
     pub(super) fn range(&mut self, lo: f64, hi: f64) -> f64 {
-        let unit_draw = (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64;
-        lo + (hi - lo) * unit_draw
+        lo + (hi - lo) * self.0.next_f64()
     }
 
     /// Uniform index in `0..n` (`n > 0`).
@@ -34,7 +25,7 @@ impl Rng {
             clippy::cast_possible_truncation,
             reason = "the remainder is smaller than a usize"
         )]
-        let i = (self.next_u64() % n as u64) as usize;
+        let i = (self.0.next_u64() % n as u64) as usize;
         i
     }
 
@@ -72,14 +63,14 @@ pub(super) struct Fractal {
     pub(super) gain: f64,
 }
 
-/// Octaves cover the first wavelength down to well below a `4096`-column cell.
-const MAX_OCTAVES: u32 = 12;
+/// Shortest wavelength (`rad`) for sampling every requested octave at full strength.
+pub(super) const NO_BAND_LIMIT_RAD: f64 = 1.0e-9;
 
 impl Fractal {
-    /// Sums octaves `first..` with wavelength above `min_wavelength_rad`.
+    /// Sums octaves `first..last` with wavelength above `min_wavelength_rad`.
     pub(super) fn sample(&self, p: Vec3, first: u32, last: u32, min_wavelength_rad: f64) -> f64 {
         let mut sum = 0.0;
-        for octave in first..last.min(MAX_OCTAVES) {
+        for octave in first..last {
             let scale = f64::from(1_u32 << octave);
             let wavelength = self.wavelength_rad / scale;
             let weight = (wavelength / min_wavelength_rad - 1.0).clamp(0.0, 1.0);

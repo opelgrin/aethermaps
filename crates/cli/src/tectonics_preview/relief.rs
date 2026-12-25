@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::{coast_length_km, coastal_centers, land_disagreement};
 use crate::atlas::tectonics::{
-    ReliefPanel, render_relief_pole_sheet, render_relief_sheet, render_resolution_sheet,
+    SheetPanel, render_relief_pole_sheet, render_relief_sheet, render_resolution_sheet,
 };
 use crate::fixtures::EarthFixtures;
 
@@ -112,13 +112,15 @@ pub(crate) fn print_yardsticks() -> Result<()> {
     Ok(())
 }
 
-/// Builds terrain for every world, and for the first one at every edit resolution if asked.
+/// Builds terrain for every world and compares edit resolutions of the first one if asked. Returns
+/// the first world at every edit resolution.
 pub(crate) fn preview(
     slug: &str,
     worlds: &[(u64, &TectonicWorld)],
     resolutions: bool,
     out: &Path,
-) -> Result<()> {
+) -> Result<Option<Vec<Grid<f32>>>> {
+    let mut first_levels = None;
     let mut terrains = Vec::new();
     let mut stats = Vec::new();
     for (i, (seed, world)) in worlds.iter().enumerate() {
@@ -128,19 +130,17 @@ pub(crate) fn preview(
         if resolutions && i == 0 {
             compare_levels(slug, &levels, out)?;
         }
-        let stat = measure(
-            format!("{slug} {seed} ({seconds:.1} s)"),
-            &levels[0].elevation_m,
-        );
+        let stat = measure(format!("{slug} {seed} ({seconds:.1} s)"), &levels[0]);
         print(&stat);
         stats.push(stat);
-        terrains.extend(levels.into_iter().take(1).map(|l| (*seed, l.elevation_m)));
+        terrains.push((*seed, levels[0].clone()));
+        first_levels.get_or_insert(levels);
     }
-    let panels: Vec<ReliefPanel<'_>> = terrains
+    let panels: Vec<SheetPanel<&Grid<f32>>> = terrains
         .iter()
         .zip(&stats)
-        .map(|((seed, elevation_m), s)| ReliefPanel {
-            elevation_m,
+        .map(|((seed, elevation_m), s)| SheetPanel {
+            content: elevation_m,
             title: format!("SEED {seed}"),
             caption: format!(
                 "PEAK {:.0} M | MEDIAN {:.0} M | {:.0}% BELOW 200 M | {:.1}% ABOVE 2 KM",
@@ -163,18 +163,14 @@ pub(crate) fn preview(
     )?;
     let path = out.join(format!("{slug}_relief.json"));
     fs::write(&path, serde_json::to_vec_pretty(&stats)?)
-        .with_context(|| format!("failed to write {}", path.display()))
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(first_levels)
 }
 
 /// Reports how well finer terrain, averaged down, matches the coarsest level.
-fn compare_levels(
-    slug: &str,
-    levels: &[aether_engine::tectonics::ReliefMaps],
-    out: &Path,
-) -> Result<()> {
-    let reference = &levels[0].elevation_m;
-    for level in levels {
-        let grid = &level.elevation_m;
+fn compare_levels(slug: &str, levels: &[Grid<f32>], out: &Path) -> Result<()> {
+    let reference = &levels[0];
+    for grid in levels {
         let averaged =
             grid.downsample_elevation_for_sim(reference.width(), reference.height(), 0.0)?;
         let squares: Vec<f64> = averaged
@@ -199,7 +195,7 @@ fn compare_levels(
     }
     render_resolution_sheet(
         &format!("{slug} / relief by resolution"),
-        &levels.iter().map(|l| &l.elevation_m).collect::<Vec<_>>(),
+        &levels.iter().collect::<Vec<_>>(),
         &coastal_centers(reference),
         &out.join(format!("{slug}_relief_resolutions.png")),
     )

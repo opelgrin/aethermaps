@@ -46,10 +46,6 @@ impl WorldSession {
         self.sim_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn is_current(&self, generation: u64) -> bool {
-        self.sim_generation.load(Ordering::Acquire) == generation
-    }
-
     /// Runs `f` with exclusive access to the world without affecting in-flight simulations.
     pub fn with_world<T>(
         &self,
@@ -91,14 +87,14 @@ impl WorldSession {
         spec: &NewWorldSpec,
         on_progress: impl FnMut(WorldBuildProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let mut observer = SessionBuildObserver {
-            session: self,
+        let mut observer = SessionObserver {
+            latest: &self.build_generation,
             generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
             on_progress,
         };
         let built = build_world(spec, &mut observer)?;
         self.with_world(|w| {
-            if observer.is_cancelled() {
+            if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
             self.bump_generation();
@@ -120,13 +116,13 @@ impl WorldSession {
         // Snapshot immutable terrain/config under a short lock so compute runs lock-free.
         let snapshot = self.with_world(|w| w.prepare_simulation(params, sim_config))?;
         let mut observer = SessionObserver {
-            session: self,
+            latest: &self.sim_generation,
             generation,
             on_progress,
         };
         let output = execute_simulation(&snapshot, &mut observer)?;
         self.with_world(|w| {
-            if !self.is_current(generation) {
+            if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
             Ok(w.commit_simulation(output))
@@ -142,14 +138,14 @@ impl WorldSession {
     ) -> Result<ErosionRunResult, EngineError> {
         let generation = self.bump_generation();
         let snapshot = self.with_world(|w| w.prepare_global_erosion(config))?;
-        let mut observer = SessionErosionObserver {
-            session: self,
+        let mut observer = SessionObserver {
+            latest: &self.sim_generation,
             generation,
             on_progress,
         };
         let output = execute_global_erosion(&snapshot, &mut observer)?;
         self.with_world(|w| {
-            if !self.is_current(generation) {
+            if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
             w.commit_global_erosion(output)
@@ -157,57 +153,56 @@ impl WorldSession {
     }
 }
 
-struct SessionBuildObserver<'a, F> {
-    session: &'a WorldSession,
-    generation: u64,
-    on_progress: F,
-}
-
-impl<F: FnMut(WorldBuildProgress)> WorldBuildObserver for SessionBuildObserver<'_, F> {
-    fn on_progress(&mut self, progress: WorldBuildProgress) {
-        if !self.is_cancelled() {
-            (self.on_progress)(progress);
-        }
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.session.build_generation.load(Ordering::Acquire) != self.generation
-    }
-}
-
-struct SessionErosionObserver<'a, F> {
-    session: &'a WorldSession,
-    generation: u64,
-    on_progress: F,
-}
-
-impl<F: FnMut(ErosionProgress)> ErosionObserver for SessionErosionObserver<'_, F> {
-    fn on_progress(&mut self, progress: ErosionProgress) {
-        if !self.is_cancelled() {
-            (self.on_progress)(progress);
-        }
-    }
-
-    fn is_cancelled(&self) -> bool {
-        !self.session.is_current(self.generation)
-    }
-}
-
+/// Forwards progress of one run until a newer one supersedes it.
 struct SessionObserver<'a, F> {
-    session: &'a WorldSession,
+    /// Counter that every newer run advances.
+    latest: &'a AtomicU64,
     generation: u64,
     on_progress: F,
+}
+
+impl<F> SessionObserver<'_, F> {
+    fn is_superseded(&self) -> bool {
+        self.latest.load(Ordering::Acquire) != self.generation
+    }
+
+    fn forward<P>(&mut self, progress: P)
+    where
+        F: FnMut(P),
+    {
+        if !self.is_superseded() {
+            (self.on_progress)(progress);
+        }
+    }
+}
+
+impl<F: FnMut(WorldBuildProgress)> WorldBuildObserver for SessionObserver<'_, F> {
+    fn on_progress(&mut self, progress: WorldBuildProgress) {
+        self.forward(progress);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.is_superseded()
+    }
+}
+
+impl<F: FnMut(ErosionProgress)> ErosionObserver for SessionObserver<'_, F> {
+    fn on_progress(&mut self, progress: ErosionProgress) {
+        self.forward(progress);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.is_superseded()
+    }
 }
 
 impl<F: FnMut(SimProgressEvent)> SimObserver for SessionObserver<'_, F> {
     fn on_progress(&mut self, progress: SimProgress) {
-        if !self.is_cancelled() {
-            (self.on_progress)(SimProgressEvent::from(progress));
-        }
+        self.forward(SimProgressEvent::from(progress));
     }
 
     fn is_cancelled(&self) -> bool {
-        !self.session.is_current(self.generation)
+        self.is_superseded()
     }
 }
 

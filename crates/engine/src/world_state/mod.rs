@@ -347,10 +347,11 @@ impl WorldState {
             .cache
             .as_ref()
             .filter(|_| config.use_simulated_weather)
-            .map(|cache| ErosionWeather {
-                runoff_mm: cache.edit_products.hydrology.annual_runoff_mm.clone(),
-                wind_u_monthly_mps: cache.climate.atmosphere.wind_u_monthly_mps.clone(),
-                wind_v_monthly_mps: cache.climate.atmosphere.wind_v_monthly_mps.clone(),
+            .map(|cache| {
+                ErosionWeather::new(
+                    &cache.edit_products.hydrology.annual_runoff_mm,
+                    &cache.climate.atmosphere,
+                )
             });
         Ok(ErosionSnapshot {
             sculpted_m,

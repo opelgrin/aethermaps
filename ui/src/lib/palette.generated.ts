@@ -11,6 +11,10 @@ export const SEA_ICE_THRESHOLD_C = -1.75;
 export const DISCHARGE_LOG10_MAX = 5.2;
 export const PRECIP_MONTHLY_SCALE = 12;
 export const RUNOFF_PRECIP_SCALE = 1.5;
+/** Plate layout preview: colour and share of water over plates, and share of black on coasts. */
+export const PLATE_SEA_RGB: Rgb = [14, 24, 44];
+export const PLATE_SEA_BLEND = 0.55;
+export const LAYOUT_COAST_BLEND = 0.6;
 
 export const OCEAN_TINT_STOPS: readonly Stop[] = [
   [-6000, [11, 27, 56]],

@@ -444,11 +444,10 @@ fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> R
             &params,
             &WorldSimOptions::new(sim_cfg),
         )?;
-        let weather = ErosionWeather {
-            runoff_mm: before_run.hydro.annual_runoff_mm.clone(),
-            wind_u_monthly_mps: before_run.climate.atmosphere.wind_u_monthly_mps.clone(),
-            wind_v_monthly_mps: before_run.climate.atmosphere.wind_v_monthly_mps.clone(),
-        };
+        let weather = ErosionWeather::new(
+            &before_run.hydro.annual_runoff_mm,
+            &before_run.climate.atmosphere,
+        );
         for (preset_slug, preset, use_weather) in [
             ("mature_weather", ErosionPreset::Mature, true),
             ("alpine_weather", ErosionPreset::Alpine, true),

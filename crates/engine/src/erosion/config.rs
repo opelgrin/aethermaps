@@ -2,14 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::climate::MONTHS_PER_YEAR;
+use crate::climate::{AtmosphereClimate, MONTHS_PER_YEAR};
 use crate::error::EngineError;
-use crate::grid::{EARTH_RADIUS_M, Grid};
+use crate::grid::Grid;
 use crate::params::BoundedParam;
 use crate::sculpt::{BrushFalloff, BrushLock};
 
-/// Earth radius in kilometers for brush distance math.
-pub(super) const EARTH_RADIUS_KM: f64 = EARTH_RADIUS_M * 1.0e-3;
 /// Sentinel indicating no downstream D8 receiver (ocean cell or global sink).
 pub(crate) const NO_RECEIVER: u32 = u32::MAX;
 /// Width (`m`) over which the flow down a slope gathers into one valley. Narrower valleys would
@@ -235,6 +233,18 @@ pub struct ErosionWeather {
     pub wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
     /// Northward wind of every month (`m/s`), on the same grid.
     pub wind_v_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
+}
+
+impl ErosionWeather {
+    /// Copies what erosion needs: annual runoff on the grid to erode (`mm/yr`) and monthly winds.
+    #[must_use]
+    pub fn new(runoff_mm: &Grid<f32>, atmosphere: &AtmosphereClimate) -> Self {
+        Self {
+            runoff_mm: runoff_mm.clone(),
+            wind_u_monthly_mps: atmosphere.wind_u_monthly_mps.clone(),
+            wind_v_monthly_mps: atmosphere.wind_v_monthly_mps.clone(),
+        }
+    }
 }
 
 /// Progress update emitted during [`super::erode_global`].

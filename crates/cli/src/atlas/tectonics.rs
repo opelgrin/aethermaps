@@ -2,15 +2,18 @@
 
 use std::path::Path;
 
-use aether_engine::palette::{BOUNDARY_COLORS, PLATE_COLORS, ocean_tint, province_color};
-use aether_engine::tectonics::{LayoutMaps, Province, TectonicWorld};
+use aether_engine::palette::{
+    BOUNDARY_COLORS, LAYOUT_COAST_BLEND, PLATE_COLORS, PLATE_SEA_BLEND, PLATE_SEA_RGB, ocean_tint,
+    province_color,
+};
+use aether_engine::tectonics::{BoundaryKind, LayoutMaps, Province, TectonicWorld, lat_lon_deg};
 use aether_engine::{EARTH_RADIUS_M, Grid};
 use anyhow::{Context, Result, anyhow};
 use image::{Rgba, RgbaImage};
 
 use super::{
     BG_COLOR, GUTTER, HEADER_H, MAP_H, MAP_W, MARGIN, PANEL_H, PANEL_W, TEXT_MUTED, TEXT_PRIMARY,
-    blend, draw_caption, elevation_color, fill_rect, is_edge, opaque, open_panel,
+    blend, central_gradient, draw_caption, elevation_color, fill_rect, is_edge, opaque, open_panel,
     overlay_coast_graticule, render_map,
 };
 use crate::font::draw_text;
@@ -30,12 +33,20 @@ pub(crate) enum SheetKind {
 }
 
 /// One world on a contact sheet.
-pub(crate) struct SheetPanel<'a> {
-    pub world: &'a TectonicWorld,
-    pub maps: &'a LayoutMaps,
+pub(crate) struct SheetPanel<T> {
+    pub content: T,
     pub title: String,
     pub caption: String,
 }
+
+/// Layout of one world.
+#[derive(Clone, Copy)]
+pub(crate) struct LayoutView<'a> {
+    pub world: &'a TectonicWorld,
+    pub maps: &'a LayoutMaps,
+}
+
+const POLES_SUBTITLE: &str = "LEFT = NORTH POLE | RIGHT = SOUTH POLE | OUT TO 50 DEG";
 
 fn new_sheet(rows: u32, title: &str, subtitle: &str) -> RgbaImage {
     let width = MARGIN * 2 + PANEL_W * COLUMNS + GUTTER * (COLUMNS - 1);
@@ -56,56 +67,58 @@ fn grid_slot(i: usize) -> (u32, u32) {
     (i % COLUMNS, i / COLUMNS)
 }
 
+/// Lays out `panels` in rows. `draw` receives the image, the map's corner, and the panel's content.
+fn draw_panels<T>(
+    title: &str,
+    subtitle: &str,
+    panels: &[SheetPanel<T>],
+    mut draw: impl FnMut(&mut RgbaImage, u32, u32, &T),
+) -> RgbaImage {
+    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
+    let mut img = new_sheet(rows, title, subtitle);
+    for (i, panel) in panels.iter().enumerate() {
+        let (col, row) = grid_slot(i);
+        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
+        draw(&mut img, ox, oy, &panel.content);
+        draw_caption(&mut img, ox, oy, &panel.caption);
+    }
+    img
+}
+
 /// Renders up to a dozen worlds side by side.
 pub(crate) fn render_sheet(
     kind: SheetKind,
     title: &str,
-    panels: &[SheetPanel<'_>],
+    panels: &[SheetPanel<LayoutView<'_>>],
     out: &Path,
 ) -> Result<()> {
-    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
-    let mut img = new_sheet(rows, title, "");
+    let mut img = draw_panels(title, "", panels, |img, ox, oy, &view| {
+        draw_layout_map(img, ox, oy, kind, view);
+    });
     match kind {
         SheetKind::Coasts => {}
-        SheetKind::Provinces => draw_province_legend(&mut img),
-        SheetKind::Plates => draw_text(
+        SheetKind::Provinces => draw_legend(
             &mut img,
-            MARGIN,
-            MARGIN + 24,
-            "YELLOW = SPREADING | RED = CLOSING | WHITE = SLIDING OR SLOW",
-            1,
-            TEXT_MUTED,
+            Province::ALL.map(|p| (p.display_name(), province_color(p as u8))),
         ),
-    }
-    for (i, panel) in panels.iter().enumerate() {
-        let (col, row) = grid_slot(i);
-        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
-        draw_layout_map(&mut img, ox, oy, kind, panel);
-        draw_caption(&mut img, ox, oy, &panel.caption);
+        SheetKind::Plates => draw_legend(
+            &mut img,
+            BoundaryKind::ALL.map(|kind| (kind.display_name(), boundary_color(kind))),
+        ),
     }
     save(&img, out)
 }
 
-fn draw_province_legend(img: &mut RgbaImage) {
+const fn boundary_color(kind: BoundaryKind) -> [u8; 3] {
+    BOUNDARY_COLORS[kind as usize - 1]
+}
+
+fn draw_legend<const N: usize>(img: &mut RgbaImage, entries: [(&str, [u8; 3]); N]) {
     let mut x = MARGIN;
-    for province in Province::ALL {
-        fill_rect(
-            img,
-            x,
-            MARGIN + 23,
-            9,
-            9,
-            opaque(province_color(province as u8)),
-        );
-        draw_text(
-            img,
-            x + 13,
-            MARGIN + 24,
-            province.display_name(),
-            1,
-            TEXT_MUTED,
-        );
-        x += 13 + crate::font::text_width(province.display_name(), 1) + 14;
+    for (name, color) in entries {
+        fill_rect(img, x, MARGIN + 23, 9, 9, opaque(color));
+        draw_text(img, x + 13, MARGIN + 24, name, 1, TEXT_MUTED);
+        x += 13 + crate::font::text_width(name, 1) + 14;
     }
 }
 
@@ -117,8 +130,8 @@ fn cell_color(kind: SheetKind, maps: &LayoutMaps, sx: usize, sy: usize) -> Rgba<
         SheetKind::Provinces => opaque(province_color(*maps.province.get(sx, sy))),
         SheetKind::Plates => {
             let hue = plate_color(*maps.plate.get(sx, sy));
-            let land = if elev >= 0.0 { 0.0 } else { 0.55 };
-            blend(hue, Rgba([14, 24, 44, 255]), land)
+            let water = if elev >= 0.0 { 0.0 } else { PLATE_SEA_BLEND };
+            blend(hue, opaque(PLATE_SEA_RGB), water)
         }
     }
 }
@@ -127,8 +140,8 @@ fn plate_color(plate: u8) -> Rgba<u8> {
     opaque(PLATE_COLORS[usize::from(plate) % PLATE_COLORS.len()])
 }
 
-fn draw_layout_map(img: &mut RgbaImage, ox: u32, oy: u32, kind: SheetKind, panel: &SheetPanel<'_>) {
-    let maps = panel.maps;
+fn draw_layout_map(img: &mut RgbaImage, ox: u32, oy: u32, kind: SheetKind, view: LayoutView<'_>) {
+    let maps = view.maps;
     let elev = &maps.base_elevation_m;
     render_map(
         img,
@@ -139,7 +152,7 @@ fn draw_layout_map(img: &mut RgbaImage, ox: u32, oy: u32, kind: SheetKind, panel
             overlay_coast_graticule(
                 cell_color(kind, maps, sx, sy),
                 is_edge(elev, sx, sy, |e| e >= 0.0),
-                0.6,
+                LAYOUT_COAST_BLEND,
                 (px, py),
                 (0.2, 0.1),
             )
@@ -150,7 +163,7 @@ fn draw_layout_map(img: &mut RgbaImage, ox: u32, oy: u32, kind: SheetKind, panel
             img,
             ox,
             oy,
-            panel.world,
+            view.world,
             if kind == SheetKind::Plates { 1.0 } else { 0.45 },
         );
     }
@@ -161,12 +174,12 @@ fn draw_boundaries(img: &mut RgbaImage, ox: u32, oy: u32, world: &TectonicWorld,
     let frame = Grid::new(MAP_W as usize, MAP_H as usize, 0_u8);
     let Ok(frame) = frame else { return };
     for s in world.boundaries() {
-        let color = opaque(BOUNDARY_COLORS[s.kind() as usize - 1]);
+        let color = opaque(boundary_color(s.kind()));
         for t in [0.0, 0.33, 0.67, 1.0] {
             let [a, b] = s.ends;
             let p = globe.apply([0, 1, 2].map(|k| a[k] * (1.0 - t) + b[k] * t));
-            let lat = p[2].atan2(p[0].hypot(p[1])).to_degrees();
-            let (x, y) = frame.nearest_cell(lat, p[1].atan2(p[0]).to_degrees());
+            let (lat, lon) = lat_lon_deg(p);
+            let (x, y) = frame.nearest_cell(lat, lon);
             let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
                 continue;
             };
@@ -177,39 +190,42 @@ fn draw_boundaries(img: &mut RgbaImage, ox: u32, oy: u32, world: &TectonicWorld,
 }
 
 /// Renders both poles of each world from above, where a latitude-longitude map hides defects.
-pub(crate) fn render_pole_sheet(title: &str, panels: &[SheetPanel<'_>], out: &Path) -> Result<()> {
-    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
-    let mut img = new_sheet(
-        rows,
-        title,
-        "LEFT = NORTH POLE | RIGHT = SOUTH POLE | OUT TO 50 DEG",
-    );
+pub(crate) fn render_pole_sheet(
+    title: &str,
+    panels: &[SheetPanel<LayoutView<'_>>],
+    out: &Path,
+) -> Result<()> {
     let views = std::thread::scope(|scope| {
         let workers: Vec<_> = panels
             .iter()
-            .map(|panel| scope.spawn(|| pole_views(panel.world)))
+            .map(|panel| scope.spawn(|| pole_views(panel.content.world)))
             .collect();
         workers
             .into_iter()
             .map(|w| w.join().map_err(|_| anyhow!("pole rendering panicked")))
             .collect::<Result<Vec<_>>>()
     })?;
-    for (i, (panel, view)) in panels.iter().zip(&views).enumerate() {
-        let (col, row) = grid_slot(i);
-        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
-        for &(x, y, color) in view {
-            img.put_pixel(ox + x, oy + y, color);
-        }
-        draw_caption(&mut img, ox, oy, &panel.caption);
-    }
+    let mut views = views.iter();
+    let img = draw_panels(title, POLES_SUBTITLE, panels, |img, ox, oy, _| {
+        draw_pixels(img, ox, oy, views.next().map_or(&[], Vec::as_slice));
+    });
     save(&img, out)
 }
 
 /// Radius of the polar views, as a share of the globe's radius (`sin 40°`).
 const POLE_REACH: f64 = 0.642_787_609_686_539_3;
 
-/// Orthographic views of both poles as `(x, y, color)` pixels.
-fn pole_views(world: &TectonicWorld) -> Vec<(u32, u32, Rgba<u8>)> {
+/// Position and color.
+type Pixel = (u32, u32, Rgba<u8>);
+
+fn draw_pixels(img: &mut RgbaImage, ox: u32, oy: u32, pixels: &[Pixel]) {
+    for &(x, y, color) in pixels {
+        img.put_pixel(ox + x, oy + y, color);
+    }
+}
+
+/// Orthographic views of both poles.
+fn pole_views(world: &TectonicWorld) -> Vec<Pixel> {
     let min_wavelength_rad = 4.0 * POLE_REACH / f64::from(MAP_H);
     pole_pixels(|at| {
         let crust = world.sample(at(0.0, 0.0), min_wavelength_rad);
@@ -225,9 +241,7 @@ fn pole_views(world: &TectonicWorld) -> Vec<(u32, u32, Rgba<u8>)> {
 
 /// Colors each pixel of the polar views. `color` receives a function that gives the point on
 /// the globe at an offset in pixels.
-fn pole_pixels(
-    color: impl Fn(&dyn Fn(f64, f64) -> [f64; 3]) -> Rgba<u8>,
-) -> Vec<(u32, u32, Rgba<u8>)> {
+fn pole_pixels(color: impl Fn(&dyn Fn(f64, f64) -> [f64; 3]) -> Rgba<u8>) -> Vec<Pixel> {
     let half = f64::from(MAP_H / 2);
     let mut pixels = Vec::new();
     for (side, sign) in [(0, 1.0), (1, -1.0)] {
@@ -249,24 +263,14 @@ fn pole_pixels(
 /// Renders finished terrain at both poles from above.
 pub(crate) fn render_relief_pole_sheet(
     title: &str,
-    panels: &[ReliefPanel<'_>],
+    panels: &[SheetPanel<&Grid<f32>>],
     out: &Path,
 ) -> Result<()> {
-    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
-    let mut img = new_sheet(
-        rows,
-        title,
-        "LEFT = NORTH POLE | RIGHT = SOUTH POLE | OUT TO 50 DEG",
-    );
     let pixel_m = 2.0 * POLE_REACH / f64::from(MAP_H) * EARTH_RADIUS_M;
-    for (i, panel) in panels.iter().enumerate() {
-        let (col, row) = grid_slot(i);
-        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
+    let img = draw_panels(title, POLES_SUBTITLE, panels, |img, ox, oy, elevation_m| {
         let height = |p: [f64; 3]| {
-            let lat = p[2].atan2(p[0].hypot(p[1])).to_degrees();
-            panel
-                .elevation_m
-                .sample_bilinear(lat, p[1].atan2(p[0]).to_degrees())
+            let (lat, lon) = lat_lon_deg(p);
+            elevation_m.sample_bilinear(lat, lon)
         };
         let view = pole_pixels(|at| {
             let slope = |a: [f64; 3], b: [f64; 3]| f64::from(height(b) - height(a)) / pixel_m;
@@ -276,20 +280,15 @@ pub(crate) fn render_relief_pole_sheet(
                 slope(at(0.0, -0.5), at(0.0, 0.5)),
             )
         });
-        for (x, y, color) in view {
-            img.put_pixel(ox + x, oy + y, color);
-        }
-        draw_caption(&mut img, ox, oy, &panel.caption);
-    }
+        draw_pixels(img, ox, oy, &view);
+    });
     save(&img, out)
 }
 
 /// Elevation colors of a map cell, lit from the northwest.
 fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> {
-    let (x, y) = (sx.cast_signed(), sy.cast_signed());
-    let at = |dx: isize, dy: isize| f64::from(*elev.get_wrapped(x + dx, y + dy));
-    let right = (at(1, 0) - at(-1, 0)) / (2.0 * elev.dx_m(sy).max(0.25 * elev.dy_m()));
-    let down = (at(0, 1) - at(0, -1)) / (2.0 * elev.dy_m());
+    let dy_m = elev.dy_m();
+    let (right, down) = central_gradient(elev, sx, sy, elev.dx_m(sy).max(0.25 * dy_m), dy_m);
     shade(*elev.get(sx, sy), right, down)
 }
 
@@ -307,34 +306,21 @@ fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
     apply_shade(elevation_color(elev_m), light)
 }
 
-/// Finished terrain of one world on a contact sheet.
-pub(crate) struct ReliefPanel<'a> {
-    pub elevation_m: &'a Grid<f32>,
-    pub title: String,
-    pub caption: String,
-}
-
 /// Renders shaded terrain of up to a dozen worlds side by side.
 pub(crate) fn render_relief_sheet(
     title: &str,
-    panels: &[ReliefPanel<'_>],
+    panels: &[SheetPanel<&Grid<f32>>],
     out: &Path,
 ) -> Result<()> {
-    let rows = grid_slot(panels.len().saturating_sub(1)).1 + 1;
-    let mut img = new_sheet(rows, title, "");
-    for (i, panel) in panels.iter().enumerate() {
-        let (col, row) = grid_slot(i);
-        let (ox, oy) = open_panel(&mut img, col, row, &panel.title);
-        let elev = panel.elevation_m;
+    let img = draw_panels(title, "", panels, |img, ox, oy, elev| {
         render_map(
-            &mut img,
+            img,
             ox,
             oy,
             (elev.width(), elev.height()),
             |_, _, sx, sy| shaded_relief(elev, sx, sy),
         );
-        draw_caption(&mut img, ox, oy, &panel.caption);
-    }
+    });
     save(&img, out)
 }
 

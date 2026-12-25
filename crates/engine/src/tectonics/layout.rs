@@ -1,18 +1,19 @@
 //! Generates the compact, serializable description of a world's plates and crust history.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 
 use super::crust::{
-    OutlineWarp, assembled_distance, fragment_margin, quiet_margin_rad, rim_distance,
+    AssembledCrust, OutlineWarp, assembled_distance, quiet_margin_rad, rim_distance,
 };
 use super::drift::{self, FragmentShape};
 use super::params::TectonicParams;
 use super::plates;
 use super::random::Rng;
 use super::sphere::{
-    Rotation, SphereMesh, Vec3, angle, cross, tangent_towards, unit, walk, weighted_quantile,
+    Rotation, SphereMesh, Vec3, angle, cross, midpoint, tangent_towards, walk, weighted_quantile,
 };
 
 /// Quads per cube face when integrating over the sphere during layout (about 2° cells).
@@ -39,8 +40,7 @@ pub struct Craton {
 
 impl Craton {
     pub(super) fn center(&self) -> Vec3 {
-        let [a, b] = self.spine;
-        unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]])
+        midpoint(self.spine[0], self.spine[1])
     }
 
     /// Area relative to other blocks.
@@ -164,24 +164,30 @@ impl PlateLayout {
         );
         add_slivers(&mut cratons, params, &mut Rng::new(seed, 3));
 
-        let rim = weighted_quantile(
-            mesh.iter()
-                .map(|&(p, w)| (assembled_distance(&cratons, warp.coarse(p)), w))
+        let warped: Vec<Vec3> = mesh.par_iter().map(|&(p, _)| warp.coarse(p)).collect();
+        let rim_offset_rad = weighted_quantile(
+            mesh.par_iter()
+                .zip(&warped)
+                .map(|(&(_, w), &q)| (assembled_distance(&cratons, q), w))
                 .collect(),
             crust_fraction,
         );
-        let shapes = fragment_shapes(&cratons, rim, &mesh, &warp, params);
-        let moved = drift::drift_fragments(&shapes, &cratons, rim, &warp, params);
-        let (plates, fragments) =
-            plates::lay_out_plates(&moved, &cratons, rim, &warp, &mesh, params);
-        let sutures = join_blocks(&cratons, params, &mut Rng::new(seed, 6));
+        let crust = AssembledCrust {
+            cratons,
+            rim_offset_rad,
+            warp,
+        };
+        let shapes = fragment_shapes(&crust, &mesh, &warped, params);
+        let moved = drift::drift_fragments(&shapes, &crust, params);
+        let (plates, fragments) = plates::lay_out_plates(&moved, &crust, &mesh, params);
+        let sutures = join_blocks(&crust.cratons, params, &mut Rng::new(seed, 6));
         let warpings = warp_interiors(&shapes, &mut Rng::new(seed, 7));
         let hotspots = place_hotspots(params, &mut Rng::new(seed, 8));
 
         Ok(Self {
             params: *params,
-            cratons,
-            rim_offset_rad: rim,
+            cratons: crust.cratons,
+            rim_offset_rad,
             fragments,
             sutures,
             warpings,
@@ -332,30 +338,30 @@ fn add_slivers(cratons: &mut Vec<Craton>, params: &TectonicParams, rng: &mut Rng
     }
 }
 
-/// Samples each fragment's pre-drift area.
+/// Samples each fragment's pre-drift area. `warped` holds the points of `mesh` after the
+/// layout-scale outline warp.
 fn fragment_shapes(
-    cratons: &[Craton],
-    rim: f64,
+    crust: &AssembledCrust,
     mesh: &[(Vec3, f64)],
-    warp: &OutlineWarp,
+    warped: &[Vec3],
     params: &TectonicParams,
 ) -> Vec<FragmentShape> {
     let count = (params.continent_count + params.microcontinent_count) as usize;
-    let warped: Vec<Vec3> = mesh.iter().map(|&(p, _)| warp.coarse(p)).collect();
     (0..count)
+        .into_par_iter()
         .map(|fragment| {
             let samples: Vec<(Vec3, f64)> = mesh
-                .iter()
-                .zip(&warped)
-                .filter(|&(_, &q)| fragment_margin(cratons, rim, fragment, q) > 0.0)
+                .par_iter()
+                .zip(warped)
+                .filter(|&(_, &q)| crust.margin(fragment, q) > 0.0)
                 .map(|(&cell, _)| cell)
                 .collect();
-            let fallback = cratons.iter().find(|c| c.fragment == fragment);
+            let fallback = crust.cratons.iter().find(|c| c.fragment == fragment);
             FragmentShape::new(
                 samples,
                 fallback.map_or([0.0, 0.0, 1.0], |c| {
                     // Too small for the sampling mesh: locate it through the outline irregularity.
-                    warp.uncoarse(c.center())
+                    crust.warp.uncoarse(c.center())
                 }),
             )
         })

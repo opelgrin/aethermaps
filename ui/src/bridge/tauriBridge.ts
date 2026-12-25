@@ -64,6 +64,21 @@ async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions
   }
 }
 
+/** `invoke` that passes the progress events of the command to `onProgress` while it runs. */
+async function invokeWithProgress<P, R>(
+  event: string,
+  onProgress: (progress: P) => void,
+  cmd: string,
+  args: InvokeArgs,
+): Promise<R> {
+  const unlisten = await listen<P>(event, ({ payload }) => onProgress(payload));
+  try {
+    return await invoke<R>(cmd, args);
+  } finally {
+    unlisten();
+  }
+}
+
 export class TauriBridge implements EngineBridge {
   getWorldMeta(): Promise<WorldMeta> {
     return invoke<WorldMeta>("get_world_meta");
@@ -112,15 +127,13 @@ export class TauriBridge implements EngineBridge {
     return decodeLayoutPreviewWire(toArrayBuffer(raw));
   }
 
-  async createWorld(spec: NewWorldSpec, onProgress: WorldBuildProgressCb): Promise<WorldMeta> {
-    const unlisten = await listen<WorldBuildProgress>(WORLD_BUILD_PROGRESS_EVENT, (event) => {
-      onProgress(event.payload);
-    });
-    try {
-      return await invoke<WorldMeta>("create_world", { spec });
-    } finally {
-      unlisten();
-    }
+  createWorld(spec: NewWorldSpec, onProgress: WorldBuildProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<WorldBuildProgress, WorldMeta>(
+      WORLD_BUILD_PROGRESS_EVENT,
+      onProgress,
+      "create_world",
+      { spec },
+    );
   }
 
   async cancelCreateWorld(): Promise<void> {
@@ -194,37 +207,33 @@ export class TauriBridge implements EngineBridge {
     );
   }
 
-  async runSimulation(
+  runSimulation(
     params: PlanetParams,
     onProgress: ProgressCb,
     simGrid?: { width: number; height: number },
   ): Promise<SimSummary> {
-    const unlisten = await listen<SimProgress>(SIM_PROGRESS_EVENT, (event) => {
-      onProgress(event.payload);
-    });
-    try {
-      return await invoke<SimSummary>("run_simulation", {
+    return invokeWithProgress<SimProgress, SimSummary>(
+      SIM_PROGRESS_EVENT,
+      onProgress,
+      "run_simulation",
+      {
         params,
         simWidth: simGrid?.width ?? null,
         simHeight: simGrid?.height ?? null,
-      });
-    } finally {
-      unlisten();
-    }
+      },
+    );
   }
 
-  async runGlobalErosion(
+  runGlobalErosion(
     config: GlobalErosionConfig,
     onProgress: ErosionProgressCb,
   ): Promise<ErosionRunResult> {
-    const unlisten = await listen<ErosionProgress>(EROSION_PROGRESS_EVENT, (event) => {
-      onProgress(event.payload);
-    });
-    try {
-      return await invoke<ErosionRunResult>("run_global_erosion", { config });
-    } finally {
-      unlisten();
-    }
+    return invokeWithProgress<ErosionProgress, ErosionRunResult>(
+      EROSION_PROGRESS_EVENT,
+      onProgress,
+      "run_global_erosion",
+      { config },
+    );
   }
 
   inspectPoint(lat: number, lon: number): Promise<CellClimateReport> {

@@ -7,8 +7,6 @@ const H: usize = 64;
 const STEP: ErosionStep = ErosionStep {
     sea_level_m: 0.0,
     duration_myr: 0.5,
-    settling: SETTLING,
-    wave_cut_m: WAVE_CUT_M,
 };
 
 /// Rivers in uniform soft rock on `2H x H` cells.
@@ -20,7 +18,11 @@ fn rivers() -> Rivers {
 fn rivers_on(h: usize) -> Rivers {
     let geom = SphericalD8Geometry::from_grid(&Grid::new(2 * h, h, 0.0_f32).expect("grid"));
     let rock = vec![SOFT_ROCK_PER_MYR; geom.cell_count()];
-    Rivers::new(geom, rock, 0.0)
+    Rivers::new(geom, rock, 0.0, SETTLING)
+}
+
+fn coasts_of(rivers: &Rivers) -> Coasts {
+    Coasts::new(&rivers.geom, WAVE_CUT_M, None)
 }
 
 /// A continent on one side of the globe that rises towards its middle, with uneven ground.
@@ -58,7 +60,7 @@ fn rock_leaves_the_land_only_through_the_sea() {
     let mut rivers = rivers();
     let before = continent(&rivers);
     let mut after = before.clone();
-    let lost_m = rivers.erode_cells(&mut after, &STEP);
+    let lost_m = rivers.erode_cells(&mut after, &coasts_of(&rivers), &STEP);
     let removed = volume_m3(&rivers, before.iter().zip(&after).map(|(b, a)| b - a));
     let reported = volume_m3(&rivers, lost_m.iter().copied());
     let moved = volume_m3(&rivers, lost_m.iter().map(|l| l.abs()));
@@ -111,9 +113,10 @@ fn floods_cover_low_ground_no_higher_than_the_river() {
 fn rivers_never_bury_themselves_above_their_banks() {
     let mut rivers = rivers();
     let mut elevation_m = continent(&rivers);
+    let coasts = coasts_of(&rivers);
     let start = elevation_m.iter().copied().fold(0.0, f64::max);
     for _ in 0..40 {
-        rivers.erode_cells(&mut elevation_m, &STEP);
+        rivers.erode_cells(&mut elevation_m, &coasts, &STEP);
         let peak = elevation_m.iter().copied().fold(0.0, f64::max);
         assert!(peak <= start, "sediment piled up to {peak} m");
     }
@@ -140,12 +143,10 @@ fn coasts(rivers: &Rivers) -> Vec<f64> {
 fn open_water_is_wide_on_oceans_and_narrow_in_closed_seas() {
     let rivers = rivers_on(FINE_H);
     let land = coasts(&rivers);
+    let open_water = coasts_of(&rivers).open_water;
     let around = |x: usize| {
         let is_sea = |i: usize| land[rivers.geom.cell_at(i).0] < 0.0;
-        rivers
-            .coasts
-            .open_water
-            .around(&rivers.geom, EQUATOR * 2 * FINE_H + x, is_sea, None)
+        open_water.around(&rivers.geom, EQUATOR * 2 * FINE_H + x, is_sea, None)
     };
     let (ocean, coast, closed) = (around(100), around(200), around(221));
     assert!((ocean - 2.0).abs() < 1.0e-9, "open ocean scores {ocean}");
@@ -156,9 +157,9 @@ fn open_water_is_wide_on_oceans_and_narrow_in_closed_seas() {
     assert!(closed < 0.5 * coast, "a closed sea scores {closed}");
 }
 
-fn wear(rivers: &Rivers, elevation_m: &mut [f64], lost_m: &mut [f64]) {
+fn wear(rivers: &Rivers, coasts: &Coasts, elevation_m: &mut [f64], lost_m: &mut [f64]) {
     let (geom, rock) = (&rivers.geom, &rivers.erodibility);
-    rivers.coasts.wear(geom, rock, elevation_m, lost_m, &STEP);
+    coasts.wear(geom, rock, elevation_m, lost_m, &STEP);
 }
 
 #[test]
@@ -167,10 +168,11 @@ fn waves_wear_open_shores_down_to_their_base_and_nothing_else() {
     let cell = |rivers: &Rivers, x: usize, y: usize| rivers.geom.cell_at(y * 2 * FINE_H + x).0;
     let hard = cell(&rivers, 200, EQUATOR + 20);
     rivers.erodibility[hard] = HARD_ROCK_PER_MYR;
+    let waves = coasts_of(&rivers);
     let before = coasts(&rivers);
     let mut after = before.clone();
     let mut lost_m = vec![0.0; before.len()];
-    wear(&rivers, &mut after, &mut lost_m);
+    wear(&rivers, &waves, &mut after, &mut lost_m);
     for ((b, a), lost) in before.iter().zip(&after).zip(&lost_m) {
         assert!((b - a - lost).abs() < 1.0e-9);
     }
@@ -186,7 +188,7 @@ fn waves_wear_open_shores_down_to_their_base_and_nothing_else() {
     assert_eq!(cut(100, EQUATOR), 0.0, "waves reached the deep sea floor");
 
     for _ in 0..100 {
-        wear(&rivers, &mut after, &mut lost_m);
+        wear(&rivers, &waves, &mut after, &mut lost_m);
     }
     for (&before, &after) in before.iter().zip(&after) {
         assert!(after >= before.min(-40.0), "cut from {before} to {after} m");

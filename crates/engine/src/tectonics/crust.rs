@@ -7,7 +7,7 @@
 use crate::noise::SphericalNoise;
 
 use super::layout::Craton;
-use super::random::Fractal;
+use super::random::{Fractal, NO_BAND_LIMIT_RAD};
 use super::sphere::{Vec3, add_scaled, angle, dot, km_to_rad, sub, unit};
 
 /// Octaves below this index bend plate boundaries and coasts alike and belong to the layout;
@@ -60,7 +60,7 @@ impl OutlineWarp {
     /// Displacement from layout-scale irregularity only.
     pub(super) fn coarse(&self, p: Vec3) -> Vec3 {
         displace(p, p, |q| {
-            OUTLINE_AMPLITUDE_RAD * self.coarse.sample(q, 0, MACRO_OCTAVES, 1.0e-9)
+            OUTLINE_AMPLITUDE_RAD * self.coarse.sample(q, 0, MACRO_OCTAVES, NO_BAND_LIMIT_RAD)
         })
     }
 
@@ -100,27 +100,34 @@ pub(super) fn rim_distance(craton: &Craton, q: Vec3) -> f64 {
     angle(q, unit(add_scaled(a, along, t.clamp(0.0, 1.0)))) - craton.radius_rad
 }
 
-/// Signed distance (`rad`, positive inside) from the edge of `fragment`'s crust.
-///
-/// The edge is either the outer rim of the assembled crust or a rift halfway between this
-/// fragment's blocks and a neighbour's, whichever is closer.
-pub(super) fn fragment_margin(
-    cratons: &[Craton],
-    rim_offset_rad: f64,
-    fragment: usize,
-    q: Vec3,
-) -> f64 {
-    let (mut own, mut other) = (Union::default(), Union::default());
-    for craton in cratons {
-        let side = if craton.fragment == fragment {
-            &mut own
-        } else {
-            &mut other
-        };
-        side.add(rim_distance(craton, q));
+/// Continental crust before breakup.
+#[derive(Debug, Clone)]
+pub(super) struct AssembledCrust {
+    pub(super) cratons: Vec<Craton>,
+    /// Growth of every block's rim (`rad`).
+    pub(super) rim_offset_rad: f64,
+    pub(super) warp: OutlineWarp,
+}
+
+impl AssembledCrust {
+    /// Signed distance (`rad`, positive inside) from the edge of `fragment`'s crust to the warped
+    /// point `q`.
+    ///
+    /// The edge is either the outer rim of the assembled crust or a rift halfway between this
+    /// fragment's blocks and a neighbour's, whichever is closer.
+    pub(super) fn margin(&self, fragment: usize, q: Vec3) -> f64 {
+        let (mut own, mut other) = (Union::default(), Union::default());
+        for craton in &self.cratons {
+            let side = if craton.fragment == fragment {
+                &mut own
+            } else {
+                &mut other
+            };
+            side.add(rim_distance(craton, q));
+        }
+        let (own, other) = (own.distance(), other.distance());
+        (self.rim_offset_rad - own).min(0.5 * (other - own))
     }
-    let (own, other) = (own.distance(), other.distance());
-    (rim_offset_rad - own).min(0.5 * (other - own))
 }
 
 /// Distance (`rad`) to the outer rim of all blocks merged together.
