@@ -72,13 +72,17 @@ pub fn generate_tectonic_world(
     observer: &mut dyn WorldBuildObserver,
 ) -> Result<WorldElevation, EngineError> {
     params.validate()?;
-    let doublings = TectonicWorld::doublings_for(width, height)?;
-    // The coarsest map is the average of the next finer one, which is always built.
-    let mut progress = Progress::new(observer, doublings.max(1));
+    let size = TectonicWorld::edit_size(width, height)?;
+    let mut progress = Progress::new(observer);
     progress.begin(WorldBuildStage::Layout, "")?;
     let world = TectonicWorld::generate(params)?;
     progress.layout_done();
-    WorldElevation::new(world.build_finest(doublings, &mut progress)?)
+    WorldElevation::new(
+        world
+            .build_relief_with(&mut progress)?
+            .swap_remove(size)
+            .elevation_m,
+    )
 }
 
 /// Rasterized layout. All grids share the same dimensions.

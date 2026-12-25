@@ -6,30 +6,23 @@ use crate::world_build::{WorldBuildObserver, WorldBuildProgress, WorldBuildStage
 /// Relative cost of each stage, measured in release builds. Only the evenness of the progress bar
 /// depends on these.
 const LAYOUT_WORK: f64 = 1.0;
-const HISTORY_WORK: f64 = 6.0;
-/// Cost of the first doubling; each further one has four times the cells.
-const FIRST_DOUBLING_WORK: f64 = 6.0;
+const HISTORY_WORK: f64 = 45.0;
+const DETAIL_WORK: f64 = 45.0;
+const TOTAL_WORK: f64 = LAYOUT_WORK + HISTORY_WORK + DETAIL_WORK;
 
 /// Work done so far in one build.
 pub(super) struct Progress<'a> {
     observer: &'a mut dyn WorldBuildObserver,
     done: f64,
-    total: f64,
 }
 
 impl<'a> Progress<'a> {
-    /// Progress of a build with a layout, the history, and `doublings` refinements.
-    pub(super) fn new(observer: &'a mut dyn WorldBuildObserver, doublings: u32) -> Self {
-        let refinement: f64 = (1..=doublings).map(Self::doubling_work).sum();
+    /// Progress of a build that has not started.
+    pub(super) fn new(observer: &'a mut dyn WorldBuildObserver) -> Self {
         Self {
             observer,
             done: 0.0,
-            total: LAYOUT_WORK + HISTORY_WORK + refinement,
         }
-    }
-
-    fn doubling_work(level: u32) -> f64 {
-        FIRST_DOUBLING_WORK * 4.0_f64.powi(level.cast_signed() - 1)
     }
 
     /// Announces what comes next, or stops the build if it is no longer wanted.
@@ -38,7 +31,7 @@ impl<'a> Progress<'a> {
         stage: WorldBuildStage,
         message: impl Into<String>,
     ) -> Result<(), EngineError> {
-        let fraction = crate::grid::to_f32((self.done / self.total).min(1.0));
+        let fraction = crate::grid::to_f32((self.done / TOTAL_WORK).min(1.0));
         self.observer
             .on_progress(WorldBuildProgress::new(stage, fraction, message));
         if self.observer.is_cancelled() {
@@ -57,8 +50,8 @@ impl<'a> Progress<'a> {
         self.done += HISTORY_WORK * share;
     }
 
-    /// Records a finished `share` of the refinement to `level`.
-    pub(super) fn doubling_done(&mut self, level: u32, share: f64) {
-        self.done += Self::doubling_work(level) * share;
+    /// Records a finished `share` of the finest map's detail.
+    pub(super) const fn detail_done(&mut self, share: f64) {
+        self.done += DETAIL_WORK * share;
     }
 }

@@ -27,7 +27,8 @@ pub(crate) fn preview(
     resolutions: bool,
     out: &Path,
 ) -> Result<()> {
-    let levels = world.build_relief(if resolutions { 2 } else { 0 })?;
+    let mut levels = world.build_relief()?;
+    levels.truncate(if resolutions { levels.len() } else { 1 });
     let mut runs = Vec::new();
     for level in levels {
         let name = format!("{slug}_{}", level.elevation_m.width());

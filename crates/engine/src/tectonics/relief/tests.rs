@@ -5,11 +5,11 @@ use super::*;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 
 /// Relief with a history grid `h` cells high, coarser than usual to keep tests quick.
-fn relief(params: &TectonicParams, h: usize, doublings: u32) -> Vec<ReliefMaps> {
+fn relief(params: &TectonicParams, h: usize) -> Vec<ReliefMaps> {
     let mut observer = NoopWorldBuildObserver;
     TectonicWorld::generate(params)
         .expect("parameters are within bounds")
-        .build_relief_from(h, doublings, &mut Progress::new(&mut observer, 1))
+        .build_relief_from(h, &mut Progress::new(&mut observer))
         .expect("valid dimensions")
 }
 
@@ -101,9 +101,9 @@ fn only_small_hollows_silt_up() {
 #[test]
 fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
     let params = Archetype::Colliding.params();
-    let levels = relief(&params, 256, 1);
-    let [coarse, fine] = [&levels[0], &levels[1]];
-    for map in [coarse, fine] {
+    let levels = relief(&params, 256);
+    let [coarse, fine] = [&levels[1], &levels[2]];
+    for map in &levels {
         let share = ocean_share(map);
         assert!(
             (share - f64::from(params.ocean_fraction)).abs() < 0.005,
@@ -147,7 +147,7 @@ fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
 #[test]
 fn the_same_layout_gives_the_same_terrain() {
     let params = Archetype::Oceanic.params();
-    assert_eq!(relief(&params, 128, 0), relief(&params, 128, 0));
+    assert_eq!(relief(&params, 128), relief(&params, 128));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn extreme_controls_give_sound_terrain() {
         },
     ];
     for params in corners {
-        let map = relief(&params, 128, 0).remove(0);
+        let map = relief(&params, 128).remove(0);
         let (deepest, peak) = map.elevation_m.min_max();
         assert!(peak.is_finite() && peak < 10_000.0, "peak {peak} m");
         assert!(deepest.is_finite() && deepest > -13_000.0, "{deepest} m");
@@ -202,9 +202,9 @@ fn builds_report_steady_progress_and_stop_when_cancelled() {
             limit,
             seen: Vec::new(),
         };
-        let mut progress = Progress::new(&mut watcher, 1);
+        let mut progress = Progress::new(&mut watcher);
         progress.layout_done();
-        let result = world.build_relief_from(64, 1, &mut progress);
+        let result = world.build_relief_from(64, &mut progress);
         (result, watcher.seen)
     };
 
@@ -224,13 +224,13 @@ fn builds_report_steady_progress_and_stop_when_cancelled() {
 }
 
 #[test]
-fn only_doublings_of_the_reference_grid_are_built() {
-    for (size, doublings) in [((1024, 512), 0), ((2048, 1024), 1), ((4096, 2048), 2)] {
-        assert_eq!(TectonicWorld::doublings_for(size.0, size.1), Ok(doublings));
+fn only_edit_sizes_are_built() {
+    for (width, position) in [(1024, 0), (2048, 1), (4096, 2)] {
+        assert_eq!(TectonicWorld::edit_size(width, width / 2), Ok(position));
     }
     for (width, height) in [(512, 256), (1024, 1024), (1500, 750), (8192, 4096)] {
         assert_eq!(
-            TectonicWorld::doublings_for(width, height),
+            TectonicWorld::edit_size(width, height),
             Err(EngineError::InvalidDimensions { width, height })
         );
     }

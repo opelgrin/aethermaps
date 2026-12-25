@@ -123,10 +123,9 @@ pub(crate) fn preview(
     let mut stats = Vec::new();
     for (i, (seed, world)) in worlds.iter().enumerate() {
         let start = Instant::now();
-        let refinements = if resolutions && i == 0 { 2 } else { 0 };
-        let levels = world.build_relief(refinements)?;
+        let levels = world.build_relief()?;
         let seconds = start.elapsed().as_secs_f64();
-        if refinements > 0 {
+        if resolutions && i == 0 {
             compare_levels(slug, &levels, out)?;
         }
         let stat = measure(

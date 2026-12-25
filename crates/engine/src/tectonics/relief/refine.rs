@@ -12,7 +12,7 @@ use super::super::random::Fractal;
 use super::super::{TectonicWorld, cell_center};
 use super::rivers::{ErosionStep, Rivers};
 
-/// Rounds of carving per doubling.
+/// Rounds of carving.
 const ROUNDS: u32 = 8;
 /// Share of the refinement's run time that passes before the first round.
 const SETUP_SHARE: f64 = 0.2;
@@ -22,6 +22,10 @@ const ROUND_MYR: f64 = 0.4;
 const ROUGHNESS: f64 = 0.35;
 /// Spacing of new valleys in cells of the finer grid.
 const VALLEY_CELLS: f64 = 1.5;
+
+/// Largest sideways shift that bends the history grid's straight valley steps into natural courses,
+/// in cells of that grid and before noise (which rarely passes `0.5`).
+const BEND_CELLS: f64 = 1.1;
 
 /// Crust of the finer grid.
 pub(super) struct FineCrust<'a> {
@@ -85,13 +89,12 @@ impl TectonicWorld {
     }
 
     /// Resamples the coarse grid's terrain and adds the detail of the finer crust. Valleys are
-    /// moved sideways by up to about half of `bend_cells` coarse cells.
+    /// moved sideways by up to about half of [`BEND_CELLS`].
     pub(super) fn bend_courses(
         &self,
         coarse: &Grid<f32>,
         coarse_base: &Grid<f32>,
         fine_base: &Grid<f32>,
-        bend_cells: f64,
     ) -> Vec<f64> {
         let (w, h) = (fine_base.width(), fine_base.height());
         let coarse_cell_rad = std::f64::consts::PI / coarse.height() as f64;
@@ -106,7 +109,7 @@ impl TectonicWorld {
                 let center = cell_center(i, w, h);
                 let p = self.globe.apply_inverse(center);
                 let [north, east] = bends
-                    .map(|f| bend_cells * coarse_cell_rad * f.sample(p, 0, 3, coarse_cell_rad));
+                    .map(|f| BEND_CELLS * coarse_cell_rad * f.sample(p, 0, 3, coarse_cell_rad));
                 let lat = lat_deg_for_row(i / w, h);
                 let lon = lon_deg_for_col(i % w, w);
                 // Near a pole a sideways step spans many degrees of longitude.

@@ -1,7 +1,8 @@
 //! Relief: mountains rise, spread under their own weight, and are carved by rivers.
 //!
-//! The long history runs once, on a fixed reference grid, so its outcome never depends on the
-//! resolution a world is edited at. Finer grids start from it and add detail (`refine`).
+//! Every world is built at the finest size, and smaller sizes are averages of it, so all of them
+//! show the same valleys and coasts. The long history runs on a grid of half that size, and
+//! `refine` adds the detail that grid could not hold.
 //!
 //! Height follows from crust thickness. Each step thickens crust along active boundaries, lets
 //! thick crust flow outwards, erodes the surface, and lets the crust rebound where rock was
@@ -26,16 +27,15 @@ use crate::world_build::{NoopWorldBuildObserver, WorldBuildStage};
 use super::progress::Progress;
 use super::provinces::CrustSample;
 use super::random::Fractal;
-use super::sphere::weighted_quantile;
+use super::sphere::{km_to_rad, weighted_quantile};
 use super::{LAND_M_PER_KM, TectonicWorld, cell_center};
 use diffusion::Sphere;
 use refine::FineCrust;
 use rivers::{ErosionStep, Rivers};
 
-/// Height of the reference grid (`1024 x 512`, cells of about 40 km).
-const REFERENCE_HEIGHT: usize = 512;
-/// Largest number of doublings offered for editing (`4096 x 2048`).
-const MAX_DOUBLINGS: u32 = 2;
+/// Height of the history grid (`2048 x 1024`, cells of about 20 km). Rivers lie at least a few
+/// cells apart, so coarser cells fill plains with ridges and valleys much wider than real ones.
+const HISTORY_HEIGHT: usize = 1024;
 /// Duration of the simulated uplift history (`Myr`).
 const HISTORY_MYR: f64 = 30.0;
 /// Time step of the history (`Myr`).
@@ -49,6 +49,8 @@ const LOWSTAND_MYR: f64 = 0.5;
 /// Uneven ground inherited from before the history (`m`). It gives the first rivers natural courses
 /// instead of straight runs down smooth slopes.
 const INHERITED_ROUGHNESS_M: f64 = 260.0;
+/// Width of the largest bumps in that ground (`km`).
+const INHERITED_WAVELENGTH_KM: f64 = 625.0;
 /// Drowned hollows smaller than this silt up after flooding (`km²`).
 const SMALLEST_SEA_KM2: f64 = 60_000.0;
 /// Crust supplied by active boundaries over the history, relative to what stands today. The excess
@@ -67,12 +69,8 @@ const FLEXURE_M: f64 = 90_000.0;
 /// Share of eroded thickness that rises back: `2800 / 3300`.
 const REBOUND: f64 = 0.8485;
 
-/// Share of a doubling's run time spent on sampling the crust. Only progress reports use this.
+/// Share of the detail stage's run time spent on sampling the crust. Only progress reports use this.
 const SAMPLING_SHARE: f64 = 0.25;
-
-/// Largest sideways shift that bends the history grid's straight valley steps into natural courses,
-/// in cells of that grid and before noise (which rarely passes `0.5`).
-const BEND_CELLS: f64 = 1.1;
 
 /// Finished terrain at one resolution.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,85 +87,78 @@ struct Surface {
 }
 
 impl TectonicWorld {
-    /// Builds finished terrain at `1024 x 512` and `doublings` successive doublings of it.
-    ///
-    /// The history always runs on the same grid and each finer level refines the one before. The
-    /// coarsest map is the average of the next finer one, so it shows the same valleys and coasts.
-    pub fn build_relief(&self, doublings: u32) -> Result<Vec<ReliefMaps>, EngineError> {
-        let mut observer = NoopWorldBuildObserver;
-        let mut progress = Progress::new(&mut observer, doublings.max(1));
-        self.build_relief_from(REFERENCE_HEIGHT, doublings, &mut progress)
+    /// Builds finished terrain at every edit size, smallest first: `1024 x 512`, `2048 x 1024`,
+    /// and `4096 x 2048`.
+    pub fn build_relief(&self) -> Result<Vec<ReliefMaps>, EngineError> {
+        self.build_relief_with(&mut Progress::new(&mut NoopWorldBuildObserver))
     }
 
-    /// Number of doublings that turn the reference grid into `width x height`.
-    pub(super) fn doublings_for(width: usize, height: usize) -> Result<u32, EngineError> {
-        (0..=MAX_DOUBLINGS)
-            .find(|&d| height == REFERENCE_HEIGHT << d && width == 2 * height)
+    /// Position of the edit size `width x height` in the maps of [`Self::build_relief`].
+    pub(super) fn edit_size(width: usize, height: usize) -> Result<usize, EngineError> {
+        [HISTORY_HEIGHT / 2, HISTORY_HEIGHT, 2 * HISTORY_HEIGHT]
+            .iter()
+            .position(|&h| height == h && width == 2 * h)
             .ok_or(EngineError::InvalidDimensions { width, height })
     }
 
-    /// Finished terrain after `doublings` of the reference grid.
-    pub(super) fn build_finest(
+    /// [`Self::build_relief`] with progress reports and cancellation.
+    pub(super) fn build_relief_with(
         &self,
-        doublings: u32,
         progress: &mut Progress<'_>,
-    ) -> Result<Grid<f32>, EngineError> {
-        let mut levels = self.build_relief_from(REFERENCE_HEIGHT, doublings, progress)?;
-        // One level per doubling and the reference grid, so there is always a last one.
-        Ok(levels.swap_remove(doublings as usize).elevation_m)
+    ) -> Result<Vec<ReliefMaps>, EngineError> {
+        self.build_relief_from(HISTORY_HEIGHT, progress)
     }
 
-    /// [`Self::build_relief`] with a history grid of `2h x h` cells.
+    /// [`Self::build_relief`] with a history grid of `2h x h` cells, half the finest size.
     fn build_relief_from(
         &self,
         h: usize,
-        doublings: u32,
         progress: &mut Progress<'_>,
     ) -> Result<Vec<ReliefMaps>, EngineError> {
+        let finest = self.build_finest(h, progress)?;
+        let averaged = |h: usize| -> Result<ReliefMaps, EngineError> {
+            let map = finest
+                .elevation_m
+                .downsample_elevation_for_sim(2 * h, h, 0.0)?;
+            Ok(self.flood(map))
+        };
+        Ok(vec![averaged(h / 2)?, averaged(h)?, finest])
+    }
+
+    /// Runs the history on `2h x h` cells and adds the detail of a grid twice as fine.
+    fn build_finest(
+        &self,
+        h: usize,
+        progress: &mut Progress<'_>,
+    ) -> Result<ReliefMaps, EngineError> {
         progress.begin(WorldBuildStage::Mountains, "")?;
         let w = 2 * h;
         let samples = self.sample_grid(w, h);
-        let mut base = self.elevation_grid(&samples, w, h)?;
+        let base = self.elevation_grid(&samples, w, h)?;
         let carved = self.run_history(&samples, &base, progress)?;
         let mut raw = Grid::from_vec(w, h, carved.iter().map(|&e| to_f32(e)).collect())?;
         let sea_level_m = self.flooded_sea_level(&raw);
         silt_up_hollows(&mut raw, to_f32(sea_level_m));
 
-        let mut levels = Vec::new();
-        for level in 1..=doublings.max(1) {
-            let (w, h) = (w << level, h << level);
-            let mut finished = |share| {
-                progress.doubling_done(level, share);
-                progress.begin(WorldBuildStage::Valleys, format!("{w} × {h}"))
-            };
-            finished(0.0)?;
-            let samples = self.sample_grid(w, h);
-            finished(SAMPLING_SHARE)?;
-            let fine_base = self.elevation_grid(&samples, w, h)?;
-            // Only the history leaves straight valley steps. Bending again would move valleys that
-            // the coarser level already shows.
-            let bend_cells = if level == 1 { BEND_CELLS } else { 0.0 };
-            let target = self.bend_courses(&raw, &base, &fine_base, bend_cells);
-            let crust = FineCrust {
-                base: &fine_base,
-                samples: &samples,
-            };
-            raw = self.refine(&raw, target, &crust, sea_level_m, |share| {
-                finished((1.0 - SAMPLING_SHARE) * share)
-            })?;
-            silt_up_hollows(&mut raw, to_f32(sea_level_m));
-            base = fine_base;
-            let map = self.flood(raw.clone());
-            if levels.is_empty() {
-                let averaged = map
-                    .elevation_m
-                    .downsample_elevation_for_sim(w / 2, h / 2, 0.0)?;
-                levels.push(self.flood(averaged));
-            }
-            levels.push(map);
-        }
-        levels.truncate(doublings as usize + 1);
-        Ok(levels)
+        let mut finished = |share| {
+            progress.detail_done(share);
+            progress.begin(WorldBuildStage::Valleys, "")
+        };
+        finished(0.0)?;
+        let (w, h) = (2 * w, 2 * h);
+        let samples = self.sample_grid(w, h);
+        finished(SAMPLING_SHARE)?;
+        let fine_base = self.elevation_grid(&samples, w, h)?;
+        let target = self.bend_courses(&raw, &base, &fine_base);
+        let crust = FineCrust {
+            base: &fine_base,
+            samples: &samples,
+        };
+        let mut fine = self.refine(&raw, target, &crust, sea_level_m, |share| {
+            finished((1.0 - SAMPLING_SHARE) * share)
+        })?;
+        silt_up_hollows(&mut fine, to_f32(sea_level_m));
+        Ok(self.flood(fine))
     }
 
     /// Measures heights from the sea level that covers the requested share of `terrain`.
@@ -209,7 +200,7 @@ impl TectonicWorld {
         let cell_rad = std::f64::consts::PI / base.height() as f64;
         let inherited = Fractal {
             noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x696e_6865)),
-            wavelength_rad: 16.0 * cell_rad,
+            wavelength_rad: km_to_rad(INHERITED_WAVELENGTH_KM),
             gain: 0.7,
         };
         let mut surface = Surface {
