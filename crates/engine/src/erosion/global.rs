@@ -127,9 +127,7 @@ impl<'a> Pass<'a> {
     fn finish(self) -> Result<Grid<f32>, EngineError> {
         let geom = self.rivers.geom();
         let before_m = geom.merge(self.raster.as_slice());
-        let changes = self.cells_m.iter().zip(before_m);
-        let change_m: Vec<f64> = changes.map(|(after, before)| after - before).collect();
-        let change_m = geom.to_raster(&change_m);
+        let change_m = geom.delta_to_raster(&before_m, &self.cells_m);
         let raster = self.raster.as_slice().iter().zip(change_m);
         Grid::from_vec(
             self.raster.width(),

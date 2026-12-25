@@ -3,11 +3,11 @@
 use std::path::Path;
 
 use aether_engine::palette::{
-    BOUNDARY_COLORS, LAYOUT_COAST_BLEND, PLATE_COLORS, PLATE_SEA_BLEND, PLATE_SEA_RGB, ocean_tint,
+    LAYOUT_COAST_BLEND, PLATE_COLORS, PLATE_SEA_BLEND, PLATE_SEA_RGB, boundary_color, ocean_tint,
     province_color,
 };
 use aether_engine::tectonics::{BoundaryKind, LayoutMaps, Province, TectonicWorld, lat_lon_deg};
-use aether_engine::{EARTH_RADIUS_M, Grid};
+use aether_engine::{EARTH_RADIUS_M, Grid, wrap_lon_deg};
 use anyhow::{Context, Result, anyhow};
 use image::{Rgba, RgbaImage};
 
@@ -103,14 +103,10 @@ pub(crate) fn render_sheet(
         ),
         SheetKind::Plates => draw_legend(
             &mut img,
-            BoundaryKind::ALL.map(|kind| (kind.display_name(), boundary_color(kind))),
+            BoundaryKind::ALL.map(|kind| (kind.display_name(), boundary_color(kind as u8))),
         ),
     }
     save(&img, out)
-}
-
-const fn boundary_color(kind: BoundaryKind) -> [u8; 3] {
-    BOUNDARY_COLORS[kind as usize - 1]
 }
 
 fn draw_legend<const N: usize>(img: &mut RgbaImage, entries: [(&str, [u8; 3]); N]) {
@@ -171,18 +167,24 @@ fn draw_layout_map(img: &mut RgbaImage, ox: u32, oy: u32, kind: SheetKind, view:
 
 fn draw_boundaries(img: &mut RgbaImage, ox: u32, oy: u32, world: &TectonicWorld, alpha: f32) {
     let globe = world.globe_rotation();
-    let frame = Grid::new(MAP_W as usize, MAP_H as usize, 0_u8);
-    let Ok(frame) = frame else { return };
+    let (w, h) = (f64::from(MAP_W), f64::from(MAP_H));
     for s in world.boundaries() {
-        let color = opaque(boundary_color(s.kind()));
+        let color = opaque(boundary_color(s.kind() as u8));
         for t in [0.0, 0.33, 0.67, 1.0] {
             let [a, b] = s.ends;
             let p = globe.apply([0, 1, 2].map(|k| a[k] * (1.0 - t) + b[k] * t));
             let (lat, lon) = lat_lon_deg(p);
-            let (x, y) = frame.nearest_cell(lat, lon);
-            let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
-                continue;
-            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped/wrapped coordinates fit in MAP_W/MAP_H"
+            )]
+            let (x, y) = (
+                (((wrap_lon_deg(lon) + 180.0) / 360.0 * w - 0.5).round() as i64)
+                    .rem_euclid(i64::from(MAP_W)) as u32,
+                (((90.0 - lat) / 180.0 * h - 0.5).round() as i64).clamp(0, i64::from(MAP_H) - 1)
+                    as u32,
+            );
             let old = *img.get_pixel(ox + x, oy + y);
             img.put_pixel(ox + x, oy + y, blend(old, color, alpha));
         }
@@ -301,8 +303,11 @@ fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
     } else {
         0.4 * EXAGGERATION
     };
-    #[expect(clippy::cast_possible_truncation, reason = "light is within 0.5..1.4")]
-    let light = (1.0 + (right + down) * 0.7 * strength).clamp(0.5, 1.4) as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "light is within 0.55..1.32"
+    )]
+    let light = (1.0 + (right + down) * 0.7 * strength).clamp(0.55, 1.32) as f32;
     apply_shade(elevation_color(elev_m), light)
 }
 

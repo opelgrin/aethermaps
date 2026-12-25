@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { errorText } from "../../bridge";
 import type { LayoutPreview, LayoutPreviewRequest, TectonicParams } from "../../bridge";
 import { BOUNDARY_NAMES, PROVINCE_NAMES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS, PROVINCE_COLORS } from "../../lib/palette.generated";
@@ -8,6 +7,7 @@ import type { Rgb } from "../../lib/palette.generated";
 import { renderElevationPreview } from "./elevationPreview";
 import { classViewPixels, provincesOnLand } from "./layoutPreview";
 import type { ClassView } from "./layoutPreview";
+import { useDebouncedPreview } from "./useDebouncedPreview";
 
 type View = "land" | ClassView;
 
@@ -36,35 +36,18 @@ export function TectonicPreview({
   onPreviewLayout,
 }: TectonicPreviewProps) {
   const [view, setView] = useState<View>("land");
-  const [layout, setLayout] = useState<LayoutPreview | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [oceanPct, setOceanPct] = useState<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  useEffect(() => {
-    if (!params) return;
-    let stale = false;
-    const timer = window.setTimeout(() => {
-      setLoading(true);
-      onPreviewLayout({ tectonics: params, width: PREVIEW_WIDTH, height: PREVIEW_HEIGHT })
-        .then((next) => {
-          if (stale) return;
-          setLayout(next);
-          setError(null);
-        })
-        .catch((err: unknown) => {
-          if (!stale) setError(errorText(err));
-        })
-        .finally(() => {
-          if (!stale) setLoading(false);
-        });
-    }, DEBOUNCE_MS);
-    return () => {
-      stale = true;
-      window.clearTimeout(timer);
-    };
-  }, [params, onPreviewLayout]);
+  const request = useMemo<LayoutPreviewRequest | null>(
+    () => (params ? { tectonics: params, width: PREVIEW_WIDTH, height: PREVIEW_HEIGHT } : null),
+    [params],
+  );
+  const { data: layout, loading, error } = useDebouncedPreview(
+    request,
+    onPreviewLayout,
+    DEBOUNCE_MS,
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;

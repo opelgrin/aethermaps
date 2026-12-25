@@ -301,14 +301,14 @@ fn render_engine() -> String {
         "\nexport const OCEAN_CLASS_NAME = \"{}\";",
         Biome::Ocean.display_name()
     );
-    out.push_str(
-        "\n/** Biome names in engine id order, starting at id 1 (`0 = ocean`). */\n\
-         export const BIOME_NAMES: readonly string[] = [\n",
+    push_names(
+        &mut out,
+        "BIOME_NAMES",
+        "Biome names in engine id order, starting at id 1 (`0 = ocean`)",
+        (1..=Biome::MAX_ID)
+            .filter_map(Biome::from_id)
+            .map(Biome::display_name),
     );
-    for biome in (1..=Biome::MAX_ID).filter_map(Biome::from_id) {
-        let _ = writeln!(out, "  \"{}\",", biome.display_name());
-    }
-    out.push_str("];\n");
 
     push_bounded_params(
         &mut out,
@@ -339,7 +339,7 @@ fn render_engine() -> String {
         let c = preset.config();
         let _ = writeln!(
             out,
-            "  {key}: {{ iterations: {}, hydraulic_strength: {}, thermal_strength: {}, talus_angle_deg: {}, deposition_fraction: {}, uplift_preservation: {}, protect_ocean: {}, wear_coasts: {}, use_simulated_weather: {}, seed: {} }},",
+            "  {key}: {{ iterations: {}, hydraulic_strength: {}, thermal_strength: {}, talus_angle_deg: {}, deposition_fraction: {}, uplift_preservation: {}, protect_ocean: {}, wear_coasts: {}, use_simulated_weather: {} }},",
             c.iterations,
             c.hydraulic_strength,
             c.thermal_strength,
@@ -349,7 +349,6 @@ fn render_engine() -> String {
             c.protect_ocean,
             c.wear_coasts,
             c.use_simulated_weather,
-            c.seed,
         );
     }
     out.push_str("} as const;\n");

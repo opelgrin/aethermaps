@@ -143,6 +143,40 @@ fn cube_point(face: usize, u: f64, v: f64) -> Vec3 {
     })
 }
 
+/// Quad index containing `p` in a [`SphereMesh`] with `n x n` quads per face (inverse of [`cube_point`]).
+pub(super) fn cube_cell(n: usize, p: Vec3) -> usize {
+    let [x, y, z] = p;
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, a, b) = if ax >= ay && ax >= az {
+        if x > 0.0 {
+            (0, y / x, z / x)
+        } else {
+            (2, y / x, -z / x)
+        }
+    } else if ay >= az {
+        if y > 0.0 {
+            (1, -x / y, z / y)
+        } else {
+            (3, -x / y, -z / y)
+        }
+    } else if z > 0.0 {
+        (4, y / z, -x / z)
+    } else {
+        (5, -y / z, -x / z)
+    };
+    let cell = |t: f64| {
+        let u = f64::midpoint(t.atan() / std::f64::consts::FRAC_PI_4, 1.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "u is clamped to 0..=1"
+        )]
+        let i = (u.clamp(0.0, 1.0) * n as f64) as usize;
+        i.min(n - 1)
+    };
+    face * n * n + cell(b) * n + cell(a)
+}
+
 /// Near-uniform triangle mesh and equal-role sample points covering the sphere without poles.
 ///
 /// Used for every global integral and boundary trace, so those never depend on the raster grid.
@@ -224,6 +258,13 @@ mod tests {
         let p = unit([0.2, -0.9, 0.4]);
         assert!(angle(a.then(&b).apply(p), b.apply(a.apply(p))) < 1e-12);
         assert!(angle(a.apply_inverse(a.apply(p)), p) < 1e-12);
+    }
+
+    #[test]
+    fn cube_cell_matches_mesh_centers() {
+        for (i, (center, _)) in SphereMesh::new(24).cells().iter().enumerate() {
+            assert_eq!(cube_cell(24, *center), i);
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ import type {
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import { formatElevation } from "../lib/units";
 import { GlobalErosionIcon } from "./ui/ErosionIcons";
+import { ProgressBar } from "./ui/ProgressBar";
 import { StudioSlider } from "./ui/StudioSlider";
 
 interface ErosionPopoverProps {
@@ -89,7 +90,6 @@ export const ErosionPopover = memo(function ErosionPopover({
       protect_ocean: config.protect_ocean,
       wear_coasts: config.wear_coasts,
       use_simulated_weather: config.use_simulated_weather,
-      seed: config.seed,
     });
   };
 
@@ -305,12 +305,7 @@ export const ErosionPopover = memo(function ErosionPopover({
               <span className="truncate">{progress?.message ?? "Starting erosion…"}</span>
               <span className="font-mono tabular-nums">{percent}%</span>
             </div>
-            <div className="h-1 overflow-hidden rounded-full bg-panel">
-              <div
-                className="h-full rounded-full bg-brass transition-[width] duration-150"
-                style={{ width: `${percent}%` }}
-              />
-            </div>
+            <ProgressBar label="Erosion progress" percent={percent} trackClassName="bg-panel" />
           </div>
         )}
 

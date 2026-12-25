@@ -9,7 +9,7 @@ use super::boundaries::Influence;
 use super::crust::{ALL_OCTAVES, quiet_margin_rad, rim_distance};
 use super::layout::PlateLayout;
 use super::params::TectonicParams;
-use super::random::{Fractal, NO_BAND_LIMIT_RAD};
+use super::random::{Fractal, NO_BAND_LIMIT_RAD, salts};
 use super::sphere::{Vec3, angle, km_to_rad};
 
 /// Oceanic crust thickness (`km`).
@@ -156,8 +156,6 @@ pub struct CrustSample {
     pub seabed_offset_m: f64,
     /// Province.
     pub province: Province,
-    /// Time since the crust was last formed or deformed (`Ma`).
-    pub age_ma: f64,
     /// Resistance to erosion (`0.0` = loose sediment, `1.0` = hard shield rock).
     pub rock_strength: f64,
 }
@@ -171,7 +169,6 @@ struct Interior {
     rift: f64,
     sag: f64,
     upland: f64,
-    age_ma: f64,
 }
 
 impl Interior {
@@ -231,13 +228,15 @@ impl CrustColumn {
             members,
             joins,
             irregularity: Fractal {
-                noise: SphericalNoise::new(params.detail_seed.wrapping_add(0x6372_7573)),
+                noise: SphericalNoise::new(
+                    params.detail_seed.wrapping_add(salts::CRUST_IRREGULARITY),
+                ),
                 wavelength_rad: 0.42,
                 gain: 0.52 + 0.16 * detail,
             },
             irregularity_km: 5.0 + 3.0 * detail,
             shelf_variation: Fractal {
-                noise: SphericalNoise::new(params.layout_seed.wrapping_add(0x7368_656c)),
+                noise: SphericalNoise::new(params.layout_seed.wrapping_add(salts::SHELF_VARIATION)),
                 wavelength_rad: 0.38,
                 gain: 0.5,
             },
@@ -309,7 +308,6 @@ impl CrustColumn {
             shield: host.shield
                 * smoothstep(0.05, 0.5, -nearest.0 / host.radius_rad)
                 * smoothstep(0.0, 0.06, second - nearest.0),
-            age_ma: host.age_ma,
             thickness_km: PLATFORM_CRUST_KM,
             ..Interior::default()
         };
@@ -381,17 +379,11 @@ impl CrustColumn {
             (floor_lift_m - TRENCH_M * trench - FRACTURE_ZONE_M * fault) * (1.0 - c);
         let interior = &column.interior;
         let province = classify(column, effect, [arc, volcano, collision, plateau, foreland]);
-        let deformed = (arc + collision).min(1.0) * c;
         CrustSample {
             thickness_km: thickness_km.max(0.5 * OCEANIC_CRUST_KM),
             growing_km,
             seabed_offset_m,
             province,
-            age_ma: if c > 0.5 {
-                interior.age_ma * (1.0 - deformed) + 40.0 * deformed
-            } else {
-                60.0
-            },
             rock_strength: (0.55 + 0.4 * interior.shield + 0.25 * interior.ancient.min(1.0)
                 - 0.12 * interior.sag
                 - 0.25 * foreland)
@@ -452,41 +444,66 @@ impl Column {
     }
 }
 
-/// Names the strongest influence at a point. Labels, age, and rock strength may step where one
-/// piece of crust meets another; thickness never does.
+/// Names the strongest influence at a point. Labels and rock strength may step where one piece of
+/// crust meets another; thickness never does.
 fn classify(
     column: &Column,
     effect: &Influence,
     [arc, volcano, collision, plateau, foreland]: [f64; 5],
 ) -> Province {
+    const CONTINENTAL_CUTOFF: f64 = 0.5;
+    const OCEANIC_VOLCANIC_CUTOFF: f64 = 0.3;
+    const OCEANIC_MARGIN_CUTOFF: f64 = 0.02;
+    const INLAND_PROVINCE_CUTOFF: f64 = 0.45;
+    const INLAND_PLATFORM_CUTOFF: f64 = 0.6;
+    const YOUNG_RANGE_THRESHOLD: f64 = 0.33;
+    const PLATEAU_THRESHOLD: f64 = 0.38;
+    const RIFT_THRESHOLD: f64 = 0.25;
+    const FORELAND_THRESHOLD: f64 = 0.38;
+    const ANCIENT_RANGE_THRESHOLD: f64 = 0.32;
+    const UPLAND_THRESHOLD_KM: f64 = 1.6;
+    const BASIN_THRESHOLD_KM: f64 = 1.3;
+    const SWELL_HIGHLAND_WEIGHT: f64 = 0.6;
+    const SWELL_THRESHOLD: f64 = 0.4;
+    const SHIELD_THRESHOLD: f64 = 0.45;
+
     let interior = &column.interior;
-    if column.continental < 0.5 {
-        return if arc.max(volcano) > 0.3 {
+    if column.continental < CONTINENTAL_CUTOFF {
+        return if arc.max(volcano) > OCEANIC_VOLCANIC_CUTOFF {
             Province::Volcanic
-        } else if column.continental > 0.02 {
+        } else if column.continental > OCEANIC_MARGIN_CUTOFF {
             Province::ContinentalMargin
         } else {
             Province::OceanFloor
         };
     }
     let ranked = [
-        (arc.max(collision) / 0.33, Province::YoungRange),
-        (plateau / 0.38, Province::Plateau),
-        (interior.rift / 0.25, Province::RiftValley),
-        (foreland / 0.38, Province::ForelandBasin),
-        (interior.ancient / 0.32, Province::AncientRange),
-        (interior.upland / 1.6, Province::Highland),
-        (interior.sag / 1.3, Province::Basin),
-        (0.6 * effect.swell / 0.4, Province::Highland),
-        (interior.shield / 0.45, Province::Shield),
+        (
+            arc.max(collision) / YOUNG_RANGE_THRESHOLD,
+            Province::YoungRange,
+        ),
+        (plateau / PLATEAU_THRESHOLD, Province::Plateau),
+        (interior.rift / RIFT_THRESHOLD, Province::RiftValley),
+        (foreland / FORELAND_THRESHOLD, Province::ForelandBasin),
+        (
+            interior.ancient / ANCIENT_RANGE_THRESHOLD,
+            Province::AncientRange,
+        ),
+        (interior.upland / UPLAND_THRESHOLD_KM, Province::Highland),
+        (interior.sag / BASIN_THRESHOLD_KM, Province::Basin),
+        (
+            SWELL_HIGHLAND_WEIGHT * effect.swell / SWELL_THRESHOLD,
+            Province::Highland,
+        ),
+        (interior.shield / SHIELD_THRESHOLD, Province::Shield),
     ];
     let strongest = ranked.iter().find(|&&(score, _)| score >= 1.0);
     if let Some(&(_, province)) = strongest
-        && (column.inland > 0.45 || province == Province::YoungRange)
+        && (column.inland > INLAND_PROVINCE_CUTOFF || province == Province::YoungRange)
     {
         return province;
     }
-    if column.inland < 0.6 {
+    if column.inland < INLAND_PLATFORM_CUTOFF {
         Province::ContinentalMargin
     } else {
         Province::Platform

@@ -10,11 +10,11 @@ use crate::noise::SphericalNoise;
 
 use super::layout::{Hotspot, Plate, PlateLayout};
 use super::plates::{PlateMap, trench_squeeze, velocity_cm_yr};
-use super::random::{Fractal, NO_BAND_LIMIT_RAD, Rng};
+use super::random::{Fractal, NO_BAND_LIMIT_RAD, Rng, salts, streams};
 use super::seafloor::Seafloor;
 use super::sphere::{
-    RADIUS_KM, Rotation, SphereMesh, Vec3, angle, cross, dot, km_to_rad, midpoint, norm, sub, unit,
-    walk,
+    RADIUS_KM, Rotation, SphereMesh, Vec3, angle, cross, cube_cell, dot, km_to_rad, midpoint, norm,
+    sub, unit, walk,
 };
 
 /// Quads per cube face for tracing boundaries (about 80 km).
@@ -228,7 +228,7 @@ struct Bump {
 }
 
 /// All bumps, indexed by position.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct InfluenceField {
     bumps: Vec<Bump>,
     bins: Vec<Vec<u32>>,
@@ -389,7 +389,7 @@ impl InfluenceField {
             .collect();
         bumps.extend(arc_volcanoes(&sites, seed));
         for (i, hotspot) in layout.hotspots.iter().enumerate() {
-            let mut rng = Rng::new(seed, 100 + i as u64);
+            let mut rng = Rng::new(seed, streams::HOTSPOT_BASE + i as u64);
             bumps.extend(hotspot_chain(hotspot, map, &mut rng));
         }
         let bins = bin_bumps(&bumps);
@@ -399,7 +399,7 @@ impl InfluenceField {
     /// Sums every bump reaching `p`.
     pub(super) fn at(&self, p: Vec3) -> Influence {
         let mut sum = Influence::default();
-        for &i in &self.bins[bin_of(p)] {
+        for &i in &self.bins[cube_cell(INDEX_MESH_N, p)] {
             let bump = &self.bumps[i as usize];
             let offset = sub(p, bump.center);
             let s = 1.0 - dot(offset, offset) / (bump.reach_rad * bump.reach_rad);
@@ -421,40 +421,6 @@ impl InfluenceField {
         }
         sum
     }
-}
-
-/// Lookup cell containing `p` on the equiangular cubed sphere.
-fn bin_of(p: Vec3) -> usize {
-    let [x, y, z] = p;
-    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
-    let (face, a, b) = if ax >= ay && ax >= az {
-        if x > 0.0 {
-            (0, y / x, z / x)
-        } else {
-            (2, y / x, -z / x)
-        }
-    } else if ay >= az {
-        if y > 0.0 {
-            (1, -x / y, z / y)
-        } else {
-            (3, -x / y, -z / y)
-        }
-    } else if z > 0.0 {
-        (4, y / z, -x / z)
-    } else {
-        (5, -y / z, -x / z)
-    };
-    let cell = |t: f64| {
-        let u = f64::midpoint(t.atan() / std::f64::consts::FRAC_PI_4, 1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "u is clamped to 0..=1"
-        )]
-        let i = (u.clamp(0.0, 1.0) * INDEX_MESH_N as f64) as usize;
-        i.min(INDEX_MESH_N - 1)
-    };
-    face * INDEX_MESH_N * INDEX_MESH_N + cell(b) * INDEX_MESH_N + cell(a)
 }
 
 fn bin_bumps(bumps: &[Bump]) -> Vec<Vec<u32>> {
@@ -501,7 +467,7 @@ fn sliding_strength(s: &BoundarySegment) -> f64 {
 /// Real arcs swell and thin along strike with the age and sediment supply of the sinking plate.
 fn arc_maturity(p: Vec3, seed: u64) -> f64 {
     let variation = Fractal {
-        noise: SphericalNoise::new(seed.wrapping_add(0x6172_6373)),
+        noise: SphericalNoise::new(seed.wrapping_add(salts::ARC_MATURITY)),
         wavelength_rad: 0.40,
         gain: 0.5,
     };
@@ -518,7 +484,9 @@ fn second_overrides(sides: [usize; 2], plates: &[Plate], seed: u64) -> bool {
         _ => {
             let (lo, hi) = (sides[0].min(sides[1]), sides[0].max(sides[1]));
             let high_overrides =
-                Rng::new(seed, 10_000 + (lo * 64 + hi) as u64).range(0.0, 1.0) < 0.5;
+                Rng::new(seed, streams::SUBDUCTION_PAIR_BASE + (lo * 64 + hi) as u64)
+                    .range(0.0, 1.0)
+                    < 0.5;
             high_overrides == (sides[1] == hi)
         }
     }
@@ -594,7 +562,7 @@ impl<'a> Site<'a> {
 fn arc_volcanoes(sites: &[Site<'_>], seed: u64) -> Vec<Bump> {
     /// Mean spacing of volcanic centers along strike (`rad`).
     const SPACING_RAD: f64 = km_to_rad(115.0);
-    let mut rng = Rng::new(seed, 9);
+    let mut rng = Rng::new(seed, streams::ARC_VOLCANOES);
     let mut volcanoes = Vec::new();
     for site in sites {
         let hit = rng.range(0.0, 1.0) < site.segment.length_rad() / SPACING_RAD;
@@ -657,13 +625,6 @@ fn hotspot_chain(hotspot: &Hotspot, map: &PlateMap, rng: &mut Rng) -> Vec<Bump> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lookup_bins_match_the_mesh_that_fills_them() {
-        for (i, (center, _)) in SphereMesh::new(INDEX_MESH_N).cells().iter().enumerate() {
-            assert_eq!(bin_of(*center), i);
-        }
-    }
 
     /// Amounts of `[arc, foreland]` crust and the arc's distance from a trench beside a continent
     /// that moves towards it at `advance_cm_yr`, while the plates close at 6 cm/yr.

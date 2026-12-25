@@ -2,7 +2,7 @@
 
 use super::crust::AssembledCrust;
 use super::params::TectonicParams;
-use super::random::Rng;
+use super::random::{Rng, streams};
 use super::sphere::{Rotation, Vec3, add_scaled, angle, cross, tangent_towards, unit};
 
 /// Arc moved per drift step (`rad`).
@@ -61,7 +61,7 @@ pub(super) fn drift_fragments(
     crust: &AssembledCrust,
     params: &TectonicParams,
 ) -> Vec<MovedFragment> {
-    let mut rng = Rng::new(params.layout_seed, 4);
+    let mut rng = Rng::new(params.layout_seed, streams::DRIFT_FRAGMENTS);
     let mut moved = spread(shapes, params, &mut rng);
     let overlap = |moved: &[MovedFragment], mover: usize, target: usize| {
         overlap_fraction(&shapes[mover], moved, mover, target, |q| {

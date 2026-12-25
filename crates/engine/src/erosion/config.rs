@@ -81,7 +81,6 @@ impl ErosionPreset {
                 protect_ocean: true,
                 wear_coasts: true,
                 use_simulated_weather: true,
-                seed: 42,
             },
             Self::Mature => GlobalErosionConfig {
                 iterations: 16,
@@ -93,7 +92,6 @@ impl ErosionPreset {
                 protect_ocean: true,
                 wear_coasts: true,
                 use_simulated_weather: true,
-                seed: 42,
             },
             Self::Alpine => GlobalErosionConfig {
                 iterations: 22,
@@ -105,7 +103,6 @@ impl ErosionPreset {
                 protect_ocean: true,
                 wear_coasts: true,
                 use_simulated_weather: true,
-                seed: 42,
             },
             Self::Ancient => GlobalErosionConfig {
                 iterations: 32,
@@ -117,7 +114,6 @@ impl ErosionPreset {
                 protect_ocean: true,
                 wear_coasts: true,
                 use_simulated_weather: true,
-                seed: 42,
             },
         }
     }
@@ -147,8 +143,6 @@ pub struct GlobalErosionConfig {
     /// When `true` and a cached climate simulation exists, simulated runoff drives the rivers and
     /// simulated wind drives the waves.
     pub use_simulated_weather: bool,
-    /// Explicit deterministic seed for tie-breaking.
-    pub seed: u64,
 }
 
 impl Default for GlobalErosionConfig {
@@ -180,7 +174,6 @@ impl GlobalErosionConfig {
             protect_ocean: _,
             wear_coasts: _,
             use_simulated_weather: _,
-            seed: _,
         } = *self;
         let param = |name, value, min, max| BoundedParam {
             name,

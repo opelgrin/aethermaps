@@ -7,7 +7,7 @@ use crate::grid::Grid;
 use crate::noise::SphericalNoise;
 
 use super::super::provinces::CrustSample;
-use super::super::random::Fractal;
+use super::super::random::{Fractal, salts};
 use super::super::{TectonicWorld, cell_center};
 
 /// Extra erodibility of rock being broken up by active mountain building, per `km` of crust still
@@ -28,7 +28,12 @@ impl TectonicWorld {
     ) -> Rivers {
         let (w, h) = (grid.width(), grid.height());
         let rock_bodies = Fractal {
-            noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x726f_636b)),
+            noise: SphericalNoise::new(
+                self.layout
+                    .params
+                    .detail_seed
+                    .wrapping_add(salts::ROCK_BODIES),
+            ),
             wavelength_rad: 0.08,
             gain: 0.85,
         };

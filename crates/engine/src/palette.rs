@@ -423,6 +423,15 @@ pub const fn province_color(id: u8) -> [u8; 3] {
     categorical_color(&PROVINCE_COLORS, id)
 }
 
+/// Plate boundary colour for a `BoundaryKind` discriminant (`1..=3`).
+#[must_use]
+pub const fn boundary_color(id: u8) -> [u8; 3] {
+    if id == 0 {
+        return OCEAN_FILL_RGB;
+    }
+    categorical_color(&BOUNDARY_COLORS, id - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

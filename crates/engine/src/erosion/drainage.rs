@@ -162,6 +162,16 @@ impl SphericalD8Geometry {
             .collect()
     }
 
+    /// Interpolates `after_m - before_m` from merged cells to every raster cell.
+    pub(crate) fn delta_to_raster(&self, before_m: &[f64], after_m: &[f64]) -> Vec<f64> {
+        let delta: Vec<f64> = after_m
+            .iter()
+            .zip(before_m)
+            .map(|(after, before)| after - before)
+            .collect();
+        self.to_raster(&delta)
+    }
+
     /// Calls `visit(neighbor, distance_m)` for every cell that touches `cell`, corners included.
     #[inline]
     pub(crate) fn for_each_neighbor(&self, cell: usize, mut visit: impl FnMut(usize, f64)) {

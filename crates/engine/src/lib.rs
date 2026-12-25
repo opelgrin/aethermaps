@@ -94,11 +94,9 @@ pub use world_build::{
     NoopWorldBuildObserver, WorldBuildObserver, WorldBuildProgress, WorldBuildStage,
 };
 pub use world_state::{
-    BuiltWorld, CellClimateReport, ErosionOutput, ErosionRunResult, ErosionSnapshot,
-    LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest, NewWorldSpec, NewWorldTerrain,
-    SimProgressEvent, SimSummary, SimulationOutput, SimulationSnapshot, TerrainPreviewRequest,
-    WorldMeta, WorldState, build_world, execute_global_erosion, execute_simulation,
-    generate_layout_preview_wire, generate_terrain_preview_wire,
+    CellClimateReport, ErosionRunResult, LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest,
+    NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, TerrainPreviewRequest, WorldMeta,
+    WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

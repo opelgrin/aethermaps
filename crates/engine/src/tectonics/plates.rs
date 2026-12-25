@@ -8,7 +8,7 @@ use super::crust::AssembledCrust;
 use super::drift::MovedFragment;
 use super::layout::{Fragment, Plate};
 use super::params::TectonicParams;
-use super::random::Rng;
+use super::random::{Rng, streams};
 use super::sphere::{
     RADIUS_KM, Rotation, Vec3, add_scaled, angle, cross, dot, km_to_rad, tangent_towards, unit,
 };
@@ -160,7 +160,7 @@ pub(super) fn lay_out_plates(
     mesh: &[(Vec3, f64)],
     params: &TectonicParams,
 ) -> (Vec<Plate>, Vec<Fragment>) {
-    let mut rng = Rng::new(params.layout_seed, 5);
+    let mut rng = Rng::new(params.layout_seed, streams::LAY_OUT_PLATES);
     let continents = params.continent_count as usize;
     let vigour = 0.4 + 1.2 * f64::from(params.tectonic_activity);
 

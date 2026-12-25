@@ -10,7 +10,7 @@ use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
 
 use super::super::provinces::CrustSample;
-use super::super::random::Fractal;
+use super::super::random::{Fractal, salts};
 use super::super::{TectonicWorld, cell_center};
 
 /// Rounds of carving.
@@ -79,14 +79,10 @@ impl TectonicWorld {
             restore_means(&mut cells, rivers.geom(), &kept, &coarse_cells, sea_level_m)?;
             round_done((1.0 - SETUP_SHARE) / f64::from(ROUNDS))?;
         }
-        cells
-            .par_iter_mut()
-            .zip(&before)
-            .for_each(|(cell, before)| *cell -= before);
         let geom = rivers.geom();
         fine.par_iter_mut()
-            .enumerate()
-            .for_each(|(i, e)| *e += geom.interpolate(&cells, i));
+            .zip(geom.delta_to_raster(&before, &cells))
+            .for_each(|(e, delta)| *e += delta);
         Grid::from_vec(w, h, fine.into_iter().map(to_f32).collect())
     }
 
@@ -101,7 +97,7 @@ impl TectonicWorld {
     ) -> Result<Vec<f64>, EngineError> {
         let (w, h) = (fine_base.width(), fine_base.height());
         let coarse_cell_rad = coarse.dlat_rad();
-        let bends = [0x6265_6e64, 0x7475_726e].map(|stream| Fractal {
+        let bends = [salts::COURSE_BEND_NORTH, salts::COURSE_BEND_EAST].map(|stream| Fractal {
             noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(stream)),
             wavelength_rad: 5.0 * coarse_cell_rad,
             gain: 0.6,
@@ -134,7 +130,12 @@ impl TectonicWorld {
         let (w, h) = (2 * relief.width(), 2 * relief.height());
         let cell_rad = std::f64::consts::PI / h as f64;
         let roughness = Fractal {
-            noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x726f_7567)),
+            noise: SphericalNoise::new(
+                self.layout
+                    .params
+                    .detail_seed
+                    .wrapping_add(salts::VALLEY_ROUGHNESS),
+            ),
             wavelength_rad: 8.0 * cell_rad,
             gain: 0.6,
         };

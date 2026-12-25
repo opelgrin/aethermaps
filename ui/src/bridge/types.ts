@@ -339,7 +339,6 @@ export interface GlobalErosionConfig {
   protect_ocean: boolean;
   wear_coasts: boolean;
   use_simulated_weather: boolean;
-  seed: number;
 }
 
 export const EROSION_PRESETS: Record<ErosionPreset, GlobalErosionConfig> = ENGINE_EROSION_PRESETS;

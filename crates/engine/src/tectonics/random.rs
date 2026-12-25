@@ -8,6 +8,37 @@ use super::sphere::{Vec3, add_scaled, cross, unit};
 #[derive(Debug, Clone)]
 pub(super) struct Rng(SplitMix64);
 
+/// Distinct RNG stream identifiers across the tectonic pipeline so stages never collide.
+pub(super) mod streams {
+    pub(crate) const PLACE_CRATONS: u64 = 1;
+    pub(crate) const ASSIGN_CONTINENTS: u64 = 2;
+    pub(crate) const ADD_SLIVERS: u64 = 3;
+    pub(crate) const DRIFT_FRAGMENTS: u64 = 4;
+    pub(crate) const LAY_OUT_PLATES: u64 = 5;
+    pub(crate) const JOIN_BLOCKS: u64 = 6;
+    pub(crate) const WARP_INTERIORS: u64 = 7;
+    pub(crate) const PLACE_HOTSPOTS: u64 = 8;
+    pub(crate) const ARC_VOLCANOES: u64 = 9;
+    /// Base stream for hotspot chains (offset by hotspot index).
+    pub(crate) const HOTSPOT_BASE: u64 = 100;
+    /// Base stream for per-plate-pair subduction polarity (offset by `lo * 64 + hi`).
+    pub(crate) const SUBDUCTION_PAIR_BASE: u64 = 10_000;
+}
+
+/// Distinct 3D-noise seed salts (ASCII mnemonics) across tectonic stages.
+pub(super) mod salts {
+    pub(crate) const OUTLINE_COARSE: u64 = 0x6f75_746c; // "outl"
+    pub(crate) const OUTLINE_FINE: u64 = 0x636f_6173; // "coas"
+    pub(crate) const ARC_MATURITY: u64 = 0x6172_6373; // "arcs"
+    pub(crate) const CRUST_IRREGULARITY: u64 = 0x6372_7573; // "crus"
+    pub(crate) const SHELF_VARIATION: u64 = 0x7368_656c; // "shel"
+    pub(crate) const INHERITED_ROUGHNESS: u64 = 0x696e_6865; // "inhe"
+    pub(crate) const COURSE_BEND_NORTH: u64 = 0x6265_6e64; // "bend"
+    pub(crate) const COURSE_BEND_EAST: u64 = 0x7475_726e; // "turn"
+    pub(crate) const VALLEY_ROUGHNESS: u64 = 0x726f_7567; // "roug"
+    pub(crate) const ROCK_BODIES: u64 = 0x726f_636b; // "rock"
+}
+
 impl Rng {
     pub(super) const fn new(seed: u64, stream: u64) -> Self {
         let start = splitmix64(seed ^ splitmix64(stream));

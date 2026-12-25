@@ -28,7 +28,7 @@ use crate::world_build::{NoopWorldBuildObserver, WorldBuildStage};
 
 use super::progress::Progress;
 use super::provinces::CrustSample;
-use super::random::Fractal;
+use super::random::{Fractal, salts};
 use super::sphere::{km_to_rad, weighted_quantile};
 use super::{LAND_M_PER_KM, TectonicWorld, cell_center};
 use refine::FineCrust;
@@ -210,7 +210,12 @@ impl TectonicWorld {
         let mut rivers = self.rivers(base, samples, 0.0, SETTLING);
         let coasts = Coasts::new(rivers.geom(), WAVE_CUT_M, None);
         let inherited = Fractal {
-            noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x696e_6865)),
+            noise: SphericalNoise::new(
+                self.layout
+                    .params
+                    .detail_seed
+                    .wrapping_add(salts::INHERITED_ROUGHNESS),
+            ),
             wavelength_rad: km_to_rad(INHERITED_WAVELENGTH_KM),
             gain: 0.7,
         };
@@ -237,6 +242,7 @@ impl TectonicWorld {
             sea_level_m: 0.0,
         };
         let mut time_myr = 0.0;
+        let mut carved_m = vec![0.0; rivers.geom().cell_count()];
         while time_myr < HISTORY_MYR {
             progress.begin(
                 WorldBuildStage::Mountains,
@@ -252,12 +258,28 @@ impl TectonicWorld {
                 },
                 duration_myr: STEP_MYR,
             };
-            let mut lost_m = rivers.erode(&mut surface.elevation_m, &coasts, &step);
+            let mut lost_m = erode_surface(
+                &mut rivers,
+                &coasts,
+                &step,
+                &mut surface.elevation_m,
+                &mut carved_m,
+            );
             rebound(&mut surface, &mut lost_m, &sphere);
             time_myr += STEP_MYR;
             progress.history_done(STEP_MYR / HISTORY_MYR);
         }
-        rivers.blend_merged_cells(&mut surface.elevation_m);
+        let geom = rivers.geom();
+        surface
+            .elevation_m
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, e)| {
+                let (cell, merged) = geom.cell_at(i);
+                if merged > 1 {
+                    *e += geom.interpolate(&carved_m, i) - carved_m[cell];
+                }
+            });
         Ok(surface)
     }
 
@@ -305,6 +327,33 @@ impl TectonicWorld {
             .collect();
         weighted_quantile(samples, f64::from(self.layout.params.ocean_fraction))
     }
+}
+
+/// Runs one merged-cell erosion step against raster `elevation_m`, accumulating total merged-cell
+/// change in `carved_m` and returning net rock removed per raster cell (`m`).
+fn erode_surface(
+    rivers: &mut crate::erosion::Rivers,
+    coasts: &Coasts,
+    step: &ErosionStep,
+    elevation_m: &mut [f64],
+    carved_m: &mut [f64],
+) -> Vec<f64> {
+    let before_m = rivers.geom().merge(elevation_m);
+    let mut cells_m = before_m.clone();
+    let lost_m = rivers.erode_cells(&mut cells_m, coasts, step);
+    for ((change, before), carved) in cells_m.iter_mut().zip(&before_m).zip(carved_m.iter_mut()) {
+        *change -= before;
+        *carved += *change;
+    }
+    let geom = rivers.geom();
+    elevation_m
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, e)| *e += cells_m[geom.cell_at(i).0]);
+    (0..elevation_m.len())
+        .into_par_iter()
+        .map(|i| lost_m[geom.cell_at(i).0])
+        .collect()
 }
 
 /// Raises the surface where erosion unloaded the crust. `lost_m` is net rock removed (`m`).

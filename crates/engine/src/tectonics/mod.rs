@@ -55,6 +55,8 @@ use sphere::{SphereMesh, Vec3, weighted_quantile};
 const SEA_LEVEL_MESH_N: usize = 160;
 /// Largest displacement coastline detail adds beyond layout-scale irregularity (`rad`).
 const FINE_WARP_BOUND_RAD: f64 = 0.10;
+/// Crust-sampling wavelength used when boundaries probe ground softness and continentality (`rad`).
+const GROUND_SAMPLE_WAVELENGTH_RAD: f64 = 0.03;
 /// Height gained per kilometre of extra crust on land (`m/km`): `1 - 2800 / 3300`.
 const LAND_M_PER_KM: f64 = 151.5;
 /// Depth change per kilometre of crust under water (`m/km`): `(3300 - 2800) / (3300 - 1030)`.
@@ -134,29 +136,30 @@ impl TectonicWorld {
             f64::from(params.globe_tilt_deg).to_radians(),
         );
         let seafloor = Seafloor::new(&segments);
+        let influence = InfluenceField::new(&segments, &layout, &plates, &seafloor, |p| {
+            let ground_col = crust_column(
+                &layout,
+                &plates,
+                &column,
+                p,
+                0.0,
+                GROUND_SAMPLE_WAVELENGTH_RAD,
+            );
+            Ground {
+                continental: ground_col.continental(),
+                softness: ground_col.softness(),
+            }
+        });
         let mut world = Self {
-            influence: InfluenceField::default(),
-            seafloor,
             layout,
             globe,
             plates,
             column,
             segments,
+            influence,
+            seafloor,
             sea_level_crust_km: 0.0,
         };
-        world.influence = InfluenceField::new(
-            &world.segments,
-            &world.layout,
-            &world.plates,
-            &world.seafloor,
-            |p| {
-                let column = world.crust_column(p, 0.0, 0.03);
-                Ground {
-                    continental: column.continental(),
-                    softness: column.softness(),
-                }
-            },
-        );
         world.sea_level_crust_km = world.solve_sea_level(f64::from(params.ocean_fraction));
         world
     }
@@ -281,7 +284,14 @@ impl TectonicWorld {
         // Arcs, volcanoes, and ranges get the same ragged outlines as coasts.
         let ragged = self.plates.crust().warp.refine(p, p, min_wavelength_rad);
         let effect = self.influence.at(ragged);
-        let column = self.crust_column(p, effect.active_margin, min_wavelength_rad);
+        let column = crust_column(
+            &self.layout,
+            &self.plates,
+            &self.column,
+            p,
+            effect.active_margin,
+            min_wavelength_rad,
+        );
         let floor_lift_m = if column.continental() < 1.0 {
             self.seafloor.lift_m(p)
         } else {
@@ -289,37 +299,6 @@ impl TectonicWorld {
         };
         self.column
             .finish(&column, &effect, floor_lift_m, p, min_wavelength_rad)
-    }
-
-    /// Continental column at `p`, or ocean floor where there is none.
-    fn crust_column(&self, p: Vec3, active_margin: f64, min_wavelength_rad: f64) -> Column {
-        let (layout, crust) = (&self.layout, self.plates.crust());
-        let mut best = Column::ocean();
-        for (i, fragment) in layout.fragments.iter().enumerate() {
-            if self.plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
-                continue;
-            }
-            let q = fragment.rotation.apply_inverse(p);
-            let coarse = crust.warp.coarse(q);
-            if crust.margin(i, coarse) < -FINE_WARP_BOUND_RAD {
-                continue;
-            }
-            let refined = crust.warp.refine(q, coarse, min_wavelength_rad);
-            let inside = crust.margin(i, refined);
-            if inside <= 0.0 {
-                continue;
-            }
-            let column = self.column.continental(
-                layout,
-                i,
-                refined,
-                inside,
-                active_margin,
-                min_wavelength_rad,
-            );
-            best = best.stacked_with(column);
-        }
-        best
     }
 
     /// Finds the crust thickness that leaves the requested share of the surface under water.
@@ -338,6 +317,44 @@ impl TectonicWorld {
             .collect();
         weighted_quantile(samples, ocean_fraction)
     }
+}
+
+/// Continental column at `p`, or ocean floor where there is none.
+fn crust_column(
+    layout: &PlateLayout,
+    plates: &PlateMap,
+    column: &CrustColumn,
+    p: Vec3,
+    active_margin: f64,
+    min_wavelength_rad: f64,
+) -> Column {
+    let crust = plates.crust();
+    let mut best = Column::ocean();
+    for (i, fragment) in layout.fragments.iter().enumerate() {
+        if plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
+            continue;
+        }
+        let q = fragment.rotation.apply_inverse(p);
+        let coarse = crust.warp.coarse(q);
+        if crust.margin(i, coarse) < -FINE_WARP_BOUND_RAD {
+            continue;
+        }
+        let refined = crust.warp.refine(q, coarse, min_wavelength_rad);
+        let inside = crust.margin(i, refined);
+        if inside <= 0.0 {
+            continue;
+        }
+        let next = column.continental(
+            layout,
+            i,
+            refined,
+            inside,
+            active_margin,
+            min_wavelength_rad,
+        );
+        best = best.stacked_with(next);
+    }
+    best
 }
 
 /// Unit vector to the center of cell `i`.

@@ -20,6 +20,22 @@ pub const D8_OFFSETS: [(isize, isize); 8] = [
     (-1, -1), // 7: NW
 ];
 
+/// Spherical step distances (`m`) to each of the 8 D8 neighbors for one row.
+pub(crate) fn d8_row_distances(dx_row: f64, dx_north: f64, dx_south: f64, dy_m: f64) -> [f64; 8] {
+    let diag_n = dx_north.hypot(dy_m);
+    let diag_s = dx_south.hypot(dy_m);
+    [
+        dy_m,   // 0: N
+        diag_n, // 1: NE
+        dx_row, // 2: E
+        diag_s, // 3: SE
+        dy_m,   // 4: S
+        diag_s, // 5: SW
+        dx_row, // 6: W
+        diag_n, // 7: NW
+    ]
+}
+
 /// Precomputed spherical step distances (`m`) to each of the 8 D8 neighbors, per row.
 pub(crate) fn precompute_row_d8_distances<T>(grid: &Grid<T>) -> Vec<[f64; 8]> {
     let h = grid.height();
@@ -37,18 +53,7 @@ pub(crate) fn precompute_row_d8_distances<T>(grid: &Grid<T>) -> Vec<[f64; 8]> {
             } else {
                 dx_row
             };
-            let diag_n = dx_n.hypot(dy_m);
-            let diag_s = dx_s.hypot(dy_m);
-            [
-                dy_m,   // 0: N
-                diag_n, // 1: NE
-                dx_row, // 2: E
-                diag_s, // 3: SE
-                dy_m,   // 4: S
-                diag_s, // 5: SW
-                dx_row, // 6: W
-                diag_n, // 7: NW
-            ]
+            d8_row_distances(dx_row, dx_n, dx_s, dy_m)
         })
         .collect()
 }

@@ -49,8 +49,6 @@ pub(crate) struct Rivers {
     above_sea_m: Vec<f32>,
     rain: Vec<f32>,
     gathered_m2: Vec<f32>,
-    /// Total height change of every cell so far (`m`).
-    carved_m: Vec<f64>,
 }
 
 impl Rivers {
@@ -66,7 +64,6 @@ impl Rivers {
         Self {
             flow: DrainageNetwork::new(n),
             erodibility,
-            carved_m: vec![0.0; n],
             geom,
             valley_width_m,
             settling,
@@ -79,44 +76,6 @@ impl Rivers {
     /// Weights every merged cell by its rain, relative to usual rain.
     pub(crate) fn set_rain(&mut self, rain: Vec<f32>) {
         self.rain = rain;
-    }
-
-    /// Lets rivers, landslides, and waves erode `elevation_m`. Returns the net rock removed per
-    /// raster cell (`m`, negative where sediment settled).
-    pub(crate) fn erode(
-        &mut self,
-        elevation_m: &mut [f64],
-        coasts: &Coasts,
-        step: &ErosionStep,
-    ) -> Vec<f64> {
-        let before_m = self.geom.merge(elevation_m);
-        let mut cells_m = before_m.clone();
-        let lost_m = self.erode_cells(&mut cells_m, coasts, step);
-        for ((change, before), carved) in cells_m.iter_mut().zip(&before_m).zip(&mut self.carved_m)
-        {
-            *change -= before;
-            *carved += *change;
-        }
-        let geom = &self.geom;
-        elevation_m
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(i, e)| *e += cells_m[geom.cell_at(i).0]);
-        (0..elevation_m.len())
-            .into_par_iter()
-            .map(|i| lost_m[geom.cell_at(i).0])
-            .collect()
-    }
-
-    /// Smooths the steps that merged polar cells leave along parallels. Call once, after the last
-    /// round of erosion.
-    pub(crate) fn blend_merged_cells(&self, elevation_m: &mut [f64]) {
-        elevation_m.par_iter_mut().enumerate().for_each(|(i, e)| {
-            let (cell, merged) = self.geom.cell_at(i);
-            if merged > 1 {
-                *e += self.geom.interpolate(&self.carved_m, i) - self.carved_m[cell];
-            }
-        });
     }
 
     pub(crate) const fn geom(&self) -> &SphericalD8Geometry {

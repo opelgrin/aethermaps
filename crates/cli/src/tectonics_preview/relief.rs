@@ -32,7 +32,7 @@ pub(crate) struct ReliefStats {
     mean_ocean_depth_m: f64,
 }
 
-pub(crate) fn measure(name: String, elevation: &Grid<f32>) -> ReliefStats {
+fn measure(name: String, elevation: &Grid<f32>) -> ReliefStats {
     let w = elevation.width();
     let cells = elevation.as_slice().iter().enumerate();
     let mut land: Vec<(f32, f64)> = Vec::new();
@@ -79,7 +79,7 @@ pub(crate) fn measure(name: String, elevation: &Grid<f32>) -> ReliefStats {
     }
 }
 
-pub(crate) fn print(s: &ReliefStats) {
+fn print(s: &ReliefStats) {
     let [median, p90, p99] = s.land_percentiles_m;
     println!(
         "  {:<18} ocean {:.3} peak {:>5.0} | land median {median:>4.0} p90 {p90:>4.0} p99 {p99:>4.0} | <200 m {:>2.0}% >1 km {:>2.0}% >2 km {:>4.1}% >4 km {:>4.2}% | ocean mean {:.0} deepest {:.0}",

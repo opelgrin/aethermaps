@@ -11,7 +11,7 @@ use super::crust::{
 use super::drift::{self, FragmentShape};
 use super::params::TectonicParams;
 use super::plates;
-use super::random::Rng;
+use super::random::{Rng, streams};
 use super::sphere::{
     Rotation, SphereMesh, Vec3, angle, cross, midpoint, tangent_towards, walk, weighted_quantile,
 };
@@ -156,13 +156,21 @@ impl PlateLayout {
         let warp = OutlineWarp::new(seed, params.detail_seed, f64::from(params.coastline_detail));
 
         let crust_fraction = crust_fraction(params);
-        let mut cratons = place_cratons(params, crust_fraction, &mut Rng::new(seed, 1));
+        let mut cratons = place_cratons(
+            params,
+            crust_fraction,
+            &mut Rng::new(seed, streams::PLACE_CRATONS),
+        );
         assign_continents(
             &mut cratons,
             params.continent_count as usize,
-            &mut Rng::new(seed, 2),
+            &mut Rng::new(seed, streams::ASSIGN_CONTINENTS),
         );
-        add_slivers(&mut cratons, params, &mut Rng::new(seed, 3));
+        add_slivers(
+            &mut cratons,
+            params,
+            &mut Rng::new(seed, streams::ADD_SLIVERS),
+        );
 
         let warped: Vec<Vec3> = mesh.par_iter().map(|&(p, _)| warp.coarse(p)).collect();
         let rim_offset_rad = weighted_quantile(
@@ -180,9 +188,13 @@ impl PlateLayout {
         let shapes = fragment_shapes(&crust, &mesh, &warped, params);
         let moved = drift::drift_fragments(&shapes, &crust, params);
         let (plates, fragments) = plates::lay_out_plates(&moved, &crust, &mesh, params);
-        let sutures = join_blocks(&crust.cratons, params, &mut Rng::new(seed, 6));
-        let warpings = warp_interiors(&shapes, &mut Rng::new(seed, 7));
-        let hotspots = place_hotspots(params, &mut Rng::new(seed, 8));
+        let sutures = join_blocks(
+            &crust.cratons,
+            params,
+            &mut Rng::new(seed, streams::JOIN_BLOCKS),
+        );
+        let warpings = warp_interiors(&shapes, &mut Rng::new(seed, streams::WARP_INTERIORS));
+        let hotspots = place_hotspots(params, &mut Rng::new(seed, streams::PLACE_HOTSPOTS));
 
         Ok(Self {
             params: *params,

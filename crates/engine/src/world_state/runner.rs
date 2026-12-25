@@ -22,7 +22,7 @@ use super::types::{NewWorldSpec, SimSummary, WorldMeta, build_terrain_elevation}
 /// Immutable inputs snapshotted from [`WorldState`] so a climate + hydrology simulation can run
 /// on a worker thread without holding the session lock.
 #[derive(Debug, Clone)]
-pub struct SimulationSnapshot {
+pub(crate) struct SimulationSnapshot {
     pub(super) elevation: WorldElevation,
     pub(super) params: PlanetParams,
     pub(super) sim_config: SimConfig,
@@ -34,7 +34,7 @@ pub struct SimulationSnapshot {
 /// Completed climate + hydrology outputs produced by [`execute_simulation`] ready to commit back
 /// into [`WorldState::commit_simulation`].
 #[derive(Debug)]
-pub struct SimulationOutput {
+pub(crate) struct SimulationOutput {
     pub(super) summary: SimSummary,
     pub(super) params: PlanetParams,
     pub(super) sim_config: SimConfig,
@@ -45,7 +45,7 @@ pub struct SimulationOutput {
 
 /// Generated world ready to replace the active one through [`WorldState::commit_world`].
 #[derive(Debug)]
-pub struct BuiltWorld {
+pub(crate) struct BuiltWorld {
     pub(super) name: String,
     pub(super) elevation: WorldElevation,
     pub(super) params: PlanetParams,
@@ -53,7 +53,7 @@ pub struct BuiltWorld {
 }
 
 /// Generates the world described by `spec` without touching any session.
-pub fn build_world(
+pub(crate) fn build_world(
     spec: &NewWorldSpec,
     observer: &mut dyn WorldBuildObserver,
 ) -> Result<BuiltWorld, EngineError> {
@@ -70,7 +70,7 @@ pub fn build_world(
 
 /// Immutable inputs snapshotted from [`WorldState`] so [`execute_global_erosion`] runs lock-free.
 #[derive(Debug, Clone)]
-pub struct ErosionSnapshot {
+pub(crate) struct ErosionSnapshot {
     pub(super) sculpted_m: Grid<f32>,
     pub(super) sea_level_offset_m: f32,
     pub(super) config: GlobalErosionConfig,
@@ -80,7 +80,7 @@ pub struct ErosionSnapshot {
 
 /// Completed lock-free global erosion outputs ready to commit into [`WorldState`].
 #[derive(Debug)]
-pub struct ErosionOutput {
+pub(crate) struct ErosionOutput {
     pub(super) eroded_sculpted_m: Grid<f32>,
     pub(super) summary: GlobalErosionSummary,
     pub(super) terrain_revision: u64,
@@ -96,7 +96,7 @@ pub struct ErosionRunResult {
 }
 
 /// Executes [`erode_global`] on an immutable [`ErosionSnapshot`] without holding any session lock.
-pub fn execute_global_erosion(
+pub(crate) fn execute_global_erosion(
     snapshot: &ErosionSnapshot,
     observer: &mut dyn ErosionObserver,
 ) -> Result<ErosionOutput, EngineError> {
@@ -117,7 +117,7 @@ pub fn execute_global_erosion(
 
 /// Executes the full 5-stage climate, classification, and hydrology simulation on an immutable
 /// [`SimulationSnapshot`] without holding any shared state lock.
-pub fn execute_simulation(
+pub(crate) fn execute_simulation(
     snapshot: &SimulationSnapshot,
     observer: &mut dyn SimObserver,
 ) -> Result<SimulationOutput, EngineError> {

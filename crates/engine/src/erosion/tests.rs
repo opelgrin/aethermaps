@@ -118,7 +118,6 @@ fn pure_thermal_erosion_conserves_spherical_volume_and_reduces_max_slope() {
         protect_ocean: true,
         wear_coasts: false,
         use_simulated_weather: false,
-        seed: 7,
     };
     let summary = erode_global(&mut grid, 0.0, &cfg, None, &mut NoopErosionObserver)
         .expect("thermal erosion succeeds");
@@ -369,7 +368,6 @@ fn climate_rain_weighting_carves_wet_side_deeper_than_dry_side() {
         protect_ocean: true,
         wear_coasts: false,
         use_simulated_weather: true,
-        seed: 42,
     };
     let calm = || std::array::from_fn(|_| Grid::new(16, 8, 0.0_f32).expect("wind"));
     let weather = ErosionWeather {
@@ -489,7 +487,6 @@ const WAVES_ONLY: GlobalErosionConfig = GlobalErosionConfig {
     protect_ocean: true,
     wear_coasts: true,
     use_simulated_weather: true,
-    seed: 1,
 };
 
 #[test]

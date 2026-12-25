@@ -7,7 +7,7 @@
 use crate::noise::SphericalNoise;
 
 use super::layout::Craton;
-use super::random::{Fractal, NO_BAND_LIMIT_RAD};
+use super::random::{Fractal, NO_BAND_LIMIT_RAD, salts};
 use super::sphere::{Vec3, add_scaled, angle, dot, km_to_rad, sub, unit};
 
 /// Octaves below this index bend plate boundaries and coasts alike and belong to the layout;
@@ -51,8 +51,8 @@ impl OutlineWarp {
         // one half or below they turn smooth when magnified.
         let fine_gain = 0.54 + 0.16 * coastline_detail;
         Self {
-            coarse: fractal(layout_seed.wrapping_add(0x6f75_746c), COARSE_GAIN),
-            fine: fractal(detail_seed.wrapping_add(0x636f_6173), fine_gain),
+            coarse: fractal(layout_seed.wrapping_add(salts::OUTLINE_COARSE), COARSE_GAIN),
+            fine: fractal(detail_seed.wrapping_add(salts::OUTLINE_FINE), fine_gain),
             fine_amplitude_rad: DETAIL_AMPLITUDE_RAD / fine_gain.powi(MACRO_OCTAVES.cast_signed()),
         }
     }

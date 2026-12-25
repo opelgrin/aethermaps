@@ -22,7 +22,7 @@ use crate::climate::{
     check_month,
 };
 use crate::elevation::WorldElevation;
-use crate::erosion::{ErosionObserver, ErosionWeather, GlobalErosionConfig};
+use crate::erosion::{ErosionWeather, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::export::{
     CachedEditClimate, ExportBytesResult, ExportReport, ExportRequest, ExportSource,
@@ -46,9 +46,10 @@ use crate::terrain::{
 use crate::world_build::NoopWorldBuildObserver;
 use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
-pub use runner::{
-    BuiltWorld, ErosionOutput, ErosionRunResult, ErosionSnapshot, SimulationOutput,
-    SimulationSnapshot, build_world, execute_global_erosion, execute_simulation,
+pub use runner::ErosionRunResult;
+pub(crate) use runner::{
+    BuiltWorld, ErosionOutput, ErosionSnapshot, SimulationOutput, SimulationSnapshot, build_world,
+    execute_global_erosion, execute_simulation,
 };
 pub use types::{
     CellClimateReport, LayerId, LayoutPreviewRequest, NewWorldSpec, NewWorldTerrain,
@@ -226,7 +227,7 @@ impl WorldState {
     }
 
     /// Replaces the active world with one from [`build_world`].
-    pub fn commit_world(&mut self, built: BuiltWorld) -> WorldMeta {
+    pub(crate) fn commit_world(&mut self, built: BuiltWorld) -> WorldMeta {
         self.replace_elevation(built.name, built.elevation);
         self.params = built.params;
         self.sim_config = built.sim_config;
@@ -337,7 +338,7 @@ impl WorldState {
 
     /// Snapshots immutable terrain and optional cached weather so [`execute_global_erosion`] can run
     /// without holding any lock on `self`.
-    pub fn prepare_global_erosion(
+    pub(crate) fn prepare_global_erosion(
         &self,
         config: GlobalErosionConfig,
     ) -> Result<ErosionSnapshot, EngineError> {
@@ -364,7 +365,7 @@ impl WorldState {
 
     /// Commits a completed [`ErosionOutput`] into `self`, recording a single tile-diff Undo step
     /// and marking any cached simulation as stale.
-    pub fn commit_global_erosion(
+    pub(crate) fn commit_global_erosion(
         &mut self,
         output: ErosionOutput,
     ) -> Result<ErosionRunResult, EngineError> {
@@ -385,20 +386,9 @@ impl WorldState {
         })
     }
 
-    /// Runs a synchronous global hydraulic + thermal erosion pass on `self`.
-    pub fn run_global_erosion(
-        &mut self,
-        config: GlobalErosionConfig,
-        observer: &mut dyn ErosionObserver,
-    ) -> Result<ErosionRunResult, EngineError> {
-        let snapshot = self.prepare_global_erosion(config)?;
-        let output = execute_global_erosion(&snapshot, observer)?;
-        self.commit_global_erosion(output)
-    }
-
     /// Snapshots immutable terrain and configuration inputs so [`execute_simulation`] can run
     /// without holding any lock on `self`.
-    pub fn prepare_simulation(
+    pub(crate) fn prepare_simulation(
         &self,
         params: PlanetParams,
         sim_config: Option<SimConfig>,
@@ -420,7 +410,7 @@ impl WorldState {
     /// The run's params and sim grid become the world's settings, unless the user changed the
     /// world's settings while it was running: those newer edits are kept and the freshly cached
     /// result is marked stale instead of silently reverting them.
-    pub fn commit_simulation(&mut self, output: SimulationOutput) -> SimSummary {
+    pub(crate) fn commit_simulation(&mut self, output: SimulationOutput) -> SimSummary {
         if (self.params, self.sim_config) == output.world_settings {
             self.params = output.params;
             self.sim_config = output.sim_config;
