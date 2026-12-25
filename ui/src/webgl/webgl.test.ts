@@ -128,6 +128,42 @@ describe("WebGL2 LUTs and GPU overlay geometry", () => {
     expect(DEFAULT_CAMERA_3D.distance).toBeGreaterThan(1.5);
   });
 
+  it.each([
+    ["wind", 10],
+    ["wind", -10],
+    ["ocean", 0.4],
+    ["ocean", -0.4],
+  ] as const)("draws %s streamlines at %f m/s unbroken across the antimeridian", (kind, speed) => {
+    const w = 36;
+    const h = 18;
+    const u = new Float32Array(w * h).fill(speed);
+    const v = new Float32Array(w * h);
+    const verts = buildStreamlineGeometry(u, v, w, h, { kind });
+
+    // Zonal flow looks the same from every longitude, so every line must have the same
+    // number of ribbon triangles before its arrowhead (whose first vertex has no perp offset).
+    const triangleStride = 3 * OVERLAY_VERTEX_STRIDE;
+    const ribbonTriangles = new Set<number>();
+    let run = 0;
+    let maxAbsLon = 0;
+    let maxSpanDeg = 0;
+    for (let i = 0; i < verts.length; i += triangleStride) {
+      const lons = [0, 1, 2].map((k) => verts[i + k * OVERLAY_VERTEX_STRIDE] ?? NaN);
+      maxAbsLon = Math.max(maxAbsLon, ...lons.map(Math.abs));
+      maxSpanDeg = Math.max(maxSpanDeg, Math.max(...lons) - Math.min(...lons));
+      if (verts[i + 2] === 0 && verts[i + 3] === 0) {
+        ribbonTriangles.add(run);
+        run = 0;
+      } else {
+        run += 1;
+      }
+    }
+    expect(run).toBe(0);
+    expect(ribbonTriangles.size).toBe(1);
+    expect(maxAbsLon).toBeGreaterThan(180);
+    expect(maxSpanDeg).toBeLessThan(10);
+  });
+
   it("generates GLSL surface shaders directly from palette.generated.ts constants", () => {
     const iceVec = `vec3(${(SST_ICE_RGB[0] / 255).toFixed(6)}, ${(SST_ICE_RGB[1] / 255).toFixed(6)}, ${(SST_ICE_RGB[2] / 255).toFixed(6)})`;
     for (const src of [SURFACE_2D_FRAG, GLOBE_3D_FRAG]) {
