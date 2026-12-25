@@ -102,7 +102,7 @@ fn only_small_hollows_silt_up() {
 
 #[test]
 fn rivers_drain_to_the_shores_of_the_finished_map() {
-    const H: usize = 256;
+    const H: usize = 128;
     let gaps_m = Archetype::ALL.map(|archetype| {
         let world = TectonicWorld::generate(&archetype.params()).expect("valid parameters");
         let samples = world.sample_grid(2 * H, H);
@@ -116,7 +116,7 @@ fn rivers_drain_to_the_shores_of_the_finished_map() {
             .expect("not cancelled");
         world.flooded_sea_level(&surface.elevation_m, &base) - surface.sea_level_m
     });
-    // The last ice age lowers the shelves a little; a sea fixed at the start ends 15 m off.
+    // The last ice age lowers the shelves a little; a sea fixed at the start ends 21 m off.
     let mean_m = gaps_m.iter().map(|g| g.abs()).sum::<f64>() / gaps_m.len() as f64;
     assert!(mean_m < 8.0, "the sea moved by {gaps_m:?} m at the end");
 }

@@ -15,7 +15,7 @@ use super::rivers::{ErosionStep, Rivers};
 /// Rounds of carving.
 const ROUNDS: u32 = 8;
 /// Share of the refinement's run time that passes before the first round.
-const SETUP_SHARE: f64 = 0.2;
+const SETUP_SHARE: f64 = 0.1;
 /// Duration of one round (`Myr`). Small valleys adjust quickly, so little time is needed.
 const ROUND_MYR: f64 = 0.4;
 /// Relief (`m`) too small to tell worn crust from crust that was always level.

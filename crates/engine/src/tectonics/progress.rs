@@ -5,9 +5,9 @@ use crate::world_build::{WorldBuildObserver, WorldBuildProgress, WorldBuildStage
 
 /// Relative cost of each stage, measured in release builds. Only the evenness of the progress bar
 /// depends on these.
-const LAYOUT_WORK: f64 = 1.0;
-const HISTORY_WORK: f64 = 45.0;
-const DETAIL_WORK: f64 = 45.0;
+const LAYOUT_WORK: f64 = 2.0;
+const HISTORY_WORK: f64 = 59.0;
+const DETAIL_WORK: f64 = 39.0;
 const TOTAL_WORK: f64 = LAYOUT_WORK + HISTORY_WORK + DETAIL_WORK;
 
 /// Work done so far in one build.

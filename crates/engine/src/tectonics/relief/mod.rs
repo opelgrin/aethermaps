@@ -70,7 +70,7 @@ const FLEXURE_M: f64 = 90_000.0;
 const REBOUND: f64 = 0.8485;
 
 /// Share of the detail stage's run time spent on sampling the crust. Only progress reports use this.
-const SAMPLING_SHARE: f64 = 0.25;
+const SAMPLING_SHARE: f64 = 0.5;
 
 /// Finished terrain at one resolution.
 #[derive(Debug, Clone, PartialEq)]
