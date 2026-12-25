@@ -27,11 +27,6 @@ pub use moisture::Moisture25dConfig;
 pub use ocean::{Ocean25dConfig, SEA_ICE_THRESHOLD_C, SEAWATER_FREEZING_C};
 pub use temperature::Temperature25dConfig;
 
-/// Shared surface-temperature ramp (`°C`) for tropical deep convection onset (`smoothstep(min, full, T)`),
-/// used by both Stage 2 convective momentum damping and Stage 4 equatorial deep-convection condensation.
-pub(crate) const TROPICAL_CONV_TEMP_MIN_C: f64 = 18.0;
-pub(crate) const TROPICAL_CONV_TEMP_FULL_C: f64 = 26.0;
-
 /// Smoothly saturates a velocity vector to at most `max_speed_mps` while preserving direction
 /// (`max · tanh(|u| / max)`); a non-positive `max_speed_mps` disables the cap.
 #[inline]

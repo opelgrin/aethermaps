@@ -1,7 +1,7 @@
 //! Monthly moisture forcing assembly: ocean evaporation, eddy diffusivity, condensation rates,
 //! relative-humidity efficiency, and Budyko evapotranspiration recycling.
 
-use crate::climate_25d::{TROPICAL_CONV_TEMP_FULL_C, TROPICAL_CONV_TEMP_MIN_C, zonal_ocean_mean};
+use crate::climate_25d::zonal_ocean_mean;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::math::{sigmoid_tanh, smoothstep, softplus_pos};
@@ -11,11 +11,12 @@ use crate::water_balance::{extraterrestrial_radiation_mj_m2_day, oudin_pet_month
 use super::config::{
     BAROCLINIC_DTDY_REF_C_PER_M, BUDYKO_SHAPE_OMEGA, COARSE_OROG_UPSLOPE_THRESHOLD_MPS,
     CONVERGENCE_MMATRIX_FLOOR_FACTOR, DIV_SMOOTH_EPS_INV_S, EQ_CONV_LAND_BOOST,
-    EQUATORIAL_CONV_DIFF_M2PS, INIT_RECYCLE_PET_HALF_MM, MARINE_COLD_STAB_PER_C,
-    MAX_PRESSURE_COND_BOOST, MIN_NET_COND_RATE_INV_S, MIN_PRESSURE_COND_FACTOR, MIN_Q_SAT_MM,
-    Moisture25dConfig, OCEAN_EVAP_ENERGY_CAP_MM, OCEAN_WIND_EVAP_BASE, OCEAN_WIND_EVAP_MAX_RATIO,
-    OCEAN_WIND_EVAP_REF_MPS, OCEAN_WIND_EVAP_SLOPE, RH_COND_EXPONENT, RH_COND_MAX_FACTOR,
-    RH_COND_MIN_FACTOR, RH_COND_REF_FRAC, SST_ANOM_MAX_C, SST_ANOM_MIN_C,
+    EQ_CONV_TEMP_FULL_C, EQ_CONV_TEMP_MIN_C, EQUATORIAL_CONV_DIFF_M2PS, INIT_RECYCLE_PET_HALF_MM,
+    MARINE_COLD_STAB_PER_C, MAX_PRESSURE_COND_BOOST, MIN_NET_COND_RATE_INV_S,
+    MIN_PRESSURE_COND_FACTOR, MIN_Q_SAT_MM, Moisture25dConfig, OCEAN_EVAP_ENERGY_CAP_MM,
+    OCEAN_WIND_EVAP_BASE, OCEAN_WIND_EVAP_MAX_RATIO, OCEAN_WIND_EVAP_REF_MPS,
+    OCEAN_WIND_EVAP_SLOPE, RH_COND_EXPONENT, RH_COND_MAX_FACTOR, RH_COND_MIN_FACTOR,
+    RH_COND_REF_FRAC, SST_ANOM_MAX_C, SST_ANOM_MIN_C,
 };
 use super::orography::sample_land_height_diffs;
 use super::transport::{TransportWinds, ZonalRegimeWeights};
@@ -314,11 +315,7 @@ fn compute_cell_condensation_rate(
 
     // Equatorial deep convection over warm land (unified with the ITCZ belt `1 - equator_taper`).
     let thermal_conv = if cell.f_land > 0.0 {
-        let warm_eq = smoothstep(
-            TROPICAL_CONV_TEMP_MIN_C,
-            TROPICAL_CONV_TEMP_FULL_C,
-            cell.t_air,
-        );
+        let warm_eq = smoothstep(EQ_CONV_TEMP_MIN_C, EQ_CONV_TEMP_FULL_C, cell.t_air);
         let eq_conv = EQ_CONV_LAND_BOOST * warm_eq * (1.0 - cell.regime.equator_taper);
         1.0 + cell.f_land * eq_conv
     } else {

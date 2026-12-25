@@ -16,12 +16,10 @@
 use rayon::prelude::*;
 
 use crate::climate::{
-    AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, SimObserver, SimProgress, SimStage,
-    into_monthly,
+    AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
+    SimProgress, SimStage, into_monthly,
 };
-use crate::climate_25d::{
-    TROPICAL_CONV_TEMP_FULL_C, TROPICAL_CONV_TEMP_MIN_C, saturate_speed, zonal_ocean_mean,
-};
+use crate::climate_25d::{saturate_speed, zonal_ocean_mean};
 use crate::error::EngineError;
 use crate::grid::{EARTH_OMEGA_RAD_PER_S, Grid, to_f32};
 use crate::math::smoothstep;
@@ -44,6 +42,13 @@ const AIR_DENSITY_KG_M3: f64 = 1.225;
 /// drag law `κ_aero = c_d √(|u|² + U_gust²)`. Keeps wind smooth (`C∞`) across calm pressure troughs
 /// (`f → 0`, `∇P → 0`) with no zero-wind divergence cusp.
 const SURFACE_GUSTINESS_MPS: f64 = 1.8;
+
+/// Elevation-lapsed annual-mean surface temperature ramp (`°C`, relative to
+/// `global_temp_offset_c`) isolating perennial tropical lowlands (`22.5–28.0 °C`) for
+/// tropical canopy and deep-convection boundary-layer momentum damping. Zero everywhere poleward
+/// of ~30° and on high plateaus across `axial_tilt_deg ∈ [10°, 35°]`.
+const TROPICAL_CANOPY_TEMP_MIN_C: f64 = 22.5;
+const TROPICAL_CANOPY_TEMP_FULL_C: f64 = 28.0;
 
 /// Internal physical tuning parameters for Stage 1.2 (kept separate from [`PlanetParams`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,8 +80,8 @@ pub struct Atmosphere25dConfig {
     pub bulk_drag_land_inv_m: f64,
     /// Additional orographic bulk drag `C_D / H` per `2500 m` of terrain elevation (`m⁻¹`).
     pub bulk_drag_orog_inv_m: f64,
-    /// Deep-convective & canopy boundary-layer momentum damping (`s⁻¹`) over warm tropical land
-    /// (`T_land >= 26 °C`), smoothly ramped from `18 °C` without any latitude gate.
+    /// Deep-convective & canopy boundary-layer momentum damping (`s⁻¹`) over perennial tropical
+    /// lowlands (elevation-lapsed annual-mean `T_sfc >= 28 °C`, ramped from `22.5 °C`).
     pub convective_drag_inv_s: f64,
     /// Maximum near-surface wind speed (`m/s`) via smooth `tanh` saturation.
     pub max_wind_speed_mps: f64,
@@ -202,7 +207,8 @@ pub(crate) fn solve_atmosphere_stage(
         max_iterations: 200,
     };
 
-    // Precompute per-cell bulk aerodynamic drag `c_d(x, y) = C_D / H` (higher over land/mountains).
+    // Precompute per-cell bulk aerodynamic drag `c_d(x, y) = C_D / H` (higher over land/mountains)
+    // and perennial tropical lowland convective/canopy damping (elevation-lapsed coldest-month T).
     let bulk_drag_grid = build_bulk_drag_field(sim_elevation_m, ocean_mask, cfg);
     let (land_dec_months, annual_insol_by_row) = land_insolation_climatology(
         geom,
@@ -210,16 +216,21 @@ pub(crate) fn solve_atmosphere_stage(
         land_radiative.seasonal_lag_days,
     );
     let temp_offset_c = f64::from(params.global_temp_offset_c);
-    let (zonal_sst_by_month, annual_zonal_sst_by_row, annual_land_temp_by_row) =
-        build_annual_thermal_baselines(
-            geom,
-            ocean_mask,
-            ocean,
-            &land_dec_months,
-            &annual_insol_by_row,
-            temp_offset_c,
-            land_radiative,
-        );
+    let baselines = build_annual_thermal_baselines(
+        geom,
+        ocean_mask,
+        ocean,
+        &land_dec_months,
+        &annual_insol_by_row,
+        temp_offset_c,
+        land_radiative,
+    );
+    let conv_drag_grid = build_convective_drag_field(
+        sim_elevation_m,
+        ocean_mask,
+        &baselines.annual_land_temp_rel_by_row,
+        cfg,
+    );
 
     observer.on_progress(SimProgress {
         stage: SimStage::SurfacePressureAndWinds,
@@ -248,11 +259,11 @@ pub(crate) fn solve_atmosphere_stage(
         land_radiative,
         land_dec_months,
         annual_insol_by_row: &annual_insol_by_row,
-        zonal_sst_by_month: &zonal_sst_by_month,
-        annual_zonal_sst_by_row: &annual_zonal_sst_by_row,
-        annual_land_temp_by_row: &annual_land_temp_by_row,
+        zonal_sst_by_month: &baselines.zonal_sst_by_month,
+        warm_baseline_offset_by_row: &baselines.warm_baseline_offset_by_row,
         prepared_helmholtz: &prepared_helmholtz,
         bulk_drag_grid: &bulk_drag_grid,
+        conv_drag_grid: &conv_drag_grid,
         scale_inv_s,
         smooth_solver_cfg,
     };
@@ -287,10 +298,10 @@ struct AtmosphereMonthCtx<'a> {
     land_dec_months: [f64; MONTHS_PER_YEAR],
     annual_insol_by_row: &'a [f64],
     zonal_sst_by_month: &'a [Vec<f64>; MONTHS_PER_YEAR],
-    annual_zonal_sst_by_row: &'a [f64],
-    annual_land_temp_by_row: &'a [f64],
+    warm_baseline_offset_by_row: &'a [f64],
     prepared_helmholtz: &'a PreparedSphericalPde,
     bulk_drag_grid: &'a [f64],
+    conv_drag_grid: &'a [f64],
     scale_inv_s: f64,
     smooth_solver_cfg: PdeSolverConfig,
 }
@@ -309,13 +320,12 @@ fn solve_atmosphere_month(
     let land_dec_rad = ctx.land_dec_months[month];
     let zonal_ocean_sst = &ctx.zonal_sst_by_month[month];
 
-    // 1. Raw seasonal land–sea thermal contrast `ΔT_raw` (`> 0` warm summer land / warm current ->
-    //    thermal low). Removing each latitude's annual-mean land/SST baseline isolates differential
-    //    seasonal heating (heat-capacity contrast) from any static offset between land and ocean
-    //    radiative equilibrium, while preserving horizontal SST anomalies over the ocean.
+    // 1. Raw land–sea thermal contrast `ΔT_raw` (`> 0` warm summer land / warm current ->
+    //    thermal low). Subtract only the positive annual-mean warm bias (`(T_land_ann - SST_ann)+`,
+    //    the dry-vs-wet equilibrium gap in the tropics before evaporative cooling), preserving
+    //    negative polar offsets so cold polar continents retain lasting polar highs.
     let mut raw_source = Vec::with_capacity(n);
     let mut raw_guess = Vec::with_capacity(n);
-    let mut conv_drag = Vec::with_capacity(n);
     let sst_s = sst.as_slice();
     for y in 0..h {
         let t_base = zonal_ocean_sst[y];
@@ -327,28 +337,17 @@ fn solve_atmosphere_month(
             temp_offset_c,
             ctx.land_radiative,
         );
-        // Convective boundary-layer buoyancy tracks local heating relative to the planet's
-        // tropospheric background (`t_land - temp_offset_c`), so deep tropical convection stays
-        // active in Ice Age (`-8 °C`) worlds without spilling into stable Hothouse winters.
-        let land_conv = ctx.cfg.convective_drag_inv_s
-            * smoothstep(
-                TROPICAL_CONV_TEMP_MIN_C,
-                TROPICAL_CONV_TEMP_FULL_C,
-                t_land - temp_offset_c,
-            );
-        let dt_land =
-            (t_land - ctx.annual_land_temp_by_row[y]) - (t_base - ctx.annual_zonal_sst_by_row[y]);
+        let dt_land = (t_land - t_base) - ctx.warm_baseline_offset_by_row[y];
         let row_off = y * w;
         for x in 0..w {
             let idx = row_off + x;
-            let (dt_raw, k_conv) = if ctx.mask_s[idx] == 0 {
-                (dt_land, land_conv)
+            let dt_raw = if ctx.mask_s[idx] == 0 {
+                dt_land
             } else {
-                (0.35 * (f64::from(sst_s[idx]) - t_base), 0.0)
+                0.35 * (f64::from(sst_s[idx]) - t_base)
             };
             raw_source.push(to_f32(dt_raw * ctx.scale_inv_s));
             raw_guess.push(to_f32(dt_raw * 0.5));
-            conv_drag.push(k_conv);
         }
     }
     let source_grid = Grid::from_vec(w, h, raw_source)?;
@@ -384,7 +383,7 @@ fn solve_atmosphere_month(
         ctx.geom,
         &pressure,
         ctx.bulk_drag_grid,
-        &conv_drag,
+        ctx.conv_drag_grid,
         ctx.cfg.max_wind_speed_mps,
     )?;
     Ok(AtmosphereMonthOutput {
@@ -394,8 +393,16 @@ fn solve_atmosphere_month(
     })
 }
 
-/// Precomputes monthly zonal-mean ocean SST and annual-mean zonal SST and land radiative
-/// equilibrium temperatures per latitude row.
+struct AnnualThermalBaselines {
+    zonal_sst_by_month: [Vec<f64>; MONTHS_PER_YEAR],
+    /// Non-negative `(annual_land_temp - annual_zonal_sst).max(0.0)` per row.
+    warm_baseline_offset_by_row: Vec<f64>,
+    /// Annual-mean sea-level radiative land temperature relative to `global_temp_offset_c`.
+    annual_land_temp_rel_by_row: Vec<f64>,
+}
+
+/// Precomputes monthly zonal-mean ocean SST, non-negative tropical warm-baseline offsets, and
+/// annual-mean relative land equilibrium temperatures per latitude row.
 fn build_annual_thermal_baselines(
     geom: &SphericalGeometry,
     ocean_mask: &Grid<u8>,
@@ -404,7 +411,7 @@ fn build_annual_thermal_baselines(
     annual_insol_by_row: &[f64],
     temp_offset_c: f64,
     land_radiative: &LandRadiativeParams,
-) -> ([Vec<f64>; MONTHS_PER_YEAR], Vec<f64>, Vec<f64>) {
+) -> AnnualThermalBaselines {
     let h = geom.height();
     let zonal_sst_by_month: [Vec<f64>; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
         compute_zonal_ocean_sst_c(
@@ -418,33 +425,64 @@ fn build_annual_thermal_baselines(
         )
     });
     let inv_months = 1.0 / MONTHS_PER_YEAR as f64;
-    let annual_zonal_sst_by_row: Vec<f64> = (0..h)
-        .map(|y| zonal_sst_by_month.iter().map(|row| row[y]).sum::<f64>() * inv_months)
-        .collect();
-    let annual_land_temp_by_row: Vec<f64> = (0..h)
-        .map(|y| {
-            let lat_rad = geom.lat_rad(y);
-            let ann_insol = annual_insol_by_row[y];
-            land_dec_months
-                .iter()
-                .map(|&d| {
-                    radiative_land_equilibrium_c(
-                        lat_rad,
-                        d,
-                        ann_insol,
-                        temp_offset_c,
-                        land_radiative,
-                    )
-                })
-                .sum::<f64>()
-                * inv_months
-        })
-        .collect();
-    (
+    let mut warm_baseline_offset_by_row = Vec::with_capacity(h);
+    let mut annual_land_temp_rel_by_row = Vec::with_capacity(h);
+    for (y, &ann_insol) in annual_insol_by_row.iter().enumerate() {
+        let lat_rad = geom.lat_rad(y);
+        let sst_ann = zonal_sst_by_month.iter().map(|row| row[y]).sum::<f64>() * inv_months;
+        let land_ann: f64 = land_dec_months
+            .iter()
+            .map(|&d| {
+                radiative_land_equilibrium_c(lat_rad, d, ann_insol, temp_offset_c, land_radiative)
+            })
+            .sum::<f64>()
+            * inv_months;
+        warm_baseline_offset_by_row.push((land_ann - sst_ann).max(0.0));
+        annual_land_temp_rel_by_row.push(land_ann - temp_offset_c);
+    }
+    AnnualThermalBaselines {
         zonal_sst_by_month,
-        annual_zonal_sst_by_row,
-        annual_land_temp_by_row,
-    )
+        warm_baseline_offset_by_row,
+        annual_land_temp_rel_by_row,
+    }
+}
+
+/// Builds per-cell perennial tropical lowland convective/canopy momentum damping (`s⁻¹`).
+///
+/// Uses elevation-lapsed annual-mean equilibrium temperature (`22.5–28.0 °C`) relative to
+/// `global_temp_offset_c`, so neither seasonal mid-latitude summers (even at `35°` tilt) nor
+/// cold high plateaus receive tropical lowland drag.
+fn build_convective_drag_field(
+    sim_elevation_m: &Grid<f32>,
+    ocean_mask: &Grid<u8>,
+    annual_land_temp_rel_by_row: &[f64],
+    cfg: &Atmosphere25dConfig,
+) -> Vec<f64> {
+    let w = sim_elevation_m.width();
+    let h = sim_elevation_m.height();
+    let elev_s = sim_elevation_m.as_slice();
+    let mask_s = ocean_mask.as_slice();
+    let lapse = f64::from(STANDARD_LAPSE_RATE_C_PER_M);
+    let mut conv_drag = Vec::with_capacity(w * h);
+    for (y, &t_ann_sl_rel) in annual_land_temp_rel_by_row.iter().enumerate() {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let k_conv = if mask_s[idx] == 0 {
+                let t_sfc_ann_rel = t_ann_sl_rel - lapse * f64::from(elev_s[idx].max(0.0));
+                cfg.convective_drag_inv_s
+                    * smoothstep(
+                        TROPICAL_CANOPY_TEMP_MIN_C,
+                        TROPICAL_CANOPY_TEMP_FULL_C,
+                        t_sfc_ann_rel,
+                    )
+            } else {
+                0.0
+            };
+            conv_drag.push(k_conv);
+        }
+    }
+    conv_drag
 }
 
 /// Computes zonal-mean ocean SST for each latitude row, falling back smoothly to the nearest

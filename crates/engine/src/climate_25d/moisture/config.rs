@@ -89,6 +89,9 @@ pub(super) const RH_COND_MAX_FACTOR: f64 = 2.4;
 pub(super) const MIN_Q_SAT_MM: f64 = 2.5;
 /// Warm equatorial land deep-convection condensation multiplier (`dimensionless`).
 pub(super) const EQ_CONV_LAND_BOOST: f64 = 1.25;
+/// Temperature ramp (`°C`) for equatorial land deep-convection onset (`smoothstep(min, full, T)`).
+pub(super) const EQ_CONV_TEMP_MIN_C: f64 = 18.0;
+pub(super) const EQ_CONV_TEMP_FULL_C: f64 = 26.0;
 /// Average seconds per calendar month (`365 / 12` days).
 pub(super) const SECONDS_PER_MONTH: f64 = DAYS_PER_MONTH * SECONDS_PER_DAY;
 

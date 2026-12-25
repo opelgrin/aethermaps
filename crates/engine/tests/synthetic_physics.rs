@@ -12,7 +12,8 @@
 use aether_engine::{
     Biome, Climate25dConfig, Grid, KoppenClass, LakeKind, NoopObserver, PlanetParams, SimConfig,
     WorldElevation, WorldSimOptions, WorldSimulation, compute_edit_products, lat_deg_for_row,
-    lon_deg_for_col, resolve_climate_with_lakes, simulate_climate, simulate_world,
+    lon_deg_for_col, resolve_climate_with_lakes, simulate_climate, simulate_climate_with_config,
+    simulate_world,
 };
 
 fn build_aqua_planet(w: usize, h: usize) -> WorldElevation {
@@ -740,4 +741,141 @@ fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_w
             "extreme params {params:?}: sfc_land={sfc_land:.2} m/s, trop_land={trop_land:.2} m/s"
         );
     }
+}
+
+#[test]
+fn tropical_convective_drag_spares_midlatitude_summers_and_high_plateaus() {
+    // NH continent (5°N..70°N) plus a 4000 m subtropical/equatorial plateau (0°..32°N, -15°..+15°).
+    let (w, h) = (180, 90);
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if (-5.0..=70.0).contains(&lat) && (-50.0..=50.0).contains(&lon) {
+            if (-5.0..=32.0).contains(&lat) && (-15.0..=15.0).contains(&lon) {
+                4_000.0_f32
+            } else {
+                200.0_f32
+            }
+        } else {
+            -3_500.0_f32
+        }
+    })
+    .unwrap();
+    let world = WorldElevation::new(grid).unwrap();
+    let sim_cfg = SimConfig::new(90, 45);
+    let default_cfg = Climate25dConfig::default();
+    let mut no_conv_cfg = default_cfg;
+    no_conv_cfg.atmosphere.convective_drag_inv_s = 0.0;
+
+    let land_band_speed_jul = |sim: &aether_engine::SimClimate,
+                               lat_lo: f64,
+                               lat_hi: f64,
+                               min_elev: f32,
+                               max_elev: f32| {
+        let u = &sim.atmosphere.wind_u_monthly_mps[6];
+        let v = &sim.atmosphere.wind_v_monthly_mps[6];
+        let (mut sum, mut count) = (0.0_f64, 0.0_f64);
+        for y in 0..u.height() {
+            let lat = u.lat_deg(y);
+            if !(lat_lo..=lat_hi).contains(&lat) {
+                continue;
+            }
+            for x in 0..u.width() {
+                let elev = *sim.sim_elevation_m.get(x, y);
+                if *sim.ocean_mask.get(x, y) == 0 && elev >= min_elev && elev <= max_elev {
+                    sum += f64::from(*u.get(x, y)).hypot(f64::from(*v.get(x, y)));
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 0.0, "empty test band [{lat_lo}, {lat_hi}]");
+        sum / count
+    };
+
+    // Mid-latitude summer winds (35°..65°N) and 4000 m plateaus must be untouched at both 23.44° and 35° tilt.
+    for tilt in [23.44_f32, 35.0_f32] {
+        let params = PlanetParams {
+            axial_tilt_deg: tilt,
+            ..PlanetParams::default()
+        };
+        let with_conv = simulate_climate_with_config(
+            &world,
+            &params,
+            &sim_cfg,
+            &default_cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+        let without_conv = simulate_climate_with_config(
+            &world,
+            &params,
+            &sim_cfg,
+            &no_conv_cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+
+        for (lat_lo, lat_hi) in [(35.0, 45.0), (45.0, 55.0), (55.0, 65.0)] {
+            let s_with = land_band_speed_jul(&with_conv, lat_lo, lat_hi, 0.0, 500.0);
+            let s_without = land_band_speed_jul(&without_conv, lat_lo, lat_hi, 0.0, 500.0);
+            assert!(
+                (s_with - s_without).abs() < 1.0e-5,
+                "tilt={tilt}: tropical convective drag leaked into {lat_lo}..{lat_hi}°N July land: {s_with:.3} vs {s_without:.3} m/s"
+            );
+        }
+
+        let plateau_with = land_band_speed_jul(&with_conv, 0.0, 30.0, 3_500.0, 4_500.0);
+        let plateau_without = land_band_speed_jul(&without_conv, 0.0, 30.0, 3_500.0, 4_500.0);
+        assert!(
+            (plateau_with - plateau_without).abs() < 1.0e-5,
+            "tilt={tilt}: tropical lowland convective drag leaked onto 4000 m plateau: {plateau_with:.3} vs {plateau_without:.3} m/s"
+        );
+    }
+}
+
+#[test]
+fn polar_cap_continent_retains_lasting_cold_high_without_deep_summer_cyclone() {
+    // Antarctic-like polar continent south of 70°S.
+    let (w, h) = (180, 90);
+    let grid = Grid::from_fn(w, h, |_x, y| {
+        if lat_deg_for_row(y, h) <= -70.0 {
+            200.0_f32
+        } else {
+            -3_500.0_f32
+        }
+    })
+    .unwrap();
+    let world = WorldElevation::new(grid).unwrap();
+    let sim = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(90, 45),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    assert!(sim.is_valid());
+
+    let cap_mean_hpa = |month: usize| {
+        let p = &sim.atmosphere.pressure_monthly_pa[month];
+        let (mut sum, mut area_sum) = (0.0_f64, 0.0_f64);
+        for y in 0..p.height() {
+            if p.lat_deg(y) > -70.0 {
+                continue;
+            }
+            let area = p.cell_area_m2(y);
+            for x in 0..p.width() {
+                sum += f64::from(*p.get(x, y)) * 0.01 * area;
+                area_sum += area;
+            }
+        }
+        sum / area_sum
+    };
+
+    let p_jan_hpa = cap_mean_hpa(0);
+    let p_jul_hpa = cap_mean_hpa(6);
+    let p_ann_hpa: f64 = (0..12).map(cap_mean_hpa).sum::<f64>() / 12.0;
+    assert!(
+        p_ann_hpa > 1_016.0 && p_jul_hpa > 1_025.0 && p_jan_hpa > 1_004.0,
+        "polar cap should keep a lasting cold high without a deep summer cyclone: jan={p_jan_hpa:.1} hPa, jul={p_jul_hpa:.1} hPa, ann={p_ann_hpa:.1} hPa"
+    );
 }
