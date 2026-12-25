@@ -18,6 +18,8 @@ const ROUNDS: u32 = 8;
 const SETUP_SHARE: f64 = 0.2;
 /// Duration of one round (`Myr`). Small valleys adjust quickly, so little time is needed.
 const ROUND_MYR: f64 = 0.4;
+/// Relief (`m`) too small to tell worn crust from crust that was always level.
+const LEVEL_GROUND_M: f64 = 1.0;
 /// Initial roughness that guides new valleys, relative to the relief around a cell.
 const ROUGHNESS: f64 = 0.35;
 /// Spacing of new valleys in cells of the finer grid.
@@ -54,7 +56,7 @@ impl TectonicWorld {
         let (w, h) = (fine_base.width(), fine_base.height());
         let kept = Grid::from_vec(w, h, target.iter().map(|&e| to_f32(e)).collect())?
             .downsample_area_weighted(coarse.width(), coarse.height())?;
-        let mut fine = self.roughen(target, &local_relief(coarse)?);
+        let mut fine = self.roughen(target, &local_relief(coarse, 0.0)?);
 
         let mut rivers = Rivers::new(
             fine_base,
@@ -88,14 +90,15 @@ impl TectonicWorld {
         Grid::from_vec(w, h, fine.into_iter().map(to_f32).collect())
     }
 
-    /// Resamples the coarse grid's terrain and adds the detail of the finer crust. Valleys are
+    /// Resamples the coarse grid's terrain and adds the detail of the finer crust, as far as the
+    /// history left the crust's own relief standing: worn and buried ground stays level. Valleys are
     /// moved sideways by up to about half of [`BEND_CELLS`].
     pub(super) fn bend_courses(
         &self,
         coarse: &Grid<f32>,
         coarse_base: &Grid<f32>,
         fine_base: &Grid<f32>,
-    ) -> Vec<f64> {
+    ) -> Result<Vec<f64>, EngineError> {
         let (w, h) = (fine_base.width(), fine_base.height());
         let coarse_cell_rad = std::f64::consts::PI / coarse.height() as f64;
         let bends = [0x6265_6e64, 0x7475_726e].map(|stream| Fractal {
@@ -103,7 +106,13 @@ impl TectonicWorld {
             wavelength_rad: 5.0 * coarse_cell_rad,
             gain: 0.6,
         });
-        (0..w * h)
+        let now = local_relief(coarse, f32::NEG_INFINITY)?;
+        let own = local_relief(coarse_base, f32::NEG_INFINITY)?;
+        let standing = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
+            let [now, own] = [&now, &own].map(|g| f64::from(*g.get(x, y)) + LEVEL_GROUND_M);
+            to_f32((now / own).min(1.0))
+        })?;
+        Ok((0..w * h)
             .into_par_iter()
             .map(|i| {
                 let center = cell_center(i, w, h);
@@ -119,9 +128,10 @@ impl TectonicWorld {
                     lon + across.to_degrees(),
                 );
                 let crust_detail = fine_base.as_slice()[i] - coarse_base.sample_bicubic(lat, lon);
-                f64::from(shifted) + f64::from(crust_detail)
+                f64::from(shifted)
+                    + f64::from(standing.sample_bilinear(lat, lon)) * f64::from(crust_detail)
             })
-            .collect()
+            .collect())
     }
 
     /// Adds the unevenness that new valleys start from, in proportion to the surrounding relief.
@@ -144,13 +154,14 @@ impl TectonicWorld {
     }
 }
 
-/// Difference between the highest and lowest cell around each cell (`m`), on land only.
-fn local_relief(grid: &Grid<f32>) -> Result<Grid<f32>, EngineError> {
+/// Difference between the highest and lowest cell around each cell (`m`). Ground below `floor_m`
+/// counts as level.
+fn local_relief(grid: &Grid<f32>, floor_m: f32) -> Result<Grid<f32>, EngineError> {
     Grid::from_par_fn(grid.width(), grid.height(), |x, y| {
         let (x, y) = (x.cast_signed(), y.cast_signed());
         let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
         for (dx, dy) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))) {
-            let e = grid.get_wrapped(x + dx, y + dy).max(0.0);
+            let e = grid.get_wrapped(x + dx, y + dy).max(floor_m);
             low = low.min(e);
             high = high.max(e);
         }

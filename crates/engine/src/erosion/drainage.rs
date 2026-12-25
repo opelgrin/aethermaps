@@ -101,6 +101,14 @@ impl SphericalD8Geometry {
         (row.start + idx % self.w / row.merged, row.merged)
     }
 
+    /// Raster cell in the middle of merged cell `cell`.
+    #[inline]
+    pub(crate) fn raster_index(&self, cell: usize) -> usize {
+        let y = usize::from(self.row_of_cell[cell]);
+        let row = &self.rows[y];
+        y * self.w + (cell - row.start) * row.merged + row.merged / 2
+    }
+
     /// Averages a raster field over the merged cells.
     pub(crate) fn merge<T: Copy + Send + Sync + Into<f64>>(&self, raster: &[T]) -> Vec<f64> {
         self.row_of_cell

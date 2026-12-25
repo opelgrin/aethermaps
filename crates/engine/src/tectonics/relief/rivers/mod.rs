@@ -1,5 +1,6 @@
-//! Rivers cut into rock and landslides feed them, in physical time.
+//! Rivers, landslides, and waves shape the land, in physical time.
 
+mod coast;
 mod sediment;
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,7 @@ use crate::noise::SphericalNoise;
 use super::super::provinces::CrustSample;
 use super::super::random::Fractal;
 use super::super::sphere::Vec3;
+use coast::OpenWater;
 
 /// Erodibility (`1/Myr`) of the hardest shield rock, for `E = K √A S`.
 const HARD_ROCK_PER_MYR: f64 = 0.02;
@@ -52,6 +54,7 @@ pub(super) struct Rivers {
     gathered_m2: Vec<f32>,
     /// Total height change of every cell so far (`m`).
     carved_m: Vec<f64>,
+    open_water: OpenWater,
 }
 
 impl Rivers {
@@ -86,6 +89,7 @@ impl Rivers {
             flow: DrainageNetwork::new(n),
             erodibility: geom.merge(&erodibility),
             carved_m: vec![0.0; n],
+            open_water: OpenWater::new(&geom),
             geom,
             valley_width_m,
             above_sea_m: vec![0.0; n],
@@ -151,6 +155,7 @@ impl Rivers {
             self.settle(elevation_m, &mut lost_m, step);
         }
         self.slide(elevation_m, step.sea_level_m);
+        self.wear_coasts(elevation_m, &mut lost_m, step);
         lost_m
     }
 

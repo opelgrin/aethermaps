@@ -152,7 +152,7 @@ impl TectonicWorld {
         let samples = self.sample_grid(w, h);
         finished(SAMPLING_SHARE)?;
         let fine_base = self.elevation_grid(&samples, w, h)?;
-        let target = self.bend_courses(&raw, &base, &fine_base);
+        let target = self.bend_courses(&raw, &base, &fine_base)?;
         let crust = FineCrust {
             base: &fine_base,
             samples: &samples,

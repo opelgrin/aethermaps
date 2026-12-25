@@ -12,13 +12,18 @@ const STEP: ErosionStep = ErosionStep {
 
 /// Rivers in uniform soft rock on `2H x H` cells.
 fn rivers() -> Rivers {
+    rivers_on(H)
+}
+
+/// [`rivers`] on `2h x h` cells.
+fn rivers_on(h: usize) -> Rivers {
     let world = TectonicWorld::generate(&Archetype::Dispersed.params()).expect("valid parameters");
     let soft = CrustSample {
         growing_km: 0.0,
         rock_strength: 0.0,
         ..world.sample([1.0, 0.0, 0.0], 0.1)
     };
-    let grid = Grid::new(2 * H, H, 0.0_f32).expect("valid dimensions");
+    let grid = Grid::new(2 * h, h, 0.0_f32).expect("valid dimensions");
     let mut rivers = Rivers::new(&grid, &vec![soft; grid.len()], 0.0, 1, |_| [1.0, 0.0, 0.0]);
     rivers.erodibility.fill(SOFT_ROCK_PER_MYR);
     rivers
@@ -117,5 +122,73 @@ fn rivers_never_bury_themselves_above_their_banks() {
         rivers.erode_cells(&mut elevation_m, &STEP);
         let peak = elevation_m.iter().copied().fold(0.0, f64::max);
         assert!(peak <= start, "sediment piled up to {peak} m");
+    }
+}
+
+/// Rows of the coast tests, about 80 km each.
+const FINE_H: usize = 256;
+const EQUATOR: usize = FINE_H / 2;
+
+/// Land with a straight ocean coast at column 200 and a closed sea, 240 km wide and 900 km long,
+/// around column 221 at the equator.
+fn coasts(rivers: &Rivers) -> Vec<f64> {
+    let raster: Vec<f64> = (0..2 * FINE_H * FINE_H)
+        .map(|i| match (i % (2 * FINE_H), i / (2 * FINE_H)) {
+            (220..=222, y) if y.abs_diff(EQUATOR) < 6 => -30.0,
+            (200..=300, _) => 30.0,
+            _ => -4_000.0,
+        })
+        .collect();
+    rivers.geom.merge(&raster)
+}
+
+#[test]
+fn open_water_is_wide_on_oceans_and_narrow_in_closed_seas() {
+    let rivers = rivers_on(FINE_H);
+    let land = coasts(&rivers);
+    let around = |x: usize| {
+        let is_sea = |i: usize| land[rivers.geom.cell_at(i).0] < 0.0;
+        rivers
+            .open_water
+            .around(&rivers.geom, EQUATOR * 2 * FINE_H + x, is_sea)
+    };
+    let (ocean, coast, closed) = (around(100), around(200), around(221));
+    assert!((ocean - 2.0).abs() < 1.0e-9, "open ocean scores {ocean}");
+    assert!(
+        (0.8..1.2).contains(&coast),
+        "a straight coast scores {coast}"
+    );
+    assert!(closed < 0.5 * coast, "a closed sea scores {closed}");
+}
+
+#[test]
+fn waves_wear_open_shores_down_to_their_base_and_nothing_else() {
+    let mut rivers = rivers_on(FINE_H);
+    let cell = |rivers: &Rivers, x: usize, y: usize| rivers.geom.cell_at(y * 2 * FINE_H + x).0;
+    let hard = cell(&rivers, 200, EQUATOR + 20);
+    rivers.erodibility[hard] = HARD_ROCK_PER_MYR;
+    let before = coasts(&rivers);
+    let mut after = before.clone();
+    let mut lost_m = vec![0.0; before.len()];
+    rivers.wear_coasts(&mut after, &mut lost_m, &STEP);
+    for ((b, a), lost) in before.iter().zip(&after).zip(&lost_m) {
+        assert!((b - a - lost).abs() < 1.0e-9);
+    }
+    let cut = |x: usize, y: usize| lost_m[cell(&rivers, x, y)];
+    let ocean_shore = cut(200, EQUATOR);
+    assert!(ocean_shore > 1.0, "the ocean only took {ocean_shore} m");
+    assert!(
+        cut(219, EQUATOR) < 0.5 * ocean_shore,
+        "a closed sea wears as fast"
+    );
+    assert!(lost_m[hard] < 0.1 * ocean_shore, "hard rock wears as fast");
+    assert_eq!(cut(250, EQUATOR), 0.0, "waves reached inland");
+    assert_eq!(cut(100, EQUATOR), 0.0, "waves reached the deep sea floor");
+
+    for _ in 0..100 {
+        rivers.wear_coasts(&mut after, &mut lost_m, &STEP);
+    }
+    for (&before, &after) in before.iter().zip(&after) {
+        assert!(after >= before.min(-40.0), "cut from {before} to {after} m");
     }
 }

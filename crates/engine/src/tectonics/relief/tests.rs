@@ -168,6 +168,31 @@ fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
 }
 
 #[test]
+fn detail_returns_only_where_the_history_left_relief() {
+    const H: usize = 128;
+    let world = TectonicWorld::generate(&Archetype::EarthLike.params()).expect("valid parameters");
+    let crust = |h: usize| {
+        let samples = world.sample_grid(2 * h, h);
+        world.elevation_grid(&samples, 2 * h, h).expect("valid")
+    };
+    let (own, fine) = (crust(H), crust(2 * H));
+    let level = Grid::new(2 * H, H, 100.0_f32).expect("valid dimensions");
+    let bumps_m = |coarse: &Grid<f32>| {
+        let target = world.bend_courses(coarse, &own, &fine).expect("valid");
+        let bends: f64 = target
+            .windows(3)
+            .map(|e| (e[1] - f64::midpoint(e[0], e[2])).powi(2))
+            .sum();
+        (bends / target.len() as f64).sqrt()
+    };
+    let (standing, worn) = (bumps_m(&own), bumps_m(&level));
+    assert!(
+        worn < 0.1 * standing,
+        "level ground got {worn} m of bumps, untouched crust {standing} m"
+    );
+}
+
+#[test]
 fn the_same_layout_gives_the_same_terrain() {
     let params = Archetype::Oceanic.params();
     assert_eq!(relief(&params, 128), relief(&params, 128));
