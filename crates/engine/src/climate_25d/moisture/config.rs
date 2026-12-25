@@ -57,16 +57,16 @@ pub(super) const OROG_FULL_WIND_MPS: f64 = 2.50;
 pub(super) const OROG_SHADOW_TAPER_START_M: f64 = 140_000.0;
 /// Upwind rain-shadow distance (`m`) where downwind moisture recovery taper reaches zero.
 pub(super) const OROG_SHADOW_TAPER_END_M: f64 = 310_000.0;
-/// Distance (`deg` of arc, `~330 km`) over which windward gains of the edit-grid orographic
-/// modulation must be offset by losses.
+/// Distance (`deg` of arc, `~330 km` in both directions at any latitude) over which windward gains
+/// of the edit-grid orographic modulation must be offset by losses.
 ///
 /// Matches the reach of a rain shadow (`OROG_SHADOW_TAPER_END_M`), so both flanks of a range share
 /// one budget.
 pub(super) const OROG_BUDGET_NODE_SPACING_DEG: f64 = 3.0;
-/// Spacing (`m`) at which land rain is sampled for the orographic rain budget.
+/// Spacing (`m`) at which inland rain is sampled for the orographic rain budget.
 ///
-/// Budget nodes are `~330 km` apart, so finer edit grids can skip cells: compared with sampling
-/// every cell, 99% of land cells change by less than 1%.
+/// Budget nodes are `~330 km` apart, so finer edit grids can skip cells away from coasts: compared
+/// with sampling every cell, 99% of land cells change by less than 1%.
 pub(super) const OROG_BUDGET_SAMPLE_SPACING_M: f64 = 40_000.0;
 /// Radiative-energy saturation scale (`mm`) tempering pure Clausius–Clapeyron ocean evaporation
 /// at warm tropical SSTs (surface Bowen-ratio / energy limit).

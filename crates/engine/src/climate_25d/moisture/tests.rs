@@ -636,3 +636,85 @@ fn moisture_stage_stays_valid_and_ordered_across_planet_param_extremes() {
         "warmer planet should have stronger hydrologic cycle: cold={p_cold:.1}, hot={p_hot:.1}"
     );
 }
+
+/// Downscaled rain (`mm`) over `edit` under a uniform `100 mm` supply and `10 m/s` westerly.
+fn downscale_uniform_westerly(edit: &Grid<f32>) -> Grid<f32> {
+    let uniform = |value: f32| Grid::new(90, 45, value).unwrap();
+    downscale_orographic_precip_month_mm(
+        &OrographicFields {
+            precip_synoptic_mm: &uniform(100.0),
+            wind_u_mps: &uniform(10.0),
+            wind_v_mps: &uniform(0.0),
+            edit_effective_elev_m: edit,
+        },
+        &OrographicDownscaleParams::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn orographic_balance_treats_a_ridge_alike_at_every_latitude() {
+    // A pole-to-pole ridge on a plain, equally wide in km everywhere, so only the balance can make
+    // its rain depend on latitude.
+    let (w, h) = (1024, 512);
+    let east_km = |x: usize, y: usize| {
+        let km_per_deg = 111.2 * crate::grid::lat_deg_for_row(y, h).to_radians().cos();
+        crate::grid::lon_deg_for_col(x, w) * km_per_deg
+    };
+    let edit = Grid::from_fn(w, h, |x, y| {
+        to_f32(200.0 + 3_000.0 * (-(east_km(x, y) / 170.0).powi(2)).exp())
+    })
+    .unwrap();
+    let rain = downscale_uniform_westerly(&edit);
+
+    let row_range = |lat: f64, west_km: f64, east_limit_km: f64| {
+        let y = edit.nearest_cell(lat, 0.0).1;
+        (0..w)
+            .filter(|&x| (west_km..=east_limit_km).contains(&east_km(x, y)))
+            .map(|x| *rain.get(x, y))
+            .fold((f32::INFINITY, 0.0_f32), |(lo, hi), p| {
+                (lo.min(p), hi.max(p))
+            })
+    };
+    let (_, tropical_peak) = row_range(10.0, -1_000.0, 1_000.0);
+    assert!(tropical_peak > 130.0, "windward gain lost: {tropical_peak}");
+    for lat in [-75.0, -60.0, 30.0, 45.0, 60.0, 75.0] {
+        let (driest, peak) = row_range(lat, -1_000.0, 1_000.0);
+        assert!(
+            (0.9..=1.15).contains(&(peak / tropical_peak)),
+            "{lat}°: ridge peak {peak:.0} mm vs {tropical_peak:.0} mm at 10°"
+        );
+        // Only the gains are scaled back: shadows keep their floor and the plain its supply.
+        let floor = 100.0 * OrographicDownscaleParams::default().min_factor;
+        assert!(
+            f64::from(driest) > floor - 1.0e-3,
+            "{lat}°: rain shadow {driest:.1} mm below the {floor:.1} mm floor"
+        );
+        let (plain_lo, plain_hi) = row_range(lat, -900.0, -500.0);
+        assert!(
+            (plain_lo - 100.0).abs() < 0.1 && (plain_hi - 100.0).abs() < 0.1,
+            "{lat}°: upwind plain got {plain_lo:.1}..{plain_hi:.1} mm"
+        );
+    }
+}
+
+#[test]
+fn small_islands_are_balanced_wherever_they_fall_on_the_sample_grid() {
+    // Fine enough that inland cells are skipped; the islands are smaller than the sample spacing.
+    let (w, h) = (2048, 1024);
+    for (x0, y0) in [(1000, 350), (1001, 350), (1000, 351), (1001, 351)] {
+        let edit = Grid::from_fn(w, h, |x, y| {
+            if x == x0 && y == y0 {
+                3_000.0
+            } else {
+                -3_000.0
+            }
+        })
+        .unwrap();
+        let island_mm = *downscale_uniform_westerly(&edit).get(x0, y0);
+        assert!(
+            (20.0..=100.01).contains(&island_mm),
+            "island at ({x0}, {y0}) got {island_mm:.1} mm from a 100 mm supply"
+        );
+    }
+}

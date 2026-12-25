@@ -140,8 +140,8 @@ impl OrographicContext {
     }
 }
 
-/// Smith–Barstad orographic precipitation (`mm/month`) of a single edit-grid cell, kept
-/// within the synoptic supply by `budget_scale` (one month of
+/// Smith–Barstad orographic precipitation (`mm/month`) of a single edit-grid cell, with
+/// windward gains kept within the synoptic supply by `budget_scale` (one month of
 /// [`OrographicBudget`](super::OrographicBudget)).
 #[inline]
 #[must_use]
@@ -157,8 +157,12 @@ pub(crate) fn sample_orographic_precip_stencil_mm(
     if cell.elev_m < 0.0 || p_syn <= 0.0 {
         return to_f32(p_syn);
     }
-    let scale = f64::from(budget_scale.sample_stencil(cell.budget_stencil));
-    to_f32(p_syn * land_orographic_factor(fields, cell, ctx) * scale)
+    let factor = land_orographic_factor(fields, cell, ctx);
+    if factor <= 1.0 {
+        return to_f32(p_syn * factor);
+    }
+    let gain_scale = f64::from(budget_scale.sample_stencil(cell.budget_stencil));
+    to_f32(p_syn * (1.0 + gain_scale * (factor - 1.0)))
 }
 
 /// Dimensionless slope and rain-shadow factor on synoptic rain over a land cell, before balancing.
@@ -294,8 +298,9 @@ pub(crate) fn sample_orographic_precip_cell_mm(
 
 /// Downscales one month of synoptic precipitation (`mm/month`) onto `edit_effective_elev_m`
 /// using Smith & Barstad (2004) linear orographic uplift (`u · ∇h`) with advective cloud
-/// conversion/fallout smoothing and upwind barrier rain-shadow stripping. Rain moves between
-/// slopes and shadows, but the land total never exceeds that of the synoptic field.
+/// conversion/fallout smoothing and upwind barrier rain-shadow stripping. Rain moves from
+/// shadows to slopes, but the land total does not exceed that of the synoptic field (to within the
+/// budget's inland sampling on fine edit grids).
 pub(crate) fn downscale_orographic_precip_month_mm(
     fields: &OrographicFields<'_>,
     params: &OrographicDownscaleParams,
