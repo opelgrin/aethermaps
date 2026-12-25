@@ -6,7 +6,7 @@ use crate::math::{smoothstep, softplus_pos};
 use crate::noise::SphericalNoise;
 
 use super::boundaries::Influence;
-use super::crust::{ALL_OCTAVES, quiet_margin_rad, rim_distance};
+use super::crust::{ALL_OCTAVES, quiet_margin_rad};
 use super::layout::PlateLayout;
 use super::params::TectonicParams;
 use super::random::{Fractal, NO_BAND_LIMIT_RAD, salts};
@@ -75,7 +75,7 @@ const MARGIN_SOFTNESS: f64 = 0.4;
 const SHIELD_STIFFNESS: f64 = 0.75;
 
 /// Upper bound on the blocks of one fragment.
-const MAX_BLOCKS: usize = TectonicParams::MAX_CRATONS as usize;
+pub(super) const MAX_BLOCKS: usize = TectonicParams::MAX_CRATONS as usize;
 
 /// Geological province: the broad character of the crust at a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -193,6 +193,8 @@ pub(super) struct CrustColumn {
     members: Vec<Vec<usize>>,
     /// Sutures of each fragment as `(position in members, position in members, suture index)`.
     joins: Vec<Vec<(usize, usize, usize)>>,
+    /// Interior warpings of each fragment, by index into `layout.warpings`.
+    warpings: Vec<Vec<usize>>,
     irregularity: Fractal,
     irregularity_km: f64,
     shelf_variation: Fractal,
@@ -222,11 +224,18 @@ impl CrustColumn {
                     .collect()
             })
             .collect();
+        let mut warpings = vec![Vec::new(); layout.fragments.len()];
+        for (i, w) in layout.warpings.iter().enumerate() {
+            if let Some(list) = warpings.get_mut(w.fragment) {
+                list.push(i);
+            }
+        }
         let params = &layout.params;
         let detail = f64::from(params.coastline_detail);
         Self {
             members,
             joins,
+            warpings,
             irregularity: Fractal {
                 noise: SphericalNoise::new(
                     params.detail_seed.wrapping_add(salts::CRUST_IRREGULARITY),
@@ -252,17 +261,23 @@ impl CrustColumn {
                 .sample(p, 0, ALL_OCTAVES, min_wavelength_rad)
     }
 
-    /// Continental crust `margin_rad` inside the edge of `fragment` at pre-drift position `q`.
+    /// Continental crust `margin_rad` inside the edge of `fragment` at pre-drift position `q`,
+    /// given the precomputed rim distances (`own_rims`) of `fragment`'s cratons.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot per-pixel continental column kernel"
+    )]
     pub(super) fn continental(
         &self,
         layout: &PlateLayout,
         fragment: usize,
         q: Vec3,
+        own_rims: &[f64],
         margin_rad: f64,
         active_margin: f64,
         min_wavelength_rad: f64,
     ) -> Column {
-        let interior = self.interior(layout, fragment, q);
+        let interior = self.interior(layout, fragment, q, own_rims);
         let irregularity_km = self.irregularity_km(q, min_wavelength_rad);
         let active = active_margin / (active_margin + 0.35);
         // Shelves widen and pinch out along the same coast.
@@ -287,18 +302,16 @@ impl CrustColumn {
         }
     }
 
-    fn interior(&self, layout: &PlateLayout, fragment: usize, q: Vec3) -> Interior {
+    fn interior(&self, layout: &PlateLayout, fragment: usize, q: Vec3, rims: &[f64]) -> Interior {
         let own = &self.members[fragment];
-        let mut rims = [f64::INFINITY; MAX_BLOCKS];
         let mut nearest = (f64::INFINITY, 0);
         let mut second = f64::INFINITY;
-        for (slot, &c) in rims.iter_mut().zip(own) {
-            *slot = rim_distance(&layout.cratons[c], q);
-            if *slot < nearest.0 {
+        for (&rim, &c) in rims.iter().zip(own) {
+            if rim < nearest.0 {
                 second = nearest.0;
-                nearest = (*slot, c);
+                nearest = (rim, c);
             } else {
-                second = second.min(*slot);
+                second = second.min(rim);
             }
         }
         let host = &layout.cratons[nearest.1];
@@ -327,7 +340,8 @@ impl CrustColumn {
             out.ancient += worn * suture.root_km / 6.0;
             out.rift += axis;
         }
-        for w in layout.warpings.iter().filter(|w| w.fragment == fragment) {
+        for &index in &self.warpings[fragment] {
+            let w = &layout.warpings[index];
             let change = w.thickness_km * bump(angle(q, w.center), w.reach_rad);
             out.thickness_km += change;
             out.sag += (-change).max(0.0);

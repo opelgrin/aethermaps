@@ -11,7 +11,7 @@ use crate::grid::to_f32;
 
 use super::config::MAX_THERMAL_RATE;
 use super::drainage::{DrainageNetwork, SphericalD8Geometry};
-use super::flow_width::gather_flow;
+use super::flow_width::FlowWindow;
 use super::thermal::Talus;
 pub(crate) use coast::{Coasts, WAVE_CUT_M, Waves};
 pub(crate) use sediment::SETTLING;
@@ -39,16 +39,17 @@ pub(crate) struct ErosionStep {
 pub(crate) struct Rivers {
     geom: SphericalD8Geometry,
     flow: DrainageNetwork,
+    flow_window: FlowWindow,
     /// Erodibility per cell (`1/Myr`).
     erodibility: Vec<f64>,
-    /// Width over which slope runoff gathers (`m`).
-    valley_width_m: f64,
     /// How readily rivers drop their load, usually [`SETTLING`]. Rivers with a settling of zero carry
     /// all of it to the sea and build no floodplains.
     settling: f64,
     above_sea_m: Vec<f32>,
     rain: Vec<f32>,
     gathered_m2: Vec<f32>,
+    /// Reusable sediment-load buffer for [`Self::settle`] (`m³`).
+    load_m3: Vec<f64>,
 }
 
 impl Rivers {
@@ -61,15 +62,21 @@ impl Rivers {
         settling: f64,
     ) -> Self {
         let n = geom.cell_count();
+        let flow_window = FlowWindow::new(&geom, valley_width_m);
         Self {
             flow: DrainageNetwork::new(n),
+            flow_window,
             erodibility,
             geom,
-            valley_width_m,
             settling,
             above_sea_m: vec![0.0; n],
             rain: vec![1.0; n],
-            gathered_m2: Vec::new(),
+            gathered_m2: vec![0.0; n],
+            load_m3: if settling > 0.0 {
+                vec![0.0; n]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -110,11 +117,11 @@ impl Rivers {
             .for_each(|(out, &e)| *out = to_f32(e - step.sea_level_m));
         let above_sea = &self.above_sea_m;
         self.flow.route(above_sea, &self.geom, &self.rain);
-        self.gathered_m2 = gather_flow(
+        self.flow_window.gather_into(
             &self.geom,
-            self.valley_width_m,
             |i| above_sea[i] >= 0.0,
             &self.flow,
+            &mut self.gathered_m2,
         );
         let mut lost_m = self.incise(elevation_m, step);
         if self.settling > 0.0 {

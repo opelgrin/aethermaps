@@ -49,9 +49,17 @@ fn spread_range(height_m: f64) -> (f64, usize) {
         elevation_m: height,
         sea_level_m: 0.0,
     };
-    let sphere = Sphere::new(&grid);
+    let mut sphere = Sphere::new(&grid);
+    let mut crust_buf = vec![0.0; samples.len()];
+    let mut spread_buf = vec![0.0; samples.len()];
     for _ in 0..20 {
-        world.thicken(&mut surface, &samples, &sphere);
+        world.thicken(
+            &mut surface,
+            &samples,
+            &mut sphere,
+            &mut crust_buf,
+            &mut spread_buf,
+        );
     }
     let equator = &surface.elevation_m[H / 2 * 2 * H..(H / 2 + 1) * 2 * H];
     let peak = equator.iter().copied().fold(0.0, f64::max);
@@ -82,7 +90,7 @@ fn eroded_crust_rebounds_by_its_buoyant_share() {
         crust_km: vec![40.0; n],
         sea_level_m: 0.0,
     };
-    rebound(&mut surface, &mut vec![100.0; n], &Sphere::new(&grid));
+    rebound(&mut surface, &mut vec![100.0; n], &mut Sphere::new(&grid));
     for (e, t) in surface.elevation_m.iter().zip(&surface.crust_km) {
         assert!((e - 1_084.85).abs() < 1.0e-6, "rebounded to {e} m");
         assert!((t - 39.9).abs() < 1.0e-9, "crust is {t} km");

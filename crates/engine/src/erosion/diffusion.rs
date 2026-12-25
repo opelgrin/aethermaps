@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::grid::Grid;
 
-/// Row geometry of a latitude-longitude grid.
+/// Row geometry of a latitude-longitude grid, with reusable transpose scratch space.
 #[derive(Debug, Clone)]
 pub(crate) struct Sphere {
     w: usize,
@@ -14,6 +14,8 @@ pub(crate) struct Sphere {
     dx_m: Vec<f64>,
     /// Zonal cell width at the edge between row `y - 1` and row `y` (`m`); zero at the poles.
     edge_m: Vec<f64>,
+    /// Flat column-major transpose scratch buffer (`w * h`), reused across calls.
+    columns: Vec<f64>,
 }
 
 impl Sphere {
@@ -34,6 +36,7 @@ impl Sphere {
             dy_m: grid.dy_m(),
             dx_m: (0..h).map(|y| grid.dx_m(y)).collect(),
             edge_m,
+            columns: vec![0.0; w * h],
         }
     }
 
@@ -41,12 +44,19 @@ impl Sphere {
     ///
     /// Solves along parallels, then along meridians. Both solves are implicit, so the narrow cells
     /// near the poles need no special treatment and any `spread_m2` is stable.
-    pub(crate) fn diffuse(&self, field: &mut [f64], spread_m2: &(impl Fn(usize) -> f64 + Sync)) {
-        let w = self.w;
+    pub(crate) fn diffuse(
+        &mut self,
+        field: &mut [f64],
+        spread_m2: &(impl Fn(usize) -> f64 + Sync),
+    ) {
+        let (w, h) = (self.w, self.h);
+        let dx_m = &self.dx_m;
+        let edge_m = &self.edge_m;
+        let dy_m = self.dy_m;
         field.par_chunks_exact_mut(w).enumerate().for_each_init(
             Solver::default,
             |solver, (y, row)| {
-                let inv_dx2 = 1.0 / (self.dx_m[y] * self.dx_m[y]);
+                let inv_dx2 = 1.0 / (dx_m[y] * dx_m[y]);
                 solver.solve_ring(row, |x| {
                     let next = if x + 1 == w { 0 } else { x + 1 };
                     f64::midpoint(spread_m2(y * w + x), spread_m2(y * w + next)) * inv_dx2
@@ -54,28 +64,30 @@ impl Sphere {
             },
         );
 
-        let columns: Vec<Vec<f64>> = (0..w)
-            .into_par_iter()
-            .map_init(Solver::default, |solver, x| {
-                let mut column: Vec<f64> = (0..self.h).map(|y| field[y * w + x]).collect();
+        let columns = &mut self.columns;
+        columns.par_chunks_exact_mut(h).enumerate().for_each_init(
+            Solver::default,
+            |solver, (x, column)| {
+                for (y, slot) in column.iter_mut().enumerate() {
+                    *slot = field[y * w + x];
+                }
                 solver.solve_line(
-                    &mut column,
-                    |y| self.dx_m[y] * self.dy_m,
+                    column,
+                    |y| dx_m[y] * dy_m,
                     |y| {
                         let (above, below) = (y * w + x, (y + 1) * w + x);
-                        f64::midpoint(spread_m2(above), spread_m2(below)) * self.edge_m[y + 1]
-                            / self.dy_m
+                        f64::midpoint(spread_m2(above), spread_m2(below)) * edge_m[y + 1] / dy_m
                     },
                 );
-                column
-            })
-            .collect();
+            },
+        );
+        let columns: &[f64] = &self.columns;
         field
             .par_chunks_exact_mut(w)
             .enumerate()
             .for_each(|(y, row)| {
-                for (cell, column) in row.iter_mut().zip(&columns) {
-                    *cell = column[y];
+                for (x, cell) in row.iter_mut().enumerate() {
+                    *cell = columns[x * h + y];
                 }
             });
     }
@@ -153,7 +165,7 @@ mod tests {
     #[test]
     fn spreading_conserves_volume_and_wraps() {
         let grid = Grid::new(64, 32, 0.0_f32).expect("valid dimensions");
-        let sphere = Sphere::new(&grid);
+        let mut sphere = Sphere::new(&grid);
         let mut field = vec![0.0; 64 * 32];
         field[10 * 64] = 1_000.0;
         field[64 + 40] = 500.0;

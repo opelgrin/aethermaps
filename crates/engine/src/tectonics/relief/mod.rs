@@ -29,7 +29,7 @@ use crate::world_build::{NoopWorldBuildObserver, WorldBuildStage};
 use super::progress::Progress;
 use super::provinces::CrustSample;
 use super::random::{Fractal, salts};
-use super::sphere::{km_to_rad, weighted_quantile};
+use super::sphere::{km_to_rad, weighted_quantile_by_row};
 use super::{LAND_M_PER_KM, TectonicWorld, cell_center};
 use refine::FineCrust;
 
@@ -193,7 +193,10 @@ impl TectonicWorld {
         const ROUNDS: u32 = 2;
         for _ in 0..ROUNDS {
             let sea_level_m = to_f32(self.flooded_sea_level(terrain.as_slice(), &terrain));
-            terrain = terrain.map(|&e| e - sea_level_m);
+            terrain
+                .as_mut_slice()
+                .par_iter_mut()
+                .for_each(|e| *e -= sea_level_m);
             silt_up_hollows(&mut terrain, 0.0);
         }
         terrain
@@ -206,7 +209,7 @@ impl TectonicWorld {
         base: &Grid<f32>,
         progress: &mut Progress<'_>,
     ) -> Result<Surface, EngineError> {
-        let sphere = Sphere::new(base);
+        let mut sphere = Sphere::new(base);
         let mut rivers = self.rivers(base, samples, 0.0, SETTLING);
         let coasts = Coasts::new(rivers.geom(), WAVE_CUT_M, None);
         let inherited = Fractal {
@@ -243,12 +246,20 @@ impl TectonicWorld {
         };
         let mut time_myr = 0.0;
         let mut carved_m = vec![0.0; rivers.geom().cell_count()];
+        let mut crust_buf = vec![0.0; samples.len()];
+        let mut spread_buf = vec![0.0; samples.len()];
         while time_myr < HISTORY_MYR {
             progress.begin(
                 WorldBuildStage::Mountains,
                 format!("{time_myr:.0} of {HISTORY_MYR:.0} million years"),
             )?;
-            self.thicken(&mut surface, samples, &sphere);
+            self.thicken(
+                &mut surface,
+                samples,
+                &mut sphere,
+                &mut crust_buf,
+                &mut spread_buf,
+            );
             surface.sea_level_m = self.flooded_sea_level(&surface.elevation_m, base);
             let step = ErosionStep {
                 sea_level_m: if time_myr < HISTORY_MYR - LOWSTAND_MYR {
@@ -265,7 +276,7 @@ impl TectonicWorld {
                 &mut surface.elevation_m,
                 &mut carved_m,
             );
-            rebound(&mut surface, &mut lost_m, &sphere);
+            rebound(&mut surface, &mut lost_m, &mut sphere);
             time_myr += STEP_MYR;
             progress.history_done(STEP_MYR / HISTORY_MYR);
         }
@@ -284,28 +295,31 @@ impl TectonicWorld {
     }
 
     /// Adds crust along active boundaries and lets high ground spread under its own weight.
-    fn thicken(&self, surface: &mut Surface, samples: &[CrustSample], sphere: &Sphere) {
+    fn thicken(
+        &self,
+        surface: &mut Surface,
+        samples: &[CrustSample],
+        sphere: &mut Sphere,
+        crust: &mut [f64],
+        spread: &mut [f64],
+    ) {
         let supply = SUPPLY_FACTOR * STEP_MYR / HISTORY_MYR;
-        let mut crust: Vec<f64> = surface
-            .crust_km
-            .par_iter()
+        crust
+            .par_iter_mut()
+            .zip(&surface.crust_km)
             .zip(samples)
-            .map(|(t, s)| t + supply * s.growing_km)
-            .collect();
-        let spread: Vec<f64> = crust
-            .par_iter()
-            .map(|&t| {
-                let height = self.base_elevation_m(t).max(0.0) / FLOW_REF_ELEVATION_M;
-                FLOW_REF_M2_PER_YR * height.powi(FLOW_EXPONENT) * STEP_MYR * 1.0e6
-            })
-            .collect();
-        sphere.diffuse(&mut crust, &|i| spread[i]);
+            .for_each(|((dst, t), s)| *dst = t + supply * s.growing_km);
+        spread.par_iter_mut().zip(&*crust).for_each(|(dst, &t)| {
+            let height = self.base_elevation_m(t).max(0.0) / FLOW_REF_ELEVATION_M;
+            *dst = FLOW_REF_M2_PER_YR * height.powi(FLOW_EXPONENT) * STEP_MYR * 1.0e6;
+        });
+        sphere.diffuse(crust, &|i| spread[i]);
         surface
             .elevation_m
             .par_iter_mut()
             .zip(&mut surface.crust_km)
-            .zip(crust)
-            .for_each(|((elevation, old), new)| {
+            .zip(crust.par_iter())
+            .for_each(|((elevation, old), &new)| {
                 *elevation += LAND_M_PER_KM * (new - *old);
                 *old = new;
             });
@@ -318,14 +332,13 @@ impl TectonicWorld {
         heights: &[T],
         grid: &Grid<f32>,
     ) -> f64 {
-        let w = grid.width();
         let row_area_m2: Vec<f64> = (0..grid.height()).map(|y| grid.cell_area_m2(y)).collect();
-        let samples = heights
-            .par_iter()
-            .enumerate()
-            .map(|(i, &e)| (e.into(), row_area_m2[i / w]))
-            .collect();
-        weighted_quantile(samples, f64::from(self.layout.params.ocean_fraction))
+        weighted_quantile_by_row(
+            heights,
+            grid.width(),
+            &row_area_m2,
+            f64::from(self.layout.params.ocean_fraction),
+        )
     }
 }
 
@@ -357,7 +370,7 @@ fn erode_surface(
 }
 
 /// Raises the surface where erosion unloaded the crust. `lost_m` is net rock removed (`m`).
-fn rebound(surface: &mut Surface, lost_m: &mut [f64], sphere: &Sphere) {
+fn rebound(surface: &mut Surface, lost_m: &mut [f64], sphere: &mut Sphere) {
     sphere.diffuse(lost_m, &|_| FLEXURE_M * FLEXURE_M);
     surface
         .elevation_m

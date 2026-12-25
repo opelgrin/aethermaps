@@ -10,7 +10,8 @@ use super::layout::{Fragment, Plate};
 use super::params::TectonicParams;
 use super::random::{Rng, streams};
 use super::sphere::{
-    RADIUS_KM, Rotation, Vec3, add_scaled, angle, cross, dot, km_to_rad, tangent_towards, unit,
+    RADIUS_KM, Rotation, SphereMesh, Vec3, add_scaled, angle, cross, cube_cell, dot, km_to_rad,
+    tangent_towards, unit,
 };
 
 /// Closest an ocean plate comes to a continent: where the trench sits off a coast that is pushed
@@ -23,6 +24,11 @@ const BACK_ARC_RAD: f64 = km_to_rad(750.0);
 const MIN_OCEAN_PLATE_RAD: f64 = km_to_rad(700.0);
 /// Upper bound on how far the layout-scale outline warp moves a point (`rad`).
 const COARSE_WARP_BOUND_RAD: f64 = 0.65;
+/// Quads per cube face for the conservative fragment-presence bitmask (~2.8° cells).
+const FRAGMENT_INDEX_N: usize = 32;
+/// Conservative margin (`rad`) below zero at which a fragment is included in a coarse bin.
+/// Covers `FINE_WARP_BOUND_RAD` (0.10) plus worst-case coarse-warp variation across one quad (~0.036 rad).
+const FRAGMENT_BIN_MARGIN_RAD: f64 = -0.40;
 
 /// Fragment geometry with a bounding cap that lets far-away fragments be skipped exactly.
 #[derive(Debug, Clone, Copy)]
@@ -41,12 +47,15 @@ struct PlacedFragment {
 pub(super) struct PlateMap {
     crust: AssembledCrust,
     fragments: Vec<PlacedFragment>,
+    /// Bitmask of fragments that can reach each cubed-sphere bin (`FRAGMENT_INDEX_N`); empty when
+    /// there are more than 64 fragments.
+    fragment_bins: Vec<u64>,
     pub(super) plates: Vec<Plate>,
 }
 
 impl PlateMap {
     pub(super) fn new(crust: AssembledCrust, fragments: &[Fragment], plates: Vec<Plate>) -> Self {
-        let placed = fragments
+        let placed: Vec<PlacedFragment> = fragments
             .iter()
             .enumerate()
             .map(|(i, f)| {
@@ -64,11 +73,19 @@ impl PlateMap {
                 }
             })
             .collect();
+        let fragment_bins = build_fragment_bins(&crust, &placed);
         Self {
             crust,
             fragments: placed,
+            fragment_bins,
             plates,
         }
+    }
+
+    /// Bitmask of fragments that might have continental crust near `p`, or `None` if unindexed.
+    #[inline]
+    pub(super) fn candidate_fragments(&self, p: Vec3) -> Option<u64> {
+        (!self.fragment_bins.is_empty()).then(|| self.fragment_bins[cube_cell(FRAGMENT_INDEX_N, p)])
     }
 
     /// Crust the continents broke from.
@@ -116,6 +133,43 @@ impl PlateMap {
             _ => own_plate,
         }
     }
+}
+
+/// Builds a conservative per-quad bitmask of fragments whose coarse-warped crust can approach
+/// each quad of `SphereMesh::new(FRAGMENT_INDEX_N)`.
+fn build_fragment_bins(crust: &AssembledCrust, placed: &[PlacedFragment]) -> Vec<u64> {
+    if placed.len() > u64::BITS as usize {
+        return Vec::new();
+    }
+    let mesh = SphereMesh::new(FRAGMENT_INDEX_N);
+    let vertex_masks: Vec<u64> = mesh
+        .vertices
+        .par_iter()
+        .map(|&v| {
+            let mut mask = 0_u64;
+            for (i, f) in placed.iter().enumerate() {
+                if angle(v, f.cap_center) - f.cap_radius_rad > -FRAGMENT_BIN_MARGIN_RAD {
+                    continue;
+                }
+                let q = crust.warp.coarse(f.rotation.apply_inverse(v));
+                if crust.margin(i, q) >= FRAGMENT_BIN_MARGIN_RAD {
+                    mask |= 1_u64 << i;
+                }
+            }
+            mask
+        })
+        .collect();
+    let (n, row) = (FRAGMENT_INDEX_N, FRAGMENT_INDEX_N + 1);
+    (0..6 * n * n)
+        .map(|quad| {
+            let (face, cell) = (quad / (n * n), quad % (n * n));
+            let a = face * row * row + (cell / n) * row + cell % n;
+            vertex_masks[a]
+                | vertex_masks[a + 1]
+                | vertex_masks[a + row]
+                | vertex_masks[a + row + 1]
+        })
+        .collect()
 }
 
 /// `(plate, center, radius in rad)` of every plate that carries no continent.

@@ -143,8 +143,9 @@ fn cube_point(face: usize, u: f64, v: f64) -> Vec3 {
     })
 }
 
-/// Quad index containing `p` in a [`SphereMesh`] with `n x n` quads per face (inverse of [`cube_point`]).
-pub(super) fn cube_cell(n: usize, p: Vec3) -> usize {
+/// Equiangular cubed-sphere face index and normalized `(u, v)` coordinates in `[0, 1]`.
+#[inline]
+fn cube_face_uv(p: Vec3) -> (usize, f64, f64) {
     let [x, y, z] = p;
     let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
     let (face, a, b) = if ax >= ay && ax >= az {
@@ -164,17 +165,47 @@ pub(super) fn cube_cell(n: usize, p: Vec3) -> usize {
     } else {
         (5, -y / z, -x / z)
     };
+    let to_unit =
+        |t: f64| f64::midpoint(t.atan() / std::f64::consts::FRAC_PI_4, 1.0).clamp(0.0, 1.0);
+    (face, to_unit(a), to_unit(b))
+}
+
+/// Quad index containing `p` in a [`SphereMesh`] with `n x n` quads per face (inverse of [`cube_point`]).
+pub(super) fn cube_cell(n: usize, p: Vec3) -> usize {
+    let (face, u, v) = cube_face_uv(p);
     let cell = |t: f64| {
-        let u = f64::midpoint(t.atan() / std::f64::consts::FRAC_PI_4, 1.0);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "u is clamped to 0..=1"
+            reason = "t is clamped to 0..=1"
         )]
-        let i = (u.clamp(0.0, 1.0) * n as f64) as usize;
+        let i = (t * n as f64) as usize;
         i.min(n - 1)
     };
-    face * n * n + cell(b) * n + cell(a)
+    face * n * n + cell(v) * n + cell(u)
+}
+
+/// Bilinearly samples a scalar field stored at the vertices of `SphereMesh::new(n)` at unit vector `p`.
+#[inline]
+pub(super) fn sample_cube_bilinear(values: &[f32], n: usize, p: Vec3) -> f64 {
+    let (face, u, v) = cube_face_uv(p);
+    let (fx, fy) = (u * n as f64, v * n as f64);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "fx and fy are bounded by 0..=n"
+    )]
+    let (i, j) = ((fx as usize).min(n - 1), (fy as usize).min(n - 1));
+    let (tx, ty) = (fx - i as f64, fy - j as f64);
+    let stride = n + 1;
+    let base = face * stride * stride + j * stride + i;
+    let v00 = f64::from(values[base]);
+    let v10 = f64::from(values[base + 1]);
+    let v01 = f64::from(values[base + stride]);
+    let v11 = f64::from(values[base + stride + 1]);
+    let top = v00 + (v10 - v00) * tx;
+    let bottom = v01 + (v11 - v01) * tx;
+    top + (bottom - top) * ty
 }
 
 /// Near-uniform triangle mesh and equal-role sample points covering the sphere without poles.
@@ -231,20 +262,184 @@ impl SphereMesh {
     }
 }
 
-/// Value below which `quantile` of the total weight lies.
+/// Value below which `quantile` of the total weight lies (expected `O(N)` 3-way weighted quickselect).
 pub(super) fn weighted_quantile(mut samples: Vec<(f64, f64)>, quantile: f64) -> f64 {
-    // Ties are ordered by weight as well, so threads cannot change the running sum.
-    samples.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    if samples.is_empty() {
+        return 0.0;
+    }
     let total: f64 = samples.iter().map(|&(_, w)| w).sum();
     let target = quantile.clamp(0.0, 1.0) * total;
-    let mut cum = 0.0;
-    for &(value, weight) in &samples {
-        cum += weight;
-        if cum >= target {
-            return value;
+    weighted_select(&mut samples, target)
+}
+
+/// Exact weighted quantile over a `w x h` grid whose cells in row `y` all share `row_weights[y]`.
+///
+/// Uses a single parallel 1024-bucket histogram to bracket the winning bucket without allocating a
+/// full `(value, weight)` vector, then runs exact [`weighted_select`] on that tiny bucket alone.
+pub(super) fn weighted_quantile_by_row<T: Copy + Sync + Into<f64>>(
+    values: &[T],
+    w: usize,
+    row_weights: &[f64],
+    quantile: f64,
+) -> f64 {
+    const BINS: usize = 1024;
+    if values.is_empty() {
+        return 0.0;
+    }
+    let (min_v, max_v) = values
+        .par_iter()
+        .fold(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi), &v| {
+                let v = v.into();
+                (lo.min(v), hi.max(v))
+            },
+        )
+        .reduce(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo_a, hi_a), (lo_b, hi_b)| (lo_a.min(lo_b), hi_a.max(hi_b)),
+        );
+    let span = max_v - min_v;
+    if !span.is_finite() || span <= 0.0 {
+        return min_v;
+    }
+    let inv_span = BINS as f64 / span;
+    let bin_of = |v: f64| -> usize {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0..BINS"
+        )]
+        let b = ((v - min_v) * inv_span).clamp(0.0, (BINS - 1) as f64) as usize;
+        b
+    };
+
+    let hist = values
+        .par_chunks_exact(w)
+        .enumerate()
+        .fold(
+            || vec![0.0_f64; BINS],
+            |mut bins, (y, row)| {
+                let area = row_weights[y];
+                for &v in row {
+                    bins[bin_of(v.into())] += area;
+                }
+                bins
+            },
+        )
+        .reduce(
+            || vec![0.0_f64; BINS],
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                a
+            },
+        );
+
+    let total: f64 = hist.iter().sum();
+    let target = quantile.clamp(0.0, 1.0) * total;
+    let mut before = 0.0;
+    let mut target_bin = BINS - 1;
+    for (b, &w_bin) in hist.iter().enumerate() {
+        if before + w_bin >= target {
+            target_bin = b;
+            break;
+        }
+        before += w_bin;
+    }
+
+    let mut bucket: Vec<(f64, f64)> = values
+        .par_chunks_exact(w)
+        .enumerate()
+        .fold(Vec::new, |mut acc, (y, row)| {
+            let area = row_weights[y];
+            for &v in row {
+                let vf = v.into();
+                if bin_of(vf) == target_bin {
+                    acc.push((vf, area));
+                }
+            }
+            acc
+        })
+        .reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            a
+        });
+    if bucket.is_empty() {
+        return max_v;
+    }
+    let bucket_total: f64 = bucket.iter().map(|&(_, area)| area).sum();
+    let remaining = (target - before).clamp(0.0, bucket_total);
+    weighted_select(&mut bucket, remaining)
+}
+
+/// Exact `O(N)` 3-way weighted quickselect on `(value, weight)` pairs.
+fn weighted_select(mut slice: &mut [(f64, f64)], mut target: f64) -> f64 {
+    loop {
+        let len = slice.len();
+        if len <= 64 {
+            slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cum = 0.0;
+            for &(value, weight) in slice.iter() {
+                cum += weight;
+                if cum >= target {
+                    return value;
+                }
+            }
+            return slice.last().map_or(0.0, |&(value, _)| value);
+        }
+        let pivot = median3(slice[0].0, slice[len / 2].0, slice[len - 1].0);
+        let (mut lt, mut i, mut gt) = (0_usize, 0_usize, len);
+        let (mut w_lt, mut w_eq) = (0.0_f64, 0.0_f64);
+        while i < gt {
+            let (v, w) = slice[i];
+            match v.total_cmp(&pivot) {
+                std::cmp::Ordering::Less => {
+                    slice.swap(lt, i);
+                    w_lt += w;
+                    lt += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    w_eq += w;
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    slice.swap(i, gt);
+                }
+            }
+        }
+        if target <= w_lt && lt > 0 {
+            slice = &mut slice[..lt];
+        } else if target <= w_lt + w_eq || gt == len {
+            return pivot;
+        } else {
+            target -= w_lt + w_eq;
+            slice = &mut slice[gt..];
         }
     }
-    samples.last().map_or(0.0, |&(value, _)| value)
+}
+
+#[inline]
+fn median3(a: f64, b: f64, c: f64) -> f64 {
+    let cmp = |x: f64, y: f64| x.total_cmp(&y).is_le();
+    if cmp(a, b) {
+        if cmp(b, c) {
+            b
+        } else if cmp(a, c) {
+            c
+        } else {
+            a
+        }
+    } else if cmp(a, c) {
+        a
+    } else if cmp(b, c) {
+        c
+    } else {
+        b
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +474,52 @@ mod tests {
             let second: f64 = cells.iter().map(|&(p, w)| p[axis] * p[axis] * w).sum();
             assert!(first.abs() < 1e-9);
             assert!((second - 1.0 / 3.0).abs() < 2e-3);
+        }
+    }
+
+    #[test]
+    fn weighted_quantiles_match_exact_sort() {
+        let (w, h) = (64, 32);
+        let row_weights: Vec<f64> = (0..h).map(|y| 1.0 + (y as f64 * 0.1).sin().abs()).collect();
+        let values: Vec<f64> = (0..w * h)
+            .map(|i| {
+                // Mix continuous values with repeated plateaus to exercise 3-way tie handling.
+                if i % 7 == 0 {
+                    0.0
+                } else {
+                    ((i * 37 % 997) as f64 - 400.0) * 1.3
+                }
+            })
+            .collect();
+        let pairs: Vec<(f64, f64)> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, row_weights[i / w]))
+            .collect();
+        let mut sorted = pairs.clone();
+        sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let total: f64 = sorted.iter().map(|&(_, wt)| wt).sum();
+
+        for q in [0.0, 0.1, 0.35, 0.5, 0.71, 0.99, 1.0] {
+            let target = q * total;
+            let mut cum = 0.0;
+            let expected = sorted
+                .iter()
+                .find(|&&(_, wt)| {
+                    cum += wt;
+                    cum >= target
+                })
+                .map_or(sorted.last().unwrap().0, |&(v, _)| v);
+            let got_select = weighted_quantile(pairs.clone(), q);
+            let got_row = weighted_quantile_by_row(&values, w, &row_weights, q);
+            assert!(
+                (got_select - expected).abs() < 1e-12,
+                "q={q}: select={got_select} vs expected={expected}"
+            );
+            assert!(
+                (got_row - expected).abs() < 1e-12,
+                "q={q}: row={got_row} vs expected={expected}"
+            );
         }
     }
 }

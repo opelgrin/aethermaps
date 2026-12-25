@@ -223,8 +223,21 @@ enum Effect {
 struct Bump {
     center: Vec3,
     reach_rad: f64,
+    inv_reach2: f64,
     weight: f64,
     effect: Effect,
+}
+
+impl Bump {
+    fn new(center: Vec3, reach_rad: f64, weight: f64, effect: Effect) -> Self {
+        Self {
+            center,
+            reach_rad,
+            inv_reach2: 1.0 / (reach_rad * reach_rad),
+            weight,
+            effect,
+        }
+    }
 }
 
 /// All bumps, indexed by position.
@@ -232,6 +245,8 @@ struct Bump {
 pub(super) struct InfluenceField {
     bumps: Vec<Bump>,
     bins: Vec<Vec<u32>>,
+    /// Whether any bump can reach a point within `FINE_WARP_BOUND_RAD` of each lookup bin.
+    has_near: Vec<bool>,
 }
 
 /// Geometry of one boundary effect across strike.
@@ -376,11 +391,16 @@ impl InfluenceField {
         ground: impl Fn(Vec3) -> Ground + Sync,
     ) -> Self {
         let seed = layout.params.layout_seed;
+        let maturity_noise = Fractal {
+            noise: SphericalNoise::new(seed.wrapping_add(salts::ARC_MATURITY)),
+            wavelength_rad: 0.40,
+            gain: 0.5,
+        };
         let sites: Vec<Site<'_>> = segments
             .par_iter()
             .map(|s| {
                 let trench = Subduction::new(s, &layout.plates, seed, seafloor);
-                Site::new(s, trench, seed, &ground)
+                Site::new(s, trench, &maturity_noise, &ground)
             })
             .collect();
         let mut bumps: Vec<Bump> = sites
@@ -392,8 +412,18 @@ impl InfluenceField {
             let mut rng = Rng::new(seed, streams::HOTSPOT_BASE + i as u64);
             bumps.extend(hotspot_chain(hotspot, map, &mut rng));
         }
-        let bins = bin_bumps(&bumps);
-        Self { bumps, bins }
+        let (bins, has_near) = bin_bumps(&bumps);
+        Self {
+            bumps,
+            bins,
+            has_near,
+        }
+    }
+
+    /// Whether any bump can reach `p` after up to `FINE_WARP_BOUND_RAD` of outline warp.
+    #[inline]
+    pub(super) fn has_near(&self, p: Vec3) -> bool {
+        self.has_near[cube_cell(INDEX_MESH_N, p)]
     }
 
     /// Sums every bump reaching `p`.
@@ -402,7 +432,7 @@ impl InfluenceField {
         for &i in &self.bins[cube_cell(INDEX_MESH_N, p)] {
             let bump = &self.bumps[i as usize];
             let offset = sub(p, bump.center);
-            let s = 1.0 - dot(offset, offset) / (bump.reach_rad * bump.reach_rad);
+            let s = 1.0 - dot(offset, offset) * bump.inv_reach2;
             if s <= 0.0 {
                 continue;
             }
@@ -423,16 +453,21 @@ impl InfluenceField {
     }
 }
 
-fn bin_bumps(bumps: &[Bump]) -> Vec<Vec<u32>> {
+fn bin_bumps(bumps: &[Bump]) -> (Vec<Vec<u32>>, Vec<bool>) {
     /// Farthest any point of a lookup cell lies from its center (`rad`).
     const BIN_RADIUS_RAD: f64 = 1.2 / INDEX_MESH_N as f64;
+    let chord2 = |rad: f64| (2.0 * (0.5 * rad.min(std::f64::consts::PI)).sin()).powi(2);
     // Squared chords compare like angles, without an arcsine for every pair.
     let reach2: Vec<f64> = bumps
         .iter()
-        .map(|b| (2.0 * f64::midpoint(b.reach_rad, BIN_RADIUS_RAD).sin()).powi(2))
+        .map(|b| chord2(b.reach_rad + BIN_RADIUS_RAD))
         .collect();
-    SphereMesh::new(INDEX_MESH_N)
-        .cells()
+    let near_reach2: Vec<f64> = bumps
+        .iter()
+        .map(|b| chord2(b.reach_rad + BIN_RADIUS_RAD + super::FINE_WARP_BOUND_RAD))
+        .collect();
+    let cells = SphereMesh::new(INDEX_MESH_N).cells();
+    let bins: Vec<Vec<u32>> = cells
         .par_iter()
         .map(|&(center, _)| {
             (0_u32..)
@@ -445,7 +480,19 @@ fn bin_bumps(bumps: &[Bump]) -> Vec<Vec<u32>> {
                 .map(|((i, _), _)| i)
                 .collect()
         })
-        .collect()
+        .collect();
+    let has_near: Vec<bool> = cells
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &(center, _))| {
+            !bins[idx].is_empty()
+                || bumps.iter().zip(&near_reach2).any(|(b, &near2)| {
+                    let offset = sub(center, b.center);
+                    dot(offset, offset) < near2
+                })
+        })
+        .collect();
+    (bins, has_near)
 }
 
 /// Smooth, dimensionless closing rate: near zero for spreading and sliding boundaries.
@@ -465,12 +512,7 @@ fn sliding_strength(s: &BoundarySegment) -> f64 {
 /// How far an arc has grown (`0.0` = submerged seamounts, above `1.0` = large islands).
 ///
 /// Real arcs swell and thin along strike with the age and sediment supply of the sinking plate.
-fn arc_maturity(p: Vec3, seed: u64) -> f64 {
-    let variation = Fractal {
-        noise: SphericalNoise::new(seed.wrapping_add(salts::ARC_MATURITY)),
-        wavelength_rad: 0.40,
-        gain: 0.5,
-    };
+fn arc_maturity(p: Vec3, variation: &Fractal) -> f64 {
     (0.65 + 2.6 * variation.sample(p, 0, 2, NO_BAND_LIMIT_RAD)).clamp(0.05, 1.8)
 }
 
@@ -510,7 +552,7 @@ impl<'a> Site<'a> {
     fn new(
         segment: &'a BoundarySegment,
         trench: Subduction,
-        seed: u64,
+        maturity_noise: &Fractal,
         ground: &impl Fn(Vec3) -> Ground,
     ) -> Self {
         let middle = segment.middle();
@@ -521,7 +563,7 @@ impl<'a> Site<'a> {
             middle,
             trench,
             strength: closing_strength(segment.convergence_cm_yr),
-            maturity: arc_maturity(middle, seed),
+            maturity: arc_maturity(middle, maturity_noise),
             under,
             over,
         }
@@ -546,13 +588,9 @@ impl<'a> Site<'a> {
         .filter(|&(_, amount)| amount > 1.0e-4)
         .map(|(p, amount)| {
             let reach_rad = km_to_rad(p.reach_km);
-            Bump {
-                center: across(p.offset_km),
-                reach_rad,
-                // Integrating the bump along a straight boundary gives `reach * 32 / 35`.
-                weight: amount * self.segment.length_rad() / (reach_rad * 32.0 / 35.0),
-                effect: p.effect,
-            }
+            // Integrating the bump along a straight boundary gives `reach * 32 / 35`.
+            let weight = amount * self.segment.length_rad() / (reach_rad * 32.0 / 35.0);
+            Bump::new(across(p.offset_km), reach_rad, weight, p.effect)
         })
         .collect()
     }
@@ -572,16 +610,16 @@ fn arc_volcanoes(sites: &[Site<'_>], seed: u64) -> Vec<Bump> {
         let (trench, maturity) = (&site.trench, site.maturity);
         let weight = site.strength * (1.0 - site.under) * maturity * size * 1.8;
         if hit && weight > 0.05 {
-            volcanoes.push(Bump {
-                center: walk(
+            volcanoes.push(Bump::new(
+                walk(
                     site.middle,
                     trench.normal,
                     km_to_rad(trench.arc_km + across_km),
                 ),
-                reach_rad: km_to_rad(reach_km * (0.7 + 0.5 * maturity)),
+                km_to_rad(reach_km * (0.7 + 0.5 * maturity)),
                 weight,
-                effect: Effect::Volcano,
-            });
+                Effect::Volcano,
+            ));
         }
     }
     volcanoes
@@ -597,12 +635,12 @@ fn hotspot_chain(hotspot: &Hotspot, map: &PlateMap, rng: &mut Rng) -> Vec<Bump> 
     let rate = norm(omega);
     let speed_km_myr = (norm(cross(omega, hotspot.center)) * RADIUS_KM).max(8.0);
 
-    let mut chain = vec![Bump {
-        center: hotspot.center,
-        reach_rad: km_to_rad(700.0),
-        weight: hotspot.vigour,
-        effect: Effect::Swell,
-    }];
+    let mut chain = vec![Bump::new(
+        hotspot.center,
+        km_to_rad(700.0),
+        hotspot.vigour,
+        Effect::Swell,
+    )];
     let mut age = 0.0;
     while age < LIFETIME_MYR {
         let carried = Rotation::about(unit(omega), rate * age).apply(hotspot.center);
@@ -611,12 +649,12 @@ fn hotspot_chain(hotspot: &Hotspot, map: &PlateMap, rng: &mut Rng) -> Vec<Bump> 
         }
         let dir = rng.tangent(carried);
         let fade = 1.0 - age / LIFETIME_MYR;
-        chain.push(Bump {
-            center: walk(carried, dir, km_to_rad(rng.range(0.0, 60.0))),
-            reach_rad: km_to_rad(rng.range(90.0, 210.0) * (0.55 + 0.45 * fade)),
-            weight: hotspot.vigour * rng.range(0.7, 1.25) * fade.sqrt(),
-            effect: Effect::Volcano,
-        });
+        chain.push(Bump::new(
+            walk(carried, dir, km_to_rad(rng.range(0.0, 60.0))),
+            km_to_rad(rng.range(90.0, 210.0) * (0.55 + 0.45 * fade)),
+            hotspot.vigour * rng.range(0.7, 1.25) * fade.sqrt(),
+            Effect::Volcano,
+        ));
         age += SPACING_KM * rng.range(0.6, 1.4) / speed_km_myr;
     }
     chain

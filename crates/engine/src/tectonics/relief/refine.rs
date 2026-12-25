@@ -74,9 +74,17 @@ impl TectonicWorld {
         round_done(SETUP_SHARE)?;
         let before = rivers.geom().merge(&fine);
         let mut cells = before.clone();
+        let mut scratch = RestoreScratch::new(coarse.width(), coarse.height(), w, h)?;
         for _ in 0..ROUNDS {
             rivers.erode_cells(&mut cells, &coasts, &step);
-            restore_means(&mut cells, rivers.geom(), &kept, &coarse_cells, sea_level_m)?;
+            restore_means(
+                &mut cells,
+                rivers.geom(),
+                &kept,
+                &coarse_cells,
+                sea_level_m,
+                &mut scratch,
+            );
             round_done((1.0 - SETUP_SHARE) / f64::from(ROUNDS))?;
         }
         let geom = rivers.geom();
@@ -150,6 +158,25 @@ impl TectonicWorld {
     }
 }
 
+/// Reusable buffers for [`restore_means`] across refinement rounds and passes.
+struct RestoreScratch {
+    error: Grid<f32>,
+    merged_error: Vec<f64>,
+    shift_raster: Vec<f32>,
+    shift_merged: Vec<f64>,
+}
+
+impl RestoreScratch {
+    fn new(cw: usize, ch: usize, fw: usize, fh: usize) -> Result<Self, EngineError> {
+        Ok(Self {
+            error: Grid::new(cw, ch, 0.0_f32)?,
+            merged_error: Vec::new(),
+            shift_raster: vec![0.0_f32; fw * fh],
+            shift_merged: Vec::new(),
+        })
+    }
+}
+
 /// Shifts land in `fine` smoothly until its average over every coarse cell matches `coarse`. Cells
 /// that straddle a shore are left alone.
 ///
@@ -160,34 +187,54 @@ fn restore_means(
     coarse: &Grid<f32>,
     coarse_cells: &SphericalD8Geometry,
     sea_level_m: f64,
-) -> Result<(), EngineError> {
+    scratch: &mut RestoreScratch,
+) {
     /// Smooth shifts overlap neighbouring cells, so a second pass is needed.
     const PASSES: u32 = 2;
-    let (w, h) = (2 * coarse.width(), 2 * coarse.height());
+    let (cw, w, h) = (coarse.width(), 2 * coarse.width(), 2 * coarse.height());
     for _ in 0..PASSES {
-        let error = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
-            let cells = [0, 1, 2, 3]
-                .map(|k| fine[fine_cells.cell_at((2 * y + k / 2) * w + 2 * x + k % 2).0]);
-            if cells.iter().any(|&e| e < sea_level_m) {
-                return 0.0;
-            }
-            *coarse.get(x, y) - to_f32(0.25 * cells.iter().sum::<f64>())
-        })?;
-        let merged = coarse_cells.merge(error.as_slice());
-        let error = Grid::from_par_fn(coarse.width(), coarse.height(), |x, y| {
-            to_f32(coarse_cells.interpolate(&merged, y * coarse.width() + x))
-        })?;
-        let shift: Vec<f32> = (0..w * h)
-            .into_par_iter()
-            .map(|i| error.sample_bilinear(lat_deg_for_row(i / w, h), lon_deg_for_col(i % w, w)))
-            .collect();
+        scratch
+            .error
+            .as_mut_slice()
+            .par_chunks_exact_mut(cw)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let cells = [0, 1, 2, 3]
+                        .map(|k| fine[fine_cells.cell_at((2 * y + k / 2) * w + 2 * x + k % 2).0]);
+                    *slot = if cells.iter().any(|&e| e < sea_level_m) {
+                        0.0
+                    } else {
+                        *coarse.get(x, y) - to_f32(0.25 * cells.iter().sum::<f64>())
+                    };
+                }
+            });
+        coarse_cells.merge_into(scratch.error.as_slice(), &mut scratch.merged_error);
+        let merged = &scratch.merged_error;
+        scratch
+            .error
+            .as_mut_slice()
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| *slot = to_f32(coarse_cells.interpolate(merged, i)));
+        let error = &scratch.error;
+        scratch
+            .shift_raster
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let lat = lat_deg_for_row(y, h);
+                for (x, slot) in row.iter_mut().enumerate() {
+                    *slot = error.sample_bilinear(lat, lon_deg_for_col(x, w));
+                }
+            });
+        fine_cells.merge_into(&scratch.shift_raster, &mut scratch.shift_merged);
         fine.par_iter_mut()
-            .zip(fine_cells.merge(&shift))
-            .for_each(|(e, shift)| {
+            .zip(&scratch.shift_merged)
+            .for_each(|(e, &shift)| {
                 if *e >= sea_level_m {
                     *e += shift;
                 }
             });
     }
-    Ok(())
 }

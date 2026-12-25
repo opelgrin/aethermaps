@@ -43,11 +43,11 @@ pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
 pub use sphere::{Rotation, lat_lon_deg};
 
-use boundaries::{Ground, InfluenceField, trace_boundaries};
+use boundaries::{Ground, Influence, InfluenceField, trace_boundaries};
 use crust::{AssembledCrust, OutlineWarp};
 use plates::PlateMap;
 use progress::Progress;
-use provinces::{Column, CrustColumn};
+use provinces::{Column, CrustColumn, MAX_BLOCKS};
 use seafloor::Seafloor;
 use sphere::{SphereMesh, Vec3, weighted_quantile};
 
@@ -122,11 +122,7 @@ impl TectonicWorld {
             params.detail_seed,
             f64::from(params.coastline_detail),
         );
-        let crust = AssembledCrust {
-            cratons: layout.cratons.clone(),
-            rim_offset_rad: layout.rim_offset_rad,
-            warp,
-        };
+        let crust = AssembledCrust::new(layout.cratons.clone(), layout.rim_offset_rad, warp);
         let plates = PlateMap::new(crust, &layout.fragments, layout.plates.clone());
         let segments = trace_boundaries(&plates);
         let column = CrustColumn::new(&layout);
@@ -281,9 +277,14 @@ impl TectonicWorld {
     }
 
     fn sample_untilted(&self, p: Vec3, min_wavelength_rad: f64) -> CrustSample {
-        // Arcs, volcanoes, and ranges get the same ragged outlines as coasts.
-        let ragged = self.plates.crust().warp.refine(p, p, min_wavelength_rad);
-        let effect = self.influence.at(ragged);
+        // Arcs, volcanoes, and ranges get the same ragged outlines as coasts; skip warping when
+        // no boundary or hotspot bump can reach `p`.
+        let effect = if self.influence.has_near(p) {
+            let ragged = self.plates.crust().warp.refine(p, p, min_wavelength_rad);
+            self.influence.at(ragged)
+        } else {
+            Influence::default()
+        };
         let column = crust_column(
             &self.layout,
             &self.plates,
@@ -330,29 +331,43 @@ fn crust_column(
 ) -> Column {
     let crust = plates.crust();
     let mut best = Column::ocean();
-    for (i, fragment) in layout.fragments.iter().enumerate() {
+    let mut rims = [f64::INFINITY; MAX_BLOCKS];
+    let mut check_fragment = |i: usize| {
         if plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
-            continue;
+            return;
         }
-        let q = fragment.rotation.apply_inverse(p);
+        let q = layout.fragments[i].rotation.apply_inverse(p);
         let coarse = crust.warp.coarse(q);
         if crust.margin(i, coarse) < -FINE_WARP_BOUND_RAD {
-            continue;
+            return;
         }
         let refined = crust.warp.refine(q, coarse, min_wavelength_rad);
-        let inside = crust.margin(i, refined);
+        let inside = crust.margin_with_own_rims(i, refined, &mut rims);
         if inside <= 0.0 {
-            continue;
+            return;
         }
         let next = column.continental(
             layout,
             i,
             refined,
+            &rims,
             inside,
             active_margin,
             min_wavelength_rad,
         );
         best = best.stacked_with(next);
+    };
+
+    if let Some(mut mask) = plates.candidate_fragments(p) {
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            check_fragment(i);
+        }
+    } else {
+        for i in 0..layout.fragments.len() {
+            check_fragment(i);
+        }
     }
     best
 }

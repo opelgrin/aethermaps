@@ -2,8 +2,12 @@
 //!
 //! New floor forms hot and shallow where plates separate, then cools and sinks as it moves away.
 
+use rayon::prelude::*;
+
+use crate::grid::to_f32;
+
 use super::boundaries::BoundarySegment;
-use super::sphere::{RADIUS_KM, Vec3, add_scaled, dot, sub};
+use super::sphere::{RADIUS_KM, SphereMesh, Vec3, add_scaled, dot, sample_cube_bilinear, sub};
 
 /// Depth of a spreading ridge (`m`), GDH1 cooling model (Stein & Stein 1992).
 const RIDGE_DEPTH_M: f64 = 2_600.0;
@@ -15,6 +19,10 @@ const OLDEST_FLOOR_MYR: f64 = 180.0;
 const AXIS_AGE_MYR: f64 = 0.4;
 /// Opening speed (`cm/yr`) below which a boundary makes no new floor.
 const SLOWEST_RIDGE_CM_YR: f64 = 0.1;
+/// Quads per cube face for precomputing the smooth sea-floor lift field (~78 km vertex spacing).
+const LIFT_TABLE_N: usize = 128;
+/// Minimum ridge count before building the cubed-sphere lookup table pays off.
+const TABLE_MIN_RIDGES: usize = 8;
 
 /// Piece of spreading ridge.
 #[derive(Debug, Clone, Copy)]
@@ -30,11 +38,13 @@ struct Ridge {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Seafloor {
     ridges: Vec<Ridge>,
+    /// Pre-sampled [`Self::lift_m`] (`m`) at the vertices of `SphereMesh::new(LIFT_TABLE_N)`.
+    lift_table: Vec<f32>,
 }
 
 impl Seafloor {
     pub(super) fn new(segments: &[BoundarySegment]) -> Self {
-        let ridges = segments
+        let ridges: Vec<Ridge> = segments
             .iter()
             .filter(|s| -s.convergence_cm_yr > SLOWEST_RIDGE_CM_YR)
             .map(|s| {
@@ -49,13 +59,28 @@ impl Seafloor {
                 }
             })
             .collect();
-        Self { ridges }
+        let mut seafloor = Self {
+            ridges,
+            lift_table: Vec::new(),
+        };
+        if seafloor.ridges.len() > TABLE_MIN_RIDGES {
+            let mesh = SphereMesh::new(LIFT_TABLE_N);
+            seafloor.lift_table = mesh
+                .vertices
+                .par_iter()
+                .map(|&p| to_f32(lift_for_age_m(seafloor.age_myr(p))))
+                .collect();
+        }
+        seafloor
     }
 
     /// Age of the sea floor (`Myr`).
     ///
     /// A smooth minimum over every ridge, so no point switches from one ridge to another.
     pub(super) fn age_myr(&self, p: Vec3) -> f64 {
+        if self.ridges.is_empty() {
+            return OLDEST_FLOOR_MYR;
+        }
         let mut sum = OLDEST_FLOOR_MYR.powi(-8);
         for ridge in &self.ridges {
             let from_start = sub(p, ridge.start);
@@ -70,7 +95,11 @@ impl Seafloor {
     }
 
     /// Height of the floor above old, cold sea floor (`m`).
+    #[inline]
     pub(super) fn lift_m(&self, p: Vec3) -> f64 {
+        if !self.lift_table.is_empty() {
+            return sample_cube_bilinear(&self.lift_table, LIFT_TABLE_N, p);
+        }
         lift_for_age_m(self.age_myr(p))
     }
 }

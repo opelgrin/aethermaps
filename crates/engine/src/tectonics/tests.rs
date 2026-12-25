@@ -347,3 +347,34 @@ fn out_of_range_controls_are_rejected() {
     );
     assert!(params.validate().is_ok());
 }
+
+#[test]
+fn fragment_bin_index_is_conservative_for_all_archetypes() {
+    let mesh = SphereMesh::new(48);
+    for archetype in Archetype::ALL {
+        let world = generate(archetype.params());
+        let crust = world.plates.crust();
+        for &(p, _) in &mesh.cells() {
+            let mask = world
+                .plates
+                .candidate_fragments(p)
+                .expect("archetypes stay well below 64 fragments");
+            for (i, fragment) in world.layout.fragments.iter().enumerate() {
+                if (mask & (1_u64 << i)) != 0 {
+                    continue;
+                }
+                if world.plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
+                    continue;
+                }
+                let q = fragment.rotation.apply_inverse(p);
+                let coarse = crust.warp.coarse(q);
+                let margin = crust.margin(i, coarse);
+                assert!(
+                    margin < -FINE_WARP_BOUND_RAD,
+                    "{} fragment {i} missed at margin {margin}",
+                    archetype.slug()
+                );
+            }
+        }
+    }
+}

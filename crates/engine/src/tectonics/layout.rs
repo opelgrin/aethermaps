@@ -180,11 +180,7 @@ impl PlateLayout {
                 .collect(),
             crust_fraction,
         );
-        let crust = AssembledCrust {
-            cratons,
-            rim_offset_rad,
-            warp,
-        };
+        let crust = AssembledCrust::new(cratons, rim_offset_rad, warp);
         let shapes = fragment_shapes(&crust, &mesh, &warped, params);
         let moved = drift::drift_fragments(&shapes, &crust, params);
         let (plates, fragments) = plates::lay_out_plates(&moved, &crust, &mesh, params);
