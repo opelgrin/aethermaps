@@ -7,24 +7,17 @@ mod tests;
 
 use rayon::prelude::*;
 
-use crate::erosion::{DrainageNetwork, FlowWindow, SphericalD8Geometry, thermal_talus_pass};
-use crate::grid::{Grid, to_f32};
-use crate::noise::SphericalNoise;
+use crate::grid::to_f32;
 
-use super::super::provinces::CrustSample;
-use super::super::random::Fractal;
-use super::super::sphere::Vec3;
+use super::drainage::{DrainageNetwork, SphericalD8Geometry};
+use super::flow_width::FlowWindow;
+use super::thermal::thermal_talus_pass;
 use coast::OpenWater;
 
 /// Erodibility (`1/Myr`) of the hardest shield rock, for `E = K √A S`.
-const HARD_ROCK_PER_MYR: f64 = 0.02;
+pub(crate) const HARD_ROCK_PER_MYR: f64 = 0.02;
 /// Erodibility of loose sediment (`1/Myr`).
-const SOFT_ROCK_PER_MYR: f64 = 0.8;
-/// Extra erodibility of rock being broken up by active mountain building, per `km` of crust still
-/// being added.
-const FRACTURING_PER_KM: f64 = 0.25;
-/// Spread of hardness between neighbouring rock bodies (natural logarithm of erodibility).
-const ROCK_VARIETY: f64 = 2.2;
+pub(crate) const SOFT_ROCK_PER_MYR: f64 = 0.8;
 /// Steepest average slope the ground can hold across [`SLOPE_REF_M`] before landslides lower it.
 /// Large mountainsides stand less steeply than small ones, so the limit falls as `1/√distance`.
 const STEEPEST_SLOPE: f64 = 0.036;
@@ -33,16 +26,16 @@ const SLOPE_REF_M: f64 = 40_000.0;
 const SLIDE_PASSES: u32 = 4;
 /// One step of river work.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ErosionStep {
+pub(crate) struct ErosionStep {
     /// Level the rivers drain to (`m`).
-    pub(super) sea_level_m: f64,
-    pub(super) duration_myr: f64,
+    pub(crate) sea_level_m: f64,
+    pub(crate) duration_myr: f64,
     /// Whether rivers also build floodplains and fill hollows.
-    pub(super) deposit: bool,
+    pub(crate) deposit: bool,
 }
 
 /// River network of one grid with its rock properties.
-pub(super) struct Rivers {
+pub(crate) struct Rivers {
     geom: SphericalD8Geometry,
     flow: DrainageNetwork,
     /// Erodibility per cell (`1/Myr`).
@@ -58,36 +51,17 @@ pub(super) struct Rivers {
 }
 
 impl Rivers {
-    /// Rivers whose valleys are at least `valley_width_m` apart, or one cell if that is wider.
-    /// `position` gives the cell centers in the generated frame.
-    pub(super) fn new(
-        grid: &Grid<f32>,
-        samples: &[CrustSample],
+    /// Rivers whose valleys are at least `valley_width_m` apart, or one cell if that is wider, in
+    /// rock of the given erodibility (`1/Myr`, per merged cell).
+    pub(crate) fn new(
+        geom: SphericalD8Geometry,
+        erodibility: Vec<f64>,
         valley_width_m: f64,
-        seed: u64,
-        position: impl Fn(usize) -> Vec3 + Sync,
     ) -> Self {
-        let geom = SphericalD8Geometry::from_grid(grid);
         let n = geom.cell_count();
-        let rock_bodies = Fractal {
-            noise: SphericalNoise::new(seed.wrapping_add(0x726f_636b)),
-            wavelength_rad: 0.08,
-            gain: 0.85,
-        };
-        let min_wavelength_rad = 2.0 * std::f64::consts::PI / grid.height() as f64;
-        let hardness = (HARD_ROCK_PER_MYR / SOFT_ROCK_PER_MYR).ln();
-        let erodibility: Vec<f64> = samples
-            .par_iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let variety = rock_bodies.sample(position(i), 0, 8, min_wavelength_rad);
-                let intact = SOFT_ROCK_PER_MYR * (hardness * s.rock_strength).exp();
-                intact * (ROCK_VARIETY * variety).exp() * (1.0 + FRACTURING_PER_KM * s.growing_km)
-            })
-            .collect();
         Self {
             flow: DrainageNetwork::new(n),
-            erodibility: geom.merge(&erodibility),
+            erodibility,
             carved_m: vec![0.0; n],
             open_water: OpenWater::new(&geom),
             geom,
@@ -100,7 +74,7 @@ impl Rivers {
 
     /// Erodes `elevation_m` and returns the net rock removed per raster cell (`m`, negative where
     /// sediment settled).
-    pub(super) fn erode(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+    pub(crate) fn erode(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
         let before_m = self.geom.merge(elevation_m);
         let mut cells_m = before_m.clone();
         let lost_m = self.erode_cells(&mut cells_m, step);
@@ -122,7 +96,7 @@ impl Rivers {
 
     /// Smooths the steps that merged polar cells leave along parallels. Call once, after the last
     /// round of erosion.
-    pub(super) fn blend_merged_cells(&self, elevation_m: &mut [f64]) {
+    pub(crate) fn blend_merged_cells(&self, elevation_m: &mut [f64]) {
         elevation_m.par_iter_mut().enumerate().for_each(|(i, e)| {
             let (cell, merged) = self.geom.cell_at(i);
             if merged > 1 {
@@ -131,12 +105,12 @@ impl Rivers {
         });
     }
 
-    pub(super) const fn geom(&self) -> &SphericalD8Geometry {
+    pub(crate) const fn geom(&self) -> &SphericalD8Geometry {
         &self.geom
     }
 
     /// [`Self::erode`] on merged cells.
-    pub(super) fn erode_cells(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+    pub(crate) fn erode_cells(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
         self.above_sea_m
             .par_iter_mut()
             .zip(&*elevation_m)

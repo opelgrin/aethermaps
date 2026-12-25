@@ -2,9 +2,9 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::SphericalD8Geometry;
 use crate::grid::EARTH_RADIUS_M;
 
+use super::super::drainage::SphericalD8Geometry;
 use super::{ErosionStep, Rivers};
 
 /// Rock (`m`) that waves on a straight ocean coast wear away while a river of `K √A S = K` would

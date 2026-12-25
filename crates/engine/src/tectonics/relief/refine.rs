@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::SphericalD8Geometry;
+use crate::erosion::{ErosionStep, SphericalD8Geometry};
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
@@ -10,7 +10,6 @@ use crate::noise::SphericalNoise;
 use super::super::provinces::CrustSample;
 use super::super::random::Fractal;
 use super::super::{TectonicWorld, cell_center};
-use super::rivers::{ErosionStep, Rivers};
 
 /// Rounds of carving.
 const ROUNDS: u32 = 8;
@@ -58,13 +57,7 @@ impl TectonicWorld {
             .downsample_area_weighted(coarse.width(), coarse.height())?;
         let mut fine = self.roughen(target, &local_relief(coarse, 0.0)?);
 
-        let mut rivers = Rivers::new(
-            fine_base,
-            crust.samples,
-            VALLEY_CELLS * fine_base.dy_m(),
-            self.layout.params.detail_seed,
-            |i| self.globe.apply_inverse(cell_center(i, w, h)),
-        );
+        let mut rivers = self.rivers(fine_base, crust.samples, VALLEY_CELLS * fine_base.dy_m());
         let step = ErosionStep {
             // The large drowned valleys come from the coarser grid.
             sea_level_m,

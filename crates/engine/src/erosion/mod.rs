@@ -18,18 +18,18 @@ mod config;
 mod drainage;
 mod flow_width;
 mod global;
+mod rivers;
 mod thermal;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use brush::apply_erosion_brush;
+pub(crate) use config::ErosionBrushParams;
 pub use config::{
     ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, GlobalErosionConfig,
     GlobalErosionSummary, NoopErosionObserver,
 };
-pub(crate) use config::{ErosionBrushParams, NO_RECEIVER};
-pub(crate) use drainage::{DrainageNetwork, SphericalD8Geometry};
-pub(crate) use flow_width::FlowWindow;
+pub(crate) use drainage::SphericalD8Geometry;
 pub use global::erode_global;
-pub(crate) use thermal::thermal_talus_pass;
+pub(crate) use rivers::{ErosionStep, HARD_ROCK_PER_MYR, Rivers, SOFT_ROCK_PER_MYR};

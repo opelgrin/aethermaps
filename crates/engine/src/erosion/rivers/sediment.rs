@@ -1,7 +1,6 @@
 //! Sediment on its way to the sea: banks, river beds, and floodplains.
 
-use crate::erosion::NO_RECEIVER;
-
+use super::super::config::NO_RECEIVER;
 use super::{ErosionStep, Rivers};
 
 /// How readily rivers drop their load (dimensionless `G` of Davy & Lague 2009).

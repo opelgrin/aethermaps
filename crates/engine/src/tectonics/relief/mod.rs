@@ -11,13 +11,14 @@
 
 mod diffusion;
 mod refine;
-mod rivers;
+mod rock;
 #[cfg(test)]
 mod tests;
 
 use rayon::prelude::*;
 
 use crate::d8::d8_neighbor_indices;
+use crate::erosion::ErosionStep;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::math::smoothstep;
@@ -31,7 +32,6 @@ use super::sphere::{km_to_rad, weighted_quantile};
 use super::{LAND_M_PER_KM, TectonicWorld, cell_center};
 use diffusion::Sphere;
 use refine::FineCrust;
-use rivers::{ErosionStep, Rivers};
 
 /// Height of the history grid (`2048 x 1024`, cells of about 20 km). Rivers lie at least a few
 /// cells apart, so coarser cells fill plains with ridges and valleys much wider than real ones.
@@ -196,10 +196,7 @@ impl TectonicWorld {
         progress: &mut Progress<'_>,
     ) -> Result<Surface, EngineError> {
         let sphere = Sphere::new(base);
-        let mut rivers = Rivers::new(base, samples, 0.0, self.layout.params.detail_seed, |i| {
-            self.globe
-                .apply_inverse(cell_center(i, base.width(), base.height()))
-        });
+        let mut rivers = self.rivers(base, samples, 0.0);
         let cell_rad = std::f64::consts::PI / base.height() as f64;
         let inherited = Fractal {
             noise: SphericalNoise::new(self.layout.params.detail_seed.wrapping_add(0x696e_6865)),

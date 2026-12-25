@@ -1,7 +1,7 @@
 //! Invariants of rivers and the sediment they carry.
 
-use super::super::super::{Archetype, TectonicWorld};
 use super::*;
+use crate::grid::Grid;
 
 const H: usize = 64;
 const STEP: ErosionStep = ErosionStep {
@@ -17,16 +17,9 @@ fn rivers() -> Rivers {
 
 /// [`rivers`] on `2h x h` cells.
 fn rivers_on(h: usize) -> Rivers {
-    let world = TectonicWorld::generate(&Archetype::Dispersed.params()).expect("valid parameters");
-    let soft = CrustSample {
-        growing_km: 0.0,
-        rock_strength: 0.0,
-        ..world.sample([1.0, 0.0, 0.0], 0.1)
-    };
-    let grid = Grid::new(2 * h, h, 0.0_f32).expect("valid dimensions");
-    let mut rivers = Rivers::new(&grid, &vec![soft; grid.len()], 0.0, 1, |_| [1.0, 0.0, 0.0]);
-    rivers.erodibility.fill(SOFT_ROCK_PER_MYR);
-    rivers
+    let geom = SphericalD8Geometry::from_grid(&Grid::new(2 * h, h, 0.0_f32).expect("grid"));
+    let rock = vec![SOFT_ROCK_PER_MYR; geom.cell_count()];
+    Rivers::new(geom, rock, 0.0)
 }
 
 /// A continent on one side of the globe that rises towards its middle, with uneven ground.
