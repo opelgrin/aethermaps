@@ -3,7 +3,6 @@ import * as Tabs from "@radix-ui/react-tabs";
 import {
   ChevronDown,
   ChevronUp,
-  Dices,
   FolderOpen,
   Globe,
   ImageUp,
@@ -42,10 +41,11 @@ import { BuildProgressFooter } from "./new-world/BuildProgressFooter";
 import { renderElevationPreview } from "./new-world/elevationPreview";
 import type { PreviewStats } from "./new-world/elevationPreview";
 import { labelRuggedness, labelShelfWidth } from "./new-world/labels";
+import { parseSeed, SEED_ERROR } from "./new-world/seed";
+import { SeedField } from "./new-world/SeedField";
 import { TectonicPanel } from "./new-world/TectonicPanel";
 import { TectonicPreview } from "./new-world/TectonicPreview";
-import { INITIAL_TECTONIC_PARAMS, tectonicParamsOf } from "./new-world/tectonics";
-import type { TectonicForm } from "./new-world/tectonics";
+import { INITIAL_TECTONIC_FORM, tectonicParamsOf } from "./new-world/tectonics";
 import { ModalDialog } from "./ui/ModalDialog";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
@@ -315,11 +315,7 @@ export function NewWorldModal({
   );
   const [showMoreCustom, setShowMoreCustom] = useState(false);
 
-  const [tectonicForm, setTectonicForm] = useState<TectonicForm>({
-    archetype: "earth_like",
-    params: INITIAL_TECTONIC_PARAMS,
-    seedText: String(INITIAL_TECTONIC_PARAMS.layout_seed),
-  });
+  const [tectonicForm, setTectonicForm] = useState(INITIAL_TECTONIC_FORM);
   const tectonicParams = useMemo(() => tectonicParamsOf(tectonicForm), [tectonicForm]);
 
   // Procedural live preview state
@@ -392,12 +388,12 @@ export function NewWorldModal({
   // Fetch debounced low-res preview from Rust whenever procedural parameters or seed change
   useEffect(() => {
     if (!open || tab !== "procedural" || !onPreviewTerrain) return;
-    const parsedSeed = Number.parseInt(seedText, 10);
-    if (!Number.isFinite(parsedSeed) || parsedSeed < 0) return;
+    const seed = parseSeed(seedText);
+    if (seed === null) return;
 
     const reqId = ++previewReqIdRef.current;
     const req: TerrainPreviewRequest = {
-      ...terrainForArchetype(archetype, parsedSeed, customParams, "Preview"),
+      ...terrainForArchetype(archetype, seed, customParams, "Preview"),
       width: 256,
       height: 128,
     };
@@ -534,18 +530,18 @@ export function NewWorldModal({
         await onCreateWorld({ ...common, mode: "blank_ocean", depth_m: blankDepthM }, options);
       } else if (tab === "tectonic") {
         if (!tectonicParams) {
-          setLocalError("The seed must be a non-negative whole number.");
+          setLocalError(SEED_ERROR);
           return;
         }
         await onCreateWorld({ ...common, mode: "tectonic", tectonics: tectonicParams }, options);
       } else if (tab === "procedural") {
-        const parsedSeed = Number.parseInt(seedText, 10);
-        if (!Number.isFinite(parsedSeed) || parsedSeed < 0) {
-          setLocalError("Seed must be a non-negative integer.");
+        const seed = parseSeed(seedText);
+        if (seed === null) {
+          setLocalError(SEED_ERROR);
           return;
         }
         await onCreateWorld(
-          { ...common, ...terrainForArchetype(archetype, parsedSeed, customParams, resolvedName) },
+          { ...common, ...terrainForArchetype(archetype, seed, customParams, resolvedName) },
           options,
         );
       } else {
@@ -737,27 +733,7 @@ export function NewWorldModal({
                     </div>
                   </div>
 
-                  <div>
-                    <label className="mb-1 block text-[11px] text-ink-muted">
-                      Deterministic Seed
-                    </label>
-                    <div className="flex gap-1.5">
-                      <input
-                        type="number"
-                        value={seedText}
-                        onChange={(e) => setSeedText(e.target.value)}
-                        className="w-full rounded-sm border border-line-strong bg-sunken px-2.5 py-1.5 font-mono text-ink focus:border-brass focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        title="Randomize seed"
-                        onClick={() => setSeedText(String(Math.floor(Math.random() * 999_999) + 1))}
-                        className="rounded-sm border border-line-strong bg-panel px-2.5 text-ink-muted transition hover:bg-hover hover:text-ink"
-                      >
-                        <Dices className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                  <SeedField id="procedural-seed" text={seedText} onChange={setSeedText} />
 
                   {archetype === "custom" && (
                     <div

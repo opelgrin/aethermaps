@@ -4,12 +4,8 @@ import { TECTONIC_ARCHETYPES } from "../../bridge";
 import type { LayoutPreview } from "../../bridge";
 import { BOUNDARY_COLORS, PLATE_COLORS, PROVINCE_COLORS } from "../../lib/palette.generated";
 import { classViewPixels, provincesOnLand } from "./layoutPreview";
-import {
-  applyArchetype,
-  INITIAL_TECTONIC_PARAMS,
-  parseSeed,
-  tectonicParamsOf,
-} from "./tectonics";
+import { parseSeed } from "./seed";
+import { applyArchetype, INITIAL_TECTONIC_FORM, tectonicParamsOf } from "./tectonics";
 
 /** Land everywhere except in the first column. */
 function layout(): LayoutPreview {
@@ -52,24 +48,21 @@ describe("layout preview", () => {
 });
 
 describe("tectonic form", () => {
-  it("keeps seeds and globe orientation when the archetype changes", () => {
-    const turned = { ...INITIAL_TECTONIC_PARAMS, layout_seed: 9, globe_tilt_deg: 40 };
+  it("keeps the globe orientation when the archetype changes", () => {
+    const turned = { ...INITIAL_TECTONIC_FORM.params, globe_tilt_deg: 40 };
     expect(applyArchetype("oceanic", turned)).toEqual({
       ...TECTONIC_ARCHETYPES.oceanic,
-      layout_seed: 9,
-      detail_seed: 1,
       globe_tilt_deg: 40,
     });
   });
 
   it("uses the one seed for both layout and detail", () => {
-    const form = { archetype: "earth_like", params: INITIAL_TECTONIC_PARAMS } as const;
-    expect(tectonicParamsOf({ ...form, seedText: "7" })).toEqual({
-      ...INITIAL_TECTONIC_PARAMS,
+    expect(tectonicParamsOf({ ...INITIAL_TECTONIC_FORM, seedText: "7" })).toEqual({
+      ...INITIAL_TECTONIC_FORM.params,
       layout_seed: 7,
       detail_seed: 7,
     });
-    expect(tectonicParamsOf({ ...form, seedText: "x" })).toBeNull();
+    expect(tectonicParamsOf({ ...INITIAL_TECTONIC_FORM, seedText: "x" })).toBeNull();
   });
 
   it("accepts only whole numbers that survive JSON", () => {

@@ -1,10 +1,11 @@
-import { Dices, RotateCcw } from "lucide-react";
+import { RotateCcw } from "lucide-react";
 
 import { TECTONIC_BOUNDS } from "../../bridge";
 import type { TectonicArchetype, TectonicControls } from "../../bridge";
 import { StudioSlider } from "../ui/StudioSlider";
 import { labelRuggedness, labelShelfWidth } from "./labels";
-import { applyArchetype, ARCHETYPE_INFO, labelActivity, parseSeed, randomSeed } from "./tectonics";
+import { SeedField } from "./SeedField";
+import { applyArchetype, ARCHETYPE_INFO, labelActivity } from "./tectonics";
 import type { TectonicForm } from "./tectonics";
 
 interface TectonicPanelProps {
@@ -63,7 +64,11 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
         </div>
       </div>
 
-      <SeedField text={form.seedText} onChange={(seedText) => onChange({ ...form, seedText })} />
+      <SeedField
+        id="tectonic-seed"
+        text={form.seedText}
+        onChange={(seedText) => onChange({ ...form, seedText })}
+      />
 
       <div className="flex flex-col gap-2.5 rounded-sm border border-line bg-sunken/60 p-2.5">
         <div className="flex h-5 items-center justify-between">
@@ -113,40 +118,4 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
 function formatLongitude(deg: number): string {
   if (deg === 0 || Math.abs(deg) === 180) return `${Math.abs(deg)}°`;
   return `${Math.abs(deg)}°${deg < 0 ? "W" : "E"}`;
-}
-
-interface SeedFieldProps {
-  text: string;
-  onChange: (text: string) => void;
-}
-
-function SeedField({ text, onChange }: SeedFieldProps) {
-  return (
-    <div>
-      <label htmlFor="tectonic-seed" className="mb-1 block text-[11px] text-ink-muted">
-        Seed
-      </label>
-      <div className="flex gap-1.5">
-        <input
-          id="tectonic-seed"
-          type="text"
-          inputMode="numeric"
-          data-testid="tectonic-seed"
-          value={text}
-          aria-invalid={parseSeed(text) === null}
-          onChange={(e) => onChange(e.target.value)}
-          className="w-full min-w-0 rounded-sm border border-line-strong bg-sunken px-2.5 py-1.5 font-mono text-ink focus:border-brass focus:outline-none aria-invalid:border-danger"
-        />
-        <button
-          type="button"
-          title="Randomize seed"
-          aria-label="Randomize seed"
-          onClick={() => onChange(String(randomSeed()))}
-          className="rounded-sm border border-line-strong bg-panel px-2.5 text-ink-muted transition hover:bg-hover hover:text-ink"
-        >
-          <Dices className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </div>
-  );
 }

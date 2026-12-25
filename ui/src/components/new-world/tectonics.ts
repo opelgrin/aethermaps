@@ -1,5 +1,6 @@
 import { TECTONIC_ARCHETYPES } from "../../bridge";
-import type { TectonicArchetype, TectonicParams } from "../../bridge";
+import type { TectonicArchetype, TectonicControls, TectonicParams } from "../../bridge";
+import { parseSeed } from "./seed";
 
 export const ARCHETYPE_INFO: readonly { id: TectonicArchetype; label: string; desc: string }[] = [
   { id: "earth_like", label: "Earth-like", desc: "Separate continents, a few of them colliding" },
@@ -10,30 +11,16 @@ export const ARCHETYPE_INFO: readonly { id: TectonicArchetype; label: string; de
   { id: "oceanic", label: "Oceanic", desc: "Small lands, island arcs and volcanic chains" },
 ];
 
-/** Applies an archetype but keeps the user's seeds and globe orientation. */
-export function applyArchetype(id: TectonicArchetype, current: TectonicParams): TectonicParams {
+/** Controls of an archetype with the user's globe orientation. */
+export function applyArchetype(
+  id: TectonicArchetype,
+  current: TectonicControls,
+): TectonicControls {
   return {
-    ...current,
     ...TECTONIC_ARCHETYPES[id],
     globe_tilt_deg: current.globe_tilt_deg,
     globe_tilt_lon_deg: current.globe_tilt_lon_deg,
   };
-}
-
-export const INITIAL_TECTONIC_PARAMS: TectonicParams = {
-  ...TECTONIC_ARCHETYPES.earth_like,
-  layout_seed: 1,
-  detail_seed: 1,
-};
-
-/** Seeds are `u64` in the engine but travel as JSON numbers. */
-export function parseSeed(text: string): number | null {
-  const seed = /^\d+$/.test(text.trim()) ? Number(text.trim()) : Number.NaN;
-  return Number.isSafeInteger(seed) ? seed : null;
-}
-
-export function randomSeed(): number {
-  return Math.floor(Math.random() * 999_999) + 1;
 }
 
 export function labelActivity(v: number): string {
@@ -46,10 +33,15 @@ export function labelActivity(v: number): string {
 
 export interface TectonicForm {
   archetype: TectonicArchetype;
-  /** Seeds here are ignored in favour of `seedText`. */
-  params: TectonicParams;
+  params: TectonicControls;
   seedText: string;
 }
+
+export const INITIAL_TECTONIC_FORM: TectonicForm = {
+  archetype: "earth_like",
+  params: TECTONIC_ARCHETYPES.earth_like,
+  seedText: "1",
+};
 
 /**
  * Generator parameters for the form, or `null` while the seed is not a valid number. The engine can
