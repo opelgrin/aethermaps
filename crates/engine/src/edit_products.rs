@@ -15,7 +15,6 @@ use rayon::prelude::*;
 
 use crate::classification::{
     ClassificationMaps, SeasonalStats, classify_biome_from_stats, classify_koppen_from_stats,
-    is_summer_month,
 };
 use crate::climate::{MONTHS_PER_YEAR, SimClimate};
 use crate::climate_25d::moisture::{
@@ -442,7 +441,7 @@ impl CellEvaluator<'_> {
                 &self.orographic,
             );
             row.keep_month(m, x, temp_c, precip_mm);
-            stats.push_month(temp_c, precip_mm, is_summer_month(m, cell.lat_deg));
+            stats.push_month(m, temp_c, precip_mm);
 
             let precip_mm = f64::from(precip_mm).max(0.0);
             let pet_mm = oudin_pet_month_mm(f64::from(temp_c), radiation);
@@ -512,8 +511,8 @@ mod tests {
                 continue;
             }
             land_cells += 1;
-            let koppen = classify_koppen(&temps, &precips, lat_deg);
-            let biome = classify_biome(koppen, &temps, &precips, lat_deg, elev_m);
+            let koppen = classify_koppen(&temps, &precips);
+            let biome = classify_biome(koppen, &temps, &precips, elev_m);
             assert_eq!(*class.koppen.get(x, y), koppen.id());
             assert_eq!(*class.zone.get(x, y), koppen.zone().id());
             assert_eq!(*class.biome.get(x, y), biome.id());
