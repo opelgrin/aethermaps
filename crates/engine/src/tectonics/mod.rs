@@ -44,7 +44,7 @@ pub use provinces::{CrustSample, Province};
 pub use relief::ReliefMaps;
 pub use sphere::Rotation;
 
-use boundaries::{InfluenceField, trace_boundaries};
+use boundaries::{Ground, InfluenceField, trace_boundaries};
 use crust::{OutlineWarp, fragment_margin};
 use plates::PlateMap;
 use progress::Progress;
@@ -156,7 +156,13 @@ impl TectonicWorld {
             &world.plates,
             &world.seafloor,
             params.layout_seed,
-            |p| world.crust_column(p, 0.0, 0.03).continental(),
+            |p| {
+                let column = world.crust_column(p, 0.0, 0.03);
+                Ground {
+                    continental: column.continental(),
+                    softness: column.softness(),
+                }
+            },
         );
         world.sea_level_crust_km = world.solve_sea_level(f64::from(params.ocean_fraction));
         world

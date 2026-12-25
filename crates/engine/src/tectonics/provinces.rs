@@ -62,6 +62,17 @@ const FAULT_VALLEY_KM: f64 = 3.0;
 /// Share of present mountain crust that is still being added while the relief forms.
 const GROWING_SHARE: f64 = 0.6;
 
+/// How easily a range slides forward over flat platform crust (`0.0..=1.0`).
+const PLATFORM_SOFTNESS: f64 = 0.45;
+/// Softness added by a deep basin: thick sediment lets the crust above it slide far.
+const BASIN_SOFTNESS: f64 = 0.55;
+/// Sag at which a basin is full of soft sediment (`km`).
+const SOFT_BASIN_KM: f64 = 3.0;
+/// Softness added by the sediment piled up along a continental edge.
+const MARGIN_SOFTNESS: f64 = 0.4;
+/// Softness lost where cold, rigid shield lies bare.
+const SHIELD_STIFFNESS: f64 = 0.75;
+
 /// Upper bound on the blocks of one fragment, set by the `craton_count` range.
 const MAX_BLOCKS: usize = 32;
 
@@ -409,6 +420,15 @@ impl Column {
         self.continental
     }
 
+    /// How easily a range slides forward over this crust: `0.0` = bare shield that grips it,
+    /// `1.0` = thick, weak sediment.
+    pub(super) fn softness(&self) -> f64 {
+        let basin = (self.interior.sag / SOFT_BASIN_KM).min(1.0);
+        (PLATFORM_SOFTNESS + BASIN_SOFTNESS * basin + MARGIN_SOFTNESS * (1.0 - self.inland)
+            - SHIELD_STIFFNESS * self.interior.shield)
+            .clamp(0.0, 1.0)
+    }
+
     /// Combines overlapping crust. The thicker column decides the history, while every quantity
     /// that shapes the thickness is the larger of the two and so has no step where they swap.
     pub(super) const fn stacked_with(self, other: Self) -> Self {
@@ -464,5 +484,32 @@ fn classify(
         Province::ContinentalMargin
     } else {
         Province::Platform
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sediment_softens_crust_and_shields_stiffen_it() {
+        let softness = |shield: f64, sag: f64, inland: f64| {
+            let interior = Interior {
+                shield,
+                sag,
+                ..Interior::default()
+            };
+            Column {
+                continental: 1.0,
+                inland,
+                interior,
+                ..Column::ocean()
+            }
+            .softness()
+        };
+        let platform = softness(0.0, 0.0, 1.0);
+        assert!(softness(1.0, 0.0, 1.0) < platform);
+        assert!(softness(0.0, 3.0, 1.0) > platform);
+        assert!(softness(0.0, 0.0, 0.0) > platform);
     }
 }

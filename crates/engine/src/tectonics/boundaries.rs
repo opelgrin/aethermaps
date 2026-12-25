@@ -255,9 +255,51 @@ const fn profile(offset_km: f64, reach_km: f64, effect: Effect) -> Profile {
 const ACTIVE_MARGIN: Profile = profile(100.0, 700.0, Effect::ActiveMargin);
 const TRENCH: Profile = profile(-60.0, 130.0, Effect::Trench);
 const FAULT: Profile = profile(0.0, 110.0, Effect::Fault);
-const COLLISION: Profile = profile(40.0, 420.0, Effect::Collision);
 const COLLISION_PLATEAU: Profile = profile(520.0, 750.0, Effect::Plateau);
-const COLLISION_FORELAND: Profile = profile(-480.0, 380.0, Effect::Foreland);
+
+/// Crust as boundaries find it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ground {
+    /// How continental the crust is (`0.0..=1.0`).
+    pub(super) continental: f64,
+    /// How easily a range slides forward over it (`0.0..=1.0`).
+    pub(super) softness: f64,
+}
+
+/// Range where two continents press together, and the lowland in front of it, with their amounts.
+///
+/// Crust scraped off the lower plate piles up like snow before a plough. Over weak sediment the
+/// pile slides far and stays low; rigid crust grips it and keeps it narrow and steep (critical
+/// wedges, Davis et al. 1983). Its inner edge stays in place and the same amount of crust is
+/// spread over the whole belt. `softness` describes the crust ahead, `closing` the closing rate.
+fn collision_belt(pressing: f64, closing: f64, softness: f64) -> [(Profile, f64); 2] {
+    const CENTER_KM: f64 = 40.0;
+    const REACH_KM: f64 = 420.0;
+    const LOWLAND_CENTER_KM: f64 = -480.0;
+    const LOWLAND_REACH_KM: f64 = 380.0;
+    /// Growth in half-width over crust that grips fully, and over the softest crust (`km`).
+    const RIGID_GROWTH_KM: f64 = -90.0;
+    const SOFT_GROWTH_KM: f64 = 210.0;
+    /// Share of the growth that does not depend on how fast the plates close.
+    const STEADY_SHARE: f64 = 0.6;
+    let growth_km = (RIGID_GROWTH_KM + (SOFT_GROWTH_KM - RIGID_GROWTH_KM) * softness)
+        * (STEADY_SHARE + (1.0 - STEADY_SHARE) * closing);
+    let reach_km = REACH_KM + growth_km;
+    [
+        (
+            profile(CENTER_KM - growth_km, reach_km, Effect::Collision),
+            pressing * (REACH_KM / reach_km),
+        ),
+        (
+            profile(
+                LOWLAND_CENTER_KM - 2.0 * growth_km,
+                LOWLAND_REACH_KM,
+                Effect::Foreland,
+            ),
+            pressing,
+        ),
+    ]
+}
 
 /// Shape of the arc above a sinking plate.
 ///
@@ -325,8 +367,8 @@ impl Subduction {
 }
 
 impl InfluenceField {
-    /// Collects the bumps of every boundary and hotspot. `is_continent` tells how continental the
-    /// crust is at a point (`0..=1`).
+    /// Collects the bumps of every boundary and hotspot. `ground` describes the crust at
+    /// a point before boundaries act on it.
     pub(super) fn new(
         segments: &[BoundarySegment],
         plates: &[Plate],
@@ -334,16 +376,16 @@ impl InfluenceField {
         map: &PlateMap,
         seafloor: &Seafloor,
         layout_seed: u64,
-        is_continent: impl Fn(Vec3) -> f64 + Sync,
+        ground: impl Fn(Vec3) -> Ground + Sync,
     ) -> Self {
         let mut bumps: Vec<Bump> = segments
             .par_iter()
             .flat_map_iter(|s| {
                 let trench = Subduction::new(s, plates, layout_seed, seafloor);
-                segment_bumps(s, &trench, layout_seed, &is_continent)
+                segment_bumps(s, &trench, layout_seed, &ground)
             })
             .collect();
-        bumps.extend(arc_volcanoes(segments, layout_seed, &is_continent, |s| {
+        bumps.extend(arc_volcanoes(segments, layout_seed, &ground, |s| {
             Subduction::new(s, plates, layout_seed, seafloor)
         }));
         for (i, hotspot) in hotspots.iter().enumerate() {
@@ -477,42 +519,40 @@ fn segment_bumps(
     s: &BoundarySegment,
     trench: &Subduction,
     seed: u64,
-    is_continent: &impl Fn(Vec3) -> f64,
+    ground: &impl Fn(Vec3) -> Ground,
 ) -> Vec<Bump> {
     let strength = closing_strength(s.convergence_cm_yr);
     let middle = s.middle();
-    let probe = |km: f64| is_continent(walk(middle, trench.normal, km_to_rad(km)));
-    let (over, under) = (probe(200.0), probe(-200.0));
+    let probe = |km: f64| ground(walk(middle, trench.normal, km_to_rad(km)));
+    let (over, under) = (probe(200.0).continental, probe(-200.0).continental);
     let pressing = strength * under * over;
     let maturity = arc_maturity(middle, seed);
+    // Crust that the front of the range is about to ride over.
+    let softness = f64::midpoint(probe(-250.0).softness, probe(-450.0).softness);
 
-    [
-        (FAULT, sliding_strength(s)),
-        (COLLISION, pressing),
-        (COLLISION_PLATEAU, pressing),
-        (COLLISION_FORELAND, pressing),
-    ]
-    .into_iter()
-    .chain(trench.effects(strength * (1.0 - under), maturity, over))
-    .filter(|&(_, amount)| amount > 1.0e-4)
-    .map(|(p, amount)| {
-        let reach_rad = km_to_rad(p.reach_km);
-        Bump {
-            center: walk(middle, trench.normal, km_to_rad(p.offset_km)),
-            reach_rad,
-            // Integrating the bump along a straight boundary gives `reach * 32 / 35`.
-            weight: amount * s.length_rad() / (reach_rad * 32.0 / 35.0),
-            effect: p.effect,
-        }
-    })
-    .collect()
+    [(FAULT, sliding_strength(s)), (COLLISION_PLATEAU, pressing)]
+        .into_iter()
+        .chain(collision_belt(pressing, strength, softness))
+        .chain(trench.effects(strength * (1.0 - under), maturity, over))
+        .filter(|&(_, amount)| amount > 1.0e-4)
+        .map(|(p, amount)| {
+            let reach_rad = km_to_rad(p.reach_km);
+            Bump {
+                center: walk(middle, trench.normal, km_to_rad(p.offset_km)),
+                reach_rad,
+                // Integrating the bump along a straight boundary gives `reach * 32 / 35`.
+                weight: amount * s.length_rad() / (reach_rad * 32.0 / 35.0),
+                effect: p.effect,
+            }
+        })
+        .collect()
 }
 
 /// Scatters separate volcanoes along arcs, so island arcs are chains instead of walls.
 fn arc_volcanoes(
     segments: &[BoundarySegment],
     seed: u64,
-    is_continent: &impl Fn(Vec3) -> f64,
+    ground: &impl Fn(Vec3) -> Ground,
     subduction: impl Fn(&BoundarySegment) -> Subduction,
 ) -> Vec<Bump> {
     /// Mean spacing of volcanic centers along strike (`rad`).
@@ -533,7 +573,7 @@ fn arc_volcanoes(
             trench.normal,
             km_to_rad(trench.arc_km + across_km),
         );
-        let under = is_continent(walk(s.middle(), trench.normal, km_to_rad(-200.0)));
+        let under = ground(walk(s.middle(), trench.normal, km_to_rad(-200.0))).continental;
         let maturity = arc_maturity(s.middle(), seed);
         let weight = closing_strength(s.convergence_cm_yr) * (1.0 - under) * maturity * size * 1.8;
         if weight > 0.05 {
@@ -644,6 +684,30 @@ mod tests {
         let (_, young) = coast_beside_trench(3.0, &ridge);
         let (_, old) = coast_beside_trench(3.0, &Seafloor::new(&[]));
         assert!(young > old + 100.0, "{young} km against {old} km");
+    }
+
+    #[test]
+    fn soft_crust_ahead_widens_a_collision_belt_without_adding_crust() {
+        let belt = |softness: f64, closing: f64| {
+            let [(range, amount), (lowland, _)] = collision_belt(1.0, closing, softness);
+            let front_km = range.offset_km - range.reach_km;
+            let inner_km = range.offset_km + range.reach_km;
+            let crust = amount * range.reach_km;
+            (front_km, inner_km, crust, lowland.offset_km - front_km)
+        };
+        let rigid = belt(0.0, 1.0);
+        let soft = belt(1.0, 1.0);
+        let fast = belt(1.0, 1.4);
+        assert!(soft.0 < rigid.0 - 400.0, "{} against {}", soft.0, rigid.0);
+        assert!(fast.0 < soft.0 - 40.0, "{} against {}", fast.0, soft.0);
+        for other in [soft, fast] {
+            assert!((other.1 - rigid.1).abs() < 1.0e-9, "the inner edge moved");
+            assert!((other.2 - rigid.2).abs() < 1.0e-9, "crust was added");
+            assert!(
+                (other.3 - rigid.3).abs() < 1.0e-9,
+                "the lowland fell behind"
+            );
+        }
     }
 
     #[test]
