@@ -4,7 +4,12 @@ import { TECTONIC_ARCHETYPES } from "../../bridge";
 import type { LayoutPreview } from "../../bridge";
 import { BOUNDARY_COLORS, PLATE_COLORS, PROVINCE_COLORS } from "../../lib/palette.generated";
 import { classViewPixels, provincesOnLand } from "./layoutPreview";
-import { applyArchetype, INITIAL_TECTONIC_PARAMS, parseSeed } from "./tectonics";
+import {
+  applyArchetype,
+  INITIAL_TECTONIC_PARAMS,
+  parseSeed,
+  tectonicParamsOf,
+} from "./tectonics";
 
 /** Land everywhere except in the first column. */
 function layout(): LayoutPreview {
@@ -55,6 +60,16 @@ describe("tectonic form", () => {
       detail_seed: 1,
       globe_tilt_deg: 40,
     });
+  });
+
+  it("uses the one seed for both layout and detail", () => {
+    const form = { archetype: "earth_like", params: INITIAL_TECTONIC_PARAMS } as const;
+    expect(tectonicParamsOf({ ...form, seedText: "7" })).toEqual({
+      ...INITIAL_TECTONIC_PARAMS,
+      layout_seed: 7,
+      detail_seed: 7,
+    });
+    expect(tectonicParamsOf({ ...form, seedText: "x" })).toBeNull();
   });
 
   it("accepts only whole numbers that survive JSON", () => {

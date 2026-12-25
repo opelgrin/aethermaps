@@ -46,16 +46,16 @@ export function labelActivity(v: number): string {
 
 export interface TectonicForm {
   archetype: TectonicArchetype;
-  /** Seeds here are ignored in favour of the text fields below. */
+  /** Seeds here are ignored in favour of `seedText`. */
   params: TectonicParams;
-  layoutSeedText: string;
-  detailSeedText: string;
+  seedText: string;
 }
 
-/** Generator parameters for the form, or `null` while a seed is not a valid number. */
+/**
+ * Generator parameters for the form, or `null` while the seed is not a valid number. The engine can
+ * vary terrain detail apart from the layout; one seed for both keeps the form simple.
+ */
 export function tectonicParamsOf(form: TectonicForm): TectonicParams | null {
-  const layout_seed = parseSeed(form.layoutSeedText);
-  const detail_seed = parseSeed(form.detailSeedText);
-  if (layout_seed === null || detail_seed === null) return null;
-  return { ...form.params, layout_seed, detail_seed };
+  const seed = parseSeed(form.seedText);
+  return seed === null ? null : { ...form.params, layout_seed: seed, detail_seed: seed };
 }

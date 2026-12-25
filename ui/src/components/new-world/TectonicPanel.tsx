@@ -63,22 +63,7 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
-        <SeedField
-          label="Layout Seed"
-          hint="Plates and continents"
-          testId="layout-seed"
-          text={form.layoutSeedText}
-          onChange={(layoutSeedText) => onChange({ ...form, layoutSeedText })}
-        />
-        <SeedField
-          label="Detail Seed"
-          hint="Coasts and terrain detail"
-          testId="detail-seed"
-          text={form.detailSeedText}
-          onChange={(detailSeedText) => onChange({ ...form, detailSeedText })}
-        />
-      </div>
+      <SeedField text={form.seedText} onChange={(seedText) => onChange({ ...form, seedText })} />
 
       <div className="flex flex-col gap-2.5 rounded-sm border border-line bg-sunken/60 p-2.5">
         <div className="flex h-5 items-center justify-between">
@@ -131,25 +116,22 @@ function formatLongitude(deg: number): string {
 }
 
 interface SeedFieldProps {
-  label: string;
-  hint: string;
-  testId: string;
   text: string;
   onChange: (text: string) => void;
 }
 
-function SeedField({ label, hint, testId, text, onChange }: SeedFieldProps) {
+function SeedField({ text, onChange }: SeedFieldProps) {
   return (
     <div>
-      <label htmlFor={testId} className="mb-1 block text-[11px] text-ink-muted">
-        {label} <span className="text-ink-subtle">· {hint}</span>
+      <label htmlFor="tectonic-seed" className="mb-1 block text-[11px] text-ink-muted">
+        Seed
       </label>
       <div className="flex gap-1.5">
         <input
-          id={testId}
+          id="tectonic-seed"
           type="text"
           inputMode="numeric"
-          data-testid={testId}
+          data-testid="tectonic-seed"
           value={text}
           aria-invalid={parseSeed(text) === null}
           onChange={(e) => onChange(e.target.value)}
@@ -157,8 +139,8 @@ function SeedField({ label, hint, testId, text, onChange }: SeedFieldProps) {
         />
         <button
           type="button"
-          title={`Randomize ${label.toLowerCase()}`}
-          aria-label={`Randomize ${label.toLowerCase()}`}
+          title="Randomize seed"
+          aria-label="Randomize seed"
           onClick={() => onChange(String(randomSeed()))}
           className="rounded-sm border border-line-strong bg-panel px-2.5 text-ink-muted transition hover:bg-hover hover:text-ink"
         >

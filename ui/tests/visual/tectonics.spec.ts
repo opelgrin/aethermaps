@@ -52,9 +52,9 @@ test.describe("Plate tectonic worlds", () => {
     await expect(page.getByTestId("tectonic-preview-status")).toHaveText("88% ocean");
     await expect(page.getByTestId("tectonic-reset")).toHaveCount(0);
 
-    await page.getByTestId("layout-seed").fill("not a seed");
+    await page.getByTestId("tectonic-seed").fill("not a seed");
     await page.getByTestId("create-world-submit-btn").click();
-    await expect(page.getByText("Seeds must be non-negative whole numbers.")).toBeVisible();
+    await expect(page.getByText("The seed must be a non-negative whole number.")).toBeVisible();
   });
 
   test("shows named stages and cancels without touching the open project", async ({ page }) => {

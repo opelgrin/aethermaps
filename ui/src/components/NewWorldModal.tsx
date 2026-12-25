@@ -318,8 +318,7 @@ export function NewWorldModal({
   const [tectonicForm, setTectonicForm] = useState<TectonicForm>({
     archetype: "earth_like",
     params: INITIAL_TECTONIC_PARAMS,
-    layoutSeedText: String(INITIAL_TECTONIC_PARAMS.layout_seed),
-    detailSeedText: String(INITIAL_TECTONIC_PARAMS.detail_seed),
+    seedText: String(INITIAL_TECTONIC_PARAMS.layout_seed),
   });
   const tectonicParams = useMemo(() => tectonicParamsOf(tectonicForm), [tectonicForm]);
 
@@ -535,7 +534,7 @@ export function NewWorldModal({
         await onCreateWorld({ ...common, mode: "blank_ocean", depth_m: blankDepthM }, options);
       } else if (tab === "tectonic") {
         if (!tectonicParams) {
-          setLocalError("Seeds must be non-negative whole numbers.");
+          setLocalError("The seed must be a non-negative whole number.");
           return;
         }
         await onCreateWorld({ ...common, mode: "tectonic", tectonics: tectonicParams }, options);
