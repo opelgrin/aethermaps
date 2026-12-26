@@ -165,8 +165,9 @@ export function useWorldSession({
   const erodingRef = useRef(false);
   const brushQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingBrushRef = useRef<{ session: number; stroke: BrushStroke } | null>(null);
-  // Month whose wind field was last requested (set before awaiting, so concurrent callers dedupe)
-  const windRequestedMonthRef = useRef<number | null>(null);
+  // Period whose wind field was last requested: a month, null for the annual mean, or undefined for
+  // none (set before awaiting, so concurrent callers dedupe)
+  const windRequestedMonthRef = useRef<number | null | undefined>(undefined);
   const oceanLoadedSessionRef = useRef<number>(-1);
 
   const metaRef = useRef(meta);
@@ -268,16 +269,16 @@ export function useWorldSession({
   );
 
   const fetchWindField = useCallback(
-    async (month: number, session: number) => {
+    async (month: number | null, session: number) => {
       windRequestedMonthRef.current = month;
       try {
-        const field = await fetchVectorField("wind_u", "wind_v", month);
+        const field = await fetchVectorField("wind_u", "wind_v", month ?? undefined);
         if (session === worldSessionRef.current && windRequestedMonthRef.current === month) {
           setWindField(field);
         }
       } catch (err) {
         if (windRequestedMonthRef.current === month) {
-          windRequestedMonthRef.current = null;
+          windRequestedMonthRef.current = undefined;
         }
         throw err;
       }
@@ -304,7 +305,6 @@ export function useWorldSession({
   const loadSimOverlays = useCallback(
     async (month: number | null) => {
       const session = worldSessionRef.current;
-      const windMonth = month ?? 0;
       const tasks: Promise<void>[] = [
         bridge.fetchLayerBinary("lake_mask").then((lakeRaster) => {
           if (session === worldSessionRef.current) {
@@ -319,10 +319,10 @@ export function useWorldSession({
       ];
 
       // Lazy-load heavy vector streamline fields only when their overlay toggle is enabled
-      windRequestedMonthRef.current = null;
+      windRequestedMonthRef.current = undefined;
       oceanLoadedSessionRef.current = -1;
       if (overlaysRef.current.winds) {
-        tasks.push(fetchWindField(windMonth, session));
+        tasks.push(fetchWindField(month, session));
       } else {
         setWindField(null);
       }
@@ -341,10 +341,9 @@ export function useWorldSession({
   useEffect(() => {
     if (!meta?.has_simulation) return;
     const session = worldSessionRef.current;
-    const windMonth = selectedMonth ?? 0;
 
-    if (overlays.winds && windRequestedMonthRef.current !== windMonth) {
-      void fetchWindField(windMonth, session).catch(reportError);
+    if (overlays.winds && windRequestedMonthRef.current !== selectedMonth) {
+      void fetchWindField(selectedMonth, session).catch(reportError);
     }
     if (overlays.oceanCurrents && oceanLoadedSessionRef.current !== session) {
       void fetchOceanField(session).catch(reportError);
@@ -478,7 +477,7 @@ export function useWorldSession({
           tasks.push(loadLayer(layer, month, worldMeta));
         }
         if (overlaysRef.current.winds) {
-          tasks.push(fetchWindField(month ?? 0, session));
+          tasks.push(fetchWindField(month, session));
         }
         await Promise.all(tasks);
       } catch (err) {
@@ -713,7 +712,7 @@ export function useWorldSession({
         window.clearTimeout(paramsSyncTimerRef.current);
         paramsSyncTimerRef.current = null;
       }
-      windRequestedMonthRef.current = null;
+      windRequestedMonthRef.current = undefined;
       oceanLoadedSessionRef.current = -1;
 
       applyMeta(newMeta);

@@ -40,6 +40,28 @@ fn split_f32_wire(wire: &[u8]) -> ((usize, usize), Vec<f32>) {
     )
 }
 
+#[test]
+fn wind_and_pressure_without_a_month_are_annual_means() {
+    let mut state = simulated_cordillera(7);
+    for layer in [LayerId::WindU, LayerId::WindV, LayerId::Pressure] {
+        let months: Vec<Vec<f32>> = (0..MONTHS_PER_YEAR)
+            .map(|m| split_f32_wire(&state.layer_wire_bytes(layer, Some(m)).unwrap()).1)
+            .collect();
+        let (_, annual) = split_f32_wire(&state.layer_wire_bytes(layer, None).unwrap());
+
+        assert_eq!(annual.len(), months[0].len());
+        assert_ne!(annual, months[0], "{layer:?} must not fall back to January");
+        for (i, &got) in annual.iter().enumerate() {
+            let sum: f64 = months.iter().map(|month| f64::from(month[i])).sum();
+            let want = sum / MONTHS_PER_YEAR as f64;
+            assert!(
+                (f64::from(got) - want).abs() <= want.abs() * 1e-6 + 1e-6,
+                "{layer:?} cell {i}: {got} vs mean {want}"
+            );
+        }
+    }
+}
+
 /// Splits a layer frame into its `(width, height)` header and raster bytes.
 fn split_wire(wire: &[u8]) -> ((usize, usize), &[u8]) {
     let (header, cells) = wire.split_at(LAYER_WIRE_HEADER_BYTES);
