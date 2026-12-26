@@ -102,6 +102,10 @@ pub(crate) struct WorldReport {
     pub temp_max_c: f32,
     #[serde(default)]
     pub temp_mean_c: f64,
+    /// Area-weighted mean annual sea-level temperature swing (`max_m - min_m`, `°C`) over
+    /// equatorial land (`|lat| <= 4°`).
+    #[serde(default)]
+    pub eq_land_temp_swing_c: f64,
     #[serde(default)]
     pub global_mean_precip_mm_yr: f64,
     #[serde(default)]

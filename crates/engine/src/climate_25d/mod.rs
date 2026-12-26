@@ -11,11 +11,13 @@ pub mod ocean;
 pub mod temperature;
 
 use crate::climate::{
-    CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, SimClimate, SimConfig, SimMetadata,
-    SimObserver,
+    AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
+    MoistureClimate, OceanClimate, SimClimate, SimConfig, SimMetadata, SimObserver,
+    TemperatureClimate,
 };
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
+use crate::grid::Grid;
 use crate::lakes::SimLakes;
 use crate::params::PlanetParams;
 use crate::spherical_pde::SphericalGeometry;
@@ -95,6 +97,60 @@ pub fn simulate_climate(
     )
 }
 
+/// Borrowed fixed upstream fields shared across Stage 3 (temperature) and Stage 4 (moisture)
+/// passes (initial dry solve, evaporative-cooling feedback pass, and lake-coupled re-solve).
+struct ThermoMoistureContext<'a> {
+    geom: &'a SphericalGeometry,
+    sim_elevation_m: &'a Grid<f32>,
+    ocean_mask: &'a Grid<u8>,
+    sim_land_fraction: &'a Grid<f32>,
+    ocean: &'a OceanClimate,
+    atmosphere: &'a AtmosphereClimate,
+    land_equilibrium: &'a LandEquilibrium,
+    params: &'a PlanetParams,
+    solver_config: &'a Climate25dConfig,
+}
+
+/// Solves Stage 3 (temperature) followed by Stage 4 (moisture) for one coupling pass.
+fn solve_temp_and_moisture(
+    ctx: &ThermoMoistureContext<'_>,
+    evap_cooling_c: Option<&[Grid<f32>; MONTHS_PER_YEAR]>,
+    lakes: Option<&LakeSurface>,
+    observer: &mut dyn SimObserver,
+) -> Result<(TemperatureClimate, MoistureClimate), EngineError> {
+    let temperature = temperature::solve_temperature_stage(
+        &temperature::TemperatureStageInputs {
+            geom: ctx.geom,
+            sim_elevation_m: ctx.sim_elevation_m,
+            ocean_mask: ctx.ocean_mask,
+            ocean: ctx.ocean,
+            atmosphere: ctx.atmosphere,
+            land_equilibrium: ctx.land_equilibrium,
+            cfg: &ctx.solver_config.temperature,
+            evap_cooling_c,
+            lakes,
+        },
+        observer,
+    )?;
+    let moisture = moisture::solve_moisture_stage(
+        &moisture::MoistureStageInputs {
+            geom: ctx.geom,
+            sim_elevation_m: ctx.sim_elevation_m,
+            ocean_mask: ctx.ocean_mask,
+            sim_land_fraction: ctx.sim_land_fraction,
+            ocean: ctx.ocean,
+            atmosphere: ctx.atmosphere,
+            temperature: &temperature,
+            params: ctx.params,
+            atm_cfg: &ctx.solver_config.atmosphere,
+            cfg: &ctx.solver_config.moisture,
+            lakes,
+        },
+        observer,
+    )?;
+    Ok((temperature, moisture))
+}
+
 /// Runs the built-in 2.5D climate engine with explicit internal tuning parameters.
 pub fn simulate_climate_with_config(
     elevation: &WorldElevation,
@@ -136,35 +192,34 @@ pub fn simulate_climate_with_config(
         },
         observer,
     )?;
-    let temperature = temperature::solve_temperature_stage(
-        &temperature::TemperatureStageInputs {
-            geom: &geom,
-            sim_elevation_m: &sim_elevation_m,
-            ocean_mask: &ocean_mask,
-            ocean: &ocean,
-            atmosphere: &atmosphere,
-            land_equilibrium: &land_equilibrium,
-            cfg: &solver_config.temperature,
-            lakes: None,
-        },
-        observer,
-    )?;
-    let moisture = moisture::solve_moisture_stage(
-        &moisture::MoistureStageInputs {
-            geom: &geom,
-            sim_elevation_m: &sim_elevation_m,
-            ocean_mask: &ocean_mask,
-            sim_land_fraction: &sim_land_fraction,
-            ocean: &ocean,
-            atmosphere: &atmosphere,
-            temperature: &temperature,
-            params,
-            atm_cfg: &solver_config.atmosphere,
-            cfg: &solver_config.moisture,
-            lakes: None,
-        },
-        observer,
-    )?;
+    let ctx = ThermoMoistureContext {
+        geom: &geom,
+        sim_elevation_m: &sim_elevation_m,
+        ocean_mask: &ocean_mask,
+        sim_land_fraction: &sim_land_fraction,
+        ocean: &ocean,
+        atmosphere: &atmosphere,
+        land_equilibrium: &land_equilibrium,
+        params,
+        solver_config,
+    };
+    let (mut temperature, mut moisture) = solve_temp_and_moisture(&ctx, None, None, observer)?;
+
+    // Feed soil-bucket latent heat cooling back into land surface temperature once, then re-solve
+    // Stage 4 so saturation capacity (`q_sat(T)`), RH, and synoptic rain stay consistent with the
+    // cooled wet land and hot dry deserts.
+    if let Some(evap_cooling_c) = temperature::compute_land_evap_cooling_c(
+        &geom,
+        &ocean_mask,
+        &temperature,
+        &moisture,
+        params,
+        &solver_config.temperature,
+        temperature::EvapTempState::Uncooled,
+    )? {
+        (temperature, moisture) =
+            solve_temp_and_moisture(&ctx, Some(&evap_cooling_c), None, observer)?;
+    }
 
     Ok(SimClimate {
         meta: SimMetadata {
@@ -200,7 +255,7 @@ pub fn resolve_climate_with_lakes(
         ocean,
         atmosphere,
         temperature: lake_free_temperature,
-        moisture: _,
+        moisture: lake_free_moisture,
     } = climate;
     let params = &meta.params;
     let geom = SphericalGeometry::new(meta.sim_width, meta.sim_height)?;
@@ -220,36 +275,28 @@ pub fn resolve_climate_with_lakes(
         params,
         &solver_config.temperature.land_radiative_params(),
     );
-
-    let temperature = temperature::solve_temperature_stage(
-        &temperature::TemperatureStageInputs {
-            geom: &geom,
-            sim_elevation_m: &sim_elevation_m,
-            ocean_mask: &ocean_mask,
-            ocean: &ocean,
-            atmosphere: &atmosphere,
-            land_equilibrium: &land_equilibrium,
-            cfg: &solver_config.temperature,
-            lakes: Some(&lake_surface),
-        },
-        observer,
+    let evap_cooling_c = temperature::compute_land_evap_cooling_c(
+        &geom,
+        &ocean_mask,
+        &lake_free_temperature,
+        &lake_free_moisture,
+        params,
+        &solver_config.temperature,
+        temperature::EvapTempState::Cooled,
     )?;
-    let moisture = moisture::solve_moisture_stage(
-        &moisture::MoistureStageInputs {
-            geom: &geom,
-            sim_elevation_m: &sim_elevation_m,
-            ocean_mask: &ocean_mask,
-            sim_land_fraction: &sim_land_fraction,
-            ocean: &ocean,
-            atmosphere: &atmosphere,
-            temperature: &temperature,
-            params,
-            atm_cfg: &solver_config.atmosphere,
-            cfg: &solver_config.moisture,
-            lakes: Some(&lake_surface),
-        },
-        observer,
-    )?;
+    let ctx = ThermoMoistureContext {
+        geom: &geom,
+        sim_elevation_m: &sim_elevation_m,
+        ocean_mask: &ocean_mask,
+        sim_land_fraction: &sim_land_fraction,
+        ocean: &ocean,
+        atmosphere: &atmosphere,
+        land_equilibrium: &land_equilibrium,
+        params,
+        solver_config,
+    };
+    let (temperature, moisture) =
+        solve_temp_and_moisture(&ctx, evap_cooling_c.as_ref(), Some(&lake_surface), observer)?;
 
     Ok(SimClimate {
         meta,

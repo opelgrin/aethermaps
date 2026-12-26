@@ -916,3 +916,174 @@ fn polar_cap_continent_retains_lasting_cold_high_without_deep_summer_cyclone() {
         "polar cap should keep a lasting cold high without a deep summer cyclone: jan={p_jan_hpa:.1} hPa, jul={p_jul_hpa:.1} hPa, ann={p_ann_hpa:.1} hPa"
     );
 }
+
+/// Area-weighted `(annual_mean_c, annual_swing_c)` of sea-level temperature over land within
+/// `|lat| <= max_abs_lat_deg`.
+fn equatorial_land_temp_stats(sim: &aether_engine::SimClimate, max_abs_lat_deg: f64) -> (f64, f64) {
+    let months = &sim.temperature.sealevel_temp_monthly_c;
+    let g0 = &months[0];
+    let (mut mean_sum, mut swing_sum, mut w_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for y in 0..g0.height() {
+        if g0.lat_deg(y).abs() > max_abs_lat_deg {
+            continue;
+        }
+        let area = g0.cell_area_m2(y);
+        for x in 0..g0.width() {
+            if *sim.ocean_mask.get(x, y) != 0 {
+                continue;
+            }
+            let (mut t_min, mut t_max, mut t_sum) = (f32::INFINITY, f32::NEG_INFINITY, 0.0_f64);
+            for m in months {
+                let t = *m.get(x, y);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+                t_sum += f64::from(t);
+            }
+            mean_sum += (t_sum / 12.0) * area;
+            swing_sum += f64::from(t_max - t_min) * area;
+            w_sum += area;
+        }
+    }
+    assert!(
+        w_sum > 0.0,
+        "no equatorial land cells within ±{max_abs_lat_deg}°"
+    );
+    (mean_sum / w_sum, swing_sum / w_sum)
+}
+
+#[test]
+fn equatorial_land_temp_swing_shrinks_across_tilts_and_resolutions() {
+    let world = build_equatorial_slab_continent(360, 180);
+    let default_cfg = Climate25dConfig::default();
+    let mut dry_cfg = default_cfg;
+    dry_cfg.temperature.surface_heat_sensitivity_w_m2_k = 0.0;
+
+    // Evaporative cooling lowers equatorial mean temperature and shrinks the seasonal swing
+    // across axial tilts 10°, 23.44°, and 35°.
+    let small_world = build_equatorial_slab_continent(180, 90);
+    for tilt in [10.0_f32, 23.44_f32, 35.0_f32] {
+        let params = PlanetParams {
+            axial_tilt_deg: tilt,
+            ..PlanetParams::default()
+        };
+        let sim_cfg = SimConfig::new(90, 45);
+        let wet = simulate_climate_with_config(
+            &small_world,
+            &params,
+            &sim_cfg,
+            &default_cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+        let dry = simulate_climate_with_config(
+            &small_world,
+            &params,
+            &sim_cfg,
+            &dry_cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+        assert!(wet.is_valid() && dry.is_valid());
+        let (mean_wet, swing_wet) = equatorial_land_temp_stats(&wet, 4.0);
+        let (mean_dry, swing_dry) = equatorial_land_temp_stats(&dry, 4.0);
+        assert!(
+            mean_wet + 3.0 < mean_dry,
+            "tilt={tilt}: evaporative cooling should substantially cool wet equatorial land (wet={mean_wet:.2}C, dry={mean_dry:.2}C)"
+        );
+        if tilt <= 12.0 {
+            assert!(
+                swing_wet < 3.0,
+                "tilt={tilt}: low-obliquity equatorial land should remain nearly isothermal (swing={swing_wet:.2}C)"
+            );
+        } else {
+            assert!(
+                swing_wet + 2.0 < swing_dry,
+                "tilt={tilt}: evaporative cooling should shrink equatorial yearly swing (wet={swing_wet:.2}C, dry={swing_dry:.2}C)"
+            );
+        }
+    }
+
+    // Resolution consistency between 180x90 (default) and 360x180 (quality).
+    let sim_180 = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(180, 90),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    let sim_360 = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &SimConfig::new(360, 180),
+        &mut NoopObserver,
+    )
+    .unwrap();
+    let (mean_180, swing_180) = equatorial_land_temp_stats(&sim_180, 4.0);
+    let (mean_360, swing_360) = equatorial_land_temp_stats(&sim_360, 4.0);
+    assert!(
+        (mean_180 - mean_360).abs() < 0.5 && (swing_180 - swing_360).abs() < 0.5,
+        "equatorial temperature drifted across resolutions: 180x90=({mean_180:.2}, {swing_180:.2}), 360x180=({mean_360:.2}, {swing_360:.2})"
+    );
+    assert!(
+        swing_180 < 5.0 && swing_360 < 5.0,
+        "equatorial yearly swing should stay well below the old 8.3 C slab swing: 180x90={swing_180:.2}C, 360x180={swing_360:.2}C"
+    );
+}
+
+#[test]
+fn wet_equatorial_land_is_cooler_than_dry_and_monotone_across_global_temp_offsets() {
+    let world = build_equatorial_slab_continent(180, 90);
+    let sim_cfg = SimConfig::new(90, 45);
+
+    let wet_world = simulate_climate(
+        &world,
+        &PlanetParams {
+            moisture_factor: 1.5,
+            ..PlanetParams::default()
+        },
+        &sim_cfg,
+        &mut NoopObserver,
+    )
+    .unwrap();
+    let dry_world = simulate_climate(
+        &world,
+        &PlanetParams {
+            moisture_factor: 0.5,
+            ..PlanetParams::default()
+        },
+        &sim_cfg,
+        &mut NoopObserver,
+    )
+    .unwrap();
+    let (t_wet, sw_wet) = equatorial_land_temp_stats(&wet_world, 4.0);
+    let (t_dry, sw_dry) = equatorial_land_temp_stats(&dry_world, 4.0);
+    assert!(
+        t_wet + 2.0 < t_dry && sw_wet < sw_dry,
+        "wetter equatorial land should be cooler with smaller seasonal swing than dry land: wet=({t_wet:.2}C, sw={sw_wet:.2}C), dry=({t_dry:.2}C, sw={sw_dry:.2}C)"
+    );
+
+    // Extreme global temperature offsets (-8 C, 0 C, +8 C) stay valid and strictly monotonic.
+    let mut means = Vec::new();
+    for offset_c in [-8.0_f32, 0.0_f32, 8.0_f32] {
+        let sim = simulate_climate(
+            &world,
+            &PlanetParams {
+                global_temp_offset_c: offset_c,
+                ..PlanetParams::default()
+            },
+            &sim_cfg,
+            &mut NoopObserver,
+        )
+        .unwrap();
+        assert!(
+            sim.is_valid(),
+            "invalid climate at global_temp_offset_c={offset_c}"
+        );
+        let (t_eq, _) = equatorial_land_temp_stats(&sim, 4.0);
+        means.push(t_eq);
+    }
+    assert!(
+        means[0] + 4.0 < means[1] && means[1] + 4.0 < means[2],
+        "expected monotonic warming across global_temp_offset_c -8/0/+8 C: {means:.2?}"
+    );
+}

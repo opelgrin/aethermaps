@@ -15,18 +15,48 @@
 use rayon::prelude::*;
 
 use crate::climate::{
-    AtmosphereClimate, MONTHS_PER_YEAR, OceanClimate, STANDARD_LAPSE_RATE_C_PER_M, SimObserver,
-    SimProgress, SimStage, TemperatureClimate, apply_lapse_rate_c, into_monthly,
+    AtmosphereClimate, DAYS_PER_MONTH, MONTHS_PER_YEAR, MoistureClimate, OceanClimate,
+    SECONDS_PER_DAY, STANDARD_LAPSE_RATE_C_PER_M, SimObserver, SimProgress, SimStage,
+    TemperatureClimate, apply_lapse_rate_c, into_monthly,
 };
 use crate::climate_25d::lake_surface::LakeSurface;
-use crate::climate_25d::land_equilibrium::{LandEquilibrium, LandRadiativeParams};
+use crate::climate_25d::land_equilibrium::{
+    LandEquilibrium, LandRadiativeParams, surface_insolation_index,
+};
 use crate::climate_25d::ocean::SEAWATER_FREEZING_C;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
+use crate::params::PlanetParams;
+use crate::solar::solar_declination_rad;
 use crate::spherical_pde::{
     AdvectionForm, CellKind, PdeSolverConfig, SphericalGeometry, SphericalPdeSpec,
     solve_spherical_pde_sequential,
 };
+use crate::water_balance::{
+    LATENT_HEAT_MJ_M2_MM, SOLAR_CONST_MJ_M2_MIN, SoilBucketParams, step_soil_bucket_with_evap,
+};
+
+/// Average seconds per calendar month (`365 / 12` days).
+const SECONDS_PER_MONTH: f64 = DAYS_PER_MONTH * SECONDS_PER_DAY;
+
+/// Number of periodic warmup years for the sim-grid root-zone soil bucket before recording AET.
+const SOIL_SPINUP_YEARS: usize = 2;
+
+/// Universal Priestley–Taylor (1972) equilibrium evaporation coefficient for wet land surfaces.
+const PRIESTLEY_TAYLOR_ALPHA: f64 = 1.26;
+
+/// Sea-level psychrometric constant `γ = c_p P / (ε λ)` (`kPa / K`).
+const PSYCHROMETRIC_CONST_KPA_K: f64 = 0.066;
+
+/// Fraction of clear-sky absorbed surface shortwave converted to net surface radiation `R_net`
+/// available for latent + sensible heat exchange (accounts for mean cloudiness and net longwave
+/// cooling; yields `~110–125 W/m²` over wet equatorial forest and `~60–85 W/m²` in boreal/temperate
+/// summer).
+const NET_RADIATION_SW_FRACTION: f64 = 0.27;
+
+/// Fixed-point iterations for the implicit surface energy balance `T_s = T_dry - LE(T_s) / λ_sfc`
+/// (contraction factor `< 0.2`, so 6 iterations converge to `< 1e-4 °C`).
+const EVAP_BALANCE_ITERS: usize = 6;
 
 /// Internal physical tuning parameters for Stage 1.3 (kept separate from
 /// [`PlanetParams`](crate::PlanetParams)).
@@ -60,14 +90,18 @@ pub struct Temperature25dConfig {
     pub sea_ice_insulation_factor: f64,
     /// Environmental elevation lapse rate (`°C / m`, default `0.0065` = `6.5 °C / km`).
     pub lapse_rate_c_per_m: f32,
+    /// Surface sensible + longwave heat-loss sensitivity `λ_sfc` (`W / (m² · K)`) converting
+    /// soil-bucket latent heat flux `LE` into radiative-equilibrium cooling `ΔT = LE / λ_sfc`.
+    /// Non-positive values disable evaporative cooling.
+    pub surface_heat_sensitivity_w_m2_k: f64,
 }
 
 impl Default for Temperature25dConfig {
     fn default() -> Self {
         Self {
             seasonal_lag_days: 22.0,
-            t_rad_peak_c: 36.2,
-            t_rad_polar_night_c: -44.0,
+            t_rad_peak_c: 44.0,
+            t_rad_polar_night_c: -47.0,
             t_rad_insol_power: 0.50,
             seasonal_insol_buffering: 0.28,
             air_diffusivity_m2ps: 4.0e5,
@@ -75,6 +109,7 @@ impl Default for Temperature25dConfig {
             marine_restoring_time_s: 0.5 * 86_400.0,
             sea_ice_insulation_factor: 0.72,
             lapse_rate_c_per_m: STANDARD_LAPSE_RATE_C_PER_M,
+            surface_heat_sensitivity_w_m2_k: 9.0,
         }
     }
 }
@@ -109,6 +144,154 @@ pub(crate) fn ice_covered_surface_c(
     water_c + ice_fraction * (ice_skin_c - water_c)
 }
 
+/// Whether the temperature field passed to [`compute_land_evap_cooling_c`] already includes
+/// evaporative cooling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvapTempState {
+    /// Pass-1 dry radiative temperature `T_dry`: solve `T_s = T_dry - LE(T_s) / λ_sfc` implicitly
+    /// so `PET(T_s)` does not overshoot on hot uncooled wet land.
+    Uncooled,
+    /// Already-cooled surface temperature `T_s` (e.g. during lake feedback): evaluate `PET(T_s)`
+    /// directly so non-lake land reproduces the lake-free equilibrium.
+    Cooled,
+}
+
+/// Priestley–Taylor (1972) radiation-limited monthly potential evapotranspiration (`mm/month`)
+/// driven by net surface radiation `r_net_mj_m2_day` (`MJ / (m² · day)`) and surface air
+/// temperature `temp_c` (`°C`).
+///
+/// Unlike linear empirical catchment PET formulas, `Δ(T) / (Δ(T) + γ)` saturates smoothly at
+/// tropical temperatures so humid equatorial forests cannot exceed available net radiation.
+#[inline]
+#[must_use]
+fn priestley_taylor_pet_month_mm(temp_c: f64, r_net_mj_m2_day: f64) -> f64 {
+    if temp_c <= -2.0 || r_net_mj_m2_day <= 0.0 {
+        return 0.0;
+    }
+    // Smooth freeze taper across `-2..+2 °C` so frozen ground does not transpire.
+    let thaw = ((temp_c + 2.0) * 0.25).clamp(0.0, 1.0);
+    let denom = temp_c + 237.3;
+    let es_kpa = 0.6108 * (17.27 * temp_c / denom).exp();
+    let delta_kpa_k = 4_098.0 * es_kpa / (denom * denom);
+    let energy_fraction = delta_kpa_k / (delta_kpa_k + PSYCHROMETRIC_CONST_KPA_K);
+    let le_mj_m2_day = PRIESTLEY_TAYLOR_ALPHA * energy_fraction * r_net_mj_m2_day;
+    (thaw * (le_mj_m2_day / LATENT_HEAT_MJ_M2_MM) * DAYS_PER_MONTH).max(0.0)
+}
+
+/// Solves the self-consistent monthly surface energy balance `T_s = T_dry - k · AET(T_s)` via
+/// fixed-point iteration, returning the equilibrium monthly PET (`mm/month`).
+#[inline]
+#[must_use]
+fn equilibrium_pet_month_mm(
+    t_dry_c: f64,
+    r_net_mj_m2_day: f64,
+    precip_mm: f64,
+    storage_mm: f64,
+    soil_params: SoilBucketParams,
+    mm_to_cooling_c: f64,
+) -> f64 {
+    if t_dry_c <= -2.0 || r_net_mj_m2_day <= 0.0 || mm_to_cooling_c <= 0.0 {
+        return priestley_taylor_pet_month_mm(t_dry_c, r_net_mj_m2_day);
+    }
+    let mut t_s = t_dry_c;
+    for _ in 0..EVAP_BALANCE_ITERS {
+        let pet = priestley_taylor_pet_month_mm(t_s, r_net_mj_m2_day);
+        let mut trial_storage = storage_mm;
+        let (_, aet_mm) =
+            step_soil_bucket_with_evap(&mut trial_storage, precip_mm, pet, soil_params);
+        t_s = t_dry_c - mm_to_cooling_c * aet_mm;
+    }
+    priestley_taylor_pet_month_mm(t_s, r_net_mj_m2_day)
+}
+
+/// Computes monthly land evaporative cooling `ΔT_evap = LE / λ_sfc` (`°C >= 0`) on the sim
+/// grid from a periodic root-zone soil-moisture bucket driven by `temperature` and `moisture`.
+///
+/// Uses elevation-lapsed surface temperatures and Beer–Lambert surface absorbed insolation so
+/// cold high plateaus, high-latitude summers, and frozen winters remain radiation-limited;
+/// returns `None` when `cfg.surface_heat_sensitivity_w_m2_k <= 0`.
+pub(crate) fn compute_land_evap_cooling_c(
+    geom: &SphericalGeometry,
+    ocean_mask: &Grid<u8>,
+    temperature: &TemperatureClimate,
+    moisture: &MoistureClimate,
+    params: &PlanetParams,
+    cfg: &Temperature25dConfig,
+    temp_state: EvapTempState,
+) -> Result<Option<[Grid<f32>; MONTHS_PER_YEAR]>, EngineError> {
+    if cfg.surface_heat_sensitivity_w_m2_k <= 0.0 {
+        return Ok(None);
+    }
+
+    let w = geom.width();
+    let h = geom.height();
+    let n = w * h;
+    let mask_s = ocean_mask.as_slice();
+    let soil_params = SoilBucketParams::default();
+    let dec_months: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
+        solar_declination_rad(m, params.axial_tilt_deg, cfg.seasonal_lag_days)
+    });
+    let toa_scale = (24.0 * 60.0 / std::f64::consts::PI) * SOLAR_CONST_MJ_M2_MIN;
+    let r_net_by_row: Vec<[f64; MONTHS_PER_YEAR]> = (0..h)
+        .map(|y| {
+            let lat_rad = geom.lat_rad(y);
+            dec_months.map(|dec| {
+                NET_RADIATION_SW_FRACTION * toa_scale * surface_insolation_index(lat_rad, dec)
+            })
+        })
+        .collect();
+    // `1 mm/month` of evapotranspiration = `(λ ρ_w · 10⁶ J/(m²·mm)) / SECONDS_PER_MONTH` W/m².
+    let mm_to_cooling_c =
+        (LATENT_HEAT_MJ_M2_MM * 1.0e6 / SECONDS_PER_MONTH) / cfg.surface_heat_sensitivity_w_m2_k;
+
+    let mut cooling_by_month: [Vec<f32>; MONTHS_PER_YEAR] =
+        std::array::from_fn(|_| vec![0.0_f32; n]);
+    let t_months: [&[f32]; MONTHS_PER_YEAR] =
+        std::array::from_fn(|m| temperature.surface_temp_monthly_c[m].as_slice());
+    let p_months: [&[f32]; MONTHS_PER_YEAR] =
+        std::array::from_fn(|m| moisture.precip_synoptic_monthly_mm[m].as_slice());
+
+    let month_pet = |t_c: f64, r_net: f64, p_mm: f64, storage_mm: f64| match temp_state {
+        EvapTempState::Uncooled => {
+            equilibrium_pet_month_mm(t_c, r_net, p_mm, storage_mm, soil_params, mm_to_cooling_c)
+        }
+        EvapTempState::Cooled => priestley_taylor_pet_month_mm(t_c, r_net),
+    };
+
+    for (y, r_net_row) in r_net_by_row.iter().enumerate() {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            if mask_s[idx] != 0 {
+                continue;
+            }
+            let t_m: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| f64::from(t_months[m][idx]));
+            let p_m: [f64; MONTHS_PER_YEAR] =
+                std::array::from_fn(|m| f64::from(p_months[m][idx]).max(0.0));
+
+            let mut storage_mm = soil_params.soil_capacity_mm * 0.5;
+            for _ in 0..SOIL_SPINUP_YEARS {
+                for m in 0..MONTHS_PER_YEAR {
+                    let pet = month_pet(t_m[m], r_net_row[m], p_m[m], storage_mm);
+                    let _ = step_soil_bucket_with_evap(&mut storage_mm, p_m[m], pet, soil_params);
+                }
+            }
+            for m in 0..MONTHS_PER_YEAR {
+                let pet = month_pet(t_m[m], r_net_row[m], p_m[m], storage_mm);
+                let (_, aet_mm) =
+                    step_soil_bucket_with_evap(&mut storage_mm, p_m[m], pet, soil_params);
+                cooling_by_month[m][idx] = to_f32((aet_mm * mm_to_cooling_c).max(0.0));
+            }
+        }
+    }
+
+    let grids: Vec<Grid<f32>> = cooling_by_month
+        .into_iter()
+        .map(|buf| Grid::from_vec(w, h, buf))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(into_monthly(grids)?))
+}
+
 /// Borrowed upstream fields and solver config for running Stage 1.3.
 pub(crate) struct TemperatureStageInputs<'a> {
     pub(crate) geom: &'a SphericalGeometry,
@@ -118,6 +301,8 @@ pub(crate) struct TemperatureStageInputs<'a> {
     pub(crate) atmosphere: &'a AtmosphereClimate,
     pub(crate) land_equilibrium: &'a LandEquilibrium,
     pub(crate) cfg: &'a Temperature25dConfig,
+    /// Optional per-month land evaporative cooling (`°C >= 0`) from soil-bucket latent heat flux.
+    pub(crate) evap_cooling_c: Option<&'a [Grid<f32>; MONTHS_PER_YEAR]>,
     /// Lakes from a previous lake-free solution, if any.
     pub(crate) lakes: Option<&'a LakeSurface>,
 }
@@ -136,6 +321,7 @@ struct TemperatureMonthCtx<'a> {
     inv_tau_marine: f64,
     cfg: &'a Temperature25dConfig,
     solver_cfg: PdeSolverConfig,
+    evap_cooling_c: Option<&'a [Grid<f32>; MONTHS_PER_YEAR]>,
     lakes: Option<&'a LakeSurface>,
 }
 
@@ -147,6 +333,7 @@ fn solve_temperature_month(
     let n = w * h;
     let sst_s = ctx.ocean.sst_monthly_c[month].as_slice();
     let ice_s = ctx.ocean.sea_ice_fraction_monthly[month].as_slice();
+    let evap_cool_s = ctx.evap_cooling_c.map(|g| g[month].as_slice());
 
     let mut source_data = Vec::with_capacity(n);
     let mut guess_data = Vec::with_capacity(n);
@@ -156,7 +343,8 @@ fn solve_temperature_month(
         for x in 0..w {
             let idx = row_off + x;
             let (target_c, inv_tau) = if ctx.mask_s[idx] == 0 {
-                (t_rad, ctx.inv_tau_land)
+                let cool_c = evap_cool_s.map_or(0.0, |s| f64::from(s[idx]));
+                (t_rad - cool_c, ctx.inv_tau_land)
             } else {
                 (
                     ice_covered_surface_c(
@@ -237,6 +425,7 @@ pub(crate) fn solve_temperature_stage(
         atmosphere,
         land_equilibrium,
         cfg,
+        evap_cooling_c,
         lakes,
     } = inputs;
     if observer.is_cancelled() {
@@ -283,6 +472,7 @@ pub(crate) fn solve_temperature_stage(
         inv_tau_marine,
         cfg,
         solver_cfg,
+        evap_cooling_c,
         lakes,
     };
 
@@ -483,5 +673,32 @@ mod tests {
             remote.abs() < 1.5,
             "expected remote marine air near SST, got {remote:.2}C"
         );
+    }
+
+    #[test]
+    fn implicit_evap_equilibrium_satisfies_surface_energy_balance_across_regimes() {
+        let soil = SoilBucketParams::default();
+        let mm_to_c = (LATENT_HEAT_MJ_M2_MM * 1.0e6 / SECONDS_PER_MONTH) / 9.0;
+
+        // Cover wet (P >= PET), water-limited (draw < W), bucket-exhausted (draw == W), and frozen.
+        let cases = [
+            (38.0, 10.0, 260.0, 140.0),
+            (36.0, 9.5, 40.0, 90.0),
+            (40.0, 10.5, 5.0, 15.0),
+            (25.0, 8.0, 0.0, 0.0),
+            (-8.0, 4.0, 80.0, 100.0),
+        ];
+        for (t_dry, r_net, precip, init_w) in cases {
+            let pet_eq = equilibrium_pet_month_mm(t_dry, r_net, precip, init_w, soil, mm_to_c);
+            let mut w = init_w;
+            let (runoff, aet) = step_soil_bucket_with_evap(&mut w, precip, pet_eq, soil);
+            assert!(runoff >= 0.0 && aet >= 0.0);
+            let t_eq = t_dry - mm_to_c * aet;
+            let pet_check = priestley_taylor_pet_month_mm(t_eq, r_net);
+            assert!(
+                (pet_eq - pet_check).abs() < 1.0e-3,
+                "fixed point violated for ({t_dry}, {r_net}, {precip}, {init_w}): pet_eq={pet_eq}, pet_check={pet_check}"
+            );
+        }
     }
 }

@@ -65,16 +65,35 @@ impl LandEquilibrium {
     }
 }
 
+/// Clear-sky broadband atmospheric optical depth `τ` for Beer–Lambert airmass attenuation.
+const CLEAR_SKY_OPTICAL_DEPTH: f64 = 0.35;
+
+/// Grazing-angle floor on `cos Z + ε` bounding horizon optical path (`~12.5` airmasses).
+const AIRMASS_COS_FLOOR: f64 = 0.08;
+
+/// Poleward surface albedo increase (`sin² φ` weight) reflecting snow, ice, and bright high-latitude
+/// tundra relative to bare low-latitude land.
+const POLAR_ALBEDO_REDUCTION: f64 = 0.48;
+
 /// Evaluates daily-mean absorbed orbital insolation index weighted for continental surface
-/// equilibrium (combines exact hour-angle solar integral, noon zenith transmission, and polar
-/// surface albedo).
+/// equilibrium (combines exact hour-angle solar integral, Beer–Lambert airmass transmission, and
+/// polar surface albedo).
+///
+/// Unlike a linear `cos Z` transmission factor, Beer–Lambert `exp(-τ / (cos Z + ε))` is flat near
+/// zenith (avoiding exaggerated equatorial equinox peaks) while retaining strong low-sun winter
+/// attenuation in mid-latitudes.
 #[must_use]
-fn surface_insolation_index(lat_rad: f64, dec_rad: f64) -> f64 {
+pub(crate) fn surface_insolation_index(lat_rad: f64, dec_rad: f64) -> f64 {
     let raw_i = daily_insolation_geom(lat_rad, dec_rad);
     let cos_noon = (lat_rad - dec_rad).cos().max(0.0);
-    let transmission = 0.40 + 0.60 * cos_noon;
+    let transmission = if cos_noon > 0.0 {
+        let airmass_excess = 1.0 / (cos_noon + AIRMASS_COS_FLOOR) - 1.0 / (1.0 + AIRMASS_COS_FLOOR);
+        (-CLEAR_SKY_OPTICAL_DEPTH * airmass_excess).exp()
+    } else {
+        0.0
+    };
     let sin_lat = lat_rad.sin();
-    let albedo_retention = 1.0 - 0.35 * sin_lat * sin_lat;
+    let albedo_retention = 1.0 - POLAR_ALBEDO_REDUCTION * sin_lat * sin_lat;
     raw_i * transmission * albedo_retention
 }
 
