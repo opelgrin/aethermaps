@@ -2,10 +2,10 @@
 //! wind divergence for Stage 1.4.
 
 use crate::climate_25d::atmosphere::{
-    Atmosphere25dConfig, solve_ekman_winds_scaled, zonal_pressure_pa,
+    Atmosphere25dConfig, solve_ekman_winds_scaled, zonal_pressure_anom_pa,
 };
 use crate::error::EngineError;
-use crate::grid::{Grid, to_f32};
+use crate::grid::Grid;
 use crate::math::sigmoid_tanh;
 use crate::spherical_pde::SphericalGeometry;
 
@@ -109,7 +109,7 @@ impl ZonalRegimeWeights {
 /// Borrowed inputs for deriving one month's lower-tropospheric moisture transport winds.
 pub(super) struct TransportWindInputs<'a> {
     pub(super) geom: &'a SphericalGeometry,
-    pub(super) p_sfc_pa: &'a [f32],
+    pub(super) p_sfc_anom_pa: &'a [f64],
     pub(super) row_regimes: &'a [ZonalRegimeWeights],
     pub(super) dec_rad: f64,
     pub(super) atm_cfg: &'a Atmosphere25dConfig,
@@ -119,19 +119,19 @@ pub(super) struct TransportWindInputs<'a> {
 /// Lower-tropospheric (~850 hPa) steering pressure, winds, divergence, and global mean baselines
 /// for one calendar month.
 pub(super) struct TransportWinds {
-    pub(super) p_trop_no_tw_pa: Vec<f64>,
+    pub(super) p_trop_no_tw_anom_pa: Vec<f64>,
     pub(super) u_q: Grid<f32>,
     pub(super) v_q: Grid<f32>,
     pub(super) wind_div: Vec<f64>,
-    pub(super) p_sfc_mean_pa: f64,
-    pub(super) p_trop_mean_pa: f64,
+    pub(super) p_sfc_anom_mean_pa: f64,
+    pub(super) p_trop_anom_mean_pa: f64,
 }
 
 /// Derives smooth lower-tropospheric (~850 hPa) steering pressure `P_trop`, column-moisture-weighted
 /// transport winds `(u_q, v_q)`, spherical divergence `∇ · u_q`, and global mean pressure baselines.
 ///
-/// Uses `C∞` sigmoids so `∇ · u_q ∝ ∇²P_trop` never develops grid-scale convergence spikes at high
-/// simulation resolutions.
+/// Uses `C∞` sigmoids and full `f64` pressure anomalies so `∇ · u_q ∝ ∇²P_trop` never develops
+/// grid-scale convergence spikes or polar quantization noise at high simulation resolutions.
 pub(super) fn compute_transport_winds(
     inputs: &TransportWindInputs<'_>,
 ) -> Result<TransportWinds, EngineError> {
@@ -139,46 +139,44 @@ pub(super) fn compute_transport_winds(
     let h = inputs.geom.height();
     let n = w * h;
 
-    let mut p_trop_data = Vec::with_capacity(n);
-    let mut p_trop_no_tw_pa = Vec::with_capacity(n);
+    let mut p_trop_anom_pa = Vec::with_capacity(n);
+    let mut p_trop_no_tw_anom_pa = Vec::with_capacity(n);
     for (y, regime) in inputs.row_regimes.iter().enumerate() {
         let lat_rad = inputs.geom.lat_rad(y);
-        let p_zonal = zonal_pressure_pa(lat_rad, inputs.dec_rad, inputs.atm_cfg);
+        let p_zonal_anom = zonal_pressure_anom_pa(lat_rad, inputs.dec_rad, inputs.atm_cfg);
         let high_damp = inputs.cfg.cold_high_aloft_damping * regime.midlat_shallow_w;
         let low_damp = inputs.cfg.warm_low_aloft_damping * regime.midlat_shallow_w;
 
         let row_off = y * w;
-        for x in 0..w {
-            let p_sfc = f64::from(inputs.p_sfc_pa[row_off + x]);
-            let dp_anom = p_sfc - p_zonal;
+        for &p_sfc_anom in &inputs.p_sfc_anom_pa[row_off..row_off + w] {
+            let dp_anom = p_sfc_anom - p_zonal_anom;
             let pos_weight = sigmoid_tanh(dp_anom, 0.0, ALOFT_PRESSURE_ANOM_SCALE_PA);
             let damp_frac = low_damp + (high_damp - low_damp) * pos_weight;
-            let p_no_tw = p_zonal + dp_anom * (1.0 - damp_frac);
-            p_trop_no_tw_pa.push(p_no_tw);
-            p_trop_data.push(to_f32(p_no_tw + regime.thermal_wind_pa));
+            let p_no_tw = p_zonal_anom + dp_anom * (1.0 - damp_frac);
+            p_trop_no_tw_anom_pa.push(p_no_tw);
+            p_trop_anom_pa.push(p_no_tw + regime.thermal_wind_pa);
         }
     }
 
-    let p_trop_grid = Grid::from_vec(w, h, p_trop_data)?;
     let (u_q, v_q) = solve_ekman_winds_scaled(
         inputs.geom,
-        &p_trop_grid,
+        &p_trop_anom_pa,
         FREE_TROP_DRAG_INV_S,
         COLUMN_CROSS_ISOBAR_SCALE,
         FREE_TROP_MAX_WIND_MPS,
     )?;
 
-    let p_sfc_mean_pa = area_weighted_mean_f32(inputs.geom, inputs.p_sfc_pa);
-    let p_trop_mean_pa = area_weighted_mean_f64(inputs.geom, &p_trop_no_tw_pa);
+    let p_sfc_anom_mean_pa = area_weighted_mean_f64(inputs.geom, inputs.p_sfc_anom_pa);
+    let p_trop_anom_mean_pa = area_weighted_mean_f64(inputs.geom, &p_trop_no_tw_anom_pa);
     let wind_div = compute_spherical_divergence(inputs.geom, u_q.as_slice(), v_q.as_slice());
 
     Ok(TransportWinds {
-        p_trop_no_tw_pa,
+        p_trop_no_tw_anom_pa,
         u_q,
         v_q,
         wind_div,
-        p_sfc_mean_pa,
-        p_trop_mean_pa,
+        p_sfc_anom_mean_pa,
+        p_trop_anom_mean_pa,
     })
 }
 
@@ -228,23 +226,6 @@ fn area_weighted_mean_f64(geom: &SphericalGeometry, values: &[f64]) -> f64 {
     for y in 0..geom.height() {
         let area = geom.cell_area_m2(y);
         let row_sum: f64 = values[y * w..(y + 1) * w].iter().sum();
-        sum += row_sum * area;
-        total_area += area * w as f64;
-    }
-    sum / total_area
-}
-
-/// Computes spherical area-weighted global mean of a row-major `f32` slice on `geom`.
-fn area_weighted_mean_f32(geom: &SphericalGeometry, values: &[f32]) -> f64 {
-    let w = geom.width();
-    let mut sum = 0.0_f64;
-    let mut total_area = 0.0_f64;
-    for y in 0..geom.height() {
-        let area = geom.cell_area_m2(y);
-        let row_sum: f64 = values[y * w..(y + 1) * w]
-            .iter()
-            .map(|&v| f64::from(v))
-            .sum();
         sum += row_sum * area;
         total_area += area * w as f64;
     }

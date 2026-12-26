@@ -1172,3 +1172,82 @@ fn small_lake_does_not_perturb_evaporative_cooling_on_distant_continent() {
         "distant SH continent shifted when NH lake was added: max_dt={max_dt_c:.4}C, max_dp={max_dp_mm:.4} mm/mo"
     );
 }
+
+#[test]
+fn polar_continent_has_smooth_precipitation_and_isotropic_winds_across_poles() {
+    // Half-hemisphere polar continent (`lat >= 60°N`, `lon in [-150°, 30°]`) touching the North
+    // Pole with open ocean on the opposite side, plus a mirrored southern landmass (`lat <= -60°S`,
+    // `lon in [30°, 180°]` or `[-180°, -150°]`) so both poles see a strong summer cross-pole
+    // land–sea thermal pressure gradient.
+    let (edit_w, edit_h) = (256, 128);
+    let grid = Grid::from_fn(edit_w, edit_h, |x, y| {
+        let lat = lat_deg_for_row(y, edit_h);
+        let lon = lon_deg_for_col(x, edit_w);
+        let north_land = lat >= 60.0 && (-150.0..=30.0).contains(&lon);
+        let south_land = lat <= -60.0 && !(-150.0..=30.0).contains(&lon);
+        if north_land || south_land {
+            300.0_f32
+        } else {
+            -3_000.0_f32
+        }
+    })
+    .unwrap();
+    let world = WorldElevation::new(grid).unwrap();
+
+    // `180×90` is fine enough that an asymmetric polar gradient taper (`cos(lat) / 0.08`) or
+    // one-sided polar derivative would produce both a `> 4×` convergence rain spike on the pole
+    // row and a secondary halo bump near `±85.4°`.
+    let sim_cfg = SimConfig::new(180, 90);
+    let sim = simulate_climate(
+        &world,
+        &PlanetParams::default(),
+        &sim_cfg,
+        &mut NoopObserver,
+    )
+    .unwrap();
+    assert!(sim.is_valid());
+
+    let (w, h) = (sim_cfg.sim_width, sim_cfg.sim_height);
+    for (label, month, pole_y, neighbor_y, band_rows) in [
+        ("North Pole July", 6_usize, 0_usize, 1_usize, 0..6),
+        ("South Pole January", 0_usize, h - 1, h - 2, (h - 6)..h),
+    ] {
+        let p = &sim.moisture.precip_synoptic_monthly_mm[month];
+        let u = &sim.moisture.transport_wind_u_monthly_mps[month];
+        let v = &sim.moisture.transport_wind_v_monthly_mps[month];
+
+        let row_max = |grid: &Grid<f32>, y: usize| -> f32 {
+            (0..w).fold(0.0_f32, |acc, x| acc.max(grid.get(x, y).abs()))
+        };
+
+        // Cross-pole wind isotropy: meridional `|v|` must not be crushed relative to `|u|`.
+        let max_u = row_max(u, pole_y);
+        let max_v = row_max(v, pole_y);
+        assert!(
+            max_u > 1.0 && max_v > 0.65 * max_u,
+            "{label}: expected isotropic cross-pole flow, got max|u|={max_u:.2}, max|v|={max_v:.2}"
+        );
+
+        // No convergence rain spike on the pole row itself.
+        let p_pole = row_max(p, pole_y);
+        let p_next = row_max(p, neighbor_y);
+        assert!(
+            p_pole <= p_next * 1.25 + 2.0,
+            "{label}: spurious polar rain spike on pole row: pole={p_pole:.1} mm, neighbor={p_next:.1} mm"
+        );
+
+        // No halo ring kink inside `|lat| ∈ [80°, 88°]` (around the old `85.4°` taper cutoff).
+        for y in band_rows {
+            if y == 0 || y + 1 == h {
+                continue;
+            }
+            let p_cur = row_max(p, y);
+            let p_avg = f32::midpoint(row_max(p, y - 1), row_max(p, y + 1));
+            assert!(
+                p_cur <= p_avg * 1.20 + 2.0,
+                "{label}: polar ring bump at y={y} (lat={:.1}°): cur={p_cur:.1} mm, neighbors_avg={p_avg:.1} mm",
+                p.lat_deg(y)
+            );
+        }
+    }
+}

@@ -157,9 +157,10 @@ fn solve_moisture_month(
         })
         .collect();
 
+    let p_sfc_anom_pa = inputs.atmosphere.pressure_anom_monthly_pa[month].as_slice();
     let winds = compute_transport_winds(&TransportWindInputs {
         geom: inputs.geom,
-        p_sfc_pa: inputs.atmosphere.pressure_monthly_pa[month].as_slice(),
+        p_sfc_anom_pa,
         row_regimes: &row_regimes,
         dec_rad,
         atm_cfg: inputs.atm_cfg,
@@ -172,7 +173,7 @@ fn solve_moisture_month(
         land_frac_s: inputs.sim_land_fraction.as_slice(),
         sst_s: inputs.ocean.sst_monthly_c[month].as_slice(),
         ice_s: inputs.ocean.sea_ice_fraction_monthly[month].as_slice(),
-        p_s: inputs.atmosphere.pressure_monthly_pa[month].as_slice(),
+        p_anom_s: p_sfc_anom_pa,
         t_surf_s: inputs.temperature.surface_temp_monthly_c[month].as_slice(),
         t_sl_s: inputs.temperature.sealevel_temp_monthly_c[month].as_slice(),
         dec_insol_rad,

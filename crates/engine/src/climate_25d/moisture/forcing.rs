@@ -230,7 +230,7 @@ pub(super) struct MonthForcingInputs<'a> {
     pub(super) land_frac_s: &'a [f32],
     pub(super) sst_s: &'a [f32],
     pub(super) ice_s: &'a [f32],
-    pub(super) p_s: &'a [f32],
+    pub(super) p_anom_s: &'a [f64],
     pub(super) t_surf_s: &'a [f32],
     pub(super) t_sl_s: &'a [f32],
     pub(super) dec_insol_rad: f64,
@@ -435,8 +435,9 @@ pub(super) fn build_month_forcing(
             let cell_cond = CellCondensationInput {
                 f_land,
                 t_air,
-                dp_sfc_hpa: (f64::from(inputs.p_s[idx]) - inputs.winds.p_sfc_mean_pa) * 0.01,
-                dp_trop_hpa: (inputs.winds.p_trop_no_tw_pa[idx] - inputs.winds.p_trop_mean_pa)
+                dp_sfc_hpa: (inputs.p_anom_s[idx] - inputs.winds.p_sfc_anom_mean_pa) * 0.01,
+                dp_trop_hpa: (inputs.winds.p_trop_no_tw_anom_pa[idx]
+                    - inputs.winds.p_trop_anom_mean_pa)
                     * 0.01,
                 marine_stab,
                 regime,
