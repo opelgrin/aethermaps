@@ -215,7 +215,6 @@ pub fn simulate_climate_with_config(
         &moisture,
         params,
         &solver_config.temperature,
-        temperature::EvapTempState::Uncooled,
     )? {
         (temperature, moisture) =
             solve_temp_and_moisture(&ctx, Some(&evap_cooling_c), None, observer)?;
@@ -255,7 +254,7 @@ pub fn resolve_climate_with_lakes(
         ocean,
         atmosphere,
         temperature: lake_free_temperature,
-        moisture: lake_free_moisture,
+        moisture: _,
     } = climate;
     let params = &meta.params;
     let geom = SphericalGeometry::new(meta.sim_width, meta.sim_height)?;
@@ -275,15 +274,13 @@ pub fn resolve_climate_with_lakes(
         params,
         &solver_config.temperature.land_radiative_params(),
     );
-    let evap_cooling_c = temperature::compute_land_evap_cooling_c(
-        &geom,
-        &ocean_mask,
-        &lake_free_temperature,
-        &lake_free_moisture,
-        params,
-        &solver_config.temperature,
-        temperature::EvapTempState::Cooled,
-    )?;
+    // Reuse the lake-free evaporative cooling field so adding a lake does not perturb cooling
+    // on distant land; lake cells themselves override land restoring via `blend_lake_restoring`.
+    let evap_cooling_c = if solver_config.temperature.surface_heat_sensitivity_w_m2_k > 0.0 {
+        lake_free_temperature.evap_cooling_monthly_c.as_ref()
+    } else {
+        None
+    };
     let ctx = ThermoMoistureContext {
         geom: &geom,
         sim_elevation_m: &sim_elevation_m,
@@ -296,7 +293,7 @@ pub fn resolve_climate_with_lakes(
         solver_config,
     };
     let (temperature, moisture) =
-        solve_temp_and_moisture(&ctx, evap_cooling_c.as_ref(), Some(&lake_surface), observer)?;
+        solve_temp_and_moisture(&ctx, evap_cooling_c, Some(&lake_surface), observer)?;
 
     Ok(SimClimate {
         meta,

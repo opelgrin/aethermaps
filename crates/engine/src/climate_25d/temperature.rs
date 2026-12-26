@@ -54,9 +54,9 @@ const PSYCHROMETRIC_CONST_KPA_K: f64 = 0.066;
 /// summer).
 const NET_RADIATION_SW_FRACTION: f64 = 0.27;
 
-/// Fixed-point iterations for the implicit surface energy balance `T_s = T_dry - LE(T_s) / λ_sfc`
-/// (contraction factor `< 0.2`, so 6 iterations converge to `< 1e-4 °C`).
-const EVAP_BALANCE_ITERS: usize = 6;
+/// Bisection steps for the monotone surface energy balance `T_s + k · AET(T_s) = T_dry`.
+/// A `<= 15 °C` bracket shrinks below `2.5e-4 °C` in 16 steps with no thaw-ramp oscillation.
+const EVAP_BALANCE_BISECTION_STEPS: usize = 16;
 
 /// Internal physical tuning parameters for Stage 1.3 (kept separate from
 /// [`PlanetParams`](crate::PlanetParams)).
@@ -144,18 +144,6 @@ pub(crate) fn ice_covered_surface_c(
     water_c + ice_fraction * (ice_skin_c - water_c)
 }
 
-/// Whether the temperature field passed to [`compute_land_evap_cooling_c`] already includes
-/// evaporative cooling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EvapTempState {
-    /// Pass-1 dry radiative temperature `T_dry`: solve `T_s = T_dry - LE(T_s) / λ_sfc` implicitly
-    /// so `PET(T_s)` does not overshoot on hot uncooled wet land.
-    Uncooled,
-    /// Already-cooled surface temperature `T_s` (e.g. during lake feedback): evaluate `PET(T_s)`
-    /// directly so non-lake land reproduces the lake-free equilibrium.
-    Cooled,
-}
-
 /// Priestley–Taylor (1972) radiation-limited monthly potential evapotranspiration (`mm/month`)
 /// driven by net surface radiation `r_net_mj_m2_day` (`MJ / (m² · day)`) and surface air
 /// temperature `temp_c` (`°C`).
@@ -178,8 +166,12 @@ fn priestley_taylor_pet_month_mm(temp_c: f64, r_net_mj_m2_day: f64) -> f64 {
     (thaw * (le_mj_m2_day / LATENT_HEAT_MJ_M2_MM) * DAYS_PER_MONTH).max(0.0)
 }
 
-/// Solves the self-consistent monthly surface energy balance `T_s = T_dry - k · AET(T_s)` via
-/// fixed-point iteration, returning the equilibrium monthly PET (`mm/month`).
+/// Solves the monotone monthly surface energy balance `T_s + k · AET(T_s) = T_dry` via bracketed
+/// bisection, returning the equilibrium monthly PET (`mm/month`).
+///
+/// Because `AET(T_s)` is monotonically non-decreasing everywhere—including across the steep
+/// `-2..+2 °C` thaw ramp where un-damped fixed-point iteration oscillates—`T_s + k · AET(T_s)`
+/// has slope `>= 1` and a unique root in `[max(T_dry - k · AET(T_dry), -2), T_dry]`.
 #[inline]
 #[must_use]
 fn equilibrium_pet_month_mm(
@@ -193,19 +185,31 @@ fn equilibrium_pet_month_mm(
     if t_dry_c <= -2.0 || r_net_mj_m2_day <= 0.0 || mm_to_cooling_c <= 0.0 {
         return priestley_taylor_pet_month_mm(t_dry_c, r_net_mj_m2_day);
     }
-    let mut t_s = t_dry_c;
-    for _ in 0..EVAP_BALANCE_ITERS {
-        let pet = priestley_taylor_pet_month_mm(t_s, r_net_mj_m2_day);
+    let aet_at = |t_c: f64| {
+        let pet = priestley_taylor_pet_month_mm(t_c, r_net_mj_m2_day);
         let mut trial_storage = storage_mm;
-        let (_, aet_mm) =
-            step_soil_bucket_with_evap(&mut trial_storage, precip_mm, pet, soil_params);
-        t_s = t_dry_c - mm_to_cooling_c * aet_mm;
+        step_soil_bucket_with_evap(&mut trial_storage, precip_mm, pet, soil_params).1
+    };
+    let aet_hi = aet_at(t_dry_c);
+    if aet_hi <= 0.0 {
+        return priestley_taylor_pet_month_mm(t_dry_c, r_net_mj_m2_day);
     }
-    priestley_taylor_pet_month_mm(t_s, r_net_mj_m2_day)
+    let mut lo = (t_dry_c - mm_to_cooling_c * aet_hi).max(-2.0);
+    let mut hi = t_dry_c;
+    for _ in 0..EVAP_BALANCE_BISECTION_STEPS {
+        let mid = f64::midpoint(lo, hi);
+        if mid + mm_to_cooling_c * aet_at(mid) < t_dry_c {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    priestley_taylor_pet_month_mm(f64::midpoint(lo, hi), r_net_mj_m2_day)
 }
 
 /// Computes monthly land evaporative cooling `ΔT_evap = LE / λ_sfc` (`°C >= 0`) on the sim
-/// grid from a periodic root-zone soil-moisture bucket driven by `temperature` and `moisture`.
+/// grid from a periodic root-zone soil-moisture bucket driven by uncooled Pass-1 `temperature`
+/// and `moisture`.
 ///
 /// Uses elevation-lapsed surface temperatures and Beer–Lambert surface absorbed insolation so
 /// cold high plateaus, high-latitude summers, and frozen winters remain radiation-limited;
@@ -217,7 +221,6 @@ pub(crate) fn compute_land_evap_cooling_c(
     moisture: &MoistureClimate,
     params: &PlanetParams,
     cfg: &Temperature25dConfig,
-    temp_state: EvapTempState,
 ) -> Result<Option<[Grid<f32>; MONTHS_PER_YEAR]>, EngineError> {
     if cfg.surface_heat_sensitivity_w_m2_k <= 0.0 {
         return Ok(None);
@@ -251,13 +254,6 @@ pub(crate) fn compute_land_evap_cooling_c(
     let p_months: [&[f32]; MONTHS_PER_YEAR] =
         std::array::from_fn(|m| moisture.precip_synoptic_monthly_mm[m].as_slice());
 
-    let month_pet = |t_c: f64, r_net: f64, p_mm: f64, storage_mm: f64| match temp_state {
-        EvapTempState::Uncooled => {
-            equilibrium_pet_month_mm(t_c, r_net, p_mm, storage_mm, soil_params, mm_to_cooling_c)
-        }
-        EvapTempState::Cooled => priestley_taylor_pet_month_mm(t_c, r_net),
-    };
-
     for (y, r_net_row) in r_net_by_row.iter().enumerate() {
         let row_off = y * w;
         for x in 0..w {
@@ -272,12 +268,26 @@ pub(crate) fn compute_land_evap_cooling_c(
             let mut storage_mm = soil_params.soil_capacity_mm * 0.5;
             for _ in 0..SOIL_SPINUP_YEARS {
                 for m in 0..MONTHS_PER_YEAR {
-                    let pet = month_pet(t_m[m], r_net_row[m], p_m[m], storage_mm);
+                    let pet = equilibrium_pet_month_mm(
+                        t_m[m],
+                        r_net_row[m],
+                        p_m[m],
+                        storage_mm,
+                        soil_params,
+                        mm_to_cooling_c,
+                    );
                     let _ = step_soil_bucket_with_evap(&mut storage_mm, p_m[m], pet, soil_params);
                 }
             }
             for m in 0..MONTHS_PER_YEAR {
-                let pet = month_pet(t_m[m], r_net_row[m], p_m[m], storage_mm);
+                let pet = equilibrium_pet_month_mm(
+                    t_m[m],
+                    r_net_row[m],
+                    p_m[m],
+                    storage_mm,
+                    soil_params,
+                    mm_to_cooling_c,
+                );
                 let (_, aet_mm) =
                     step_soil_bucket_with_evap(&mut storage_mm, p_m[m], pet, soil_params);
                 cooling_by_month[m][idx] = to_f32((aet_mm * mm_to_cooling_c).max(0.0));
@@ -486,6 +496,7 @@ pub(crate) fn solve_temperature_stage(
         sealevel_temp_monthly_c: into_monthly(sealevel_months)?,
         surface_temp_monthly_c: into_monthly(surface_months)?,
         lapse_rate_c_per_m: cfg.lapse_rate_c_per_m,
+        evap_cooling_monthly_c: evap_cooling_c.cloned(),
     })
 }
 
@@ -680,13 +691,21 @@ mod tests {
         let soil = SoilBucketParams::default();
         let mm_to_c = (LATENT_HEAT_MJ_M2_MM * 1.0e6 / SECONDS_PER_MONTH) / 9.0;
 
-        // Cover wet (P >= PET), water-limited (draw < W), bucket-exhausted (draw == W), and frozen.
+        // Cover warm wet (P >= PET), water-limited (draw < W), bucket-exhausted (draw == W),
+        // dry desert, frozen, and the steep `-2..+2 °C` thaw ramp where un-damped Picard
+        // iteration oscillates into a frozen 2-cycle.
         let cases = [
             (38.0, 10.0, 260.0, 140.0),
             (36.0, 9.5, 40.0, 90.0),
             (40.0, 10.5, 5.0, 15.0),
             (25.0, 8.0, 0.0, 0.0),
             (-8.0, 4.0, 80.0, 100.0),
+            (0.0, 8.0, 200.0, 150.0),
+            (1.0, 8.0, 200.0, 150.0),
+            (2.0, 8.0, 200.0, 150.0),
+            (3.0, 8.0, 200.0, 150.0),
+            (4.0, 8.0, 200.0, 150.0),
+            (5.0, 8.0, 200.0, 150.0),
         ];
         for (t_dry, r_net, precip, init_w) in cases {
             let pet_eq = equilibrium_pet_month_mm(t_dry, r_net, precip, init_w, soil, mm_to_c);
@@ -696,9 +715,15 @@ mod tests {
             let t_eq = t_dry - mm_to_c * aet;
             let pet_check = priestley_taylor_pet_month_mm(t_eq, r_net);
             assert!(
-                (pet_eq - pet_check).abs() < 1.0e-3,
-                "fixed point violated for ({t_dry}, {r_net}, {precip}, {init_w}): pet_eq={pet_eq}, pet_check={pet_check}"
+                (pet_eq - pet_check).abs() < 1.0e-2,
+                "fixed point violated for ({t_dry}, {r_net}, {precip}, {init_w}): t_eq={t_eq:.4}, pet_eq={pet_eq:.4}, pet_check={pet_check:.4}"
             );
+            if t_dry > -2.0 {
+                assert!(
+                    t_eq > -2.0 && t_eq <= t_dry + 1.0e-9,
+                    "equilibrium temperature out of physical bounds for T_dry={t_dry}: t_eq={t_eq:.4}"
+                );
+            }
         }
     }
 }

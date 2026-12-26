@@ -1087,3 +1087,88 @@ fn wet_equatorial_land_is_cooler_than_dry_and_monotone_across_global_temp_offset
         "expected monotonic warming across global_temp_offset_c -8/0/+8 C: {means:.2?}"
     );
 }
+
+#[test]
+fn small_lake_does_not_perturb_evaporative_cooling_on_distant_continent() {
+    // Two separate continents in opposite hemispheres: a NH continent with a closed basin that
+    // forms a lake, and a distant SH continent spanning temperate/cool-spring latitudes (`-55°..-10°`,
+    // `+105°..+165°`) with no lakes. Feeding back the NH lake must leave distant SH land untouched.
+    let (w, h) = (256, 128);
+    let grid = Grid::from_fn(w, h, |x, y| {
+        let lat = lat_deg_for_row(y, h);
+        let lon = lon_deg_for_col(x, w);
+        if (18.0..=62.0).contains(&lat) && (-45.0..=45.0).contains(&lon) {
+            let d_lat = lat - 42.0;
+            let d_lon = lon * 42.0_f64.to_radians().cos();
+            let r = d_lat.hypot(d_lon);
+            let rim = 1_100.0 * (-((r - 12.0) / 3.5).powi(2)).exp();
+            let bowl = -450.0 * (-(r / 7.5).powi(2)).exp();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded synthetic elevation fits in f32"
+            )]
+            let elev = (550.0 + rim + bowl) as f32;
+            elev
+        } else if (-55.0..=-10.0).contains(&lat) && (105.0..=165.0).contains(&lon) {
+            250.0_f32
+        } else {
+            -3_500.0_f32
+        }
+    })
+    .unwrap();
+    let world = WorldElevation::new(grid).unwrap();
+    let eff = world.effective_grid(0.0);
+    let params = PlanetParams::default();
+    let sim_cfg = SimConfig::new(90, 45);
+
+    let lake_free = simulate_climate(&world, &params, &sim_cfg, &mut NoopObserver).unwrap();
+    let products = compute_edit_products(&lake_free, &eff, &params).unwrap();
+    let lakes = products
+        .hydrology
+        .sim_lakes(&eff, (sim_cfg.sim_width, sim_cfg.sim_height))
+        .unwrap()
+        .expect("NH closed basin should hold a lake");
+    let coupled = resolve_climate_with_lakes(
+        lake_free.clone(),
+        &lakes,
+        &world,
+        &Climate25dConfig::default(),
+        &mut NoopObserver,
+    )
+    .unwrap();
+
+    let mut max_dt_c = 0.0_f32;
+    let mut max_dp_mm = 0.0_f32;
+    let mut checked = 0_usize;
+    for y in 0..sim_cfg.sim_height {
+        let lat = lake_free.sim_elevation_m.lat_deg(y);
+        if !(-52.0..=-12.0).contains(&lat) {
+            continue;
+        }
+        for x in 0..sim_cfg.sim_width {
+            let lon = lake_free.sim_elevation_m.lon_deg(x);
+            if !(110.0..=160.0).contains(&lon) || *lake_free.ocean_mask.get(x, y) != 0 {
+                continue;
+            }
+            checked += 1;
+            for m in 0..12 {
+                let dt = (*coupled.temperature.surface_temp_monthly_c[m].get(x, y)
+                    - *lake_free.temperature.surface_temp_monthly_c[m].get(x, y))
+                .abs();
+                let dp = (*coupled.moisture.precip_synoptic_monthly_mm[m].get(x, y)
+                    - *lake_free.moisture.precip_synoptic_monthly_mm[m].get(x, y))
+                .abs();
+                max_dt_c = max_dt_c.max(dt);
+                max_dp_mm = max_dp_mm.max(dp);
+            }
+        }
+    }
+    assert!(
+        checked > 20,
+        "expected distant SH land cells, got {checked}"
+    );
+    assert!(
+        max_dt_c < 0.02 && max_dp_mm < 0.2,
+        "distant SH continent shifted when NH lake was added: max_dt={max_dt_c:.4}C, max_dp={max_dp_mm:.4} mm/mo"
+    );
+}

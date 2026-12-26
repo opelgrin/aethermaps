@@ -1,5 +1,11 @@
-//! Sea-level radiative-equilibrium land temperature shared by Stage 2 (land–sea thermal pressure
-//! contrast) and Stage 3 (surface air temperature), so both stages see the same continents.
+//! Dry sea-level radiative-equilibrium land temperature `T_rad(φ, m)` shared by Stage 2 and
+//! Stage 3 as a common orbital heating baseline.
+//!
+//! Stage 2 uses `T_rad` directly as the column radiative / moist-static-energy heating potential
+//! driving hydrostatic thermal lows and highs (surface evapotranspiration partitions sensible heat
+//! into latent heat that is released aloft by convection, sustaining monsoon troughs rather than
+//! erasing them). Stage 3 additionally subtracts surface latent heat cooling `ΔT_evap = LE / λ_sfc`
+//! over wet land to obtain near-surface 2 m air temperature.
 
 use crate::climate::MONTHS_PER_YEAR;
 use crate::params::PlanetParams;

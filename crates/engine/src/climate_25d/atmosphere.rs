@@ -4,9 +4,11 @@
 //! 1. Computes baseline zonal sea-level pressure belts `P_zonal(φ, m)` migrating seasonally with
 //!    solar declination × `axial_tilt_deg` (equatorial ITCZ trough, subtropical highs, subpolar
 //!    lows, and polar highs).
-//! 2. Computes land–sea thermal contrast relative to Stage 1.1 ocean SST, smooths it over a
-//!    physical synoptic length scale `L_smooth` via a spherical Helmholtz PDE, and converts it
-//!    into seasonal continental lows (summer monsoons) and highs (winter anticyclones) plus
+//! 2. Computes land–sea thermal contrast from the dry orbital radiative baseline
+//!    ([`LandEquilibrium`], representing total column / moist-static-energy heating potential,
+//!    before Stage 3's surface latent partitioning) relative to Stage 1.1 ocean SST, smooths it
+//!    over a physical synoptic length scale `L_smooth` via a spherical Helmholtz PDE, and converts
+//!    it into seasonal continental lows (summer monsoons) and highs (winter anticyclones) plus
 //!    compensating oceanic subtropical highs / subpolar lows.
 //! 3. Solves the exact per-cell 2×2 algebraic Coriolis + Ekman friction wind balance
 //!    `f k×u + κ(|u|) u = -(1/ρ) ∇P`, where `κ` combines bulk quadratic drag (higher over land and
@@ -391,7 +393,7 @@ struct SurfaceDrag {
 
 /// Builds per-cell perennial tropical lowland convective/canopy momentum damping (`s⁻¹`).
 ///
-/// Uses elevation-lapsed annual-mean equilibrium temperature (`22.5–28.0 °C`) relative to
+/// Uses elevation-lapsed annual-mean dry equilibrium temperature (`29.0–34.5 °C`) relative to
 /// `global_temp_offset_c`, so neither seasonal mid-latitude summers (even at `35°` tilt) nor
 /// cold high plateaus receive tropical lowland drag.
 fn build_convective_drag_field(inputs: &AtmosphereStageInputs<'_>) -> Vec<f64> {
