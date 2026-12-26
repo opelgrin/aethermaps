@@ -210,26 +210,61 @@ impl SphericalGeometry {
     #[inline]
     #[must_use]
     pub fn d_dx_east(&self, field: &[f32], x: usize, y: usize) -> f64 {
-        let w = self.width;
-        let row_off = y * w;
-        let x_e = if x + 1 == w { 0 } else { x + 1 };
-        let x_w = if x == 0 { w - 1 } else { x - 1 };
-        (f64::from(field[row_off + x_e]) - f64::from(field[row_off + x_w])) / (2.0 * self.dx_m[y])
+        self.d_dx_east_with(x, y, |col, row| f64::from(field[row * self.width + col]))
     }
 
-    /// Meridional derivative `∂q/∂y` along increasing row index (`+` southward, per meter) of
-    /// row-major `field` at `(x, y)`: centered in the interior, one-sided on the pole rows.
+    /// Centered zonal derivative `∂q/∂x` (`+` eastward, per meter) of a row-major `f64` `field`
+    /// at `(x, y)`, wrapping seamlessly across the date line.
+    #[inline]
+    #[must_use]
+    pub(crate) fn d_dx_east_f64(&self, field: &[f64], x: usize, y: usize) -> f64 {
+        self.d_dx_east_with(x, y, |col, row| field[row * self.width + col])
+    }
+
+    /// Centered meridional derivative `∂q/∂y` along increasing row index (`+` southward, per
+    /// meter) of row-major `field` at `(x, y)`, stepping across the pole to the antipodal
+    /// longitude on the pole rows (`y = 0` and `y = height - 1`).
     #[inline]
     #[must_use]
     pub fn d_dy_south(&self, field: &[f32], x: usize, y: usize) -> f64 {
+        self.d_dy_south_with(x, y, |col, row| f64::from(field[row * self.width + col]))
+    }
+
+    /// Centered meridional derivative `∂q/∂y` along increasing row index (`+` southward, per
+    /// meter) of a row-major `f64` `field` at `(x, y)`, stepping across the pole on the pole rows.
+    #[inline]
+    #[must_use]
+    pub(crate) fn d_dy_south_f64(&self, field: &[f64], x: usize, y: usize) -> f64 {
+        self.d_dy_south_with(x, y, |col, row| field[row * self.width + col])
+    }
+
+    #[inline]
+    fn d_dx_east_with(&self, x: usize, y: usize, at: impl Fn(usize, usize) -> f64) -> f64 {
         let w = self.width;
-        let at = |row: usize| f64::from(field[row * w + x]);
+        let x_e = if x + 1 == w { 0 } else { x + 1 };
+        let x_w = if x == 0 { w - 1 } else { x - 1 };
+        (at(x_e, y) - at(x_w, y)) / (2.0 * self.dx_m[y])
+    }
+
+    #[inline]
+    fn d_dy_south_with(&self, x: usize, y: usize, at: impl Fn(usize, usize) -> f64) -> f64 {
+        let antipodal = |row: usize| {
+            let w = self.width;
+            let half = w / 2;
+            let x0 = (x + half) % w;
+            if w.is_multiple_of(2) {
+                at(x0, row)
+            } else {
+                let x1 = if x0 + 1 == w { 0 } else { x0 + 1 };
+                f64::midpoint(at(x0, row), at(x1, row))
+            }
+        };
         if y == 0 {
-            (at(1) - at(0)) / self.dy_m
+            (at(x, 1) - antipodal(0)) / (2.0 * self.dy_m)
         } else if y + 1 == self.height {
-            (at(y) - at(y - 1)) / self.dy_m
+            (antipodal(y) - at(x, y - 1)) / (2.0 * self.dy_m)
         } else {
-            (at(y + 1) - at(y - 1)) / (2.0 * self.dy_m)
+            (at(x, y + 1) - at(x, y - 1)) / (2.0 * self.dy_m)
         }
     }
 }
@@ -398,6 +433,25 @@ impl PreparedSphericalPde {
         initial_guess: Option<&Grid<f32>>,
         config: PdeSolverConfig,
     ) -> Result<PdeSolution, EngineError> {
+        let (x, stats) = self.solve_rhs_sequential_f64(source_per_s, initial_guess, config)?;
+        pack_solution(
+            self.system.width,
+            self.system.height,
+            self.cells.as_slice(),
+            &x,
+            stats,
+        )
+    }
+
+    /// Solves the pre-factored operator in full `f64` precision on the calling thread, returning
+    /// the row-major solution buffer (with `Dirichlet` / `NeumannWall` cells populated and checked
+    /// finite) alongside solver convergence statistics.
+    pub(crate) fn solve_rhs_sequential_f64(
+        &self,
+        source_per_s: &Grid<f32>,
+        initial_guess: Option<&Grid<f32>>,
+        config: PdeSolverConfig,
+    ) -> Result<(Vec<f64>, PdeSolveStats), EngineError> {
         let (w, h) = (self.system.width, self.system.height);
         if source_per_s.width() != w || source_per_s.height() != h {
             return Err(EngineError::GridDimensionMismatch {
@@ -456,7 +510,19 @@ impl PreparedSphericalPde {
         let eff_cfg = config.scaled_for_grid(h);
         let precond = |r: &[f64], out: &mut [f64]| self.precond.apply(r, out, false);
         let stats = solve_bicgstab(&self.system, precond, &rhs, &mut x, eff_cfg, false);
-        pack_solution(w, h, self.cells.as_slice(), &x, stats)
+        for (xi, &cell) in x.iter_mut().zip(self.cells.as_slice()) {
+            match cell {
+                CellKind::Active => {}
+                CellKind::Dirichlet(v) => *xi = v,
+                CellKind::NeumannWall => *xi = 0.0,
+            }
+            if !xi.is_finite() {
+                return Err(EngineError::NonFiniteValue {
+                    context: "solve_spherical_pde output",
+                });
+            }
+        }
+        Ok((x, stats))
     }
 }
 
@@ -2017,5 +2083,57 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn d_dy_south_is_centered_across_both_poles_for_even_and_odd_widths() {
+        for (w, h) in [(36, 18), (37, 18)] {
+            let geom = SphericalGeometry::new(w, h).unwrap();
+
+            // 1. Axisymmetric `sin(lat)`: exact `∂/∂y_south = -cos(lat) / R`.
+            let sin_lat: Vec<f64> = (0..h)
+                .flat_map(|y| std::iter::repeat_n(geom.lat_rad(y).sin(), w))
+                .collect();
+            for y in [0, h - 1] {
+                let expected = -geom.cos_lat(y) / EARTH_RADIUS_M;
+                let got = geom.d_dy_south_f64(&sin_lat, 3, y);
+                let rel_err = (got - expected).abs() / expected.abs();
+                assert!(
+                    rel_err < 2.0e-2,
+                    "w={w} y={y}: expected {expected:.4e}, got {got:.4e} (rel_err={rel_err:.3})"
+                );
+            }
+
+            // 2. Smooth cross-pole linear coordinate `cos(lat) * cos(lon)`:
+            //    `∂/∂y_south = +sin(lat) * cos(lon) / R` (+cos(lon)/R at N pole, -cos(lon)/R at S pole).
+            let cross_pole: Vec<f64> = (0..h)
+                .flat_map(|y| {
+                    let c = geom.cos_lat(y);
+                    (0..w).map(move |x| {
+                        let lon = crate::grid::lon_deg_for_col(x, w).to_radians();
+                        c * lon.cos()
+                    })
+                })
+                .collect();
+            let cross_pole_f32: Vec<f32> = cross_pole.iter().map(|&v| to_f32(v)).collect();
+            for y in [0, h - 1] {
+                let s = geom.lat_rad(y).sin();
+                for x in 0..w {
+                    let lon = crate::grid::lon_deg_for_col(x, w).to_radians();
+                    let expected = (s * lon.cos()) / EARTH_RADIUS_M;
+                    let got_f64 = geom.d_dy_south_f64(&cross_pole, x, y);
+                    let got_f32 = geom.d_dy_south(&cross_pole_f32, x, y);
+                    let scale = 1.0 / EARTH_RADIUS_M;
+                    assert!(
+                        (got_f64 - expected).abs() < 2.0e-2 * scale,
+                        "w={w} y={y} x={x}: f64 expected {expected:.4e}, got {got_f64:.4e}"
+                    );
+                    assert!(
+                        (got_f32 - expected).abs() < 2.0e-2 * scale,
+                        "w={w} y={y} x={x}: f32 expected {expected:.4e}, got {got_f32:.4e}"
+                    );
+                }
+            }
+        }
     }
 }

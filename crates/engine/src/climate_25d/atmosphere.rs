@@ -44,10 +44,6 @@ const AIR_DENSITY_KG_M3: f64 = 1.225;
 /// (`f → 0`, `∇P → 0`) with no zero-wind divergence cusp.
 const SURFACE_GUSTINESS_MPS: f64 = 1.8;
 
-/// `cos(lat)` below which the zonal pressure gradient tapers linearly to zero at the poles, where
-/// `1 / dx` diverges.
-const POLAR_GRADIENT_TAPER_COS_LAT: f64 = 0.08;
-
 /// Elevation-lapsed annual-mean dry equilibrium surface temperature ramp (`°C`, relative to
 /// `global_temp_offset_c`) isolating perennial tropical lowlands (`29.0–34.5 °C`) for
 /// tropical canopy and deep-convection boundary-layer momentum damping. Zero everywhere poleward
@@ -116,12 +112,12 @@ impl Default for Atmosphere25dConfig {
     }
 }
 
-/// Evaluates baseline zonal sea-level pressure `P_zonal(φ, m)` in Pascals.
+/// Evaluates baseline zonal sea-level pressure anomaly `P_zonal(φ, m) - P₀` in Pascals.
 ///
 /// Combines the migrating equatorial ITCZ trough, NH/SH subtropical high belts, NH/SH subpolar
 /// low troughs (slightly deeper in the winter hemisphere), and polar high caps.
 #[must_use]
-pub(crate) fn zonal_pressure_pa(lat_rad: f64, dec_rad: f64, cfg: &Atmosphere25dConfig) -> f64 {
+pub(crate) fn zonal_pressure_anom_pa(lat_rad: f64, dec_rad: f64, cfg: &Atmosphere25dConfig) -> f64 {
     let lat_deg = lat_rad.to_degrees();
     let dec_deg = dec_rad.to_degrees();
 
@@ -156,11 +152,12 @@ pub(crate) fn zonal_pressure_pa(lat_rad: f64, dec_rad: f64, cfg: &Atmosphere25dC
     let polar_nh = cfg.polar_high_pa * (-((90.0 - lat_deg) / 12.0).powi(2)).exp();
     let polar_sh = cfg.polar_high_pa * (-((90.0 + lat_deg) / 12.0).powi(2)).exp();
 
-    STANDARD_SEA_LEVEL_PRESSURE_PA + itcz + st_nh + st_sh + sp_nh + sp_sh + polar_nh + polar_sh
+    itcz + st_nh + st_sh + sp_nh + sp_sh + polar_nh + polar_sh
 }
 
 struct AtmosphereMonthOutput {
     pressure: Grid<f32>,
+    pressure_anom: Grid<f64>,
     wind_u: Grid<f32>,
     wind_v: Grid<f32>,
 }
@@ -209,8 +206,8 @@ pub(crate) fn solve_atmosphere_stage(
     )?;
     let smooth_r = Grid::new(w, h, to_f32(scale_inv_s))?;
     let smooth_solver_cfg = PdeSolverConfig {
-        relative_tolerance: 1.0e-4,
-        absolute_tolerance: 1.0e-9,
+        relative_tolerance: 1.0e-6,
+        absolute_tolerance: 1.0e-11,
         max_iterations: 200,
     };
 
@@ -266,16 +263,19 @@ pub(crate) fn solve_atmosphere_stage(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut pressure_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
+    let mut pressure_anom_months: Vec<Grid<f64>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut wind_u_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     let mut wind_v_months: Vec<Grid<f32>> = Vec::with_capacity(MONTHS_PER_YEAR);
     for m in monthly_results {
         pressure_months.push(m.pressure);
+        pressure_anom_months.push(m.pressure_anom);
         wind_u_months.push(m.wind_u);
         wind_v_months.push(m.wind_v);
     }
 
     Ok(AtmosphereClimate {
         pressure_monthly_pa: into_monthly(pressure_months)?,
+        pressure_anom_monthly_pa: into_monthly(pressure_anom_months)?,
         wind_u_monthly_mps: into_monthly(wind_u_months)?,
         wind_v_monthly_mps: into_monthly(wind_v_months)?,
     })
@@ -334,36 +334,48 @@ fn solve_atmosphere_month(
     let source_grid = Grid::from_vec(w, h, raw_source)?;
     let guess_grid = Grid::from_vec(w, h, raw_guess)?;
 
-    // 2. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere.
-    let smooth_dt = ctx
-        .prepared_helmholtz
-        .solve_rhs_sequential(&source_grid, Some(&guess_grid), ctx.smooth_solver_cfg)?
-        .into_converged_field("atmosphere.thermal_smoothing")?;
+    // 2. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere in full `f64`
+    //    so polar pressure gradients stay noise-free at fine resolutions (`720×360`+).
+    let (smooth_dt, stats) = ctx.prepared_helmholtz.solve_rhs_sequential_f64(
+        &source_grid,
+        Some(&guess_grid),
+        ctx.smooth_solver_cfg,
+    )?;
+    if !stats.converged {
+        return Err(EngineError::SolverNotConverged {
+            context: "atmosphere.thermal_smoothing",
+            iterations: stats.iterations,
+            relative_residual: stats.relative_residual,
+        });
+    }
 
     // 3. Combine zonal pressure belts with smoothed thermal anomaly, then balance the winds.
     let mut pressure_data = Vec::with_capacity(n);
-    let dt_s = smooth_dt.as_slice();
+    let mut pressure_anom_data = Vec::with_capacity(n);
     let z_weight = ctx.cfg.zonal_contrast_weight;
     for y in 0..h {
         let lat_rad = ctx.geom.lat_rad(y);
-        let p_zonal = zonal_pressure_pa(lat_rad, dec_rad, ctx.cfg);
+        let p_zonal_anom = zonal_pressure_anom_pa(lat_rad, dec_rad, ctx.cfg);
         let row_off = y * w;
-        let row_mean: f64 = dt_s[row_off..row_off + w]
-            .iter()
-            .map(|&v| f64::from(v))
-            .sum::<f64>()
-            / w as f64;
-        for x in 0..w {
-            let dt_val = f64::from(dt_s[row_off + x]);
+        let row_mean: f64 = smooth_dt[row_off..row_off + w].iter().sum::<f64>() / w as f64;
+        for &dt_val in &smooth_dt[row_off..row_off + w] {
             let dt_eff = z_weight * (dt_val - row_mean) + (1.0 - z_weight) * dt_val;
-            pressure_data.push(to_f32(p_zonal - ctx.cfg.thermal_pressure_pa_per_c * dt_eff));
+            let p_anom = p_zonal_anom - ctx.cfg.thermal_pressure_pa_per_c * dt_eff;
+            pressure_anom_data.push(p_anom);
+            pressure_data.push(to_f32(STANDARD_SEA_LEVEL_PRESSURE_PA + p_anom));
         }
     }
     let pressure = Grid::from_vec(w, h, pressure_data)?;
-    let (wind_u, wind_v) =
-        solve_ekman_winds_quadratic(ctx.geom, &pressure, ctx.drag, ctx.cfg.max_wind_speed_mps)?;
+    let (wind_u, wind_v) = solve_ekman_winds_quadratic(
+        ctx.geom,
+        &pressure_anom_data,
+        ctx.drag,
+        ctx.cfg.max_wind_speed_mps,
+    )?;
+    let pressure_anom = Grid::from_vec(w, h, pressure_anom_data)?;
     Ok(AtmosphereMonthOutput {
         pressure,
+        pressure_anom,
         wind_u,
         wind_v,
     })
@@ -486,13 +498,13 @@ fn build_bulk_drag_field(
 /// wind speed at `max_wind_speed_mps`.
 fn solve_ekman_winds_quadratic(
     geom: &SphericalGeometry,
-    pressure_pa: &Grid<f32>,
+    pressure_anom_pa: &[f64],
     drag: &SurfaceDrag,
     max_wind_speed_mps: f64,
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
     solve_ekman_balance(
         geom,
-        pressure_pa,
+        pressure_anom_pa,
         1.0,
         max_wind_speed_mps,
         |idx, f, g_sq| {
@@ -507,14 +519,14 @@ fn solve_ekman_winds_quadratic(
 /// the frictional Ekman layer depth `H_E`).
 pub(crate) fn solve_ekman_winds_scaled(
     geom: &SphericalGeometry,
-    pressure_pa: &Grid<f32>,
+    pressure_anom_pa: &[f64],
     kappa_inv_s: f64,
     cross_isobar_scale: f64,
     max_wind_speed_mps: f64,
 ) -> Result<(Grid<f32>, Grid<f32>), EngineError> {
     solve_ekman_balance(
         geom,
-        pressure_pa,
+        pressure_anom_pa,
         cross_isobar_scale,
         max_wind_speed_mps,
         |_, _, _| kappa_inv_s,
@@ -553,9 +565,13 @@ fn ekman_wind_mps(gx: f64, gy: f64, f: f64, kappa: f64, cross_isobar_scale: f64)
 
 /// Balances the pressure-gradient force against Coriolis and friction at every cell, with the
 /// friction coefficient `κ` (`s⁻¹`) given by `kappa_inv_s(cell index, f, |g|²)`.
+///
+/// Both `g_x` and `g_y` are evaluated without asymmetric polar tapering: because `pressure_anom_pa`
+/// is Helmholtz-smoothed on the sphere in `f64`, its cross-pole gradient is finite and isotropic,
+/// preserving exact geostrophic `1 / cos(φ)` divergence cancellation right up to the poles.
 fn solve_ekman_balance(
     geom: &SphericalGeometry,
-    pressure_pa: &Grid<f32>,
+    pressure_anom_pa: &[f64],
     cross_isobar_scale: f64,
     max_wind_speed_mps: f64,
     kappa_inv_s: impl Fn(usize, f64, f64) -> f64,
@@ -563,7 +579,6 @@ fn solve_ekman_balance(
     let w = geom.width();
     let h = geom.height();
     let n = w * h;
-    let p_s = pressure_pa.as_slice();
 
     let mut u_out = Vec::with_capacity(n);
     let mut v_out = Vec::with_capacity(n);
@@ -571,14 +586,13 @@ fn solve_ekman_balance(
     for y in 0..h {
         let row_off = y * w;
         let f = 2.0 * EARTH_OMEGA_RAD_PER_S * geom.lat_rad(y).sin();
-        let polar_taper = (geom.cos_lat(y) / POLAR_GRADIENT_TAPER_COS_LAT).min(1.0);
 
         for x in 0..w {
             // Zonal pressure gradient force `g_x = -(1/ρ) ∂P/∂x` (`+` Eastward).
-            let gx = -(geom.d_dx_east(p_s, x, y) / AIR_DENSITY_KG_M3) * polar_taper;
+            let gx = -geom.d_dx_east_f64(pressure_anom_pa, x, y) / AIR_DENSITY_KG_M3;
             // Meridional pressure gradient force `g_y = -(1/ρ) ∂P/∂y_north` (`+` Northward);
             // grid rows increase southward, so `-∂P/∂y_north = +∂P/∂y_south`.
-            let gy = geom.d_dy_south(p_s, x, y) / AIR_DENSITY_KG_M3;
+            let gy = geom.d_dy_south_f64(pressure_anom_pa, x, y) / AIR_DENSITY_KG_M3;
 
             let kappa = kappa_inv_s(row_off + x, f, gx * gx + gy * gy);
             let (u_raw, v_raw) = ekman_wind_mps(gx, gy, f, kappa, cross_isobar_scale);

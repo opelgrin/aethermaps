@@ -258,6 +258,10 @@ impl OceanClimate {
 pub struct AtmosphereClimate {
     /// Monthly sea-level-equivalent surface pressure (`Pa`) for months `0..12` (`Jan..Dec`).
     pub pressure_monthly_pa: [Grid<f32>; MONTHS_PER_YEAR],
+    /// Monthly surface pressure anomaly relative to standard sea-level pressure (`Pa`, `f64`)
+    /// retained internally so polar pressure gradients and Stage 4 transport-wind divergences
+    /// avoid `f32` quantization noise around `101,325 Pa` on fine simulation grids.
+    pub(crate) pressure_anom_monthly_pa: [Grid<f64>; MONTHS_PER_YEAR],
     /// Monthly eastward (`+x`) near-surface wind velocity (`m/s`) for months `0..12`.
     pub wind_u_monthly_mps: [Grid<f32>; MONTHS_PER_YEAR],
     /// Monthly northward (`-y`) near-surface wind velocity (`m/s`) for months `0..12`.
@@ -270,7 +274,11 @@ impl AtmosphereClimate {
     pub fn is_valid_for(&self, width: usize, height: usize) -> bool {
         let shape_ok =
             |g: &Grid<f32>| g.width() == width && g.height() == height && g.is_all_finite();
+        let anom_ok = |g: &Grid<f64>| {
+            g.width() == width && g.height() == height && g.as_slice().iter().all(|v| v.is_finite())
+        };
         self.pressure_monthly_pa.iter().all(shape_ok)
+            && self.pressure_anom_monthly_pa.iter().all(anom_ok)
             && self.wind_u_monthly_mps.iter().all(shape_ok)
             && self.wind_v_monthly_mps.iter().all(shape_ok)
     }
