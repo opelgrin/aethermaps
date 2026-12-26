@@ -294,6 +294,10 @@ pub struct TemperatureClimate {
     /// Environmental lapse rate (`°C / m`, positive means cooler with altitude) used for
     /// elevation downscaling.
     pub lapse_rate_c_per_m: f32,
+    /// Monthly land evaporative cooling `ΔT_evap = LE / λ_sfc` (`°C >= 0`) solved on the
+    /// lake-free climate pass, reused by lake feedback so adding a lake does not perturb
+    /// evaporative cooling on distant land.
+    pub(crate) evap_cooling_monthly_c: Option<[Grid<f32>; MONTHS_PER_YEAR]>,
 }
 
 impl TemperatureClimate {
@@ -303,10 +307,15 @@ impl TemperatureClimate {
     pub fn is_valid_for(&self, width: usize, height: usize) -> bool {
         let shape_ok =
             |g: &Grid<f32>| g.width() == width && g.height() == height && g.is_all_finite();
+        let evap_ok = self
+            .evap_cooling_monthly_c
+            .as_ref()
+            .is_none_or(|months| months.iter().all(shape_ok));
         self.lapse_rate_c_per_m.is_finite()
             && self.lapse_rate_c_per_m >= 0.0
             && self.sealevel_temp_monthly_c.iter().all(shape_ok)
             && self.surface_temp_monthly_c.iter().all(shape_ok)
+            && evap_ok
     }
 
     /// Computes the annual mean surface air temperature (`°C`) on the simulation grid.

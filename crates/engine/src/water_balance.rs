@@ -10,10 +10,10 @@ use crate::climate::{DAYS_PER_MONTH, MONTHS_PER_YEAR};
 use crate::grid::lat_deg_for_row;
 use crate::solar::daily_insolation_geom;
 
-/// Solar constant in `MJ / (m² · min)` for Oudin (2005) extraterrestrial radiation `R_e`.
-const SOLAR_CONST_MJ_M2_MIN: f64 = 0.0820;
+/// Solar constant in `MJ / (m² · min)` for extraterrestrial solar radiation `R_e`.
+pub(crate) const SOLAR_CONST_MJ_M2_MIN: f64 = 0.0820;
 /// Latent heat × water density `λ ρ_w` (`MJ / (m² · mm)`).
-const LATENT_HEAT_MJ_M2_MM: f64 = 2.45;
+pub(crate) const LATENT_HEAT_MJ_M2_MM: f64 = 2.45;
 
 /// Default root-zone soil water storage capacity (`mm`).
 pub(crate) const DEFAULT_SOIL_CAPACITY_MM: f64 = 150.0;
@@ -71,15 +71,16 @@ pub(crate) fn oudin_pet_month_mm(temp_c: f64, re_mj_m2_day: f64) -> f64 {
     (pet_day * DAYS_PER_MONTH).max(0.0)
 }
 
-/// Advances one month of the root-zone soil moisture bucket (`W` in `mm`), returning monthly
-/// runoff (`mm/month`).
+/// Advances one month of the root-zone soil moisture bucket (`W` in `mm`), returning
+/// `(runoff_mm, actual_evap_mm)`.
 #[inline]
-pub(crate) fn step_soil_bucket(
+#[must_use]
+pub(crate) fn step_soil_bucket_with_evap(
     storage_mm: &mut f64,
     precip_mm: f64,
     pet_mm: f64,
     params: SoilBucketParams,
-) -> f64 {
+) -> (f64, f64) {
     let p = precip_mm.max(0.0);
     let pet = pet_mm.max(0.0);
     let cap = params.soil_capacity_mm.max(1.0);
@@ -91,11 +92,61 @@ pub(crate) fn step_soil_bucket(
         let w_new = *storage_mm + infil;
         let overflow = (w_new - cap).max(0.0);
         *storage_mm = w_new.min(cap);
-        direct_runoff + overflow
+        (direct_runoff + overflow, pet)
     } else {
         let deficit = pet - p;
         let draw = (deficit * (*storage_mm / cap)).min(*storage_mm);
         *storage_mm = (*storage_mm - draw).max(0.0);
-        0.0
+        (0.0, p + draw)
+    }
+}
+
+/// Advances one month of the root-zone soil moisture bucket (`W` in `mm`), returning monthly
+/// runoff (`mm/month`).
+#[inline]
+pub(crate) fn step_soil_bucket(
+    storage_mm: &mut f64,
+    precip_mm: f64,
+    pet_mm: f64,
+    params: SoilBucketParams,
+) -> f64 {
+    step_soil_bucket_with_evap(storage_mm, precip_mm, pet_mm, params).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soil_bucket_conserves_water_across_wet_and_dry_months() {
+        let params = SoilBucketParams::default();
+        let mut storage = 75.0_f64;
+        for (precip, pet) in [
+            (220.0, 110.0),
+            (180.0, 120.0),
+            (30.0, 140.0),
+            (0.0, 160.0),
+            (15.0, 90.0),
+            (-5.0, 50.0),
+        ] {
+            let before = storage;
+            let (runoff, aet) = step_soil_bucket_with_evap(&mut storage, precip, pet, params);
+            let p_eff = precip.max(0.0);
+            let balance = p_eff - runoff - aet - (storage - before);
+            assert!(
+                balance.abs() < 1.0e-10,
+                "water balance error {balance} for P={precip}, PET={pet}"
+            );
+            assert!(
+                storage >= 0.0 && storage <= params.soil_capacity_mm + 1.0e-10,
+                "storage out of bounds: {storage}"
+            );
+            assert!(runoff >= 0.0 && aet >= 0.0);
+            if p_eff >= pet {
+                assert!((aet - pet).abs() < 1.0e-10);
+            } else {
+                assert!(aet <= p_eff + before + 1.0e-10);
+            }
+        }
     }
 }

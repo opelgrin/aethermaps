@@ -834,7 +834,7 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
     );
     for w in &report.worlds {
         println!(
-            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C | P={:>4.0} (L:{:>4.0}/O:{:>4.0}, max {:>5.0}) | W_eq={:>3.1}/{:>3.1}/{:>3.1} | Qmax={:>7.0} m3/s | L={}/{} | {}",
+            "  - {:<15} {:>6.1} ms (ocn {:>3.0}, atm {:>3.0}, tmp {:>3.0}, moi {:>3.0}, lak {:>3.0}, cls {:>2.0}, hyd {:>2.0}) | T={:>4.1}C (dTeq={:>3.1}) | P={:>4.0} (L:{:>4.0}/O:{:>4.0}, max {:>5.0}) | W_eq={:>3.1}/{:>3.1}/{:>3.1} | Qmax={:>7.0} m3/s | L={}/{} | {}",
             w.name,
             w.elapsed_ms,
             w.ocean_elapsed_ms,
@@ -845,6 +845,7 @@ fn print_validation_summary(report: &ValidationReport, out_dir: &Path) {
             w.classification_elapsed_ms,
             w.hydrology_elapsed_ms,
             w.temp_mean_c,
+            w.eq_land_temp_swing_c,
             w.global_mean_precip_mm_yr,
             w.land_mean_precip_mm_yr,
             w.ocean_mean_precip_mm_yr,
@@ -1160,12 +1161,48 @@ struct AtmosphereTempStats {
     temp_min_c: f32,
     temp_max_c: f32,
     temp_mean_c: f64,
+    eq_land_temp_swing_c: f64,
 }
 
 /// Equatorial `(min, max)` absolute-latitude band (`deg`) of the wind summary metrics.
 const EQUATORIAL_BAND_DEG: (f64, f64) = (0.0, 5.0);
+/// Equatorial absolute-latitude cap (`deg`) of the annual land temperature swing metric.
+const EQUATORIAL_SWING_MAX_LAT_DEG: f64 = 4.0;
 /// Mid-latitude `(min, max)` absolute-latitude band (`deg`) of the wind summary metrics.
 const MIDLATITUDE_BAND_DEG: (f64, f64) = (35.0, 55.0);
+
+/// Area-weighted mean annual sea-level temperature swing (`max_m - min_m`, `°C`) over land
+/// within `|lat| <= max_abs_lat_deg`.
+fn equatorial_land_temp_swing_c(
+    sea_level_months_c: &[Grid<f32>; aether_engine::MONTHS_PER_YEAR],
+    ocean_mask: &Grid<u8>,
+    max_abs_lat_deg: f64,
+) -> f64 {
+    let g0 = &sea_level_months_c[0];
+    let mut sum = 0.0_f64;
+    let mut weight = 0.0_f64;
+    for y in 0..g0.height() {
+        if g0.lat_deg(y).abs() > max_abs_lat_deg {
+            continue;
+        }
+        let area = g0.cell_area_m2(y);
+        for x in 0..g0.width() {
+            if *ocean_mask.get(x, y) != 0 {
+                continue;
+            }
+            let mut t_min = f32::INFINITY;
+            let mut t_max = f32::NEG_INFINITY;
+            for month in sea_level_months_c {
+                let t = *month.get(x, y);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+            }
+            sum += f64::from(t_max - t_min) * area;
+            weight += area;
+        }
+    }
+    if weight > 0.0 { sum / weight } else { 0.0 }
+}
 
 /// Area-weighted Jan/Jul mean wind speed (`m/s`) over the ocean or land cells of a latitude band.
 fn band_wind_mean_mps(
@@ -1256,6 +1293,11 @@ fn compute_atmosphere_temp_stats(climate: &SimClimate) -> AtmosphereTempStats {
         temp_min_c,
         temp_max_c,
         temp_mean_c,
+        eq_land_temp_swing_c: equatorial_land_temp_swing_c(
+            &climate.temperature.sealevel_temp_monthly_c,
+            &climate.ocean_mask,
+            EQUATORIAL_SWING_MAX_LAT_DEG,
+        ),
     }
 }
 
@@ -1351,6 +1393,7 @@ fn summarize_world(
         temp_min_c: atm.temp_min_c,
         temp_max_c: atm.temp_max_c,
         temp_mean_c: atm.temp_mean_c,
+        eq_land_temp_swing_c: atm.eq_land_temp_swing_c,
         global_mean_precip_mm_yr: precip.global_mean_mm_yr,
         land_mean_precip_mm_yr: precip.land_mean_mm_yr,
         ocean_mean_precip_mm_yr: precip.ocean_mean_mm_yr,

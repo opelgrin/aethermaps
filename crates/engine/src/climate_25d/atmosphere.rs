@@ -4,9 +4,11 @@
 //! 1. Computes baseline zonal sea-level pressure belts `P_zonal(φ, m)` migrating seasonally with
 //!    solar declination × `axial_tilt_deg` (equatorial ITCZ trough, subtropical highs, subpolar
 //!    lows, and polar highs).
-//! 2. Computes land–sea thermal contrast relative to Stage 1.1 ocean SST, smooths it over a
-//!    physical synoptic length scale `L_smooth` via a spherical Helmholtz PDE, and converts it
-//!    into seasonal continental lows (summer monsoons) and highs (winter anticyclones) plus
+//! 2. Computes land–sea thermal contrast from the dry orbital radiative baseline
+//!    ([`LandEquilibrium`], representing total column / moist-static-energy heating potential,
+//!    before Stage 3's surface latent partitioning) relative to Stage 1.1 ocean SST, smooths it
+//!    over a physical synoptic length scale `L_smooth` via a spherical Helmholtz PDE, and converts
+//!    it into seasonal continental lows (summer monsoons) and highs (winter anticyclones) plus
 //!    compensating oceanic subtropical highs / subpolar lows.
 //! 3. Solves the exact per-cell 2×2 algebraic Coriolis + Ekman friction wind balance
 //!    `f k×u + κ(|u|) u = -(1/ρ) ∇P`, where `κ` combines bulk quadratic drag (higher over land and
@@ -46,12 +48,12 @@ const SURFACE_GUSTINESS_MPS: f64 = 1.8;
 /// `1 / dx` diverges.
 const POLAR_GRADIENT_TAPER_COS_LAT: f64 = 0.08;
 
-/// Elevation-lapsed annual-mean surface temperature ramp (`°C`, relative to
-/// `global_temp_offset_c`) isolating perennial tropical lowlands (`22.5–28.0 °C`) for
+/// Elevation-lapsed annual-mean dry equilibrium surface temperature ramp (`°C`, relative to
+/// `global_temp_offset_c`) isolating perennial tropical lowlands (`29.0–34.5 °C`) for
 /// tropical canopy and deep-convection boundary-layer momentum damping. Zero everywhere poleward
 /// of ~30° and on high plateaus across `axial_tilt_deg ∈ [10°, 35°]`.
-const TROPICAL_CANOPY_TEMP_MIN_C: f64 = 22.5;
-const TROPICAL_CANOPY_TEMP_FULL_C: f64 = 28.0;
+const TROPICAL_CANOPY_TEMP_MIN_C: f64 = 29.0;
+const TROPICAL_CANOPY_TEMP_FULL_C: f64 = 34.5;
 
 /// Internal physical tuning parameters for Stage 1.2 (kept separate from [`PlanetParams`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,7 +87,8 @@ pub struct Atmosphere25dConfig {
     /// Additional orographic bulk drag `C_D / H` per `2500 m` of terrain elevation (`m⁻¹`).
     pub bulk_drag_orog_inv_m: f64,
     /// Deep-convective & canopy boundary-layer momentum damping (`s⁻¹`) over perennial tropical
-    /// lowlands (elevation-lapsed annual-mean `T_sfc >= 28 °C`, ramped from `22.5 °C`).
+    /// lowlands (elevation-lapsed annual-mean dry equilibrium `T_sfc >= 34.5 °C`, ramped from
+    /// `29.0 °C`).
     pub convective_drag_inv_s: f64,
     /// Maximum near-surface wind speed (`m/s`) via smooth `tanh` saturation.
     pub max_wind_speed_mps: f64,
@@ -390,7 +393,7 @@ struct SurfaceDrag {
 
 /// Builds per-cell perennial tropical lowland convective/canopy momentum damping (`s⁻¹`).
 ///
-/// Uses elevation-lapsed annual-mean equilibrium temperature (`22.5–28.0 °C`) relative to
+/// Uses elevation-lapsed annual-mean dry equilibrium temperature (`29.0–34.5 °C`) relative to
 /// `global_temp_offset_c`, so neither seasonal mid-latitude summers (even at `35°` tilt) nor
 /// cold high plateaus receive tropical lowland drag.
 fn build_convective_drag_field(inputs: &AtmosphereStageInputs<'_>) -> Vec<f64> {
