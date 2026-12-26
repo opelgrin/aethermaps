@@ -256,6 +256,21 @@ fn flat_slab_continent_exhibits_coastal_interior_and_monsoon_regimes() {
         (0.40..=1.35).contains(&ratio),
         "unphysical land/ocean precip ratio on slab continent: land={land_p:.0}, ocean={ocean_p:.0} (ratio={ratio:.2})"
     );
+
+    // 6. Winter continental interior transitions smoothly across ~30°N with no spurious
+    //    latitude-pinned convergence ridge at 34°N or sharp step cliff into the subtropics.
+    let p_jan = &sim.moisture.precip_synoptic_monthly_mm[0];
+    let p_jan_44 = f64::from(p_jan.sample_bilinear(44.0, 0.0));
+    let p_jan_34 = f64::from(p_jan.sample_bilinear(34.0, 0.0));
+    let p_jan_28 = f64::from(p_jan.sample_bilinear(28.0, 0.0));
+    assert!(
+        p_jan_34 <= p_jan_44 * 1.05,
+        "spurious winter convergence ridge near 34°N on flat slab: p34={p_jan_34:.2}, p44={p_jan_44:.2}"
+    );
+    assert!(
+        p_jan_34 < p_jan_28 * 8.0,
+        "overly sharp winter precip cliff across 30°N on flat slab: p34={p_jan_34:.2}, p28={p_jan_28:.2}"
+    );
 }
 
 #[test]

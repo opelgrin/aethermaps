@@ -14,9 +14,6 @@ use super::config::{
     Moisture25dConfig, THERMAL_EQUATOR_MIGRATION_FACTOR,
 };
 
-/// Mid-latitude transition center/width (`deg`) for aloft damping of shallow thermal systems.
-const MIDLAT_SHALLOW_CENTER_DEG: f64 = 30.0;
-const MIDLAT_SHALLOW_WIDTH_DEG: f64 = 5.5;
 /// Subpolar winter trough center/half-width (`deg`) for thermal-wind westerly deepening.
 const SUBPOLAR_TROUGH_LAT_DEG: f64 = 58.0;
 const SUBPOLAR_TROUGH_WIDTH_DEG: f64 = 13.0;
@@ -39,7 +36,6 @@ const ALOFT_PRESSURE_ANOM_SCALE_PA: f64 = 140.0;
 /// Circulation-belt regime weights for a single latitude row and month.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ZonalRegimeWeights {
-    pub(super) midlat_shallow_w: f64,
     pub(super) thermal_wind_pa: f64,
     pub(super) storm_env: f64,
     pub(super) hadley_sub_weight: f64,
@@ -56,13 +52,7 @@ impl ZonalRegimeWeights {
         // (scales cleanly with `axial_tilt_deg` without pushing subsidence onto 40°N summer
         // continents or pushing equatorial convection onto 22°S subtropical deserts).
         let seasonal_shift = THERMAL_EQUATOR_MIGRATION_FACTOR * dec_deg;
-        let abs_lat = lat_deg.abs();
         let abs_lat_eff = (lat_deg - seasonal_shift).abs();
-
-        // Aloft damping of shallow mid-latitude continental thermal systems stays anchored to
-        // mid-latitude `|lat|` so winter subtropical highs (~22°–28°) are not eroded.
-        let midlat_shallow_w =
-            sigmoid_tanh(abs_lat, MIDLAT_SHALLOW_CENTER_DEG, MIDLAT_SHALLOW_WIDTH_DEG);
 
         let nh_winter_trough = -cfg.winter_westerly_trough_pa
             * (-nh_summer)
@@ -96,7 +86,6 @@ impl ZonalRegimeWeights {
         let equat_diff_env = (-(abs_lat_eff / EQUATORIAL_DIFF_WIDTH_DEG).powi(2)).exp();
 
         Self {
-            midlat_shallow_w,
             thermal_wind_pa,
             storm_env,
             hadley_sub_weight,
@@ -144,8 +133,14 @@ pub(super) fn compute_transport_winds(
     for (y, regime) in inputs.row_regimes.iter().enumerate() {
         let lat_rad = inputs.geom.lat_rad(y);
         let p_zonal_anom = zonal_pressure_anom_pa(lat_rad, inputs.dec_rad, inputs.atm_cfg);
-        let high_damp = inputs.cfg.cold_high_aloft_damping * regime.midlat_shallow_w;
-        let low_damp = inputs.cfg.warm_low_aloft_damping * regime.midlat_shallow_w;
+        // Smooth hemisphere-wide Coriolis depth factor `1 - cos⁴(φ) = sin²(φ)(2 - sin²(φ))`:
+        // keeps deep tropical monsoons and equatorial circulation intact near `f = 0` while
+        // damping shallow mid-/high-latitude thermal anomalies aloft without a sharp latitude
+        // sigmoid whose second derivative (`∇ · u_q ∝ ∇²P_trop`) creates a zonal convergence wall.
+        let sin_sq = lat_rad.sin().powi(2);
+        let coriolis_w = sin_sq * (2.0 - sin_sq);
+        let high_damp = inputs.cfg.cold_high_aloft_damping * coriolis_w;
+        let low_damp = inputs.cfg.warm_low_aloft_damping * coriolis_w;
 
         let row_off = y * w;
         for &p_sfc_anom in &inputs.p_sfc_anom_pa[row_off..row_off + w] {
