@@ -41,6 +41,7 @@ export const TimelineBar = memo(function TimelineBar({
 
       <button
         type="button"
+        title="Annual values. Wind is the 12-month mean, so winds that reverse with the seasons partly cancel out. Pick a month for seasonal winds."
         data-testid="month-btn-annual"
         onClick={() => onSelectMonth(null)}
         className={`shrink-0 rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${

@@ -494,16 +494,25 @@ impl WorldState {
             LayerId::OceanCurrentU => encode_f32_wire(&cache.climate.ocean.current_u_mps),
             LayerId::OceanCurrentV => encode_f32_wire(&cache.climate.ocean.current_v_mps),
             LayerId::WindU => {
-                let m = month.unwrap_or(0);
-                encode_f32_wire(&cache.climate.atmosphere.wind_u_monthly_mps[m])
+                let atmosphere = &cache.climate.atmosphere;
+                match month {
+                    Some(m) => encode_f32_wire(&atmosphere.wind_u_monthly_mps[m]),
+                    None => encode_f32_wire(&atmosphere.annual_mean_wind_u_mps()),
+                }
             }
             LayerId::WindV => {
-                let m = month.unwrap_or(0);
-                encode_f32_wire(&cache.climate.atmosphere.wind_v_monthly_mps[m])
+                let atmosphere = &cache.climate.atmosphere;
+                match month {
+                    Some(m) => encode_f32_wire(&atmosphere.wind_v_monthly_mps[m]),
+                    None => encode_f32_wire(&atmosphere.annual_mean_wind_v_mps()),
+                }
             }
             LayerId::Pressure => {
-                let m = month.unwrap_or(0);
-                encode_f32_wire(&cache.climate.atmosphere.pressure_monthly_pa[m])
+                let atmosphere = &cache.climate.atmosphere;
+                match month {
+                    Some(m) => encode_f32_wire(&atmosphere.pressure_monthly_pa[m]),
+                    None => encode_f32_wire(&atmosphere.annual_mean_pressure_pa()),
+                }
             }
         };
         Ok(bytes)

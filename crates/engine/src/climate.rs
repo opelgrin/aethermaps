@@ -282,6 +282,27 @@ impl AtmosphereClimate {
             && self.wind_u_monthly_mps.iter().all(shape_ok)
             && self.wind_v_monthly_mps.iter().all(shape_ok)
     }
+
+    /// Computes the annual mean eastward wind (`m/s`) on the simulation grid.
+    ///
+    /// Together with [`Self::annual_mean_wind_v_mps`] this is the mean wind vector, so winds that
+    /// reverse with the seasons partly cancel and its speed is at most the mean wind speed.
+    #[must_use]
+    pub fn annual_mean_wind_u_mps(&self) -> Grid<f32> {
+        mean_monthly_grid(&self.wind_u_monthly_mps)
+    }
+
+    /// Computes the annual mean northward wind (`m/s`) on the simulation grid.
+    #[must_use]
+    pub fn annual_mean_wind_v_mps(&self) -> Grid<f32> {
+        mean_monthly_grid(&self.wind_v_monthly_mps)
+    }
+
+    /// Computes the annual mean sea-level-equivalent pressure (`Pa`) on the simulation grid.
+    #[must_use]
+    pub fn annual_mean_pressure_pa(&self) -> Grid<f32> {
+        mean_monthly_grid(&self.pressure_monthly_pa)
+    }
 }
 
 /// Standard tropospheric environmental lapse rate (`6.5 °C / km = 0.0065 °C / m`).

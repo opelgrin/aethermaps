@@ -52,11 +52,11 @@ pub enum LayerId {
     OceanCurrentU,
     /// Northward ocean surface current (`m/s`, sim grid, `f32`).
     OceanCurrentV,
-    /// Eastward near-surface wind (`m/s`, sim grid, `f32`; monthly).
+    /// Eastward near-surface wind (`m/s`, sim grid, `f32`; monthly or annual mean).
     WindU,
-    /// Northward near-surface wind (`m/s`, sim grid, `f32`; monthly).
+    /// Northward near-surface wind (`m/s`, sim grid, `f32`; monthly or annual mean).
     WindV,
-    /// Sea-level-equivalent surface pressure (`Pa`, sim grid, `f32`; monthly).
+    /// Sea-level-equivalent surface pressure (`Pa`, sim grid, `f32`; monthly or annual mean).
     Pressure,
 }
 
