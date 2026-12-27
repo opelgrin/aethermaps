@@ -802,6 +802,17 @@ export function useWorldSession({
       ),
     [bridge, replaceWorld],
   );
+  /** Opens a sample world, reporting problems here because no dialog stays open to show them. */
+  const handleLaunchSample = useCallback(
+    async (spec: NewWorldSpec): Promise<void> => {
+      try {
+        await handleCreateWorld(spec, { autoSimulate: true });
+      } catch (err) {
+        if (!isCancelledError(err)) reportError(err);
+      }
+    },
+    [handleCreateWorld, reportError],
+  );
   const handleCancelCreateWorld = useCallback(async (): Promise<boolean> => {
     try {
       await bridge.cancelCreateWorld();
@@ -1121,6 +1132,7 @@ export function useWorldSession({
     handleUndo,
     handleRedo,
     handleCreateWorld,
+    handleLaunchSample,
     handleCancelCreateWorld,
     handleImportHeightmap,
     handleSaveProject,

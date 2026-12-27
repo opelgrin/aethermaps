@@ -59,9 +59,12 @@ test.describe("Phase 3.2 Cartographic Dual Themes & Key Editor States", () => {
     const canvas = page.getByTestId("map-webgl-canvas");
     await expect(canvas).toBeVisible();
 
-    // Explicitly launch & auto-simulate N–S Cordillera so this spec is isolated from prior tests
+    // Explicitly launch & auto-simulate a sample world so this spec is isolated from prior tests
     await expect(page.getByTestId("welcome-modal")).toBeVisible();
-    await page.getByTestId("welcome-sample-cordillera").click();
+    await page.getByTestId("welcome-sample-colliding").click();
+    await expect(page.getByTestId("world-meta-badge")).toContainText("Colliding Continents", {
+      timeout: 60_000,
+    });
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
 
@@ -73,7 +76,7 @@ test.describe("Phase 3.2 Cartographic Dual Themes & Key Editor States", () => {
     await page.getByTestId("overlay-btn-oceanCurrents").click();
     await page.keyboard.press("Escape");
 
-    // Click the cordillera continent interior to open the Walter-Lieth climograph
+    // Click the central continent to open the Walter-Lieth climograph
     const box = await canvas.boundingBox();
     expect(box).not.toBeNull();
     if (box) {

@@ -512,12 +512,6 @@ export type NewWorldTerrain =
       mode: "tectonic";
       name: string;
       tectonics: TectonicParams;
-    }
-  | {
-      mode: "synthetic";
-      preset: "cordillera" | "supercontinent" | "archipelago";
-      name?: string;
-      seed?: number;
     };
 
 export type TerrainPreviewRequest = NewWorldTerrain & {

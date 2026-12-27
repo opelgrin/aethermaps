@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { FolderOpen, Globe, ImageUp, Mountain, Sparkles, Waves, X } from "lucide-react";
+import { FolderOpen, Globe, ImageUp, Sparkles, Waves, X } from "lucide-react";
 
 import {
   DEFAULT_PLANET_PARAMS,
@@ -21,17 +21,17 @@ import type {
   WorldBuildProgress,
 } from "../bridge";
 import { BuildProgressFooter } from "./new-world/BuildProgressFooter";
+import { GeneratePanel } from "./new-world/GeneratePanel";
+import type { Generator } from "./new-world/GeneratePanel";
 import {
   HEIGHTMAP_MAX_M,
   HEIGHTMAP_MIN_M,
   initialHeightmapImportForm,
 } from "./new-world/heightmapImport";
 import { HeightmapImportPanel } from "./new-world/HeightmapImportPanel";
-import { INITIAL_PROCEDURAL_FORM, terrainForArchetype } from "./new-world/procedural";
-import { ProceduralPanel } from "./new-world/ProceduralPanel";
+import { INITIAL_PROCEDURAL_FORM } from "./new-world/procedural";
 import { ProceduralPreview } from "./new-world/ProceduralPreview";
 import { parseSeed, SEED_ERROR } from "./new-world/seed";
-import { TectonicPanel } from "./new-world/TectonicPanel";
 import { TectonicPreview } from "./new-world/TectonicPreview";
 import { INITIAL_TECTONIC_FORM, tectonicParamsOf } from "./new-world/tectonics";
 import { ModalDialog } from "./ui/ModalDialog";
@@ -56,7 +56,7 @@ export interface ImportProjectOptions extends NewProjectOptions {
   params: PlanetParams;
 }
 
-type NewWorldTab = "procedural" | "tectonic" | "import" | "blank";
+export type NewWorldTab = "generate" | "import" | "blank";
 
 /** Defaults and accepted limits of the blank ocean depth field, in metres. */
 const BLANK_DEPTH_M = { initial: -2500, min: -9500, max: -1 };
@@ -160,7 +160,7 @@ const SECTION_HEADING =
 export function NewWorldModal({
   open,
   busy,
-  initialTab = "procedural",
+  initialTab = "generate",
   buildProgress,
   onClose: closeDialog,
   onCancelBuild,
@@ -177,6 +177,7 @@ export function NewWorldModal({
   const unitSystem = useUnitSystem();
   const elevUnit = elevationUnit(unitSystem);
   const [tab, setTab] = useState<NewWorldTab>(initialTab);
+  const [generator, setGenerator] = useState<Generator>("tectonic");
   const [resIdx, setResIdx] = useState(0);
   const [simIdx, setSimIdx] = useState(0);
   const [climatePresetId, setClimatePresetId] = useState<string>("earth");
@@ -257,7 +258,7 @@ export function NewWorldModal({
           { ...common, mode: "blank_ocean", depth_m: blankDepthM },
           options,
         );
-      } else if (tab === "tectonic") {
+      } else if (tab === "generate" && generator === "tectonic") {
         if (!tectonicParams) {
           setLocalError(SEED_ERROR);
           return;
@@ -266,22 +267,14 @@ export function NewWorldModal({
           { ...common, mode: "tectonic", tectonics: tectonicParams },
           options,
         );
-      } else if (tab === "procedural") {
+      } else if (tab === "generate") {
         const seed = parseSeed(proceduralForm.seedText);
         if (seed === null) {
           setLocalError(SEED_ERROR);
           return;
         }
         replaced = await onCreateWorld(
-          {
-            ...common,
-            ...terrainForArchetype(
-              proceduralForm.archetype,
-              seed,
-              proceduralForm.custom,
-              resolvedName,
-            ),
-          },
+          { ...common, mode: "procedural", seed, custom: proceduralForm.custom },
           options,
         );
       } else {
@@ -389,25 +382,14 @@ export function NewWorldModal({
             onValueChange={(v) => handleTabChange(v as NewWorldTab)}
             className="flex flex-1 flex-col"
           >
-            <Tabs.List className="grid grid-cols-[auto_auto_auto_auto] gap-1 border-b border-line bg-sunken/60 px-3.5 py-1.5 text-xs">
+            <Tabs.List className="grid grid-cols-3 gap-1 border-b border-line bg-sunken/60 px-3.5 py-1.5 text-xs">
               <Tabs.Trigger
-                value="procedural"
-                data-testid="new-world-tab-procedural"
-                className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
-              >
-                <Mountain className="h-3.5 w-3.5" />
-                <span>Procedural</span>
-              </Tabs.Trigger>
-              <Tabs.Trigger
-                value="tectonic"
-                data-testid="new-world-tab-tectonic"
+                value="generate"
+                data-testid="new-world-tab-generate"
                 className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
               >
                 <Globe className="h-3.5 w-3.5" />
-                <span>Plate Tectonics</span>
-                <span className="rounded-xs border border-brass-line bg-brass-soft px-1 text-[9px] text-brass">
-                  Beta
-                </span>
+                <span>Generate</span>
               </Tabs.Trigger>
               <Tabs.Trigger
                 value="import"
@@ -428,12 +410,15 @@ export function NewWorldModal({
             </Tabs.List>
 
             <div className="flex flex-1 flex-col gap-2 p-3 text-xs">
-              <Tabs.Content value="procedural">
-                <ProceduralPanel form={proceduralForm} onChange={setProceduralForm} />
-              </Tabs.Content>
-
-              <Tabs.Content value="tectonic">
-                <TectonicPanel form={tectonicForm} onChange={setTectonicForm} />
+              <Tabs.Content value="generate">
+                <GeneratePanel
+                  generator={generator}
+                  onGeneratorChange={setGenerator}
+                  tectonicForm={tectonicForm}
+                  onTectonicChange={setTectonicForm}
+                  proceduralForm={proceduralForm}
+                  onProceduralChange={setProceduralForm}
+                />
               </Tabs.Content>
 
               <Tabs.Content value="import">
@@ -479,7 +464,7 @@ export function NewWorldModal({
 
         {/* Right Column: Live Preview, Project, Grid & Planetary Settings */}
         <div className="flex flex-col gap-2 bg-sunken/40 p-3 text-xs">
-          {tab === "procedural" && (
+          {tab === "generate" && generator === "procedural" && (
             <ProceduralPreview
               form={proceduralForm}
               seaLevelOffsetM={initialParams.sea_level_offset_m}
@@ -487,7 +472,7 @@ export function NewWorldModal({
             />
           )}
 
-          {tab === "tectonic" && (
+          {tab === "generate" && generator === "tectonic" && (
             <TectonicPreview
               params={tectonicParams}
               seaLevelOffsetM={initialParams.sea_level_offset_m}

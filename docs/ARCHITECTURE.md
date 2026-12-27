@@ -8,7 +8,7 @@
 ## 1. Product Vision & Non-Goals
 
 ### Vision
-A desktop map editor for power users who want **physically believable worlds** without waiting half an hour for a climate simulator. Users start from a blank ocean, a procedural continent seed, or an imported heightmap, sculpt elevation and mountain chains directly with brushes, and let pure physical simulation derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, lakes, biomes, and Köppen-Geiger climates** in seconds.
+A desktop map editor for power users who want **physically believable worlds** without waiting half an hour for a climate simulator. Users start from a world built from moving plates, a blank ocean, or an imported heightmap, sculpt elevation and mountain chains directly with brushes, and let pure physical simulation derive **ocean currents, seasonal winds, monthly temperatures, precipitation, rivers, lakes, biomes, and Köppen-Geiger climates** in seconds.
 
 ### Explicit Non-Goals (Anti-Rabbit-Hole Contract)
 To avoid repeating the failure modes of the previous prototype:
@@ -240,7 +240,7 @@ export interface EngineBridge {
 - **3D Globe Preview Toggle:** Read-only spherical mesh in WebGL2 reusing the **exact same GPU textures** (orbit camera to inspect poles, ocean connectivity, and global circulation without equirectangular distortion).
 
 ### Terrain Sculpting & Project Format
-- **Starting states:** Blank Ocean, Procedural Generator (FBM + ridged multifractal mountain chains, deterministic seed), Plate Tectonics (beta: plates, crust history, uplift, and river erosion, with a live layout preview), or 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry).
+- **Starting states:** Plate Tectonics (default, beta: plates, crust history, uplift, and river erosion, with a live layout preview), Simple Noise (secondary choice: FBM + ridged multifractal mountain chains, deterministic seed), Blank Ocean, or 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry).
 - **6 Core Brushes:** `Raise`, `Lower`, `Set Altitude`, `Flatten / Plateau`, `Smooth`, `Mountain Ridge` (directional/ridged noise stamp). Configurable radius, falloff curve, strength, and optional land-only/ocean-only lock. Snapshot/tile-based Undo/Redo stack (≥ 50 steps).
 - **Inspection UI:** Map-first layout (collapsible left tool/param sidebar, collapsible right inspector/legend, bottom 12-month timeline scrubber). Hover readout (`lat, lon, altitude, active layer value`); click-pin opens an **annual climograph** (Walter-Lieth temperature curve + monthly precip bars + Köppen/Biome badge + elevation/river readout).
 - **Project File (`.aether`):** Zip archive containing `manifest.json` (schema version, `engine_id`/`engine_version`, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield). Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).

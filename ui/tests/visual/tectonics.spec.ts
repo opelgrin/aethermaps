@@ -8,12 +8,12 @@ const SCREENSHOT_DIR = path.resolve(
 );
 const API = "http://127.0.0.1:41731/api/world";
 
-async function openTectonicTab(page: Page) {
+/** Plates are what New Project opens on. */
+async function openNewProject(page: Page) {
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto("/");
   await expect(page.getByTestId("welcome-modal")).toBeVisible();
   await page.getByRole("button", { name: "New Project…" }).click();
-  await page.getByTestId("new-world-tab-tectonic").click();
   await expect(page.getByTestId("tectonic-preview-status")).toHaveText("71% ocean");
 }
 
@@ -29,7 +29,7 @@ test.describe("Plate tectonic worlds", () => {
   test.beforeAll(() => mkdirSync(SCREENSHOT_DIR, { recursive: true }));
 
   test("previews the layout while its controls change", async ({ page }) => {
-    await openTectonicTab(page);
+    await openNewProject(page);
     await shot(page, "land");
     const land = await previewPixels(page);
 
@@ -58,7 +58,7 @@ test.describe("Plate tectonic worlds", () => {
   });
 
   test("shows named stages and cancels without touching the open project", async ({ page }) => {
-    await openTectonicTab(page);
+    await openNewProject(page);
     const before: unknown = await (await page.request.get(`${API}/meta`)).json();
     await page.getByTestId("project-name-input").fill("Never Finished");
     await page.getByTestId("tectonic-archetype-colliding").click();
@@ -84,7 +84,7 @@ test.describe("Plate tectonic worlds", () => {
   });
 
   test("creates and simulates a world with the previewed ocean share", async ({ page }) => {
-    await openTectonicTab(page);
+    await openNewProject(page);
     await page.getByTestId("project-name-input").fill("Plate World");
     await page.getByTestId("auto-simulate-checkbox").check();
     await page.getByTestId("create-world-submit-btn").click();
@@ -103,5 +103,19 @@ test.describe("Plate tectonic worlds", () => {
       { timeout: 60_000 },
     );
     await shot(page, "simulated");
+  });
+
+  test("shows progress for a sample world and keeps the open one on cancel", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByTestId("welcome-modal")).toBeVisible();
+    const before: unknown = await (await page.request.get(`${API}/meta`)).json();
+    await page.getByTestId("welcome-sample-earth-like").click();
+
+    const card = page.getByTestId("world-build-card");
+    await expect(card).toContainText("Raising and wearing down mountains", { timeout: 30_000 });
+    await shot(page, "sample-progress");
+    await card.getByRole("button", { name: "Cancel" }).click();
+    await expect(card).toHaveCount(0, { timeout: 30_000 });
+    expect(await (await page.request.get(`${API}/meta`)).json()).toEqual(before);
   });
 });

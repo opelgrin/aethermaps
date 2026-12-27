@@ -10,7 +10,10 @@ import {
   X,
 } from "lucide-react";
 
-import type { NewWorldSpec } from "../bridge";
+import { TECTONIC_ARCHETYPES } from "../bridge";
+import type { NewWorldSpec, TectonicArchetype } from "../bridge";
+import type { NewWorldTab } from "./NewWorldModal";
+import { withSeed } from "./new-world/tectonics";
 import { AetherMark } from "./ui/AetherMark";
 import { ModalDialog } from "./ui/ModalDialog";
 
@@ -31,10 +34,21 @@ interface WelcomeModalProps {
   isTauri: boolean;
   onToggleShowOnStartup: (show: boolean) => void;
   onClose: () => void;
-  onOpenNewProject: (initialTab: "procedural" | "import" | "blank") => void;
+  onOpenNewProject: (initialTab: NewWorldTab) => void;
   onOpenProject: () => void;
   onOpenRecentPath: (entry: RecentProjectEntry) => void;
   onLaunchSample: (spec: NewWorldSpec) => Promise<void>;
+}
+
+/** Plate world at the default size; the seeds were picked by eye. */
+function plateWorld(name: string, archetype: TectonicArchetype, seed: number): NewWorldSpec {
+  return {
+    mode: "tectonic",
+    name,
+    width: 1024,
+    height: 512,
+    tectonics: withSeed(TECTONIC_ARCHETYPES[archetype], seed),
+  };
 }
 
 const SAMPLE_WORLDS: readonly {
@@ -45,43 +59,25 @@ const SAMPLE_WORLDS: readonly {
   spec: NewWorldSpec;
 }[] = [
   {
-    id: "procedural",
-    title: "Procedural Continents",
-    subtitle: "Multi-continent globe with mountain belts, deserts & rivers",
+    id: "earth-like",
+    title: "Earth-like Continents",
+    subtitle: "Separate continents with mountain belts, deserts & rivers",
     tag: "Balanced",
-    spec: {
-      mode: "procedural",
-      name: "Aether Prime",
-      width: 1024,
-      height: 512,
-      seed: 42_001,
-    },
+    spec: plateWorld("Aether Prime", "earth_like", 2),
   },
   {
-    id: "archipelago",
-    title: "Equatorial Archipelago",
-    subtitle: "Tropical volcanic island chains, trade winds & lush coasts",
+    id: "oceanic",
+    title: "Ocean World",
+    subtitle: "Small continents, island arcs & volcanic chains in a wide sea",
     tag: "Islands",
-    spec: {
-      mode: "synthetic",
-      preset: "archipelago",
-      name: "Equatorial Archipelago",
-      width: 1024,
-      height: 512,
-    },
+    spec: plateWorld("Ocean World", "oceanic", 2),
   },
   {
-    id: "cordillera",
-    title: "N–S Cordillera",
-    subtitle: "Continental alpine spine with sharp rain shadows & endorheic basins",
-    tag: "Rain Shadow",
-    spec: {
-      mode: "synthetic",
-      preset: "cordillera",
-      name: "N–S Cordillera",
-      width: 1024,
-      height: 512,
-    },
+    id: "colliding",
+    title: "Colliding Continents",
+    subtitle: "A long, high range where two continents meet, with a dry side",
+    tag: "Mountains",
+    spec: plateWorld("Colliding Continents", "colliding", 2),
   },
 ];
 
@@ -225,7 +221,7 @@ export function WelcomeModal({
                 label="New Project…"
                 hint="⌘N"
                 hintIsShortcut
-                onSelect={closeThen(() => onOpenNewProject("procedural"))}
+                onSelect={closeThen(() => onOpenNewProject("generate"))}
               />
               <LauncherButton
                 testId="welcome-import-png"

@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Progress for Sample Worlds:** Opening a sample world from the welcome screen shows its progress and can be cancelled.
+
+### Changed
+- **Plate Tectonics by Default:** New Project now has three choices: Generate, Heightmap, and Blank Ocean. Generate opens on plate tectonics (still in Beta), which takes a few seconds longer to build than noise. The noise generator is still there under **Use simple noise**, with all its sliders and presets.
+- **New Sample Worlds:** The welcome screen offers three plate worlds: Earth-like Continents, Ocean World, and Colliding Continents.
+
+### Removed
+- **Fixed Test Worlds:** N–S Cordillera, Supercontinent, and Archipelago are no longer offered in New Project or on the welcome screen. Saved projects based on them still open.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

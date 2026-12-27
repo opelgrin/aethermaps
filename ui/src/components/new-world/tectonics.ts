@@ -49,5 +49,9 @@ export const INITIAL_TECTONIC_FORM: TectonicForm = {
  */
 export function tectonicParamsOf(form: TectonicForm): TectonicParams | null {
   const seed = parseSeed(form.seedText);
-  return seed === null ? null : { ...form.params, layout_seed: seed, detail_seed: seed };
+  return seed === null ? null : withSeed(form.params, seed);
+}
+
+export function withSeed(controls: TectonicControls, seed: number): TectonicParams {
+  return { ...controls, layout_seed: seed, detail_seed: seed };
 }

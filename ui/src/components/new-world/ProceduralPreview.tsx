@@ -6,7 +6,6 @@ import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { formatElevation } from "../../lib/units";
 import { renderElevationPreview } from "./elevationPreview";
 import type { PreviewStats } from "./elevationPreview";
-import { terrainForArchetype } from "./procedural";
 import type { ProceduralForm } from "./procedural";
 import { parseSeed } from "./seed";
 import { useDebouncedPreview } from "./useDebouncedPreview";
@@ -21,7 +20,7 @@ interface ProceduralPreviewProps {
   onPreviewTerrain: (req: TerrainPreviewRequest) => Promise<LayerRaster>;
 }
 
-/** Live low-res Rust preview of the procedural tab's current archetype, seed, and sliders. */
+/** Live low-res Rust preview of the noise generator's current seed and sliders. */
 export function ProceduralPreview({
   form,
   seaLevelOffsetM,
@@ -35,7 +34,10 @@ export function ProceduralPreview({
     const seed = parseSeed(form.seedText);
     if (seed === null) return null;
     return {
-      ...terrainForArchetype(form.archetype, seed, form.custom, "Preview"),
+      mode: "procedural",
+      name: "Preview",
+      seed,
+      custom: form.custom,
       width: PREVIEW_WIDTH,
       height: PREVIEW_HEIGHT,
     };

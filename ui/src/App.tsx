@@ -9,12 +9,14 @@ import type {
   TerrainPreviewRequest,
   ViewportBookmark,
 } from "./bridge";
+import { BuildProgressCard } from "./components/BuildProgressCard";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { CellInspectorPanel } from "./components/CellInspectorPanel";
 import { ErosionPopover } from "./components/ErosionPopover";
 import { ExportModal } from "./components/ExportModal";
 import { LayerSwitcherPopover } from "./components/LayerSwitcherPopover";
 import { NewWorldModal } from "./components/NewWorldModal";
+import type { NewWorldTab } from "./components/NewWorldModal";
 import { PreferencesModal } from "./components/PreferencesModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TelemetryFooter } from "./components/TelemetryFooter";
@@ -87,9 +89,7 @@ export function App() {
     }
   });
   const [newWorldOpen, setNewWorldOpen] = useState(false);
-  const [newWorldInitialTab, setNewWorldInitialTab] = useState<
-    "procedural" | "import" | "blank"
-  >("procedural");
+  const [newWorldInitialTab, setNewWorldInitialTab] = useState<NewWorldTab>("generate");
   const [exportOpen, setExportOpen] = useState(false);
   const [erosionPopoverOpen, setErosionPopoverOpen] = useState(false);
   const [erosionConfig, setErosionConfig] = useState<GlobalErosionConfig>(
@@ -201,7 +201,7 @@ export function App() {
 
   // Stable handlers for memoized chrome (inline arrows would defeat their React.memo)
   const openNewProject = useCallback(() => {
-    setNewWorldInitialTab("procedural");
+    setNewWorldInitialTab("generate");
     setNewWorldOpen(true);
   }, []);
   const previewTerrain = useCallback(
@@ -670,6 +670,12 @@ export function App() {
                 onExitBrush={() => setActiveTool("inspect")}
               />
             )}
+            {session.worldBuildProgress && session.creatingWorld && !newWorldOpen && (
+              <BuildProgressCard
+                progress={session.worldBuildProgress}
+                onCancel={() => void session.handleCancelCreateWorld()}
+              />
+            )}
             {session.simRunning && <SimProgressCard progress={session.simProgress} />}
           </div>
 
@@ -747,9 +753,7 @@ export function App() {
           }}
           onOpenProject={handleOpenProject}
           onOpenRecentPath={(entry) => void session.handleOpenRecentPath(entry)}
-          onLaunchSample={async (spec) => {
-            await session.handleCreateWorld(spec, { autoSimulate: true });
-          }}
+          onLaunchSample={session.handleLaunchSample}
         />
       )}
       {newWorldOpen && (

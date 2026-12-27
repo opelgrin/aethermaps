@@ -42,7 +42,12 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
   return (
     <div className="flex flex-col gap-3">
       <div>
-        <div className={`mb-1.5 ${HEADING}`}>Stage of Plate Motion</div>
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <span className={HEADING}>Stage of Plate Motion</span>
+          <span className="rounded-xs border border-brass-line bg-brass-soft px-1 text-[9px] text-brass">
+            Beta
+          </span>
+        </div>
         <div className="grid grid-cols-2 gap-1.5">
           {ARCHETYPE_INFO.map(({ id, label, desc }) => (
             <button
