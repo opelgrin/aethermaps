@@ -41,8 +41,10 @@ describe("layout preview", () => {
     expect(pixel(pixels, 9)).toEqual(BOUNDARY_COLORS[1]);
   });
 
-  it("lists only provinces above the chosen sea level, most common first", () => {
+  it("lists only continental provinces above the chosen sea level, most common first", () => {
     expect(provincesOnLand(layout(), 0)).toEqual([3, 2]);
+    // Lowered sea level exposes ocean-floor cells, which should stay out of the land legend.
+    expect(provincesOnLand(layout(), -4000)).toEqual([3, 2]);
     expect(provincesOnLand(layout(), 300)).toEqual([]);
   });
 });

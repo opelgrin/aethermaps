@@ -31,7 +31,7 @@ interface WelcomeModalProps {
   isTauri: boolean;
   onToggleShowOnStartup: (show: boolean) => void;
   onClose: () => void;
-  onOpenNewProject: (initialTab: "procedural" | "import" | "blank") => void;
+  onOpenNewProject: (initialTab: "tectonic" | "procedural" | "import" | "blank") => void;
   onOpenProject: () => void;
   onOpenRecentPath: (entry: RecentProjectEntry) => void;
   onLaunchSample: (spec: NewWorldSpec) => Promise<void>;
@@ -225,7 +225,7 @@ export function WelcomeModal({
                 label="New Project…"
                 hint="⌘N"
                 hintIsShortcut
-                onSelect={closeThen(() => onOpenNewProject("procedural"))}
+                onSelect={closeThen(() => onOpenNewProject("tectonic"))}
               />
               <LauncherButton
                 testId="welcome-import-png"
