@@ -13,7 +13,10 @@ async function openTectonicTab(page: Page) {
   await page.goto("/");
   await expect(page.getByTestId("welcome-modal")).toBeVisible();
   await page.getByRole("button", { name: "New Project…" }).click();
-  await page.getByTestId("new-world-tab-tectonic").click();
+  await expect(page.getByTestId("new-world-tab-tectonic")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   await expect(page.getByTestId("tectonic-preview-status")).toHaveText("71% ocean");
 }
 

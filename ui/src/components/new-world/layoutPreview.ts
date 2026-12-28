@@ -93,11 +93,13 @@ export function classViewPixels(
   return out;
 }
 
-/** Ids of the provinces that appear on land, most common first. */
+const OCEAN_FLOOR_ID = 0;
+
+/** Ids of the continental provinces that appear on land, most common first. */
 export function provincesOnLand(layout: LayoutPreview, seaLevelOffsetM: number): number[] {
   const counts = new Map<number, number>();
   layout.province.forEach((id, i) => {
-    if ((layout.elevation[i] ?? 0) >= seaLevelOffsetM) {
+    if (id !== OCEAN_FLOOR_ID && (layout.elevation[i] ?? 0) >= seaLevelOffsetM) {
       counts.set(id, (counts.get(id) ?? 0) + 1);
     }
   });

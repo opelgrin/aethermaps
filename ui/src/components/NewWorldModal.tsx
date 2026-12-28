@@ -87,7 +87,7 @@ interface NewWorldModalProps {
 }
 
 const RESOLUTIONS: readonly { width: number; height: number; label: string; hint: string }[] = [
-  { width: 1024, height: 512, label: "1024 × 512", hint: "Default · Fast (~2 MB)" },
+  { width: 1024, height: 512, label: "1024 × 512", hint: "Fast editing (~2 MB)" },
   { width: 2048, height: 1024, label: "2048 × 1024", hint: "Detailed (~8 MB)" },
   { width: 4096, height: 2048, label: "4096 × 2048", hint: "Ultra (~33 MB)" },
 ];
@@ -160,7 +160,7 @@ const SECTION_HEADING =
 export function NewWorldModal({
   open,
   busy,
-  initialTab = "procedural",
+  initialTab = "tectonic",
   buildProgress,
   onClose: closeDialog,
   onCancelBuild,
@@ -391,23 +391,20 @@ export function NewWorldModal({
           >
             <Tabs.List className="grid grid-cols-[auto_auto_auto_auto] gap-1 border-b border-line bg-sunken/60 px-3.5 py-1.5 text-xs">
               <Tabs.Trigger
-                value="procedural"
-                data-testid="new-world-tab-procedural"
-                className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
-              >
-                <Mountain className="h-3.5 w-3.5" />
-                <span>Procedural</span>
-              </Tabs.Trigger>
-              <Tabs.Trigger
                 value="tectonic"
                 data-testid="new-world-tab-tectonic"
                 className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
               >
                 <Globe className="h-3.5 w-3.5" />
                 <span>Plate Tectonics</span>
-                <span className="rounded-xs border border-brass-line bg-brass-soft px-1 text-[9px] text-brass">
-                  Beta
-                </span>
+              </Tabs.Trigger>
+              <Tabs.Trigger
+                value="procedural"
+                data-testid="new-world-tab-procedural"
+                className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-sm px-2.5 py-1.5 font-medium text-ink-muted transition data-[state=active]:bg-panel-raised data-[state=active]:text-ink data-[state=active]:shadow-xs"
+              >
+                <Mountain className="h-3.5 w-3.5" />
+                <span>Procedural</span>
               </Tabs.Trigger>
               <Tabs.Trigger
                 value="import"

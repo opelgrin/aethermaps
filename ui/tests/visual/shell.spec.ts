@@ -59,7 +59,13 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
     await page.getByTestId("welcome-new-project").click();
     await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
     await expect(page.getByTestId("new-world-modal")).toBeVisible();
+    await expect(page.getByTestId("new-world-tab-tectonic")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
 
+    // Switch to Procedural tab and verify live terrain preview
+    await page.getByTestId("new-world-tab-procedural").click();
     await expect(page.getByTestId("terrain-preview-canvas")).toBeVisible();
     await expect(page.getByTestId("terrain-preview-stats")).toContainText("% ocean");
     await page.screenshot({

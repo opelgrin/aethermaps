@@ -88,8 +88,8 @@ export function App() {
   });
   const [newWorldOpen, setNewWorldOpen] = useState(false);
   const [newWorldInitialTab, setNewWorldInitialTab] = useState<
-    "procedural" | "import" | "blank"
-  >("procedural");
+    "tectonic" | "procedural" | "import" | "blank"
+  >("tectonic");
   const [exportOpen, setExportOpen] = useState(false);
   const [erosionPopoverOpen, setErosionPopoverOpen] = useState(false);
   const [erosionConfig, setErosionConfig] = useState<GlobalErosionConfig>(
@@ -201,7 +201,7 @@ export function App() {
 
   // Stable handlers for memoized chrome (inline arrows would defeat their React.memo)
   const openNewProject = useCallback(() => {
-    setNewWorldInitialTab("procedural");
+    setNewWorldInitialTab("tectonic");
     setNewWorldOpen(true);
   }, []);
   const previewTerrain = useCallback(

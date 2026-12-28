@@ -84,11 +84,21 @@ export function TectonicPreview({
 
   return (
     <div className="overflow-hidden rounded-sm border border-line bg-sunken">
-      <canvas
-        ref={canvasRef}
-        data-testid="tectonic-preview-canvas"
-        className="mx-auto block aspect-2/1 max-h-[200px]"
-      />
+      <div className="relative flex aspect-2/1 max-h-[200px] w-full items-center justify-center bg-sunken">
+        <canvas
+          ref={canvasRef}
+          data-testid="tectonic-preview-canvas"
+          className={`mx-auto block aspect-2/1 max-h-[200px] ${layout ? "" : "opacity-0"}`}
+        />
+        {!layout && (
+          <span
+            data-testid="tectonic-preview-placeholder"
+            className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[10px] text-ink-muted"
+          >
+            {error ?? "Generating preview…"}
+          </span>
+        )}
+      </div>
       <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-2 py-1">
         <div role="group" aria-label="Preview view" className="flex gap-1">
           {VIEWS.map(({ id, label }) => (
