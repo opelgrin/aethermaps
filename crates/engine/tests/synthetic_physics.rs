@@ -182,6 +182,17 @@ fn aqua_planet_obeys_hemispheric_symmetry_and_zonal_precip_belts() {
         p_midlat > p_subtrop * 1.15,
         "expected mid-latitude storm-track recovery above subtropics: midlat={p_midlat:.0}, subtrop={p_subtrop:.0}"
     );
+    // Open-ocean mid-latitude storm-track band must stay physically bounded (not spike > 1500 mm/yr).
+    let mut midlat_peak_mm = 0.0_f32;
+    for y in 0..h {
+        if (40.0..=65.0).contains(&annual_p.lat_deg(y).abs()) {
+            midlat_peak_mm = midlat_peak_mm.max(*annual_p.get(0, y));
+        }
+    }
+    assert!(
+        midlat_peak_mm < 1_450.0,
+        "aqua-planet mid-latitude open-ocean precip peak too high: {midlat_peak_mm:.0} mm/yr"
+    );
 
     let global_p = annual_p.area_weighted_mean();
     assert!(
