@@ -1,0 +1,11 @@
+{
+  "app.preferences": { "keys": "CmdOrCtrl+Comma" },
+  "file.new": { "keys": "CmdOrCtrl+N" },
+  "file.open": { "keys": "CmdOrCtrl+O" },
+  "file.save": { "keys": "CmdOrCtrl+S" },
+  "file.save_as": { "keys": "CmdOrCtrl+Shift+S" },
+  "file.export": { "keys": "CmdOrCtrl+Shift+E" },
+  "edit.undo": { "keys": "CmdOrCtrl+Z" },
+  "edit.redo": { "keys": "CmdOrCtrl+Shift+Z", "windows": "Ctrl+Y" },
+  "world.simulate": { "keys": "CmdOrCtrl+Return" }
+}

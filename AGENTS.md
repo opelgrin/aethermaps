@@ -40,6 +40,7 @@ Run before finishing any implementation task:
 
 - **Colours:** `crates/engine/src/palette.rs` is the only definition of colour ramps/tables. After editing one, run `just palette-ts` (`cargo run -p aether-cli -- palette-ts`) to regenerate `ui/src/lib/palette.generated.ts`; never edit that file by hand. `cargo test --workspace` fails when it is stale.
 - **Class names & parameters:** Köppen/biome display names (`classification.rs`) and `PlanetParams` (`params.rs`) / `CustomTerrainParams` (`terrain.rs`) defaults/bounds are defined only in Rust. The same `just palette-ts` writes them to `ui/src/lib/engine.generated.ts`.
+- **Keyboard shortcuts:** modifier shortcuts are defined only in `ui/src/lib/shortcuts.json`, which feeds the native menu, key handling and labels. Show them with `shortcutLabel(id)`; never write `⌘` or `Ctrl+` in UI text (ESLint rejects it).
 
 ## Phase Discipline
 Check [`docs/ROADMAP.md`](docs/ROADMAP.md) for the active phase and freeze gates. Don't jump ahead or reopen frozen physics unless fixing a real bug or visual regression.

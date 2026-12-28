@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 
 import type { NewWorldSpec } from "../bridge";
+import { shortcutLabel } from "../lib/shortcuts";
+import type { ShortcutId } from "../lib/shortcuts";
 import { AetherMark } from "./ui/AetherMark";
 import { ModalDialog } from "./ui/ModalDialog";
 
@@ -89,9 +91,8 @@ interface LauncherButtonProps {
   icon: typeof FilePlus2;
   iconClassName: string;
   label: string;
-  hint: string;
-  /** Render `hint` as a keyboard shortcut (`<kbd>`) rather than a plain caption. */
-  hintIsShortcut?: boolean;
+  /** Plain caption, or the keyboard shortcut that triggers the same action. */
+  hint: string | { shortcut: ShortcutId };
   /** Highlighted primary call-to-action styling. */
   primary?: boolean;
   testId: string;
@@ -103,12 +104,12 @@ function LauncherButton({
   iconClassName,
   label,
   hint,
-  hintIsShortcut = false,
   primary = false,
   testId,
   onSelect,
 }: LauncherButtonProps) {
-  const HintTag = hintIsShortcut ? "kbd" : "span";
+  const isShortcut = typeof hint !== "string";
+  const HintTag = isShortcut ? "kbd" : "span";
   return (
     <button
       type="button"
@@ -125,11 +126,11 @@ function LauncherButton({
         {label}
       </span>
       <HintTag
-        className={`text-[10px] ${hintIsShortcut ? "font-mono" : ""} ${
+        className={`text-[10px] ${isShortcut ? "font-mono" : ""} ${
           primary ? "text-ink-on-solid/70" : "text-ink-subtle"
         }`}
       >
-        {hint}
+        {isShortcut ? shortcutLabel(hint.shortcut) : hint}
       </HintTag>
     </button>
   );
@@ -223,8 +224,7 @@ export function WelcomeModal({
                 icon={FilePlus2}
                 iconClassName="text-brass"
                 label="New Project…"
-                hint="⌘N"
-                hintIsShortcut
+                hint={{ shortcut: "file.new" }}
                 onSelect={closeThen(() => onOpenNewProject("tectonic"))}
               />
               <LauncherButton
@@ -248,8 +248,7 @@ export function WelcomeModal({
                 icon={FolderOpen}
                 iconClassName="text-brass"
                 label="Open .aether Project…"
-                hint="⌘O"
-                hintIsShortcut
+                hint={{ shortcut: "file.open" }}
                 onSelect={closeThen(onOpenProject)}
               />
             </div>

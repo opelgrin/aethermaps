@@ -6,6 +6,7 @@ import { PLANET_PARAM_BOUNDS } from "../bridge";
 import type { CellClimateReport, PlanetParams, RiverNetwork, SimSummary } from "../bridge";
 import { koppenByCode } from "../lib/climateClasses";
 import { MONTH_LABELS } from "../lib/colorscales";
+import { shortcutLabel } from "../lib/shortcuts";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
   formatDischarge,
@@ -405,7 +406,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
                 <p className="text-ink-muted">
                   Press{" "}
                   <kbd className="rounded-xs border border-line bg-sunken px-1 py-0.5 font-mono text-[10px] text-ink">
-                    ⌘↵
+                    {shortcutLabel("world.simulate")}
                   </kbd>{" "}
                   or click <span className="font-medium text-ink">Simulate</span> to compute biomes,
                   rivers, lakes, and the 12-month climograph.

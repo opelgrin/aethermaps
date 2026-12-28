@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Keyboard Shortcuts on Linux & Windows:** Menus, tooltips, and the shortcuts window now show `Ctrl` shortcuts instead of macOS `⌘` symbols, including `Ctrl+Y` for redo on Windows.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

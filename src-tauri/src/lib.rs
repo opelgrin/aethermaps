@@ -1,6 +1,8 @@
 //! Thin Tauri v2 desktop shell exposing the engine's [`WorldSession`] over binary IPC with a
 //! lock-free background simulation worker.
 
+mod shortcuts;
+
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,8 @@ use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::menu::AboutMetadata;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State};
+
+use crate::shortcuts::Shortcuts;
 
 /// Event name emitted to the frontend with [`aether_engine::SimProgressEvent`] payloads.
 pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
@@ -360,21 +364,24 @@ async fn export_file(state: SessionState<'_>, req: ExportRequest) -> CommandResu
 #[cfg(not(target_os = "macos"))]
 const MENU_QUIT_ID: &str = "app.quit";
 
-fn build_file_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+fn build_file_menu(
+    app: &AppHandle,
+    shortcuts: &Shortcuts,
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let new_item = MenuItemBuilder::with_id("file.new", "&New Project…")
-        .accelerator("CmdOrCtrl+N")
+        .accelerator(shortcuts.new.accelerator())
         .build(app)?;
     let open_item = MenuItemBuilder::with_id("file.open", "&Open Project…")
-        .accelerator("CmdOrCtrl+O")
+        .accelerator(shortcuts.open.accelerator())
         .build(app)?;
     let save_item = MenuItemBuilder::with_id("file.save", "&Save")
-        .accelerator("CmdOrCtrl+S")
+        .accelerator(shortcuts.save.accelerator())
         .build(app)?;
     let save_as_item = MenuItemBuilder::with_id("file.save_as", "Save &As…")
-        .accelerator("CmdOrCtrl+Shift+S")
+        .accelerator(shortcuts.save_as.accelerator())
         .build(app)?;
     let export_item = MenuItemBuilder::with_id("file.export", "&Export Pack…")
-        .accelerator("CmdOrCtrl+Shift+E")
+        .accelerator(shortcuts.export.accelerator())
         .build(app)?;
 
     let file_builder = SubmenuBuilder::new(app, "&File")
@@ -399,24 +406,24 @@ fn build_file_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri:
     file_builder.build()
 }
 
-fn preferences_item(app: &AppHandle) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
+fn preferences_item(
+    app: &AppHandle,
+    shortcuts: &Shortcuts,
+) -> tauri::Result<tauri::menu::MenuItem<tauri::Wry>> {
     MenuItemBuilder::with_id("app.preferences", "Preferences…")
-        .accelerator("CmdOrCtrl+Comma")
+        .accelerator(shortcuts.preferences.accelerator())
         .build(app)
 }
 
-fn build_edit_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
-    // Windows users expect Ctrl+Y; macOS and GNOME/KDE use Shift+Cmd/Ctrl+Z.
-    #[cfg(target_os = "windows")]
-    let redo_accelerator = "Ctrl+Y";
-    #[cfg(not(target_os = "windows"))]
-    let redo_accelerator = "CmdOrCtrl+Shift+Z";
-
+fn build_edit_menu(
+    app: &AppHandle,
+    shortcuts: &Shortcuts,
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let undo_item = MenuItemBuilder::with_id("edit.undo", "&Undo Terrain")
-        .accelerator("CmdOrCtrl+Z")
+        .accelerator(shortcuts.undo.accelerator())
         .build(app)?;
     let redo_item = MenuItemBuilder::with_id("edit.redo", "&Redo Terrain")
-        .accelerator(redo_accelerator)
+        .accelerator(shortcuts.redo.accelerator())
         .build(app)?;
 
     let edit_builder = SubmenuBuilder::new(app, "&Edit")
@@ -424,7 +431,9 @@ fn build_edit_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri:
         .item(&redo_item);
 
     #[cfg(not(target_os = "macos"))]
-    let edit_builder = edit_builder.separator().item(&preferences_item(app)?);
+    let edit_builder = edit_builder
+        .separator()
+        .item(&preferences_item(app, shortcuts)?);
 
     // WKWebView only receives ⌘X/⌘C/⌘V/⌘A when the menu routes them to the first responder.
     #[cfg(target_os = "macos")]
@@ -437,9 +446,12 @@ fn build_edit_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri:
     edit_builder.build()
 }
 
-fn build_view_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+fn build_view_menu(
+    app: &AppHandle,
+    shortcuts: &Shortcuts,
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let sim_item = MenuItemBuilder::with_id("world.simulate", "&Simulate Climate")
-        .accelerator("CmdOrCtrl+Return")
+        .accelerator(shortcuts.simulate.accelerator())
         .build(app)?;
     let view_globe =
         MenuItemBuilder::with_id("view.toggle_globe", "Toggle 2D / 3D &Globe").build(app)?;
@@ -491,9 +503,11 @@ fn build_help_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri:
 /// - **Windows / Linux:** window menu bar with Alt mnemonics, Exit (Windows) or Quit Ctrl+Q
 ///   (Linux) at the end of File, Ctrl+Y redo on Windows, and About under Help.
 fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let file_menu = build_file_menu(app)?;
-    let edit_menu = build_edit_menu(app)?;
-    let view_menu = build_view_menu(app)?;
+    // Accelerators are shared with the UI, including Windows' Ctrl+Y redo.
+    let shortcuts = Shortcuts::load()?;
+    let file_menu = build_file_menu(app, &shortcuts)?;
+    let edit_menu = build_edit_menu(app, &shortcuts)?;
+    let view_menu = build_view_menu(app, &shortcuts)?;
     let help_menu = build_help_menu(app)?;
 
     #[cfg(target_os = "macos")]
@@ -501,7 +515,7 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         let app_menu = SubmenuBuilder::new(app, "AetherMaps")
             .item(&PredefinedMenuItem::about(app, None, None)?)
             .separator()
-            .item(&preferences_item(app)?)
+            .item(&preferences_item(app, &shortcuts)?)
             .separator()
             .item(&PredefinedMenuItem::hide(app, None)?)
             .item(&PredefinedMenuItem::hide_others(app, None)?)
