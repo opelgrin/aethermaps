@@ -9,6 +9,7 @@ import type {
   GlobalErosionSummary,
 } from "../bridge";
 import { useUnitSystem } from "../hooks/useUnitSystem";
+import { shortcutLabel } from "../lib/shortcuts";
 import { formatElevation } from "../lib/units";
 import { GlobalErosionIcon } from "./ui/ErosionIcons";
 import { ProgressBar } from "./ui/ProgressBar";
@@ -343,7 +344,8 @@ export const ErosionPopover = memo(function ErosionPopover({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-ink-subtle">
-                {lastSummary.used_simulated_weather ? "Simulated weather" : "Uniform weather"} · ⌘Z to undo
+                {lastSummary.used_simulated_weather ? "Simulated weather" : "Uniform weather"} ·{" "}
+                {shortcutLabel("edit.undo")} to undo
               </span>
               {hasSimulation && simStale && (
                 <button

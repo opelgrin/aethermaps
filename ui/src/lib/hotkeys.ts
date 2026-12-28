@@ -1,4 +1,6 @@
 import type { BrushFalloff, BrushKind, BrushLock, ErosionBrushMode } from "../bridge";
+import { matchShortcut } from "./shortcuts";
+import type { ShortcutId } from "./shortcuts";
 
 export type { BrushFalloff };
 export type ActiveTool = "inspect" | BrushKind;
@@ -22,7 +24,8 @@ export const DEFAULT_BRUSH_SETTINGS: BrushSettings = {
 };
 
 export interface ShortcutEntry {
-  keys: string;
+  /** Plain keys that read the same on every platform, or modifier shortcuts to format. */
+  keys: string | readonly ShortcutId[];
   label: string;
   category: "Tools" | "Navigation & Panels" | "Simulation & Timeline";
 }
@@ -38,12 +41,12 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "L / I", label: "Toggle Layers popover / Inspector & Planet panel", category: "Navigation & Panels" },
   { keys: "G", label: "Toggle 2D Map / 3D Globe", category: "Navigation & Panels" },
   { keys: "+ / - / 0", label: "Zoom in, zoom out, reset camera", category: "Navigation & Panels" },
-  { keys: "⌘↵ / Ctrl+↵", label: "Simulate climate & hydrology", category: "Simulation & Timeline" },
-  { keys: "⌘Z / ⇧⌘Z", label: "Undo / Redo terrain edit", category: "Simulation & Timeline" },
-  { keys: "⌘N / ⌘O / ⌘S", label: "New, Open, or Save .aether project", category: "Simulation & Timeline" },
-  { keys: "⇧⌘E", label: "Open Creator & Game-Dev Export Pack", category: "Simulation & Timeline" },
+  { keys: ["world.simulate"], label: "Simulate climate & hydrology", category: "Simulation & Timeline" },
+  { keys: ["edit.undo", "edit.redo"], label: "Undo / Redo terrain edit", category: "Simulation & Timeline" },
+  { keys: ["file.new", "file.open", "file.save"], label: "New, Open, or Save .aether project", category: "Simulation & Timeline" },
+  { keys: ["file.export"], label: "Open Creator & Game-Dev Export Pack", category: "Simulation & Timeline" },
   { keys: "P / , / .", label: "Play-pause / step 12-month timeline", category: "Simulation & Timeline" },
-  { keys: "Ctrl/⌘ + ,", label: "Preferences", category: "Navigation & Panels" },
+  { keys: ["app.preferences"], label: "Preferences", category: "Navigation & Panels" },
   { keys: "?", label: "Show keyboard shortcuts", category: "Navigation & Panels" },
 ];
 
@@ -167,6 +170,22 @@ export function forwardMenuEditToTextField(
   return true;
 }
 
+/** Exhaustive over `ShortcutId`, so a new shortcut does not compile until it is routed. */
+function shortcutHandler(id: ShortcutId, handlers: HotkeyHandlers): (() => void) | undefined {
+  const routes: Record<ShortcutId, (() => void) | undefined> = {
+    "app.preferences": handlers.preferences,
+    "file.new": handlers.newProject,
+    "file.open": handlers.openProject,
+    "file.save": handlers.saveProject,
+    "file.save_as": handlers.saveProjectAs,
+    "file.export": handlers.exportPack,
+    "edit.undo": handlers.undo,
+    "edit.redo": handlers.redo,
+    "world.simulate": handlers.simulate,
+  };
+  return routes[id];
+}
+
 /**
  * Pure keyboard event router so every creative shortcut is deterministic and unit-testable.
  * Returns `true` when the event matched and was handled.
@@ -176,7 +195,6 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     return false;
   }
 
-  const mod = event.metaKey || event.ctrlKey;
   const key = event.key;
   const lower = key.toLowerCase();
 
@@ -185,55 +203,14 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     return true;
   }
 
-  if (mod && key === "Enter") {
-    handlers.simulate();
-    return true;
+  const shortcut = matchShortcut(event);
+  if (shortcut) {
+    const handler = shortcutHandler(shortcut, handlers);
+    handler?.();
+    return handler !== undefined;
   }
 
-  if (mod && lower === "z") {
-    if (event.shiftKey) {
-      handlers.redo();
-    } else {
-      handlers.undo();
-    }
-    return true;
-  }
-
-  if (mod && key === "," && !event.altKey && !event.shiftKey && handlers.preferences) {
-    handlers.preferences();
-    return true;
-  }
-
-  if (mod && lower === "n" && handlers.newProject) {
-    handlers.newProject();
-    return true;
-  }
-
-  if (mod && lower === "o" && handlers.openProject) {
-    handlers.openProject();
-    return true;
-  }
-
-  if (mod && lower === "s" && handlers.saveProject) {
-    if (event.shiftKey && handlers.saveProjectAs) {
-      handlers.saveProjectAs();
-    } else {
-      handlers.saveProject();
-    }
-    return true;
-  }
-
-  if (mod && event.shiftKey && lower === "e" && handlers.exportPack) {
-    handlers.exportPack();
-    return true;
-  }
-
-  if (mod && lower === "y") {
-    handlers.redo();
-    return true;
-  }
-
-  if (mod || event.altKey) {
+  if (event.metaKey || event.ctrlKey || event.altKey) {
     return false;
   }
 

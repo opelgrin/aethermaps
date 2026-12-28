@@ -1,6 +1,7 @@
 import { Keyboard, X } from "lucide-react";
 
 import { SHORTCUT_GUIDE } from "../lib/hotkeys";
+import { shortcutLabel } from "../lib/shortcuts";
 import { ModalDialog } from "./ui/ModalDialog";
 
 interface ShortcutsModalProps {
@@ -52,12 +53,14 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
             <div className="flex flex-col divide-y divide-line rounded-sm border border-line bg-sunken/60">
               {SHORTCUT_GUIDE.filter((item) => item.category === category).map((item) => (
                 <div
-                  key={item.keys}
+                  key={item.label}
                   className="flex items-center justify-between px-3 py-1.5 text-xs"
                 >
                   <span className="text-ink-muted">{item.label}</span>
                   <kbd className="rounded-xs border border-line-strong bg-panel-raised px-2 py-0.5 font-mono text-[10px] text-brass">
-                    {item.keys}
+                    {typeof item.keys === "string"
+                      ? item.keys
+                      : item.keys.map((id) => shortcutLabel(id)).join(" / ")}
                   </kbd>
                 </div>
               ))}

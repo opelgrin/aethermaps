@@ -3,7 +3,10 @@ import { Eye, Layers, X } from "lucide-react";
 
 import { LAYER_GROUPS } from "../bridge";
 import type { LayerId } from "../bridge";
+import { shortcutLabel } from "../lib/shortcuts";
 import type { OverlayOptions } from "../webgl/types";
+
+const NEEDS_SIMULATION_HINT = `Run simulation first (${shortcutLabel("world.simulate")})`;
 
 const OVERLAY_TOGGLES: readonly {
   key: keyof OverlayOptions;
@@ -80,7 +83,7 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
                     type="button"
                     data-testid={`layer-btn-${layer.id}`}
                     disabled={disabled}
-                    title={disabled ? "Run simulation first (⌘↵)" : undefined}
+                    title={disabled ? NEEDS_SIMULATION_HINT : undefined}
                     onClick={() => onSelectLayer(layer.id)}
                     className={`flex items-center gap-2 rounded-sm border px-2 py-1 text-left text-xs font-medium transition ${
                       active
@@ -117,7 +120,7 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
                   type="button"
                   data-testid={`overlay-btn-${item.key}`}
                   disabled={disabled}
-                  title={disabled ? "Run simulation first (⌘↵)" : undefined}
+                  title={disabled ? NEEDS_SIMULATION_HINT : undefined}
                   onClick={() => onToggleOverlay(item.key)}
                   className={`flex items-center gap-1.5 rounded-sm border px-2 py-1 text-left text-[11px] font-medium transition ${
                     enabled

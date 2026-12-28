@@ -20,6 +20,8 @@ import {
 
 import { SIM_GRID_PRESETS } from "../bridge";
 import type { RuntimeMode, ViewportBookmark, WorldMeta } from "../bridge";
+import { shortcutLabel } from "../lib/shortcuts";
+import type { ShortcutId } from "../lib/shortcuts";
 import type { ViewMode } from "../webgl/types";
 import { AetherMark } from "./ui/AetherMark";
 
@@ -62,7 +64,9 @@ interface MenuItemProps {
   icon: ComponentType<{ className?: string }>;
   iconClassName: string;
   label: string;
-  shortcut?: string;
+  shortcut?: ShortcutId;
+  /** Single-key hotkey, identical on every platform. */
+  hotkey?: string;
   testId?: string;
   /** Secondary items use a dimmer label color. */
   muted?: boolean;
@@ -78,10 +82,12 @@ function MenuItem({
   iconClassName,
   label,
   shortcut,
+  hotkey,
   testId,
   muted = false,
   onSelect,
 }: MenuItemProps) {
+  const keys = shortcut ? shortcutLabel(shortcut) : hotkey;
   return (
     <button
       type="button"
@@ -95,7 +101,7 @@ function MenuItem({
         <Icon className={`h-3.5 w-3.5 ${iconClassName}`} />
         {label}
       </span>
-      {shortcut && <kbd className="font-mono text-[10px] text-ink-subtle">{shortcut}</kbd>}
+      {keys && <kbd className="font-mono text-[10px] text-ink-subtle">{keys}</kbd>}
     </button>
   );
 }
@@ -191,7 +197,7 @@ export const TopBar = memo(function TopBar({
                   icon={FilePlus2}
                   iconClassName="text-brass"
                   label="New Project…"
-                  shortcut="⌘N"
+                  shortcut="file.new"
                   onSelect={closeMenuThen(onNewProject)}
                 />
                 <MenuItem
@@ -199,7 +205,7 @@ export const TopBar = memo(function TopBar({
                   icon={FolderOpen}
                   iconClassName="text-brass"
                   label="Open .aether…"
-                  shortcut="⌘O"
+                  shortcut="file.open"
                   onSelect={closeMenuThen(onOpenProject)}
                 />
                 <div className="my-1 h-px bg-line" />
@@ -208,7 +214,7 @@ export const TopBar = memo(function TopBar({
                   icon={Save}
                   iconClassName="text-verdigris"
                   label="Save Project"
-                  shortcut="⌘S"
+                  shortcut="file.save"
                   onSelect={closeMenuThen(() => onSaveProject(false))}
                 />
                 {runtimeMode === "tauri" && (
@@ -217,7 +223,7 @@ export const TopBar = memo(function TopBar({
                     icon={Save}
                     iconClassName="text-ink-muted"
                     label="Save As…"
-                    shortcut="⇧⌘S"
+                    shortcut="file.save_as"
                     onSelect={closeMenuThen(() => onSaveProject(true))}
                   />
                 )}
@@ -227,7 +233,7 @@ export const TopBar = memo(function TopBar({
                   icon={Download}
                   iconClassName="text-brass"
                   label="Export Pack…"
-                  shortcut="⇧⌘E"
+                  shortcut="file.export"
                   onSelect={closeMenuThen(onOpenExport)}
                 />
                 <div className="my-1 h-px bg-line" />
@@ -237,7 +243,7 @@ export const TopBar = memo(function TopBar({
                   iconClassName="text-ink-muted"
                   testId="menu-preferences"
                   label="Preferences…"
-                  shortcut={/Mac/.test(navigator.platform) ? "⌘," : "Ctrl+,"}
+                  shortcut="app.preferences"
                   onSelect={closeMenuThen(onOpenPreferences)}
                 />
                 <div className="my-1 h-px bg-line" />
@@ -253,7 +259,7 @@ export const TopBar = memo(function TopBar({
                   icon={Keyboard}
                   iconClassName="text-ink-muted"
                   label="Keyboard Shortcuts"
-                  shortcut="?"
+                  hotkey="?"
                   onSelect={closeMenuThen(onOpenShortcuts)}
                 />
               </div>
@@ -304,7 +310,7 @@ export const TopBar = memo(function TopBar({
             type="button"
             data-testid="undo-btn"
             disabled={!canUndo}
-            title="Undo terrain edit (⌘Z)"
+            title={`Undo terrain edit (${shortcutLabel("edit.undo")})`}
             onClick={onUndo}
             className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
           >
@@ -314,7 +320,7 @@ export const TopBar = memo(function TopBar({
             type="button"
             data-testid="redo-btn"
             disabled={!canRedo}
-            title="Redo terrain edit (⇧⌘Z)"
+            title={`Redo terrain edit (${shortcutLabel("edit.redo")})`}
             onClick={onRedo}
             className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
           >
@@ -465,7 +471,7 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           data-testid="export-btn"
-          title="Creator & Game-Dev Export Pack (⇧⌘E)"
+          title={`Creator & Game-Dev Export Pack (${shortcutLabel("file.export")})`}
           onClick={onOpenExport}
           className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
         >
@@ -498,7 +504,7 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             data-testid="simulate-button"
-            title="Run climate & hydrology simulation (⌘↵)"
+            title={`Run climate & hydrology simulation (${shortcutLabel("world.simulate")})`}
             disabled={simRunning || eroding || !meta}
             onClick={onSimulate}
             className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"

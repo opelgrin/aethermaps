@@ -39,11 +39,11 @@ import {
 } from "./lib/hotkeys";
 import type { ActiveTool, BrushSettings } from "./lib/hotkeys";
 import { listenUntilCleanup } from "./lib/listenUntilCleanup";
+import { PLATFORM } from "./lib/platform";
 import { readRenderPreferences, saveRenderPreferences } from "./lib/renderQuality";
 import type { ViewMode } from "./webgl/types";
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
-const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
 
 function readShowWelcome(): boolean {
   try {
@@ -269,7 +269,7 @@ export function App() {
         return;
       }
 
-      // In Tauri desktop, native OS menu accelerators handle Cmd+N/O/S/Shift+E/Z/Enter directly.
+      // In Tauri desktop, native OS menu accelerators handle every `shortcuts.json` entry directly.
       const noop = () => {};
       const handled = dispatchHotkey(event, {
         selectTool,
@@ -420,12 +420,12 @@ export function App() {
           setExportOpen(true);
           break;
         case "edit.undo":
-          if (!forwardMenuEditToTextField("undo", document.activeElement, IS_MAC)) {
+          if (!forwardMenuEditToTextField("undo", document.activeElement, PLATFORM === "macos")) {
             handleUndo();
           }
           break;
         case "edit.redo":
-          if (!forwardMenuEditToTextField("redo", document.activeElement, IS_MAC)) {
+          if (!forwardMenuEditToTextField("redo", document.activeElement, PLATFORM === "macos")) {
             handleRedo();
           }
           break;
