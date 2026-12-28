@@ -12,8 +12,8 @@ pub mod temperature;
 
 use crate::climate::{
     AtmosphereClimate, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, MONTHS_PER_YEAR,
-    MoistureClimate, OceanClimate, SimClimate, SimConfig, SimMetadata, SimObserver,
-    TemperatureClimate,
+    MoistureClimate, OceanClimate, ProgressRange, SimClimate, SimConfig, SimMetadata, SimObserver,
+    SimStage, TemperatureClimate,
 };
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
@@ -216,8 +216,19 @@ pub fn simulate_climate_with_config(
         params,
         &solver_config.temperature,
     )? {
+        // Reported as Stage 4 so progress does not appear to step back to Stage 3 (matching how
+        // `coupled.rs` reports the lake-feedback re-solve as Stage 5).
+        let mut feedback_observer = ProgressRange::new(
+            observer,
+            0.70,
+            0.95,
+            Some((
+                SimStage::MoistureAndPrecipitation,
+                "Feeding land evaporation back into temperature & rainfall",
+            )),
+        );
         (temperature, moisture) =
-            solve_temp_and_moisture(&ctx, Some(&evap_cooling_c), None, observer)?;
+            solve_temp_and_moisture(&ctx, Some(&evap_cooling_c), None, &mut feedback_observer)?;
     }
 
     Ok(SimClimate {

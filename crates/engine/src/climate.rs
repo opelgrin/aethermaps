@@ -195,6 +195,45 @@ pub struct NoopObserver;
 
 impl SimObserver for NoopObserver {}
 
+/// Maps a nested solver's `0.0..=1.0` progress into `[start, end]`, optionally relabelled.
+pub(crate) struct ProgressRange<'a> {
+    inner: &'a mut dyn SimObserver,
+    start: f32,
+    end: f32,
+    label: Option<(SimStage, &'static str)>,
+}
+
+impl<'a> ProgressRange<'a> {
+    pub(crate) fn new(
+        inner: &'a mut dyn SimObserver,
+        start: f32,
+        end: f32,
+        label: Option<(SimStage, &'static str)>,
+    ) -> Self {
+        Self {
+            inner,
+            start,
+            end,
+            label,
+        }
+    }
+}
+
+impl SimObserver for ProgressRange<'_> {
+    fn on_progress(&mut self, progress: SimProgress) {
+        let (stage, message) = self.label.unwrap_or((progress.stage, progress.message));
+        self.inner.on_progress(SimProgress {
+            stage,
+            fraction: self.start + progress.fraction.clamp(0.0, 1.0) * (self.end - self.start),
+            message,
+        });
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
 /// Provenance metadata describing how a [`SimClimate`] output was produced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimMetadata {
