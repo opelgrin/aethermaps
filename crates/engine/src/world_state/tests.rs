@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use crate::climate::SimProgress;
+use crate::climate::{SimProgress, SimStage};
 use crate::tectonics::{TectonicParams, TectonicWorld};
 
 use super::*;
@@ -376,6 +376,27 @@ fn world_state_simulation_populates_binary_layers_and_point_inspection() {
             .last()
             .is_some_and(|e| (e.fraction - 1.0).abs() < 1e-6)
     );
+    let stage_rank = |stage| match stage {
+        SimStage::OceanGyresAndSst => 1,
+        SimStage::SurfacePressureAndWinds => 2,
+        SimStage::SurfaceTemperature => 3,
+        SimStage::MoistureAndPrecipitation => 4,
+        SimStage::HydrologyAndBiomes => 5,
+    };
+    for pair in observer.events.windows(2) {
+        assert!(
+            pair[1].fraction >= pair[0].fraction,
+            "simulation progress fraction stepped backwards: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+        assert!(
+            stage_rank(pair[1].stage) >= stage_rank(pair[0].stage),
+            "simulation progress stage stepped backwards: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
 
     let meta = state.meta();
     assert!(meta.has_simulation);
