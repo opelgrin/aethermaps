@@ -214,9 +214,11 @@ impl PlateLayout {
 mod tests {
     use super::super::provinces::CrustColumn;
     use super::super::sphere::{angle, cross, from_lat_lon_deg, lat_lon_deg, walk};
-    use super::super::tests::{crust_km, edited, info, tilted_layout as layout};
+    use super::super::tests::{
+        crust_km, edited, info, tilted_layout as layout, tilted_sea_level_km,
+    };
     use super::super::{
-        Archetype, LayoutMaps, PlateEdit, PlateInfo, Province, TectonicParams, TectonicWorld,
+        Archetype, GridCoords, PlateEdit, PlateInfo, Province, TectonicParams, TectonicWorld,
         crust_column,
     };
     use super::*;
@@ -260,7 +262,9 @@ mod tests {
     fn land_around(world: &TectonicWorld, at: &PlateInfo, reach_km: f64) -> Land {
         const WIDTH: usize = 512;
         const HEIGHT: usize = 256;
-        let maps: LayoutMaps = world.rasterize(WIDTH, HEIGHT).expect("maps");
+        // Same cells and detail as a raster of this size, without those out of reach.
+        let coords = GridCoords::new(WIDTH, HEIGHT);
+        let min_wavelength_rad = 2.0 * std::f64::consts::PI / HEIGHT as f64;
         let center = from_lat_lon_deg(at.lat_deg, at.lon_deg);
         let mut land = Land {
             area_km2: 0.0,
@@ -273,13 +277,13 @@ mod tests {
             let cell_km2 = EARTH_AREA_KM2 * lat.to_radians().cos() * std::f64::consts::PI
                 / (2 * WIDTH * HEIGHT) as f64;
             for x in 0..WIDTH {
-                let lon = (x as f64 + 0.5) * 360.0 / WIDTH as f64 - 180.0;
-                if angle(center, from_lat_lon_deg(lat, lon)) > km_to_rad(reach_km) {
+                let p = coords.unit_vec(x, y);
+                if angle(center, p) > km_to_rad(reach_km) {
                     continue;
                 }
-                let i = y * WIDTH + x;
-                let elevation_m = f64::from(maps.base_elevation_m.as_slice()[i]);
-                let province = usize::from(maps.province.as_slice()[i]);
+                let sample = world.sample(p, min_wavelength_rad);
+                let elevation_m = world.elevation_m(&sample);
+                let province = sample.province as usize;
                 if elevation_m >= 0.0 {
                     land.area_km2 += cell_km2;
                     land.mean_m += elevation_m * cell_km2;
@@ -314,7 +318,7 @@ mod tests {
     fn each_geology_gives_its_own_land() {
         let before = layout();
         let at = ocean(&before);
-        let sea = TectonicWorld::from_layout(before.clone()).sea_level_crust_km();
+        let sea = tilted_sea_level_km();
         let lands = ContinentGeology::ALL.map(|geology| {
             let layout = edited(&before, &[add(&at, RADIUS_KM, geology)]);
             let world = TectonicWorld::from_layout_at(layout, Some(sea));
@@ -345,7 +349,7 @@ mod tests {
     #[test]
     fn land_reaches_about_as_far_as_asked() {
         let before = layout();
-        let sea = TectonicWorld::from_layout(before.clone()).sea_level_crust_km();
+        let sea = tilted_sea_level_km();
         // Far from other land, so that only the new continent is measured.
         let at = info(&before, 6);
         for radius_km in [700.0, 1_500.0, 3_000.0] {
@@ -426,7 +430,7 @@ mod tests {
     #[test]
     fn all_continents_can_be_removed() {
         let mut layout = layout();
-        let sea = TectonicWorld::from_layout(layout.clone()).sea_level_crust_km();
+        let sea = tilted_sea_level_km();
         let plates = layout.plates.len();
         loop {
             let infos = layout.plate_infos();
@@ -572,7 +576,8 @@ mod tests {
         let at = ocean(&before);
         for radius_km in [0.0, 10_000.0, f64::NAN] {
             let edit = add(&at, radius_km, ContinentGeology::Mixed);
-            assert!(before.edited(&[edit]).is_err());
+            let level_km = Some(tilted_sea_level_km());
+            assert!(before.edited_at(&[edit], level_km).is_err());
         }
         let error = before.edited(&[remove(&at)]).expect_err("ocean floor only");
         assert!(error.to_string().contains("no continent here"));

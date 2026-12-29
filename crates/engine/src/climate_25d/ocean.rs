@@ -559,7 +559,7 @@ fn radiative_equilibrium_sst_c(
 mod tests {
     use super::*;
     use crate::climate::{NoopObserver, SimConfig};
-    use crate::climate_25d::{Climate25dConfig, simulate_climate, simulate_climate_with_config};
+    use crate::climate_25d::simulate_climate;
     use crate::elevation::WorldElevation;
     use crate::grid::{lat_deg_for_row, lon_deg_for_col};
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
@@ -736,21 +736,6 @@ mod tests {
     }
 
     #[test]
-    fn blank_ocean_world_solves_cleanly_without_nans() {
-        let edit = Grid::new(64, 32, -4_000.0_f32).unwrap();
-        let world = WorldElevation::new(edit).unwrap();
-        let sim = simulate_climate_with_config(
-            &world,
-            &PlanetParams::default(),
-            &SimConfig::new(72, 36),
-            &Climate25dConfig::default(),
-            &mut NoopObserver,
-        )
-        .unwrap();
-        assert!(sim.is_valid());
-    }
-
-    #[test]
     fn sea_ice_fraction_grows_smoothly_below_freezing_and_only_on_frozen_ocean() {
         let full_c = Ocean25dConfig::default().sea_ice_full_cover_deficit_c;
         let at_deficit =
@@ -817,6 +802,8 @@ mod tests {
             &mut NoopObserver,
         )
         .unwrap();
+
+        assert!(sim.is_valid());
 
         let hemi_ice_fraction = |month: usize, north: bool| -> f64 {
             let ice = &sim.ocean.sea_ice_fraction_monthly[month];

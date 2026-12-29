@@ -73,18 +73,6 @@ impl WorldElevation {
             .area_weighted_fraction(|v| v - sea_level_offset_m >= 0.0)
     }
 
-    /// Downsamples effective elevation onto a configurable simulation grid `(sim_width, sim_height)`
-    /// using spherical area-weighted land/ocean majority classification and conditional class means.
-    pub fn downsample_for_sim(
-        &self,
-        sim_width: usize,
-        sim_height: usize,
-        sea_level_offset_m: f32,
-    ) -> Result<Grid<f32>, EngineError> {
-        self.sculpted_m
-            .downsample_elevation_for_sim(sim_width, sim_height, sea_level_offset_m)
-    }
-
     /// Downsamples effective elevation alongside the continuous spherical area-weighted land
     /// fraction (`[0.0, 1.0]`) per simulation cell.
     pub(crate) fn downsample_for_sim_with_land_fraction(
@@ -153,7 +141,10 @@ mod tests {
         })
         .unwrap();
         let elev = WorldElevation::new(grid).unwrap();
-        let sim = elev.downsample_for_sim(2, 1, 0.0).unwrap();
+        let (sim, land_fraction) = elev
+            .downsample_for_sim_with_land_fraction(2, 1, 0.0)
+            .unwrap();
+        assert_eq!(land_fraction.as_slice(), [0.75, 0.25]);
 
         let left = *sim.get(0, 0);
         let right = *sim.get(1, 0);

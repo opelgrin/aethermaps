@@ -35,6 +35,7 @@ Keep the test suite **fast, deterministic, and high-signal**. Every test should 
 - **Reuse existing worlds first:** Prefer adding an assertion or `PlanetParams` variant to an existing canonical world (`aqua_planet`, `flat_slab_continent`, `single_ridge_continent`, `closed_basin_continent`) when it already isolates the mechanism. Introduce a new procedural world only for a genuinely distinct geometry (e.g., narrow strait, archipelago, high plateau, continental ice sheet).
 - **Test physical laws, not snapshots:** Assert symmetries, contrast signs, qualitative ratios, conservation, and monotonicity—never exact cell values that break on routine tuning.
 - **Keep it zero-binary and fast:** Construct worlds procedurally in Rust (no new binary fixtures in `fixtures/`) and use compact simulation grids (`90×45` by default; `180×90` only for resolution-invariance tests) so the full integration suite completes in a few seconds in debug `cargo test`.
+- **Share expensive worlds:** Building a tectonic world or running a `360×180` simulation costs seconds of CPU time. When several tests look at the same one, build it once behind a `OnceLock` (see `equatorial_slab_climates` here, and `default_world` / `seeded_world` in `tectonics/tests.rs`), and sample only the cells a check needs instead of rasterizing the whole globe.
 
 ---
 
@@ -52,7 +53,7 @@ Keep the test suite **fast, deterministic, and high-signal**. Every test should 
 
 | Tier | Command | Purpose |
 |---|---|---|
-| **Fast unit & invariant tests** | `cargo test --workspace` | Runs in seconds on every change; covers grid math, noise, params, hydrology/physics invariants, and CLI parsing/I/O. |
+| **Fast unit & invariant tests** | `cargo test --workspace` | Runs in well under a minute on every change (the test profile optimises `aether-engine`, with debug assertions on); covers grid math, noise, params, hydrology/physics invariants, and CLI parsing/I/O. |
 | **Static checks** | `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings` | Enforces formatting, safety (`deny(unsafe_code)`), and lint rules. |
 | **Macro & visual validation** | `cargo run --release -p aether-cli -- validate --out target/agent-reports/current` | Validates Earth fixtures + 3 synthetic worlds, writes `report.json` + PNG atlases for human/agent visual review. |
 | **Regression comparison** | `cargo run --release -p aether-cli -- diff <baseline> <current>` | Compares timings, invariants, and side-by-side PNG diffs against a known baseline. |

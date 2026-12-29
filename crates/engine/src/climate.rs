@@ -6,8 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use rayon::prelude::*;
-
 use crate::climate_25d::moisture::{
     OrographicBudget, OrographicFields, downscale_orographic_precip_month_mm,
     sample_orographic_precip_cell_mm,
@@ -615,25 +613,6 @@ impl MoistureClimate {
             (x, y),
             &self.orographic_params,
         ))
-    }
-
-    /// Computes total annual downscaled precipitation (`mm/yr`) on `edit_effective_elev_m` by
-    /// streaming one month at a time (avoids holding all 12 full-res grids in RAM simultaneously).
-    pub fn downscale_annual_precip_mm(
-        &self,
-        edit_effective_elev_m: &Grid<f32>,
-    ) -> Result<Grid<f32>, EngineError> {
-        let w = edit_effective_elev_m.width();
-        let h = edit_effective_elev_m.height();
-        let mut total = vec![0.0_f64; w * h];
-        for month in 0..MONTHS_PER_YEAR {
-            let monthly = self.downscale_precip_month_mm(month, edit_effective_elev_m)?;
-            total
-                .par_iter_mut()
-                .zip(monthly.as_slice().par_iter())
-                .for_each(|(acc, &p)| *acc += f64::from(p));
-        }
-        Grid::from_vec(w, h, total.into_par_iter().map(to_f32).collect())
     }
 }
 

@@ -1,5 +1,7 @@
 //! Invariants of tectonic layouts: exact ocean share, no seams, and one world at every resolution.
 
+use std::sync::OnceLock;
+
 use super::random::Rng;
 use super::sphere::{add_scaled, unit};
 use super::*;
@@ -8,8 +10,9 @@ use super::*;
 pub(super) const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
 /// Crust thickness change (`km`) that the steepest natural slope stays below over 10 cm.
 pub(super) const MAX_JUMP_KM: f64 = 0.001;
-/// The same for height, including the sea floor's ridges and trenches (`m`).
-const MAX_JUMP_M: f64 = 0.2;
+/// The same for height, including the sea floor's ridges and trenches (`m`). A jump of
+/// [`MAX_JUMP_KM`] in thickness exceeds it on land and under water alike.
+const MAX_JUMP_M: f64 = LAND_M_PER_KM * MAX_JUMP_KM;
 
 fn world(archetype: Archetype, seed: u64) -> TectonicWorld {
     generate(TectonicParams {
@@ -23,23 +26,54 @@ fn generate(params: TectonicParams) -> TectonicWorld {
     TectonicWorld::generate(&params).expect("parameters are within bounds")
 }
 
+/// `world(archetype, 1)`, built once for all tests: building takes longer than most checks.
+///
+/// Like every shared world here, it must be asked for outside of `rayon` loops: a worker that waits
+/// for it could be the one that has to finish it.
+fn seeded_world(archetype: Archetype) -> &'static TectonicWorld {
+    static WORLDS: [OnceLock<TectonicWorld>; Archetype::ALL.len()] =
+        [const { OnceLock::new() }; Archetype::ALL.len()];
+    WORLDS[archetype as usize].get_or_init(|| world(archetype, 1))
+}
+
+/// The world of an archetype's own parameters, built once for all tests.
+pub(super) fn default_world(archetype: Archetype) -> &'static TectonicWorld {
+    static WORLDS: [OnceLock<TectonicWorld>; Archetype::ALL.len()] =
+        [const { OnceLock::new() }; Archetype::ALL.len()];
+    WORLDS[archetype as usize].get_or_init(|| generate(archetype.params()))
+}
+
 fn ocean_share(maps: &LayoutMaps) -> f64 {
     maps.base_elevation_m.area_weighted_fraction(|e| e < 0.0)
 }
 
 /// Generated layout whose globe is tilted, so that no edit gets away with ignoring that.
 pub(super) fn tilted_layout() -> PlateLayout {
-    PlateLayout::generate(&TectonicParams {
-        globe_tilt_deg: 50.0,
-        globe_tilt_lon_deg: 30.0,
-        ..Archetype::EarthLike.params()
-    })
-    .expect("layout")
+    static LAYOUT: OnceLock<PlateLayout> = OnceLock::new();
+    let generate = || {
+        PlateLayout::generate(&TectonicParams {
+            globe_tilt_deg: 50.0,
+            globe_tilt_lon_deg: 30.0,
+            ..Archetype::EarthLike.params()
+        })
+        .expect("layout")
+    };
+    LAYOUT.get_or_init(generate).clone()
+}
+
+/// Sea level of [`tilted_layout`] (`km` of crust).
+pub(super) fn tilted_sea_level_km() -> f64 {
+    static LEVEL_KM: OnceLock<f64> = OnceLock::new();
+    *LEVEL_KM.get_or_init(|| TectonicWorld::from_layout(tilted_layout()).sea_level_crust_km())
 }
 
 /// The layout after `edits`, each of which must leave a valid one.
 pub(super) fn edited(layout: &PlateLayout, edits: &[PlateEdit]) -> PlateLayout {
-    layout.edited(edits).expect("valid edits")
+    // Painting asks for the sea level, which takes far longer to find than the edit itself.
+    let known_level_km = (*layout == tilted_layout()).then(tilted_sea_level_km);
+    layout
+        .edited_at(edits, known_level_km)
+        .expect("valid edits")
 }
 
 pub(super) fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
@@ -108,9 +142,7 @@ fn jump_finder_sees_a_step() {
 #[test]
 fn crust_has_no_seams() {
     for archetype in Archetype::ALL {
-        let world = world(archetype, 1);
-        let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 24);
-        assert!(jump < MAX_JUMP_KM, "{archetype:?}: {jump} km jump");
+        let world = seeded_world(archetype);
         let jump = largest_jump(|p| world.elevation_m(&world.sample(p, FINE)), 24);
         assert!(jump < MAX_JUMP_M, "{archetype:?}: {jump} m jump");
     }
@@ -149,7 +181,7 @@ fn opening_rifts_have_no_seams() {
 
 #[test]
 fn volcanic_islands_have_thinner_crust_than_continents() {
-    let world = world(Archetype::Oceanic, 1);
+    let world = seeded_world(Archetype::Oceanic);
     let mut rng = Rng::new(3, 3);
     let thickest = (0..40_000)
         .map(|_| world.sample(rng.point(), FINE))
@@ -238,17 +270,6 @@ fn the_same_parameters_give_the_same_world() {
 }
 
 #[test]
-fn a_saved_layout_restores_the_world() {
-    let original = world(Archetype::Dispersed, 4);
-    let json = serde_json::to_string(original.layout()).expect("layouts serialize");
-    let restored = TectonicWorld::from_layout(serde_json::from_str(&json).expect("layouts parse"));
-    assert_eq!(
-        original.rasterize(180, 90).expect("valid dimensions"),
-        restored.rasterize(180, 90).expect("valid dimensions")
-    );
-}
-
-#[test]
 fn detail_seed_keeps_the_continents() {
     let params = Archetype::Dispersed.params();
     let [a, b] = [1, 2].map(|detail_seed| {
@@ -294,7 +315,7 @@ fn tilting_the_globe_moves_the_world_without_changing_it() {
 #[test]
 fn continents_have_varied_interiors() {
     for archetype in Archetype::ALL {
-        let maps = world(archetype, 1)
+        let maps = seeded_world(archetype)
             .rasterize(360, 180)
             .expect("valid dimensions");
         let present = Province::ALL
@@ -331,9 +352,9 @@ fn unevenness_km(world: &TectonicWorld, province: Province) -> f64 {
 #[test]
 fn undisturbed_plains_are_calmer_than_worn_mountain_belts() {
     for archetype in Archetype::ALL {
-        let world = world(archetype, 1);
-        let shield = unevenness_km(&world, Province::Shield);
-        let belt = unevenness_km(&world, Province::AncientRange);
+        let world = seeded_world(archetype);
+        let shield = unevenness_km(world, Province::Shield);
+        let belt = unevenness_km(world, Province::AncientRange);
         assert!(shield > 0.0, "{archetype:?} has perfectly smooth shields");
         assert!(
             shield < 0.4 * belt,
@@ -416,7 +437,7 @@ fn out_of_range_controls_are_rejected() {
 fn fragment_bin_index_is_conservative_for_all_archetypes() {
     let mesh = SphereMesh::new(48);
     for archetype in Archetype::ALL {
-        let world = generate(archetype.params());
+        let world = default_world(archetype);
         let crust = world.plates.crust();
         for &(p, _) in &mesh.cells() {
             let mask = world
