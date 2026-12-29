@@ -4,6 +4,7 @@ import { RotateCcw, RotateCw, Trash2 } from "lucide-react";
 import { PLATE_EDIT_BOUNDS } from "../../bridge";
 import type { PlateEdit, PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
+import type { PlateTool } from "../../hooks/usePlateEditor";
 import { compassPoint, newGesture, plateName } from "../../lib/plates";
 import { formatDistanceKm, formatPlateSpeed } from "../../lib/units";
 import { StudioSlider } from "../ui/StudioSlider";
@@ -11,7 +12,7 @@ import { PlateSwatch } from "./PlateSwatch";
 
 interface PlateOptionsBarProps {
   selected: PlateInfo | null;
-  adding: boolean;
+  tool: PlateTool;
   /** Share of the surface under water; `null` until the first preview arrives. */
   oceanFraction: number | null;
   originalOceanFraction: number;
@@ -30,6 +31,13 @@ function formatSpin(degPerMyr: number): string {
   return `${degPerMyr > 0 ? "+" : "−"}${size}`;
 }
 
+const TOOL_HINTS: Record<PlateTool, string> = {
+  select: "Click a plate or a boundary",
+  add: "Click open ocean to add a plate",
+  split: "Drag a line across a plate to split it",
+  join: "Click a plate, then the neighbour to join it with",
+};
+
 const TURN_STEP_DEG = 10;
 const ICON_BUTTON =
   "rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink";
@@ -42,7 +50,8 @@ function PlateControls({
   onEdit: (edit: PlateEdit, gesture: string) => void;
 }) {
   const units = useUnitSystem();
-  const { id, speed_cm_yr, bearing_deg, spin_deg_per_myr, radius_km } = plate;
+  const { id, speed_cm_yr, bearing_deg, spin_deg_per_myr, radius_km, continents } = plate;
+  const cargo = continents > 1 ? "these continents" : "this continent";
   const setMotion = (change: Partial<PlateInfo>, control: string) =>
     onEdit(
       { kind: "set_motion", plate: id, speed_cm_yr, bearing_deg, spin_deg_per_myr, ...change },
@@ -76,13 +85,13 @@ function PlateControls({
         valueWidthClass="w-20"
         onChange={(value) => setMotion({ spin_deg_per_myr: value }, "spin")}
       />
-      {radius_km === null ? (
+      {continents > 0 ? (
         <div className="flex items-center gap-0.5">
           <span className="mr-0.5 text-[11px] text-ink-muted">Turn</span>
           <button
             type="button"
             data-testid="turn-left-btn"
-            title={`Turn this continent ${TURN_STEP_DEG}° counterclockwise`}
+            title={`Turn ${cargo} ${TURN_STEP_DEG}° counterclockwise`}
             aria-label="Turn continent counterclockwise"
             onClick={() => turn(-TURN_STEP_DEG)}
             className={ICON_BUTTON}
@@ -92,7 +101,7 @@ function PlateControls({
           <button
             type="button"
             data-testid="turn-right-btn"
-            title={`Turn this continent ${TURN_STEP_DEG}° clockwise`}
+            title={`Turn ${cargo} ${TURN_STEP_DEG}° clockwise`}
             aria-label="Turn continent clockwise"
             onClick={() => turn(TURN_STEP_DEG)}
             className={ICON_BUTTON}
@@ -102,18 +111,20 @@ function PlateControls({
         </div>
       ) : (
         <>
-          <StudioSlider
-            label="Reach"
-            layout="inline"
-            value={radius_km}
-            {...PLATE_EDIT_BOUNDS.radius_km}
-            valueText={formatDistanceKm(radius_km, units)}
-            trackWidthClass="w-16"
-            valueWidthClass="w-14"
-            onChange={(value) =>
-              onEdit({ kind: "resize_ocean_plate", plate: id, radius_km: value }, `reach-${id}`)
-            }
-          />
+          {radius_km !== null && (
+            <StudioSlider
+              label="Reach"
+              layout="inline"
+              value={radius_km}
+              {...PLATE_EDIT_BOUNDS.radius_km}
+              valueText={formatDistanceKm(radius_km, units)}
+              trackWidthClass="w-16"
+              valueWidthClass="w-14"
+              onChange={(value) =>
+                onEdit({ kind: "resize_ocean_plate", plate: id, radius_km: value }, `reach-${id}`)
+              }
+            />
+          )}
           <button
             type="button"
             data-testid="remove-plate-btn"
@@ -133,7 +144,7 @@ function PlateControls({
 /** Controls of the "Edit plates" task: the selected plate, the ocean, and how to finish. */
 export const PlateOptionsBar = memo(function PlateOptionsBar({
   selected,
-  adding,
+  tool,
   oceanFraction,
   originalOceanFraction,
   keepOceanShare,
@@ -150,11 +161,17 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
       className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-xs whitespace-nowrap shadow-atlas backdrop-blur-md"
     >
       <div className="flex items-center gap-2.5">
-        {selected ? (
+        {tool === "select" && selected ? (
           <PlateControls key={selected.id} plate={selected} onEdit={onEdit} />
         ) : (
-          <span className="text-ink-muted">
-            {adding ? "Click open ocean to add a plate" : "Click a plate or a boundary"}
+          <span data-testid="plate-tool-hint" className="text-ink-muted">
+            {tool === "join" && selected ? (
+              <>
+                Click a neighbour to join it with <PlateSwatch id={selected.id} />
+              </>
+            ) : (
+              TOOL_HINTS[tool]
+            )}
           </span>
         )}
       </div>

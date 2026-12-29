@@ -26,6 +26,7 @@ mod progress;
 mod provinces;
 mod random;
 mod relief;
+mod reshape;
 mod seafloor;
 mod sphere;
 #[cfg(test)]
@@ -41,14 +42,14 @@ use crate::world_build::{WorldBuildObserver, WorldBuildStage};
 pub use boundaries::{BoundaryKind, BoundaryRole, BoundarySegment, BoundarySetting};
 pub use edit::{PlateEdit, PlateInfo, PlateMotion};
 pub use layout::{
-    Craton, Fragment, Hotspot, OceanCap, Plate, PlateLayout, Suture, Warping, WorldPlates,
+    ContinentPart, Craton, Fragment, Hotspot, OceanCap, Plate, PlateLayout, Suture, Warping,
+    WorldPlates,
 };
 pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
 pub use sphere::{Rotation, lat_lon_deg};
 
 use boundaries::{Ground, Influence, InfluenceField, trace_boundaries};
-use crust::{AssembledCrust, OutlineWarp};
 use plates::PlateMap;
 use progress::Progress;
 use provinces::{Column, CrustColumn, MAX_BLOCKS};
@@ -160,9 +161,7 @@ impl TectonicWorld {
     #[must_use]
     pub fn from_layout_at(layout: PlateLayout, sea_level_crust_km: Option<f64>) -> Self {
         let params = layout.params;
-        let warp = OutlineWarp::of(&params);
-        let crust = AssembledCrust::new(layout.cratons.clone(), layout.rim_offset_rad, warp);
-        let plates = PlateMap::new(crust, &layout.fragments, layout.plates.clone());
+        let plates = PlateMap::of(&layout);
         let segments = trace_boundaries(&plates);
         let column = CrustColumn::new(&layout);
         let seafloor = Seafloor::new(&segments);
@@ -400,19 +399,24 @@ fn crust_column(
         if plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
             return;
         }
-        let q = layout.fragments[i].rotation.apply_inverse(p);
+        let fragment = &layout.fragments[i];
+        let whole = fragment.whole(i);
+        let q = fragment.rotation.apply_inverse(p);
         let coarse = crust.warp.coarse(q);
-        if crust.margin(i, coarse) < -FINE_WARP_BOUND_RAD {
+        if crust.margin(whole, coarse) < -FINE_WARP_BOUND_RAD {
             return;
         }
         let refined = crust.warp.refine(q, coarse, min_wavelength_rad);
-        let inside = crust.margin_with_own_rims(i, refined, &mut rims);
+        let reach_rad = column.widest_margin_rad();
+        let inside = crust
+            .margin_with_own_rims(whole, refined, &mut rims)
+            .min(plates.room_to_cuts(i, [p, q, refined], reach_rad));
         if inside <= 0.0 {
             return;
         }
         let next = column.continental(
             layout,
-            i,
+            whole,
             refined,
             &rims,
             inside,

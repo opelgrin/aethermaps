@@ -35,6 +35,19 @@ const position = async (page: Page, id: number) => {
   return [await handle.getAttribute("data-lat"), await handle.getAttribute("data-lon")];
 };
 
+/** Draws a line down the middle of the globe, with the split tool in hand. */
+async function dragLineOnGlobe(page: Page) {
+  const box = await page.getByTestId("map-webgl-canvas").boundingBox();
+  if (!box) throw new Error("the globe is not on screen");
+  const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+  await page.mouse.move(x + 60, y - 110);
+  await page.mouse.down();
+  await page.mouse.move(x - 40, y + 60, { steps: 10 });
+  await expect(page.getByTestId("plate-cut-line")).toBeVisible();
+  await shot(page, "14_split_globe_line");
+  await page.mouse.up();
+}
+
 async function createPlateWorld(page: Page) {
   const created = await page.request.post(`${API}/new`, {
     data: {
@@ -125,6 +138,68 @@ test.describe("Edit plates", () => {
     await shot(page, "07_built");
     await page.getByTestId("undo-btn").click();
     await expect(page.getByTestId("undo-btn")).toBeDisabled();
+  });
+
+  test("splits a continent on the globe, pulls it apart, and joins plates", async ({ page }) => {
+    test.setTimeout(120_000);
+    await createPlateWorld(page);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto("/?skipWelcome=1&glReadback=1");
+    const canvas = page.getByTestId("map-webgl-canvas");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
+    await page.keyboard.press("t");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "plates");
+    const plates = page.locator("[data-testid^='plate-handle-']");
+    await expect(plates).toHaveCount(10);
+
+    // Plate 2 carries a continent; the line crosses it from north to south.
+    const at = await center(page, "plate-handle-1");
+    const drawLine = async (name: string) => {
+      await page.mouse.move(at.x + 20, at.y - 60);
+      await page.mouse.down();
+      await page.mouse.move(at.x - 10, at.y + 60, { steps: 10 });
+      await expect(page.getByTestId("plate-cut-line")).toHaveAttribute("data-plate", "1");
+      await shot(page, name);
+      await page.mouse.up();
+    };
+    await page.keyboard.press("s");
+    await expect(page.getByTestId("plate-tool-hint")).toContainText("Drag a line");
+    await drawLine("11_split_line");
+    await expect(plates).toHaveCount(11);
+    await expect(page.getByTestId("selected-plate")).toHaveText("Plate 11");
+    await expect(page.getByTestId("plate-details")).toContainText("Carries a continent");
+    await shot(page, "12_split");
+
+    // Pulled apart, the halves first stretch the land between them, then open a sea.
+    await dragBy(page, "plate-handle-10", -14, 0);
+    await expect(page.getByTestId("build-terrain-btn")).toBeEnabled();
+    await page.waitForTimeout(400);
+    await shot(page, "13_rift");
+    const share = page.getByTestId("plate-ocean-share");
+    await dragBy(page, "plate-handle-10", -30, 90);
+    await shot(page, "13_split_apart");
+    await expect(share).toHaveText(/Ocean 7\d%/);
+    await page.keyboard.press("g");
+    await expect(canvas).toHaveAttribute("data-view-mode", "3d");
+    await page.keyboard.press("s");
+    await dragLineOnGlobe(page);
+    await shot(page, "14_split_globe");
+    await page.keyboard.press("g");
+
+    // Join two neighbours by clicking them.
+    const before = await plates.count();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("j");
+    await page.getByTestId("plate-handle-3").click();
+    await expect(page.getByTestId("plate-tool-hint")).toContainText("Click a neighbour");
+    await page.getByTestId("plate-handle-4").click();
+    await expect(plates).toHaveCount(before - 1);
+    await expect(page.getByTestId("plate-details")).toContainText("Carries 2 continents");
+    await shot(page, "15_joined");
+
+    await page.getByTestId("build-terrain-btn").click();
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation", { timeout: 60_000 });
+    await shot(page, "16_split_terrain");
   });
 
   test("explains boundaries and asks before it gives up work", async ({ page }) => {

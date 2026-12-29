@@ -21,6 +21,7 @@ const PREVIEW: PlatePreview = {
     speed_cm_yr: 1,
     bearing_deg: 0,
     spin_deg_per_myr: 0,
+    continents: id === 4 ? 0 : 1,
     radius_km: id === 4 ? 3000 : null,
   })),
   sea_level_crust_km: 31,
@@ -106,16 +107,54 @@ describe("usePlateEditor", () => {
   });
 
   it("adds ocean plates on water only, under the lowest free number", async () => {
-    await act(async () => editor.toggleAdding());
+    await act(async () => editor.toggleTool("add"));
     await act(async () => editor.clickMap({ lat: 0, lon: 90 }, 1));
-    expect([editor.adding, editor.changeCount]).toEqual([true, 0]);
+    expect([editor.tool, editor.changeCount]).toEqual(["add", 0]);
     expect(toast).toHaveBeenCalledTimes(1);
 
     await act(async () => editor.clickMap({ lat: 0, lon: -90 }, 1));
-    expect([editor.adding, editor.changeCount]).toEqual([false, 1]);
+    expect([editor.tool, editor.changeCount]).toEqual(["select", 1]);
     const added = { ...PREVIEW.plates[1], id: 1 } as PlatePreview["plates"][number];
     await answer({ ...PREVIEW, plates: [...PREVIEW.plates, added] });
     expect(editor.selected?.id).toBe(1);
+  });
+
+  it("splits the plate below a drawn line and offers the tool again if that fails", async () => {
+    const draw = (phase: "drawing" | "done" | "cancelled") =>
+      act(async () => editor.drawLine({ lat: 20, lon: 80 }, { lat: -20, lon: 100 }, phase));
+    await act(async () => editor.toggleTool("split"));
+    await draw("drawing");
+    expect([editor.cutLine?.plate, editor.changeCount]).toEqual([0, 0]);
+    await draw("cancelled");
+    expect([editor.cutLine, editor.changeCount]).toEqual([null, 0]);
+
+    await draw("done");
+    expect([editor.cutLine, editor.tool]).toEqual([null, "select"]);
+    expect(editor.request?.edits[0]).toEqual({
+      kind: "split_plate",
+      plate: 0,
+      from_lat_deg: 20,
+      from_lon_deg: 80,
+      to_lat_deg: -20,
+      to_lon_deg: 100,
+    });
+    await act(async () => pending.shift()?.reject(new BridgeError("invalid_plates", "missed")));
+    expect([editor.tool, editor.changeCount]).toEqual(["split", 0]);
+  });
+
+  it("joins neighbours, and starts over from a plate that does not touch", async () => {
+    await act(async () => editor.toggleTool("join"));
+    await act(async () => editor.pickPlate(0));
+    await act(async () => editor.pickPlate(4));
+    expect([editor.changeCount, editor.selected?.id]).toEqual([0, 4]);
+    expect(toast).toHaveBeenCalledTimes(1);
+
+    const touching = { segments: new Float32Array(6), segmentClasses: new Uint8Array([0, 0, 4]) };
+    await act(async () => editor.setKeepOceanShare(true));
+    await answer({ ...PREVIEW, ...touching });
+    await act(async () => editor.pickPlate(0));
+    expect(editor.request?.edits).toEqual([{ kind: "join_plates", plate: 4, with: 0 }]);
+    expect([editor.tool, editor.selected?.id]).toEqual(["select", 4]);
   });
 
   it("ends when another world is opened, and a late preview does not bring it back", async () => {

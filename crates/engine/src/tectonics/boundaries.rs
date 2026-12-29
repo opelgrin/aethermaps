@@ -488,20 +488,20 @@ struct Subduction {
 }
 
 impl Subduction {
-    fn new(s: &BoundarySegment, plates: &[Plate], seed: u64, seafloor: &Seafloor) -> Self {
+    fn new(s: &BoundarySegment, movers: &Movers<'_>, seed: u64, seafloor: &Seafloor) -> Self {
         const STEEP_ARC_KM: f64 = 200.0;
         const STEEP_REACH_KM: f64 = 220.0;
         /// Extra distance and half-width above the youngest, flattest slabs.
         const FLAT_KM: f64 = 280.0;
         let middle = s.middle();
-        let second = second_overrides(s.plates, plates, seed);
+        let second = second_overrides(s.plates, movers, seed);
         let normal = if second {
             s.normal
         } else {
             s.normal.map(|c| -c)
         };
         let [lower, upper] = [!second, second].map(|side| s.plates[usize::from(side)]);
-        let overriding = &plates[upper];
+        let overriding = &movers.plates[upper];
         let advance = -dot(velocity_cm_yr(overriding.angular_velocity, middle), normal);
         let sinking_age = seafloor.age_myr(walk(middle, normal, km_to_rad(-100.0)));
         let flat = 1.0 - smoothstep(15.0, 90.0, sinking_age);
@@ -554,10 +554,16 @@ impl InfluenceField {
             wavelength_rad: 0.40,
             gain: 0.5,
         };
+        let movers = Movers {
+            plates: &layout.plates,
+            continental: (0..layout.plates.len())
+                .map(|plate| layout.carries_continent(plate))
+                .collect(),
+        };
         let sites: Vec<Site<'_>> = segments
             .par_iter()
             .map(|s| {
-                let trench = Subduction::new(s, &layout.plates, seed, seafloor);
+                let trench = Subduction::new(s, &movers, seed, seafloor);
                 Site::new(s, trench, &maturity_noise, &ground)
             })
             .collect();
@@ -675,15 +681,20 @@ fn arc_maturity(p: Vec3, variation: &Fractal) -> f64 {
     (0.65 + 2.6 * variation.sample(p, 0, 2, NO_BAND_LIMIT_RAD)).clamp(0.05, 1.8)
 }
 
+/// Plates, and whether each carries a continent.
+struct Movers<'a> {
+    plates: &'a [Plate],
+    continental: Vec<bool>,
+}
+
 /// Whether the second plate rides over the first; fixed per plate pair so polarity never flips
 /// along strike. Continents always override open-ocean plates.
-fn second_overrides(sides: [usize; 2], plates: &[Plate], seed: u64) -> bool {
-    let is_ocean = sides.map(|p| plates[p].ocean_cap.is_some());
-    match is_ocean {
-        [true, false] => true,
-        [false, true] => false,
+fn second_overrides(sides: [usize; 2], movers: &Movers<'_>, seed: u64) -> bool {
+    match sides.map(|p| movers.continental[p]) {
+        [false, true] => true,
+        [true, false] => false,
         _ => {
-            let [first, second] = sides.map(|p| u64::from(plates[p].id));
+            let [first, second] = sides.map(|p| u64::from(movers.plates[p].id));
             let (lo, hi) = (first.min(second), first.max(second));
             let high_overrides =
                 Rng::new(seed, streams::SUBDUCTION_PAIR_BASE + lo * 64 + hi).range(0.0, 1.0) < 0.5;
@@ -845,16 +856,17 @@ mod tests {
             Plate {
                 id: 0,
                 angular_velocity: rate(-advance_cm_yr),
-                ocean_cap: None,
+                ocean_caps: Vec::new(),
             },
             Plate {
                 id: 1,
                 angular_velocity: rate(6.0 - advance_cm_yr),
-                ocean_cap: Some(OceanCap {
+                ocean_caps: vec![OceanCap {
                     center: [1.0, 0.0, 0.0],
                     radius_rad: 0.5,
                     handle: [1.0, 0.0, 0.0],
-                }),
+                    cuts: Vec::new(),
+                }],
             },
         ];
         let segment = BoundarySegment {
@@ -865,7 +877,11 @@ mod tests {
             normal: [0.0, -1.0, 0.0],
             place: 0,
         };
-        let trench = Subduction::new(&segment, &plates, 1, seafloor);
+        let movers = Movers {
+            plates: &plates,
+            continental: vec![true, false],
+        };
+        let trench = Subduction::new(&segment, &movers, 1, seafloor);
         assert!(trench.normal[1] > 0.99, "the ocean plate must sink");
         let [arc, foreland, ..] = trench.effects(1.0, 1.0, 1.0);
         ([arc.1, foreland.1], trench.arc_km)

@@ -138,6 +138,64 @@ export function plateAt(
   return { id: plate[cell] ?? 0, isLand: elevationM >= 0 };
 }
 
+/** Whether two plates share a boundary. */
+export function areNeighbours({ segmentClasses }: PlatePreview, [a, b]: PlatePair): boolean {
+  for (let at = 0; at < segmentClasses.length; at += PLATE_SEGMENT_CLASSES) {
+    const [lower, upper] = [segmentClasses[at + 1], segmentClasses[at + 2]];
+    if ((lower === a && upper === b) || (lower === b && upper === a)) return true;
+  }
+  return false;
+}
+
+/** Points on the globe that form a line, and the one in its middle. */
+export interface GlobePath {
+  points: readonly LatLon[];
+  middle: number;
+}
+
+export type DrawPhase = "drawing" | "done" | "cancelled";
+
+/** A line being drawn to split a plate. */
+export interface SplitLine {
+  /** Plate below the middle of the line, which is the one to split. */
+  plate: number;
+  drawn: GlobePath;
+  /** Course of the cut, which carries on through the whole plate. */
+  cut: GlobePath;
+}
+
+const CUT_STEP_DEG = 2;
+
+export function splitLine(preview: PlatePreview, from: LatLon, to: LatLon): SplitLine {
+  const course = courseTo(from, to);
+  const middle = destination(from, course.bearingDeg, course.distanceDeg / 2);
+  const { bearingDeg } = courseTo(middle, to);
+  const plate = plateAt(preview, middle).id;
+  const walk = (bearing: number, isOn: (distanceDeg: number, at: LatLon) => boolean): LatLon[] => {
+    const points: LatLon[] = [];
+    for (let distance = CUT_STEP_DEG; distance < 180; distance += CUT_STEP_DEG) {
+      const point = destination(middle, bearing, distance);
+      if (!isOn(distance, point)) break;
+      points.push(point);
+    }
+    return points;
+  };
+  const path = (isOn: (distanceDeg: number, at: LatLon) => boolean, ends: LatLon[]): GlobePath => {
+    const [back, ahead] = [walk(bearingDeg + 180, isOn), walk(bearingDeg, isOn)];
+    const [first, last] = ends;
+    const points = [...back.reverse(), middle, ...ahead];
+    return {
+      points: first && last ? [first, ...points, last] : points,
+      middle: back.length + (first ? 1 : 0),
+    };
+  };
+  return {
+    plate,
+    drawn: path((distance) => distance < course.distanceDeg / 2, [from, to]),
+    cut: path((_, at) => plateAt(preview, at).id === plate, []),
+  };
+}
+
 /** A change, and the drag or control it came from. */
 export interface PlateStep {
   edit: PlateEdit;

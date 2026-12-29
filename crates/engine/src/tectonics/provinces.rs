@@ -74,6 +74,9 @@ const MARGIN_SOFTNESS: f64 = 0.4;
 /// Softness lost where cold, rigid shield lies bare.
 const SHIELD_STIFFNESS: f64 = 0.75;
 
+/// Widest quiet continental edge, relative to the mean one.
+const WIDEST_SHELF: f64 = 2.0;
+
 /// Upper bound on the blocks of one fragment.
 pub(super) const MAX_BLOCKS: usize = TectonicParams::MAX_CRATONS as usize;
 
@@ -253,6 +256,11 @@ impl CrustColumn {
         }
     }
 
+    /// Distance (`rad`) from a coast beyond which crust has its full thickness everywhere.
+    pub(super) fn widest_margin_rad(&self) -> f64 {
+        WIDEST_SHELF * self.quiet_taper_rad
+    }
+
     /// Thickness irregularity (`km`) in whichever frame `p` is given.
     fn irregularity_km(&self, p: Vec3, min_wavelength_rad: f64) -> f64 {
         self.irregularity_km
@@ -281,8 +289,8 @@ impl CrustColumn {
         let irregularity_km = self.irregularity_km(q, min_wavelength_rad);
         let active = active_margin / (active_margin + 0.35);
         // Shelves widen and pinch out along the same coast.
-        let width =
-            (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, NO_BAND_LIMIT_RAD)).clamp(0.3, 2.0);
+        let width = (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, NO_BAND_LIMIT_RAD))
+            .clamp(0.3, WIDEST_SHELF);
         let quiet = self.quiet_taper_rad * width;
         let taper = quiet + (km_to_rad(ACTIVE_TAPER_KM).min(quiet) - quiet) * active;
         let s = margin_rad / taper;

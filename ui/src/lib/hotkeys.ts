@@ -36,7 +36,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "1 – 7", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge, Erode)", category: "Tools" },
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
   { keys: "T", label: "Edit plates (worlds built from plates)", category: "Tools" },
-  { keys: "A", label: "Add an ocean plate while editing plates", category: "Tools" },
+  { keys: "A / S / J", label: "Add, split, or join plates while editing plates", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
   { keys: "Space + Drag", label: "Temporary pan while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
@@ -120,6 +120,8 @@ export interface HotkeyHandlers {
   editPlates?: () => void;
   /** Only present while plates are being edited. */
   addOceanPlate?: () => void;
+  splitPlate?: () => void;
+  joinPlates?: () => void;
   toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
@@ -270,6 +272,12 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case "a":
       handlers.addOceanPlate?.();
       return handlers.addOceanPlate !== undefined;
+    case "s":
+      handlers.splitPlate?.();
+      return handlers.splitPlate !== undefined;
+    case "j":
+      handlers.joinPlates?.();
+      return handlers.joinPlates !== undefined;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;

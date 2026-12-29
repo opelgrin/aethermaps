@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::EngineError;
 
@@ -20,7 +20,7 @@ use super::sphere::{
 };
 
 /// Quads per cube face when integrating over the sphere during layout (about 2° cells).
-const LAYOUT_MESH_N: usize = 48;
+pub(super) const LAYOUT_MESH_N: usize = 48;
 /// Largest share of the sphere covered by continental crust.
 const MAX_CRUST_FRACTION: f64 = 0.80;
 /// Share of the crust budget covered by the blocks themselves before they are grown together.
@@ -47,7 +47,7 @@ impl Craton {
     }
 
     /// Area relative to other blocks.
-    fn size(&self) -> f64 {
+    pub(super) fn size(&self) -> f64 {
         let [a, b] = self.spine;
         std::f64::consts::PI * self.radius_rad.powi(2) + 2.0 * self.radius_rad * angle(a, b)
     }
@@ -74,12 +74,38 @@ fn block(center: Vec3, dir: Vec3, half_length_rad: f64, radius_rad: f64) -> Crat
 }
 
 /// Piece of crust that moved as one since breakup.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fragment {
     /// Rotation from the assembled frame to the present position.
     pub rotation: Rotation,
-    /// Plate built around the fragment. Slivers have none and ride whichever plate lies beneath.
+    /// Plate that carries the fragment. Slivers have none and ride whichever plate lies beneath.
     pub plate: Option<usize>,
+    /// Set if the fragment is only a part of what broke off, because a user split it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<ContinentPart>,
+}
+
+impl Fragment {
+    /// Fragment whose blocks, joins, and warpings describe this one, which has the given `index`.
+    pub(super) fn whole(&self, index: usize) -> usize {
+        self.part.as_ref().map_or(index, |part| part.whole)
+    }
+}
+
+/// Part of a fragment that was split.
+///
+/// All parts keep the history of the whole, so their coasts match once they have moved apart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinentPart {
+    /// Fragment that holds the blocks, joins, and warpings of all parts.
+    pub whole: usize,
+    /// Great circles that bound the part, as unit normals that point into it, in the assembled frame
+    /// before outline irregularity. Whatever lies across a cut has the opposite normal.
+    pub cuts: Vec<[f64; 3]>,
+    /// Middle of the part (unit vector) in the assembled frame, on the finished outline.
+    pub middle: [f64; 3],
+    /// Share of the whole's area.
+    pub share: f64,
 }
 
 /// Join between two blocks of the same fragment: an old mountain belt or a present-day rift.
@@ -109,18 +135,36 @@ pub struct Warping {
 }
 
 /// Rigid plate and its present motion.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// It carries any number of fragments (see [`Fragment::plate`]) and patches of ocean floor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plate {
     /// Identifier that stays the same when other plates are added or removed.
     pub id: u8,
     /// Rotation vector (`rad/Myr`).
     pub angular_velocity: [f64; 3],
-    /// Extent of a plate that carries no continent.
-    pub ocean_cap: Option<OceanCap>,
+    /// Ocean floor that belongs to the plate wherever its continents are. A plate without continents
+    /// has at least one patch.
+    #[serde(default, alias = "ocean_cap", deserialize_with = "one_or_many")]
+    pub ocean_caps: Vec<OceanCap>,
 }
 
-/// Extent of an ocean plate; coasts and other plates cut it short.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Reads a list that used to be a single optional value.
+fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<OceanCap>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Caps {
+        Many(Vec<OceanCap>),
+        One(Option<OceanCap>),
+    }
+    Ok(match Caps::deserialize(deserializer)? {
+        Caps::Many(caps) => caps,
+        Caps::One(cap) => cap.into_iter().collect(),
+    })
+}
+
+/// Patch of ocean floor; coasts and other plates cut it short.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OceanCap {
     /// Center (unit vector) before outline irregularity.
     pub center: [f64; 3],
@@ -129,6 +173,10 @@ pub struct OceanCap {
     /// Where the center lies on the finished outline (unit vector): the point the plate is held by
     /// when a user moves it. Several points can share one center, so it cannot be worked out again.
     pub handle: [f64; 3],
+    /// Great circles that bound the patch, as unit normals that point into it, before outline
+    /// irregularity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<[f64; 3]>,
 }
 
 /// Mantle hotspot, fixed while plates move over it.
@@ -152,13 +200,13 @@ pub struct PlateLayout {
     pub cratons: Vec<Craton>,
     /// Growth of every block's rim that meets the crust budget (`rad`).
     pub rim_offset_rad: f64,
-    /// Pieces the crust split into: continents first, then slivers.
+    /// Pieces the crust split into: continents first, then slivers, then parts a user split off.
     pub fragments: Vec<Fragment>,
     /// Joins inside fragments.
     pub sutures: Vec<Suture>,
     /// Interior highlands and basins.
     pub warpings: Vec<Warping>,
-    /// Plates, one per continent followed by ocean plates.
+    /// Plates; generated layouts have one per continent followed by ocean plates.
     pub plates: Vec<Plate>,
     /// Hotspots.
     pub hotspots: Vec<Hotspot>,
@@ -190,6 +238,11 @@ pub(super) fn fragment_center(cratons: &[Craton], fragment: usize) -> Vec3 {
 }
 
 impl PlateLayout {
+    /// Whether plate `index` carries a continent.
+    pub(super) fn carries_continent(&self, index: usize) -> bool {
+        self.fragments.iter().any(|f| f.plate == Some(index))
+    }
+
     /// Generates the layout described by `params`.
     pub fn generate(params: &TectonicParams) -> Result<Self, EngineError> {
         params.validate()?;

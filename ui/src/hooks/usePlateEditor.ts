@@ -9,17 +9,24 @@ import type {
   PlatePreview,
 } from "../bridge";
 import {
+  areNeighbours,
   nearestBoundary,
   newGesture,
   plateAt,
+  plateName,
+  splitLine,
   withPendingEdit,
   withStep,
   type BoundaryPiece,
+  type DrawPhase,
   type LatLon,
   type PlatePair,
   type PlateStep,
 } from "../lib/plates";
 import { DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
+
+/** What a click or drag on the map does. */
+export type PlateTool = "select" | "add" | "split" | "join";
 
 /** Grid of the live preview: the largest the engine offers, still about ten a second. */
 const PREVIEW_WIDTH = 512;
@@ -60,7 +67,9 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   const [keepOceanShare, setKeepOceanShare] = useState(false);
   const [selectedPlate, setSelectedPlate] = useState<number | null>(null);
   const [boundaryPick, setBoundaryPick] = useState<BoundaryPick | null>(null);
-  const [adding, setAdding] = useState(false);
+  const [tool, setTool] = useState<PlateTool>("select");
+  /** Ends of the line being drawn with the split tool. */
+  const [drawnLine, setDrawnLine] = useState<readonly [LatLon, LatLon] | null>(null);
 
   const request = useMemo<PlateEditRequest | null>(() => {
     if (!active) return null;
@@ -84,7 +93,8 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setKeepOceanShare(false);
     setSelectedPlate(null);
     setBoundaryPick(null);
-    setAdding(false);
+    setTool("select");
+    setDrawnLine(null);
     setEditedWorldId(worldId);
   }, [worldId]);
 
@@ -117,6 +127,8 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
           stop();
         } else {
           setHistory(({ steps: all }) => ({ steps: all.slice(0, -1), undone: [] }));
+          // A line that missed is best drawn again at once.
+          if (wanted.edits[wanted.edits.length - 1]?.kind === "split_plate") setTool("split");
         }
       }
     }
@@ -169,17 +181,73 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setBoundaryPick(null);
   }, []);
 
+  /** Selects the plate that the next change creates: the engine hands out the lowest free number. */
+  const selectNewPlate = useCallback(() => {
+    const used = new Set(plates.map((plate) => plate.id));
+    let id = 0;
+    while (used.has(id)) id++;
+    selectPlate(id);
+  }, [plates, selectPlate]);
+
+  const joinPlates = useCallback(
+    (plate: number, other: number) => {
+      if (!preview || plate === other) return;
+      if (!areNeighbours(preview, [plate, other])) {
+        onShowToast(`${plateName(plate)} and ${plateName(other)} do not touch. Now pick a neighbour of ${plateName(other)}.`);
+        selectPlate(other);
+        return;
+      }
+      apply({ kind: "join_plates", plate, with: other }, newGesture());
+      selectPlate(plate);
+      setTool("select");
+    },
+    [apply, onShowToast, preview, selectPlate],
+  );
+
+  /** Handles a click on a plate or its handle. */
+  const pickPlate = useCallback(
+    (id: number) => {
+      if (tool === "join" && selected) joinPlates(selected.id, id);
+      else selectPlate(id);
+    },
+    [joinPlates, selectPlate, selected, tool],
+  );
+
+  /** Follows the line drawn with the split tool; the plate is split once it is "done". */
+  const drawLine = useCallback(
+    (from: LatLon, to: LatLon, phase: DrawPhase) => {
+      setDrawnLine(phase === "drawing" ? [from, to] : null);
+      if (phase !== "done" || !preview) return;
+      const split: PlateEdit = {
+        kind: "split_plate",
+        plate: splitLine(preview, from, to).plate,
+        from_lat_deg: from.lat,
+        from_lon_deg: from.lon,
+        to_lat_deg: to.lat,
+        to_lon_deg: to.lon,
+      };
+      apply(split, newGesture());
+      selectNewPlate();
+      setTool("select");
+    },
+    [apply, preview, selectNewPlate],
+  );
+  const cutLine = useMemo(
+    () => (preview && drawnLine ? splitLine(preview, ...drawnLine) : null),
+    [drawnLine, preview],
+  );
+
   /** Handles a click on the map: `reachDeg` is how near a boundary it must be to mean that one. */
   const clickMap = useCallback(
     (point: LatLon, reachDeg: number) => {
       if (!preview) return;
       const under = plateAt(preview, point);
-      if (adding) {
+      if (tool === "add") {
         if (under.isLand) {
           onShowToast("Continents keep their own plates. Click open ocean instead.");
           return;
         }
-        setAdding(false);
+        setTool("select");
         const added: PlateEdit = {
           kind: "add_ocean_plate",
           lat_deg: point.lat,
@@ -187,37 +255,42 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
           radius_km: DEFAULT_PLATE_EDIT.radius_km,
         };
         apply(added, newGesture());
-        // The engine hands out the lowest free number.
-        const used = new Set(plates.map((plate) => plate.id));
-        let id = 0;
-        while (used.has(id)) id++;
-        selectPlate(id);
+        selectNewPlate();
         return;
       }
-      const piece = nearestBoundary(preview, point, reachDeg);
+      if (tool === "split") {
+        onShowToast("Drag a line across the plate you want to split.");
+        return;
+      }
+      // Two plates are picked by clicking them, however close to their boundary.
+      const piece = tool === "join" ? null : nearestBoundary(preview, point, reachDeg);
       if (piece) {
         setBoundaryPick({ point, pair: [piece.lower, piece.upper] });
         setSelectedPlate(null);
       } else {
-        selectPlate(under.id);
+        pickPlate(under.id);
       }
     },
-    [adding, apply, onShowToast, plates, preview, selectPlate],
+    [apply, onShowToast, pickPlate, preview, selectNewPlate, tool],
   );
 
-  const toggleAdding = useCallback(() => setAdding((on) => !on), []);
+  /** Takes up a tool, or puts it down if it is already in use. */
+  const toggleTool = useCallback(
+    (next: PlateTool) => setTool((current) => (current === next ? "select" : next)),
+    [],
+  );
 
   /** Takes one step back from the current mode or selection; `false` when there is none. */
   const escape = useCallback((): boolean => {
-    if (adding) {
-      setAdding(false);
+    if (tool !== "select") {
+      setTool("select");
     } else if (selected || boundary) {
       selectPlate(null);
     } else {
       return false;
     }
     return true;
-  }, [adding, boundary, selectPlate, selected]);
+  }, [boundary, selectPlate, selected, tool]);
 
   return {
     active,
@@ -228,8 +301,12 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     plates,
     selected,
     boundary,
-    adding,
-    toggleAdding,
+    tool,
+    toggleTool,
+    cutLine,
+    drawLine,
+    joinPlates,
+    pickPlate,
     keepOceanShare,
     setKeepOceanShare,
     changeCount: steps.length,
@@ -238,7 +315,6 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     undo,
     redo,
     apply,
-    selectPlate,
     clickMap,
     escape,
   };

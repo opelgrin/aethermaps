@@ -10,11 +10,12 @@ use crate::params::BoundedParam;
 
 use super::checks::MAX_PLATES;
 use super::crust::OutlineWarp;
-use super::layout::{OceanCap, Plate, PlateLayout, fragment_center};
+use super::layout::{Craton, OceanCap, Plate, PlateLayout, fragment_center};
 use super::plates::{cm_per_yr_to_rad_per_myr, free_plate_id, velocity_cm_yr};
+use super::reshape::{SplitLine, too_many_plates};
 use super::sphere::{
     RADIUS_KM, Rotation, Vec3, add_scaled, cross, dot, from_lat_lon_deg, km_to_rad, lat_lon_deg,
-    norm, north_east,
+    norm, north_east, unit,
 };
 
 /// Most edits accepted at once.
@@ -87,6 +88,27 @@ pub enum PlateEdit {
         /// Plate to remove.
         plate: u8,
     },
+    /// Splits a plate along the great circle through two points. The smaller side becomes a new
+    /// plate, and the two start to move apart. Land stays whole until it is moved.
+    SplitPlate {
+        /// Plate to split.
+        plate: u8,
+        /// Latitude of one end of the line (`deg`).
+        from_lat_deg: f64,
+        /// Longitude of that end (`deg`).
+        from_lon_deg: f64,
+        /// Latitude of the other end (`deg`).
+        to_lat_deg: f64,
+        /// Longitude of that end (`deg`).
+        to_lon_deg: f64,
+    },
+    /// Joins two plates, usually neighbours, into one that moves as the first did.
+    JoinPlates {
+        /// Plate that remains.
+        plate: u8,
+        /// Plate that becomes part of it.
+        with: u8,
+    },
 }
 
 /// Position and motion of a plate as the editor shows them.
@@ -94,19 +116,22 @@ pub enum PlateEdit {
 pub struct PlateInfo {
     /// [`Plate::id`].
     pub id: u8,
-    /// Latitude of the point the plate is held by (`deg`): the middle of its continent, or of the
-    /// ocean plate.
+    /// Latitude of the point the plate is held by (`deg`): the middle of its largest continent, or of
+    /// the ocean plate.
     pub lat_deg: f64,
     /// Longitude of that point (`deg`).
     pub lon_deg: f64,
     /// Motion seen from there.
     #[serde(flatten)]
     pub motion: PlateMotion,
-    /// Reach of an ocean plate (`km`); `None` for a plate that carries a continent.
+    /// Number of continents, or parts of them, that the plate carries.
+    pub continents: usize,
+    /// Reach of an ocean plate (`km`). `None` if the plate carries a continent or was joined from
+    /// several, as neither has a single reach to change.
     pub radius_km: Option<f64>,
 }
 
-fn rejected(detail: impl Into<String>) -> EngineError {
+pub(super) fn rejected(detail: impl Into<String>) -> EngineError {
     EngineError::InvalidPlates {
         detail: detail.into(),
     }
@@ -175,19 +200,26 @@ impl PlateEdit {
                 radius(radius_km)
             }
             Self::ResizeOceanPlate { radius_km, .. } => radius(radius_km),
-            Self::RemoveOceanPlate { .. } => Ok(()),
+            Self::SplitPlate {
+                from_lat_deg,
+                from_lon_deg,
+                to_lat_deg,
+                to_lon_deg,
+                ..
+            } => finite(from_lat_deg + from_lon_deg + to_lat_deg + to_lon_deg),
+            Self::RemoveOceanPlate { .. } | Self::JoinPlates { .. } => Ok(()),
         }
     }
 }
 
 /// Converts between a layout's own frame and the finished globe.
-struct EditFrame {
+pub(super) struct EditFrame {
     globe: Rotation,
-    warp: OutlineWarp,
+    pub(super) warp: OutlineWarp,
 }
 
 impl EditFrame {
-    fn new(layout: &PlateLayout) -> Self {
+    pub(super) fn new(layout: &PlateLayout) -> Self {
         Self {
             globe: layout.params.globe_rotation(),
             warp: OutlineWarp::of(&layout.params),
@@ -196,14 +228,45 @@ impl EditFrame {
 
     /// Point the user holds plate `index` by, in the layout's frame.
     fn anchor(&self, layout: &PlateLayout, index: usize) -> Vec3 {
-        if let Some(cap) = layout.plates[index].ocean_cap {
-            return cap.handle;
+        let carried = (0..layout.fragments.len()).filter(|&i| {
+            // Hold the largest continent: a point between several could lie on another plate.
+            layout.fragments[i].plate == Some(index)
+        });
+        let largest = carried.max_by(|&a, &b| {
+            let [a, b] = [a, b].map(|i| layout.fragment_size(i));
+            a.total_cmp(&b)
+        });
+        if let Some(i) = largest {
+            let middle = self.fragment_middle(layout, i);
+            return layout.fragments[i].rotation.apply(middle);
         }
-        let carried = layout.fragments.iter().position(|f| f.plate == Some(index));
-        carried.map_or([0.0, 0.0, 1.0], |i| {
-            let center = self.warp.uncoarse(fragment_center(&layout.cratons, i));
-            layout.fragments[i].rotation.apply(center)
-        })
+        let caps = layout.plates[index].ocean_caps.iter();
+        caps.max_by(|a, b| a.radius_rad.total_cmp(&b.radius_rad))
+            .map_or([0.0, 0.0, 1.0], |cap| cap.handle)
+    }
+
+    /// Middle of a fragment in the assembled frame, on the finished outline.
+    pub(super) fn fragment_middle(&self, layout: &PlateLayout, fragment: usize) -> Vec3 {
+        layout.fragments[fragment].part.as_ref().map_or_else(
+            || {
+                self.warp
+                    .uncoarse(fragment_center(&layout.cratons, fragment))
+            },
+            |part| part.middle,
+        )
+    }
+
+    /// Carries a patch of ocean floor along. Its outline irregularity stays with the globe, so its
+    /// center follows the point the patch is held by.
+    fn carry_cap(&self, cap: &mut OceanCap, journey: &Rotation) {
+        let handle = journey.apply(cap.handle);
+        let landed = journey.apply(self.warp.coarse(cap.handle));
+        let carry = journey.then(&Rotation::between(landed, self.warp.coarse(handle)));
+        cap.center = unit(carry.apply(cap.center));
+        for cut in &mut cap.cuts {
+            *cut = unit(carry.apply(*cut));
+        }
+        cap.handle = unit(handle);
     }
 
     fn position(&self, lat_deg: f64, lon_deg: f64) -> Vec3 {
@@ -268,13 +331,16 @@ impl PlateLayout {
                     lat_deg,
                     lon_deg,
                     motion: frame.motion(anchor, plate.angular_velocity),
-                    radius_km: plate.ocean_cap.map(|cap| cap.radius_rad * RADIUS_KM),
+                    continents: self.fragments.iter().filter(|f| f.plate == Some(i)).count(),
+                    radius_km: self
+                        .is_single_patch(i)
+                        .then(|| plate.ocean_caps[0].radius_rad * RADIUS_KM),
                 }
             })
             .collect()
     }
 
-    fn plate_index(&self, id: u8) -> Result<usize, EngineError> {
+    pub(super) fn plate_index(&self, id: u8) -> Result<usize, EngineError> {
         self.plates
             .iter()
             .position(|p| p.id == id)
@@ -283,7 +349,7 @@ impl PlateLayout {
 
     fn ocean_plate_index(&self, id: u8) -> Result<usize, EngineError> {
         let index = self.plate_index(id)?;
-        if self.plates[index].ocean_cap.is_none() {
+        if self.carries_continent(index) {
             return Err(rejected("this plate carries a continent"));
         }
         Ok(index)
@@ -304,21 +370,18 @@ impl PlateLayout {
                 let index = self.plate_index(plate)?;
                 let target = frame.position(lat_deg, lon_deg);
                 let journey = Rotation::between(frame.anchor(self, index), target);
-                self.carry_continent(index, &journey);
+                self.carry(frame, index, &journey);
                 let plate = &mut self.plates[index];
                 plate.angular_velocity = journey.apply(plate.angular_velocity);
-                if let Some(cap) = &mut plate.ocean_cap {
-                    cap.center = frame.warp.coarse(target);
-                    cap.handle = target;
-                }
             }
             PlateEdit::Turn { plate, turn_deg } => {
                 let index = self.plate_index(plate)?;
-                if self.plates[index].ocean_cap.is_some() {
+                if !self.carries_continent(index) {
                     return Err(rejected("only plates with a continent can be turned"));
                 }
                 let anchor = frame.anchor(self, index);
-                self.carry_continent(index, &Rotation::about(anchor, -turn_deg.to_radians()));
+                let turn = Rotation::about(anchor, -turn_deg.to_radians());
+                self.carry(frame, index, &turn);
             }
             PlateEdit::AddOceanPlate {
                 lat_deg,
@@ -326,42 +389,91 @@ impl PlateLayout {
                 radius_km,
             } => {
                 if self.plates.len() >= MAX_PLATES {
-                    return Err(rejected(format!(
-                        "a world holds at most {MAX_PLATES} plates"
-                    )));
+                    return Err(too_many_plates());
                 }
                 let anchor = frame.position(lat_deg, lon_deg);
                 self.plates.push(Plate {
                     id: free_plate_id(&self.plates),
                     angular_velocity: frame.angular_velocity(anchor, NEW_PLATE_MOTION),
-                    ocean_cap: Some(OceanCap {
+                    ocean_caps: vec![OceanCap {
                         center: frame.warp.coarse(anchor),
                         radius_rad: km_to_rad(radius_km),
                         handle: anchor,
-                    }),
+                        cuts: Vec::new(),
+                    }],
                 });
             }
             PlateEdit::ResizeOceanPlate { plate, radius_km } => {
                 let index = self.ocean_plate_index(plate)?;
-                if let Some(cap) = &mut self.plates[index].ocean_cap {
-                    cap.radius_rad = km_to_rad(radius_km);
+                if !self.is_single_patch(index) {
+                    return Err(rejected("this plate was joined from several"));
                 }
+                self.plates[index].ocean_caps[0].radius_rad = km_to_rad(radius_km);
             }
             PlateEdit::RemoveOceanPlate { plate } => {
                 let index = self.ocean_plate_index(plate)?;
-                self.plates.remove(index);
-                for carrier in self.fragments.iter_mut().filter_map(|f| f.plate.as_mut()) {
-                    *carrier -= usize::from(*carrier > index);
-                }
+                self.remove_plate(index);
+            }
+            PlateEdit::SplitPlate {
+                plate,
+                from_lat_deg,
+                from_lon_deg,
+                to_lat_deg,
+                to_lon_deg,
+            } => {
+                let index = self.plate_index(plate)?;
+                let line = SplitLine::new([
+                    frame.position(from_lat_deg, from_lon_deg),
+                    frame.position(to_lat_deg, to_lon_deg),
+                ])?;
+                self.split_plate(frame, index, &line)?;
+            }
+            PlateEdit::JoinPlates { plate, with } => {
+                let [index, other] = [self.plate_index(plate)?, self.plate_index(with)?];
+                self.join_plates(frame, index, other)?;
             }
         }
         Ok(())
     }
 
-    /// Rotates the continent that plate `index` carries, if any.
-    fn carry_continent(&mut self, index: usize, rotation: &Rotation) {
+    /// Rotates everything that plate `index` carries.
+    fn carry(&mut self, frame: &EditFrame, index: usize, rotation: &Rotation) {
         for fragment in self.fragments.iter_mut().filter(|f| f.plate == Some(index)) {
             fragment.rotation = fragment.rotation.then(rotation);
+        }
+        for cap in &mut self.plates[index].ocean_caps {
+            frame.carry_cap(cap, rotation);
+        }
+    }
+
+    /// Whether plate `index` is one patch of ocean floor and nothing else.
+    fn is_single_patch(&self, index: usize) -> bool {
+        self.plates[index].ocean_caps.len() == 1 && !self.carries_continent(index)
+    }
+
+    /// Size of a fragment relative to others.
+    fn fragment_size(&self, index: usize) -> f64 {
+        let fragment = &self.fragments[index];
+        let whole = fragment.whole(index);
+        let blocks = self.cratons.iter().filter(|c| c.fragment == whole);
+        let share = fragment.part.as_ref().map_or(1.0, |part| part.share);
+        share * blocks.map(Craton::size).sum::<f64>()
+    }
+
+    /// Slows plate `index` down to what [`PlateEdit::SetMotion`] accepts.
+    pub(super) fn limit_motion(&mut self, frame: &EditFrame, index: usize) {
+        let anchor = frame.anchor(self, index);
+        let motion = frame.motion(anchor, self.plates[index].angular_velocity);
+        let limit = |value: f64, bound: BoundedParam| {
+            value.clamp(f64::from(bound.min), f64::from(bound.max))
+        };
+        let limited = PlateMotion {
+            speed_cm_yr: limit(motion.speed_cm_yr, speed_bound(0.0)),
+            spin_deg_per_myr: limit(motion.spin_deg_per_myr, spin_bound(0.0)),
+            ..motion
+        };
+        if limited != motion {
+            self.plates[index].angular_velocity = frame.angular_velocity(anchor, limited);
         }
     }
 }
@@ -386,7 +498,7 @@ mod tests {
     }
 
     fn ocean_id(layout: &PlateLayout) -> u8 {
-        let ocean = layout.plates.iter().find(|p| p.ocean_cap.is_some());
+        let ocean = layout.plates.iter().find(|p| !p.ocean_caps.is_empty());
         ocean.expect("ocean plate").id
     }
 

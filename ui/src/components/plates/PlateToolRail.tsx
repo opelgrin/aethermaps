@@ -1,22 +1,23 @@
 import { memo } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { CirclePlus, Hand, HelpCircle } from "lucide-react";
+import { CirclePlus, Hand, HelpCircle, Merge, Slice } from "lucide-react";
 
+import type { PlateTool } from "../../hooks/usePlateEditor";
 import { RailButton } from "../ToolRail";
 
 interface PlateToolRailProps {
-  adding: boolean;
+  tool: PlateTool;
   /** While the terrain is being built. */
   disabled: boolean;
-  onToggleAdding: () => void;
+  onToggleTool: (tool: PlateTool) => void;
   onOpenShortcuts: () => void;
 }
 
 /** Takes the place of the tool rail while plates are being edited. */
 export const PlateToolRail = memo(function PlateToolRail({
-  adding,
+  tool,
   disabled,
-  onToggleAdding,
+  onToggleTool,
   onOpenShortcuts,
 }: PlateToolRailProps) {
   return (
@@ -28,26 +29,48 @@ export const PlateToolRail = memo(function PlateToolRail({
       >
         <RailButton
           testId="plate-tool-select"
-          active={!adding}
+          active={tool === "select"}
           label="Select Plates"
           hotkey="V"
           description="Click a plate to change it, or a line to see what happens there"
           onClick={() => {
-            if (adding) onToggleAdding();
+            if (tool !== "select") onToggleTool("select");
           }}
         >
           <Hand className="h-4 w-4" />
         </RailButton>
         <RailButton
           testId="plate-tool-add"
-          active={adding}
+          active={tool === "add"}
           disabled={disabled}
           label="Add Ocean Plate"
           hotkey="A"
           description="Click open ocean to split off a new plate there"
-          onClick={onToggleAdding}
+          onClick={() => onToggleTool("add")}
         >
           <CirclePlus className="h-4 w-4" />
+        </RailButton>
+        <RailButton
+          testId="plate-tool-split"
+          active={tool === "split"}
+          disabled={disabled}
+          label="Split Plate"
+          hotkey="S"
+          description="Drag a line across a plate to break it in two, continent and all"
+          onClick={() => onToggleTool("split")}
+        >
+          <Slice className="h-4 w-4" />
+        </RailButton>
+        <RailButton
+          testId="plate-tool-join"
+          active={tool === "join"}
+          disabled={disabled}
+          label="Join Plates"
+          hotkey="J"
+          description="Click two neighbouring plates to make them one"
+          onClick={() => onToggleTool("join")}
+        >
+          <Merge className="h-4 w-4" />
         </RailButton>
         <div className="my-1 h-px w-5 bg-line" />
         <RailButton

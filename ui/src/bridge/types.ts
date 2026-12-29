@@ -502,13 +502,24 @@ export type PlateEdit =
   | { kind: "turn"; plate: number; turn_deg: number }
   | { kind: "add_ocean_plate"; lat_deg: number; lon_deg: number; radius_km: number }
   | { kind: "resize_ocean_plate"; plate: number; radius_km: number }
-  | { kind: "remove_ocean_plate"; plate: number };
+  | { kind: "remove_ocean_plate"; plate: number }
+  | {
+      kind: "split_plate";
+      plate: number;
+      from_lat_deg: number;
+      from_lon_deg: number;
+      to_lat_deg: number;
+      to_lon_deg: number;
+    }
+  | { kind: "join_plates"; plate: number; with: number };
 
 export interface PlateInfo extends PlateMotion {
   id: number;
   lat_deg: number;
   lon_deg: number;
-  /** Reach of an ocean plate; `null` for a plate that carries a continent. */
+  /** Number of continents, or parts of them, that the plate carries. */
+  continents: number;
+  /** Reach of an ocean plate; `null` where there is no single reach to change. */
   radius_km: number | null;
 }
 

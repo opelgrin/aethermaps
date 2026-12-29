@@ -84,6 +84,37 @@ fn crust_has_no_seams() {
 }
 
 #[test]
+fn opening_rifts_have_no_seams() {
+    let layout = PlateLayout::generate(&Archetype::EarthLike.params()).expect("layout");
+    let find = |layout: &PlateLayout, id: u8| {
+        let infos = layout.plate_infos();
+        *infos.iter().find(|p| p.id == id).expect("plate")
+    };
+    let whole = find(&layout, 0);
+    let split = PlateEdit::SplitPlate {
+        plate: 0,
+        from_lat_deg: whole.lat_deg - 5.0,
+        from_lon_deg: whole.lon_deg,
+        to_lat_deg: whole.lat_deg + 5.0,
+        to_lon_deg: whole.lon_deg + 3.0,
+    };
+    let parted = layout.edited(&[split]).expect("split");
+    let new = parted.plates.last().expect("plates").id;
+    let half = find(&parted, new);
+    // Still whole, stretched, and about to let the sea in.
+    for shift_deg in [0.0, 0.5, 2.0, 5.0] {
+        let edit = PlateEdit::Move {
+            plate: new,
+            lat_deg: half.lat_deg + shift_deg,
+            lon_deg: half.lon_deg + shift_deg,
+        };
+        let world = TectonicWorld::from_layout(parted.edited(&[edit]).expect("move"));
+        let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 48);
+        assert!(jump < MAX_JUMP_KM, "{shift_deg} deg apart: {jump} km jump");
+    }
+}
+
+#[test]
 fn volcanic_islands_have_thinner_crust_than_continents() {
     let world = world(Archetype::Oceanic, 1);
     let mut rng = Rng::new(3, 3);

@@ -9,7 +9,10 @@ import {
   newGesture,
   plateColor,
   plateName,
+  type DrawPhase,
+  type GlobePath,
   type LatLon,
+  type SplitLine,
 } from "../../lib/plates";
 import {
   degreesPerPixel,
@@ -25,6 +28,13 @@ import type { Camera2D, Camera3D, ViewMode } from "../../webgl/types";
 export interface PlateHandlesProps {
   plates: readonly PlateInfo[];
   selected: PlateInfo | null;
+  /** The line being drawn to split a plate. */
+  cutLine: SplitLine | null;
+  /**
+   * Set while the user can draw a line, which then takes the place of panning. The handles let
+   * every press through to the map meanwhile.
+   */
+  onDrawLine: ((from: LatLon, to: LatLon, phase: DrawPhase) => void) | null;
   onSelect: (id: number) => void;
   onMove: (id: number, to: LatLon, gesture: string) => void;
   onSetMotion: (
@@ -63,31 +73,57 @@ function toScreen(view: ViewProps, point: LatLon): ScreenPoint | null {
   return visible ? { x: nx * view.widthPx, y: ny * view.heightPx } : null;
 }
 
+/** Screen positions of a path; `null` where the globe hides a point. */
+function pathOnScreen(view: ViewProps, { points, middle }: GlobePath): (ScreenPoint | null)[] {
+  if (view.viewMode === "3d") return points.map((point) => toScreen(view, point));
+  const aspect = view.widthPx / view.heightPx;
+  const pxPerLonDeg = view.widthPx / (2 * worldHalfSpan2D(aspect, view.cam2d.zoom).halfLonDeg);
+  const flat = points.map(({ lat, lon }) => {
+    const { nx, ny } = latLonToScreen2D(lat, lon, aspect, view.cam2d);
+    return { x: nx * view.widthPx, y: ny * view.heightPx };
+  });
+  // Follow the path across the edge of the map instead of jumping to its other side.
+  const follow = (at: number, previous: number) => {
+    const [point, before] = [points[at], points[previous]];
+    const [here, there] = [flat[at], flat[previous]];
+    if (!point || !before || !here || !there) return;
+    here.x = there.x + wrapLonDeg(point.lon - before.lon) * pxPerLonDeg;
+  };
+  for (let i = middle + 1; i < points.length; i++) follow(i, i - 1);
+  for (let i = middle - 1; i >= 0; i--) follow(i, i + 1);
+  return flat;
+}
+
 /** Path on the screen from a handle to `tip`; `null` where the globe hides part of it. */
 function arrowPath(view: ViewProps, info: PlateInfo, lengthDeg: number): ScreenPoint[] | null {
   const from = { lat: info.lat_deg, lon: info.lon_deg };
-  const start = toScreen(view, from);
-  if (!start) return null;
-  const pxPerLonDeg =
-    view.widthPx / (2 * worldHalfSpan2D(view.widthPx / view.heightPx, view.cam2d.zoom).halfLonDeg);
-  const path = [start];
-  let previous = from;
-  let x = start.x;
-  for (let i = 1; i <= SHAFT_POINTS; i++) {
-    const point = destination(from, info.bearing_deg, (lengthDeg * i) / SHAFT_POINTS);
-    if (view.viewMode === "3d") {
-      const screen = toScreen(view, point);
-      if (!screen) return null;
-      path.push(screen);
-    } else {
-      // Follow the shaft across the edge of the map instead of jumping to its other side.
-      x += wrapLonDeg(point.lon - previous.lon) * pxPerLonDeg;
-      const aspect = view.widthPx / view.heightPx;
-      path.push({ x, y: latLonToScreen2D(point.lat, point.lon, aspect, view.cam2d).ny * view.heightPx });
-      previous = point;
-    }
-  }
-  return path;
+  if (!toScreen(view, from)) return null;
+  const points = Array.from({ length: SHAFT_POINTS + 1 }, (_, i) =>
+    destination(from, info.bearing_deg, (lengthDeg * i) / SHAFT_POINTS),
+  );
+  const path = pathOnScreen(view, { points, middle: 0 }).filter((point) => point !== null);
+  return path.length === points.length ? path : null;
+}
+
+/** SVG path data of the visible stretches of a path. */
+function visiblePath(path: readonly (ScreenPoint | null)[]): string {
+  return path
+    .map((p, i) => (p ? `${path[i - 1] ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}` : ""))
+    .join("");
+}
+
+/** The line being drawn, and the course on which the cut carries on through the plate. */
+function CutLine({ view, line }: { view: ViewProps; line: SplitLine }) {
+  const cut = visiblePath(pathOnScreen(view, line.cut));
+  const drawn = visiblePath(pathOnScreen(view, line.drawn));
+  return (
+    <g data-testid="plate-cut-line" data-plate={line.plate} fill="none" strokeLinecap="round">
+      <path d={cut} stroke="#000" strokeOpacity={0.55} strokeWidth={4.5} strokeDasharray="7 8" />
+      <path d={cut} stroke="#fff" strokeWidth={2} strokeDasharray="7 8" />
+      <path d={drawn} stroke="#000" strokeOpacity={0.55} strokeWidth={6} />
+      <path d={drawn} stroke="#fff" strokeWidth={3} />
+    </g>
+  );
 }
 
 function headPoints(tip: ScreenPoint, before: ScreenPoint, size: number): string {
@@ -104,7 +140,9 @@ const cssColor = (id: number) => `rgb(${plateColor(id).join(" ")})`;
  * from the globe, so the flat map and the globe work alike.
  */
 export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps & ViewProps) {
-  const { plates, selected, onSelect, onMove, onSetMotion, viewMode, widthPx, heightPx } = props;
+  const { plates, selected, cutLine, onDrawLine, onSelect, onMove, onSetMotion } = props;
+  const { viewMode, widthPx, heightPx } = props;
+  const grab = onDrawLine ? "" : "pointer-events-auto";
   const frameRef = useRef<number | null>(null);
   const dragRef = useRef<{ kind: "move" | "tip"; gesture: string; dx: number; dy: number } | null>(
     null,
@@ -216,7 +254,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
                     cy={tip.y}
                     r={TIP_RADIUS_PX + 6}
                     fill="transparent"
-                    className="pointer-events-auto cursor-grab touch-none active:cursor-grabbing"
+                    className={`${grab} cursor-grab touch-none active:cursor-grabbing`}
                     onPointerDown={(e) => startDrag(e, "tip", tip)}
                     {...dragHandlers}
                   >
@@ -231,7 +269,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
               data-lat={info.lat_deg.toFixed(2)}
               data-lon={info.lon_deg.toFixed(2)}
               transform={`translate(${at.x} ${at.y})`}
-              className={`pointer-events-auto touch-none ${isSelected ? "cursor-move" : "cursor-pointer"}`}
+              className={`${grab} touch-none ${isSelected ? "cursor-move" : "cursor-pointer"}`}
               onPointerDown={(e) => {
                 if (isSelected) startDrag(e, "move", at);
               }}
@@ -242,7 +280,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
             >
               <title>
                 {isSelected
-                  ? `Drag to move ${info.radius_km === null ? "this continent" : "this ocean plate"}`
+                  ? `Drag to move ${info.continents === 0 ? "this ocean plate" : info.continents === 1 ? "this continent" : "these continents"}`
                   : `Select ${plateName(info.id)}`}
               </title>
               {isSelected && (
@@ -285,6 +323,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
           </g>
         );
       })}
+      {cutLine && <CutLine view={props} line={cutLine} />}
     </svg>
   );
 });

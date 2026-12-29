@@ -5,6 +5,7 @@ import { buildBoundaryGeometry, buildPlateLut, plateClassIds } from "../webgl/pl
 import { OVERLAY_VERTEX_STRIDE } from "../webgl/streamlines";
 import { PLATE_COLORS } from "./palette.generated";
 import {
+  areNeighbours,
   arrowLengthDeg,
   arrowScale,
   courseTo,
@@ -12,6 +13,7 @@ import {
   motionFromTip,
   nearestBoundary,
   plateAt,
+  splitLine,
   withPendingEdit,
   withStep,
 } from "./plates";
@@ -23,6 +25,7 @@ const PLATE: PlateInfo = {
   speed_cm_yr: 6.5,
   bearing_deg: 75,
   spin_deg_per_myr: 0.1,
+  continents: 1,
   radius_km: null,
 };
 
@@ -87,6 +90,30 @@ describe("plate geometry", () => {
     expect(plateAt(PREVIEW, { lat: 45, lon: -170 })).toEqual({ id: 0, isLand: true });
     expect(plateAt(PREVIEW, { lat: -90, lon: 179.9 })).toEqual({ id: 3, isLand: true });
     expect(plateAt(PREVIEW, { lat: 90, lon: 0 })).toEqual({ id: 1, isLand: false });
+  });
+});
+
+describe("splitting and joining", () => {
+  it("knows which plates touch, in either order", () => {
+    expect(areNeighbours(PREVIEW, [0, 1]) && areNeighbours(PREVIEW, [1, 0])).toBe(true);
+    expect(areNeighbours(PREVIEW, [1, 2])).toBe(false);
+  });
+
+  it("carries a cut on through the plate below the middle of the line", () => {
+    // Plate 1 fills the northern half between 90°W and 90°E.
+    const [from, to] = [{ lat: 60, lon: -10 }, { lat: 30, lon: 10 }];
+    const { plate, drawn, cut } = splitLine(PREVIEW, from, to);
+    expect(plate).toBe(1);
+    expect([drawn.points[0], drawn.points[drawn.points.length - 1]]).toEqual([from, to]);
+    expect(cut.points.every((point) => plateAt(PREVIEW, point).id === 1)).toBe(true);
+    const ends = [cut.points[0], cut.points[cut.points.length - 1]];
+    expect(ends[0]?.lon).toBeLessThan(-80);
+    expect(ends[1]?.lat).toBeLessThan(5);
+    for (const path of [drawn, cut]) {
+      const middle = path.points[path.middle] ?? from;
+      const [a, b] = [courseTo(middle, from), courseTo(middle, to)];
+      expect(a.distanceDeg).toBeCloseTo(b.distanceDeg, 6);
+    }
   });
 });
 

@@ -26,6 +26,7 @@ import {
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
+import type { LatLon } from "../lib/plates";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import type { LayerShaderParams } from "../webgl/luts";
@@ -134,7 +135,9 @@ interface WebGLMapCanvasProps {
 
 interface DragState {
   pointerId: number;
-  mode: "pan" | "brush";
+  mode: "pan" | "brush" | "line";
+  /** Where a line starts and where it was last seen on the globe. */
+  line: readonly [LatLon, LatLon] | null;
   strokeId: number;
   flattenAnchorM: number | null;
   lastStampX: number;
@@ -146,6 +149,8 @@ interface DragState {
   movedPx: number;
 }
 
+/** A press that moves less than this is a click (`px`). */
+const CLICK_SLOP_PX = 5;
 const KM_PER_DEG_LAT = 111.195;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -718,10 +723,13 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     const strokeId = shouldBrush ? nextStrokeIdRef.current++ : 0;
     const sample = shouldBrush ? sampleAtClientPos(event.clientX, event.clientY) : null;
     const flattenAnchorM = sample?.elevationM ?? null;
+    const drawsLine = event.button === 0 && !spacePanActive && Boolean(plateView?.onDrawLine);
+    const lineStart = drawsLine ? sampleAtClientPos(event.clientX, event.clientY) : null;
 
     dragRef.current = {
       pointerId: event.pointerId,
-      mode: shouldBrush ? "brush" : "pan",
+      mode: shouldBrush ? "brush" : lineStart ? "line" : "pan",
+      line: lineStart && [lineStart, lineStart],
       strokeId,
       flattenAnchorM,
       lastStampX: event.clientX,
@@ -733,6 +741,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       movedPx: 0,
     };
 
+    if (lineStart) return;
     if (!shouldBrush) {
       setIsPanning(true);
     } else if (sample && onBrushStamp) {
@@ -787,6 +796,13 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
               });
             }
           }
+        } else if (drag.mode === "line" && drag.line && drag.movedPx >= CLICK_SLOP_PX) {
+          // Beyond the edge of the globe the line stays where it left it.
+          const end = sampleAtClientPos(event.clientX, event.clientY);
+          if (end) {
+            drag.line = [drag.line[0], end];
+            plateView?.onDrawLine?.(...drag.line, "drawing");
+          }
         } else if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
           const aspect = rect.width / rect.height;
           if (viewMode === "2d") {
@@ -824,11 +840,17 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     const wasInspectClick =
-      event.type === "pointerup" && drag.mode === "pan" && event.button === 0 && drag.movedPx < 5;
+      event.type === "pointerup" &&
+      drag.mode !== "brush" &&
+      event.button === 0 &&
+      drag.movedPx < CLICK_SLOP_PX;
     dragRef.current = null;
     endDrag();
     setIsPanning(false);
 
+    if (drag.line && !wasInspectClick) {
+      plateView?.onDrawLine?.(...drag.line, event.type === "pointerup" ? "done" : "cancelled");
+    }
     if (wasInspectClick) {
       const sample = sampleAtClientPos(event.clientX, event.clientY);
       if (sample && plateView) {
@@ -943,6 +965,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         <PlateHandles
           plates={plateView.plates}
           selected={plateView.selected}
+          cutLine={plateView.cutLine}
+          onDrawLine={plateView.onDrawLine}
           onSelect={plateView.onSelect}
           onMove={plateView.onMove}
           onSetMotion={plateView.onSetMotion}

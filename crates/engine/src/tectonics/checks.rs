@@ -10,9 +10,11 @@ use super::sphere::{Vec3, norm};
 /// Most plates a layout may have.
 pub(super) const MAX_PLATES: usize = 24;
 /// Most fragments the crust index covers.
-const MAX_FRAGMENTS: usize = u64::BITS as usize;
+pub(super) const MAX_FRAGMENTS: usize = u64::BITS as usize;
 /// Most joins, warpings, or hotspots; generated layouts have far fewer.
 const MAX_FEATURES: usize = 1_024;
+/// Most cuts around one piece of a plate.
+const MAX_CUTS: usize = 64;
 /// Fastest motion of any point on a plate (`cm/yr`), above every speed and spin an edit allows.
 const MAX_RATE_CM_YR: f64 = 20.0;
 
@@ -35,6 +37,10 @@ fn is_arc(value: f64) -> bool {
     (0.0..=std::f64::consts::PI).contains(&value)
 }
 
+fn are_cuts(cuts: &[Vec3]) -> bool {
+    cuts.len() <= MAX_CUTS && cuts.iter().copied().all(is_unit)
+}
+
 impl PlateLayout {
     /// Checks that a world can be built from this layout.
     pub fn validate(&self) -> Result<(), EngineError> {
@@ -54,7 +60,7 @@ impl PlateLayout {
             let Plate {
                 id,
                 angular_velocity,
-                ocean_cap,
+                ref ocean_caps,
             } = *plate;
             ensure(
                 usize::from(id) < MAX_PLATES && self.plates[..i].iter().all(|p| p.id != id),
@@ -62,15 +68,18 @@ impl PlateLayout {
             )?;
             ensure(norm(angular_velocity) <= max_rate, "a plate is too fast")?;
             ensure(
-                ocean_cap.is_none_or(|cap| {
-                    is_unit(cap.center) && is_unit(cap.handle) && is_arc(cap.radius_rad)
-                }),
+                ocean_caps.len() <= MAX_PLATES
+                    && ocean_caps.iter().all(|cap| {
+                        is_unit(cap.center)
+                            && is_unit(cap.handle)
+                            && is_arc(cap.radius_rad)
+                            && are_cuts(&cap.cuts)
+                    }),
                 "an ocean plate has no valid position",
             )?;
-            let carried = self.fragments.iter().filter(|f| f.plate == Some(i)).count();
             ensure(
-                carried == usize::from(ocean_cap.is_none()),
-                "each plate must carry one continent or be an ocean plate",
+                self.carries_continent(i) || !ocean_caps.is_empty(),
+                "each plate must carry a continent or ocean floor",
             )?;
         }
         Ok(())
@@ -83,7 +92,17 @@ impl PlateLayout {
             "too few or too many continents",
         )?;
         for (i, fragment) in fragments.iter().enumerate() {
-            let blocks = self.cratons.iter().filter(|c| c.fragment == i).count();
+            ensure(
+                fragment.part.as_ref().is_none_or(|part| {
+                    are_cuts(&part.cuts)
+                        && is_unit(part.middle)
+                        && part.share > 0.0
+                        && part.share <= 1.0
+                }),
+                "a part of a continent is out of range",
+            )?;
+            let whole = fragment.whole(i);
+            let blocks = self.cratons.iter().filter(|c| c.fragment == whole).count();
             ensure(
                 (1..=MAX_BLOCKS).contains(&blocks),
                 "a continent has too few or too many blocks",

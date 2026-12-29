@@ -33,7 +33,7 @@ import { TopBar } from "./components/TopBar";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
-import { usePlateEditor } from "./hooks/usePlateEditor";
+import { usePlateEditor, type PlateTool } from "./hooks/usePlateEditor";
 import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useTheme } from "./hooks/useTheme";
 import { UnitSystemContext, useUnitSystemState } from "./hooks/useUnitSystem";
@@ -158,7 +158,8 @@ export function App() {
     escape: escapePlates,
     undo: undoPlates,
     redo: redoPlates,
-    toggleAdding,
+    toggleTool: togglePlateTool,
+    tool: plateTool,
   } = plates;
   const { rebuildingPlates, handleRebuildPlates } = session;
 
@@ -360,14 +361,18 @@ export function App() {
       // Tools for finished terrain rest while plates are being edited.
       const onTerrain = <Args extends unknown[]>(action: (...args: Args) => void) =>
         editingPlates ? noop : action;
+      const plateToolKey = (tool: PlateTool) =>
+        editingPlates && !rebuildingPlates ? () => togglePlateTool(tool) : undefined;
       const handled = dispatchHotkey(event, {
         selectTool: (tool) => {
           if (!editingPlates) selectTool(tool);
-          else if (tool === "inspect" && plates.adding) toggleAdding();
+          else if (tool === "inspect" && plateTool !== "select") togglePlateTool("select");
         },
         editPlates:
           canEditPlates && !editingPlates && !plateEditorBusy ? startEditingPlates : undefined,
-        addOceanPlate: editingPlates && !rebuildingPlates ? toggleAdding : undefined,
+        addOceanPlate: plateToolKey("add"),
+        splitPlate: plateToolKey("split"),
+        joinPlates: plateToolKey("join"),
         toggleLastBrush: onTerrain(() => {
           setActiveTool((prev) => {
             if (prev === "inspect") {
@@ -474,10 +479,10 @@ export function App() {
     openNewProject,
     plateDialog,
     plateEditorBusy,
-    plates.adding,
+    plateTool,
     rebuildingPlates,
     startEditingPlates,
-    toggleAdding,
+    togglePlateTool,
     erosionPopoverOpen,
     exportOpen,
     handleOpenProject,
@@ -750,9 +755,9 @@ export function App() {
           <div className="absolute top-3 left-3 z-20 flex items-start gap-2">
             {editingPlates ? (
               <PlateToolRail
-                adding={plates.adding}
+                tool={plateTool}
                 disabled={rebuildingPlates}
-                onToggleAdding={toggleAdding}
+                onToggleTool={togglePlateTool}
                 onOpenShortcuts={openShortcuts}
               />
             ) : (
@@ -816,7 +821,7 @@ export function App() {
               ) : (
                 <PlateOptionsBar
                   selected={plates.selected}
-                  adding={plates.adding}
+                  tool={plateTool}
                   oceanFraction={plates.preview?.ocean_fraction ?? null}
                   originalOceanFraction={plates.preview?.original_ocean_fraction ?? 0}
                   keepOceanShare={plates.keepOceanShare}
@@ -831,7 +836,11 @@ export function App() {
           </div>
 
           {editingPlates && (
-            <PlateInfoPanel selected={plates.selected} boundary={plates.boundary} />
+            <PlateInfoPanel
+              selected={plates.selected}
+              boundary={plates.boundary}
+              onJoin={rebuildingPlates ? null : plates.joinPlates}
+            />
           )}
           {layout.rightPanelOpen && !editingPlates && (
             <CellInspectorPanel

@@ -21,11 +21,13 @@ export interface PlateMap {
 
 /** Turns the state of the plate editor into props of the map. `locked` hides the handles. */
 export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateMap | null {
-  const { preview, plates, selected, boundary, apply, selectPlate, clickMap } = editor;
+  const { preview, plates, selected, boundary, tool, cutLine } = editor;
+  const { apply, pickPlate, clickMap, drawLine } = editor;
   const selectedId = selected?.id ?? null;
   const [low, high] = [boundary?.lower ?? null, boundary?.upper ?? null];
 
-  const lut = useMemo(() => buildPlateLut(selectedId), [selectedId]);
+  const litId = cutLine?.plate ?? selectedId;
+  const lut = useMemo(() => buildPlateLut(litId), [litId]);
   const classIds = useMemo(() => (preview ? plateClassIds(preview.plate) : null), [preview]);
   const boundaries = useMemo(
     () =>
@@ -61,7 +63,9 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
         lut,
         boundaries,
         legend,
-        onSelect: selectPlate,
+        cutLine,
+        onDrawLine: tool === "split" && !locked ? drawLine : null,
+        onSelect: pickPlate,
         onMove,
         onSetMotion,
         onClickMap,
@@ -72,8 +76,8 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
       classIds,
     };
   }, [
-    boundaries, classIds, legend, locked, lut, onClickMap, onMove, onSetMotion, plates, preview,
-    selectPlate, selected,
+    boundaries, classIds, cutLine, drawLine, legend, locked, lut, onClickMap, onMove, onSetMotion,
+    pickPlate, plates, preview, selected, tool,
   ]);
 }
 

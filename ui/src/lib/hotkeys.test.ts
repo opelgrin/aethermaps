@@ -44,11 +44,12 @@ describe("creative studio hotkey dispatcher", () => {
     const press = (key: string, h: HotkeyHandlers) =>
       dispatchHotkey(new KeyboardEvent("keydown", { key }), h);
     expect(press("t", makeHandlers())).toBe(false);
-    expect(press("a", makeHandlers())).toBe(false);
-    const h = { ...makeHandlers(), editPlates: vi.fn(), addOceanPlate: vi.fn() };
-    expect(press("t", h) && press("a", h)).toBe(true);
+    for (const key of ["a", "s", "j"]) expect(press(key, makeHandlers())).toBe(false);
+    const tools = { addOceanPlate: vi.fn(), splitPlate: vi.fn(), joinPlates: vi.fn() };
+    const h = { ...makeHandlers(), editPlates: vi.fn(), ...tools };
+    for (const key of ["t", "a", "s", "j"]) expect(press(key, h)).toBe(true);
     expect(h.editPlates).toHaveBeenCalledTimes(1);
-    expect(h.addOceanPlate).toHaveBeenCalledTimes(1);
+    for (const tool of Object.values(tools)) expect(tool).toHaveBeenCalledTimes(1);
   });
 
   it("routes tool selection, brush resizing, Zen mode, and 2D/3D toggle", () => {

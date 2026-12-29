@@ -4,7 +4,7 @@ import type { PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { BOUNDARY_NAMES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS } from "../../lib/palette.generated";
-import { boundarySetting, compassPoint, type BoundaryPiece } from "../../lib/plates";
+import { boundarySetting, compassPoint, plateName, type BoundaryPiece } from "../../lib/plates";
 import { formatPlateSpeed } from "../../lib/units";
 import { PlateSwatch } from "./PlateSwatch";
 
@@ -39,7 +39,9 @@ export function BoundaryLegend() {
   );
 }
 
-function BoundaryDetails({ piece }: { piece: BoundaryPiece }) {
+type JoinPlates = (plate: number, other: number) => void;
+
+function BoundaryDetails({ piece, onJoin }: { piece: BoundaryPiece; onJoin: JoinPlates | null }) {
   const units = useUnitSystem();
   const { name, kind, sinks, description } = boundarySetting(piece.setting);
   const { convergenceCmYr: closing, shearCmYr: sliding } = piece;
@@ -68,26 +70,44 @@ function BoundaryDetails({ piece }: { piece: BoundaryPiece }) {
         <div className="font-mono text-[11px] text-ink-muted">{speeds.join(" · ")}</div>
       )}
       <p className="leading-relaxed text-ink-muted">{description}</p>
+      {onJoin && (
+        <button
+          type="button"
+          data-testid="join-boundary-btn"
+          title={`Make ${plateName(piece.lower)} part of ${plateName(piece.upper)}`}
+          onClick={() => onJoin(piece.upper, piece.lower)}
+          className="self-start rounded-sm border border-line-strong bg-panel-raised px-2 py-1 font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
+        >
+          Join these plates
+        </button>
+      )}
     </div>
   );
 }
 
 function PlateDetails({ plate }: { plate: PlateInfo }) {
   const units = useUnitSystem();
-  const what = plate.radius_km === null ? "continent" : "plate";
+  const { continents } = plate;
+  const what = continents === 0 ? "plate" : continents === 1 ? "continent" : "continents";
+  const cargo =
+    continents === 0
+      ? "Ocean floor only"
+      : continents === 1
+        ? "Carries a continent"
+        : `Carries ${continents} continents`;
   return (
     <div data-testid="plate-details" className="flex flex-col gap-2">
       <div className="text-[13px] font-semibold text-ink">
         <PlateSwatch id={plate.id} />
       </div>
       <div className="font-mono text-[11px] text-ink-muted">
-        {plate.radius_km === null ? "Carries a continent" : "Ocean floor only"}
+        {cargo}
         {" · "}
         {formatPlateSpeed(plate.speed_cm_yr, units)} {compassPoint(plate.bearing_deg)}
       </div>
       <p className="leading-relaxed text-ink-muted">
         Drag the arrow to change where the plate is heading and how fast. Drag the numbered handle
-        to move the {what} itself.
+        to move the {what} {continents > 1 ? "together" : "itself"}.
       </p>
     </div>
   );
@@ -96,12 +116,15 @@ function PlateDetails({ plate }: { plate: PlateInfo }) {
 interface PlateInfoPanelProps {
   selected: PlateInfo | null;
   boundary: BoundaryPiece | null;
+  /** Joins the plates of the selected boundary; `null` while that is not possible. */
+  onJoin: JoinPlates | null;
 }
 
 /** Explains the selected boundary or plate in plain words. */
 export const PlateInfoPanel = memo(function PlateInfoPanel({
   selected,
   boundary,
+  onJoin,
 }: PlateInfoPanelProps) {
   return (
     <aside
@@ -111,7 +134,7 @@ export const PlateInfoPanel = memo(function PlateInfoPanel({
       className="pointer-events-auto absolute top-3 right-3 z-20 rounded-md border border-line-strong/80 bg-panel/92 px-3 py-2.5 text-xs shadow-atlas backdrop-blur-md"
     >
       {boundary ? (
-        <BoundaryDetails piece={boundary} />
+        <BoundaryDetails piece={boundary} onJoin={onJoin} />
       ) : selected ? (
         <PlateDetails plate={selected} />
       ) : (
