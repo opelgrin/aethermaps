@@ -237,6 +237,12 @@ test.describe("Edit plates", () => {
       await expect(page.getByTestId("land-stroke")).toHaveCount(0);
     };
 
+    /** The controls fit beside each other, so that the bar hides little of the map. */
+    const expectOneRow = async () => {
+      const bar = await page.getByTestId("plate-options-bar").boundingBox();
+      expect(bar?.height).toBeLessThan(45);
+    };
+
     await page.keyboard.press("c");
     const bow: readonly Spot[] = [[0.4, 0.32], [0.5, 0.24], [0.62, 0.3]];
     for (const { id, description } of CONTINENT_GEOLOGIES) {
@@ -249,12 +255,19 @@ test.describe("Edit plates", () => {
         await shot(page, "20_continent_pointer");
       }
       await paint(bow, `21_continent_${id}_stroke`);
-      await expect(hint).toHaveText("Click, or paint a shape");
+      await expectOneRow();
       await page.waitForTimeout(500);
       await shot(page, `22_continent_${id}`);
       if (id !== "inland_basin") await page.getByTestId("undo-btn").click();
       await expect(share).toHaveText(id === "inland_basin" ? /Ocean/ : (before ?? ""));
     }
+
+    // Also in the smallest window.
+    const size = page.viewportSize();
+    await page.setViewportSize({ width: 1024, height: 680 });
+    await expectOneRow();
+    await shot(page, "22_continent_small_window");
+    if (size) await page.setViewportSize(size);
 
     // Another stroke makes the continent larger, with a width set by the keys.
     const width = page.getByRole("slider", { name: "Width" });

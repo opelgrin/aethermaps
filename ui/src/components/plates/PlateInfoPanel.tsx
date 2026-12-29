@@ -1,8 +1,8 @@
 import { memo } from "react";
 
-import type { PlateInfo } from "../../bridge";
+import type { ContinentGeology, PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
-import { BOUNDARY_NAMES } from "../../lib/engine.generated";
+import { BOUNDARY_NAMES, CONTINENT_GEOLOGIES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS } from "../../lib/palette.generated";
 import { boundarySetting, compassPoint, plateName, type BoundaryPiece } from "../../lib/plates";
 import { formatPlateSpeed } from "../../lib/units";
@@ -113,7 +113,26 @@ function PlateDetails({ plate }: { plate: PlateInfo }) {
   );
 }
 
+/** Describes the land being painted, and how to paint it. */
+function PaintDetails({ geology }: { geology: ContinentGeology }) {
+  const kind = CONTINENT_GEOLOGIES.find((item) => item.id === geology);
+  return (
+    <div data-testid="paint-details" className="flex flex-col gap-2">
+      <div className="text-[13px] font-semibold text-ink">{kind?.name}</div>
+      <p data-testid="continent-geology-text" className="leading-relaxed text-ink">
+        {kind?.description}
+      </p>
+      <p className="leading-relaxed text-ink-muted">
+        Paint about where the land goes, or click for a round continent. The coast takes its own
+        shape. Paint on from a continent you painted to extend it.
+      </p>
+    </div>
+  );
+}
+
 interface PlateInfoPanelProps {
+  /** Kind of land in hand; `null` while the user is not painting. */
+  painting: ContinentGeology | null;
   selected: PlateInfo | null;
   boundary: BoundaryPiece | null;
   /** Whether the world is a single plate of ocean floor. */
@@ -122,8 +141,9 @@ interface PlateInfoPanelProps {
   onJoin: JoinPlates | null;
 }
 
-/** Explains the selected boundary or plate in plain words. */
+/** Explains the land being painted, or the selected boundary or plate, in plain words. */
 export const PlateInfoPanel = memo(function PlateInfoPanel({
+  painting,
   selected,
   boundary,
   isBlank,
@@ -136,7 +156,9 @@ export const PlateInfoPanel = memo(function PlateInfoPanel({
       style={{ width: PLATE_PANEL_WIDTH_PX }}
       className="pointer-events-auto absolute top-3 right-3 z-20 rounded-md border border-line-strong/80 bg-panel/92 px-3 py-2.5 text-xs shadow-atlas backdrop-blur-md"
     >
-      {boundary ? (
+      {painting ? (
+        <PaintDetails geology={painting} />
+      ) : boundary ? (
         <BoundaryDetails piece={boundary} onJoin={onJoin} />
       ) : selected ? (
         <PlateDetails plate={selected} />

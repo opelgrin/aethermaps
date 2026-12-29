@@ -41,12 +41,12 @@ function formatSpin(degPerMyr: number): string {
   return `${degPerMyr > 0 ? "+" : "−"}${size}`;
 }
 
-const TOOL_HINTS: Record<PlateTool, string> = {
+/** What to do next; the side panel explains how to paint, as that takes more words. */
+const TOOL_HINTS: Record<Exclude<PlateTool, "continent">, string> = {
   select: "Click a plate or a boundary",
   add: "Click open ocean to add a plate",
   split: "Drag a line across a plate to split it",
   join: "Click a plate, then the neighbour to join it with",
-  continent: "Click, or paint a shape",
   remove_continent: "Click the continent to remove",
 };
 
@@ -188,7 +188,6 @@ function ContinentControls({
   onWidth: (widthKm: number) => void;
 }) {
   const units = useUnitSystem();
-  const kind = CONTINENT_GEOLOGIES.find((item) => item.id === geology);
   return (
     <>
       <label className="flex items-center gap-1.5 text-ink-muted">
@@ -209,23 +208,16 @@ function ContinentControls({
           ))}
         </select>
       </label>
-      <span data-testid="continent-geology-text" className="text-ink">
-        {kind?.description}
-      </span>
-      <div className="h-3.5 w-px bg-line" />
       <StudioSlider
         label="Width"
         layout="inline"
         value={widthKm}
         {...PLATE_EDIT_BOUNDS.continent_width_km}
         valueText={formatDistanceKm(widthKm, units)}
-        trackWidthClass="w-20"
+        trackWidthClass="w-14 xl:w-20"
         valueWidthClass="w-14"
         onChange={onWidth}
       />
-      <span data-testid="plate-tool-hint" className="text-ink-muted">
-        {TOOL_HINTS.continent}
-      </span>
     </>
   );
 }

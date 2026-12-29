@@ -844,6 +844,7 @@ export function App() {
 
           {editingPlates && (
             <PlateInfoPanel
+              painting={plateTool === "continent" && !rebuildingPlates ? plates.geology : null}
               selected={plates.selected}
               boundary={plates.boundary}
               isBlank={plates.isBlank}
