@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Volcanic Islands:** Each volcano of an island arc now depends only on its own stretch of boundary, so that editing one plate leaves the islands of all others alone. The same seed gives slightly different islands than in v0.5.0.
+
 ### Fixed
 - **Keyboard Shortcuts on Linux & Windows:** Menus, tooltips, and the shortcuts window now show `Ctrl` shortcuts instead of macOS `⌘` symbols, including `Ctrl+Y` for redo on Windows.
 

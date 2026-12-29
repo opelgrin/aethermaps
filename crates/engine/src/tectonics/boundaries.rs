@@ -19,6 +19,8 @@ use super::sphere::{
 
 /// Quads per cube face for tracing boundaries (about 80 km).
 const TRACE_MESH_N: usize = 128;
+/// Most pieces of boundary in one triangle of that mesh.
+const MAX_PIECES: u32 = 3;
 /// Quads per cube face of the lookup index (about 3.7°).
 const INDEX_MESH_N: usize = 24;
 /// Convergence speed (`cm/yr`) at which a boundary builds its reference amount of crust.
@@ -70,6 +72,9 @@ pub struct BoundarySegment {
     pub shear_cm_yr: f64,
     /// Unit normal pointing from the first plate into the second.
     pub(super) normal: [f64; 3],
+    /// Number of the piece's place on the tracing mesh. Unlike its position in the list of segments,
+    /// this stays the same when boundaries elsewhere change.
+    pub(super) place: u32,
 }
 
 impl BoundarySegment {
@@ -108,13 +113,18 @@ impl BoundarySegment {
 pub(super) fn trace_boundaries(map: &PlateMap) -> Vec<BoundarySegment> {
     let mesh = SphereMesh::new(TRACE_MESH_N);
     let ids: Vec<usize> = mesh.vertices.par_iter().map(|&p| map.plate_at(p)).collect();
-    let mixed: Vec<[usize; 3]> = mesh
-        .triangles()
-        .filter(|&[a, b, c]| ids[a] != ids[b] || ids[b] != ids[c])
+    let mixed: Vec<(u32, [usize; 3])> = (0_u32..)
+        .zip(mesh.triangles())
+        .filter(|&(_, [a, b, c])| ids[a] != ids[b] || ids[b] != ids[c])
         .collect();
     mixed
         .par_iter()
-        .flat_map_iter(|tri| trace_triangle(map, &mesh.vertices, &ids, *tri))
+        .flat_map_iter(|&(triangle, corners)| {
+            let pieces = trace_triangle(map, &mesh.vertices, &ids, corners);
+            (MAX_PIECES * triangle..)
+                .zip(pieces)
+                .map(|(place, piece)| BoundarySegment { place, ..piece })
+        })
         .collect()
 }
 
@@ -179,6 +189,7 @@ fn measure(
         convergence_cm_yr: -dot(relative, normal),
         shear_cm_yr: dot(relative, along).abs(),
         normal,
+        place: 0,
     }
 }
 
@@ -597,12 +608,16 @@ impl<'a> Site<'a> {
 }
 
 /// Scatters separate volcanoes along arcs, so island arcs are chains instead of walls.
+///
+/// Each place on the globe has its own random draws. Changing one boundary therefore leaves the
+/// volcanoes of all others where they are.
 fn arc_volcanoes(sites: &[Site<'_>], seed: u64) -> Vec<Bump> {
     /// Mean spacing of volcanic centers along strike (`rad`).
     const SPACING_RAD: f64 = km_to_rad(115.0);
-    let mut rng = Rng::new(seed, streams::ARC_VOLCANOES);
     let mut volcanoes = Vec::new();
     for site in sites {
+        let place = u64::from(site.segment.place);
+        let mut rng = Rng::new(seed, streams::ARC_VOLCANO_BASE + place);
         let hit = rng.range(0.0, 1.0) < site.segment.length_rad() / SPACING_RAD;
         let size = rng.range(0.0, 1.0);
         let across_km = rng.range(-70.0, 70.0);
@@ -685,6 +700,7 @@ mod tests {
             convergence_cm_yr: 6.0,
             shear_cm_yr: 0.0,
             normal: [0.0, -1.0, 0.0],
+            place: 0,
         };
         let trench = Subduction::new(&segment, &plates, 1, seafloor);
         assert!(trench.normal[1] > 0.99, "the ocean plate must sink");
@@ -710,6 +726,7 @@ mod tests {
             convergence_cm_yr: -8.0,
             shear_cm_yr: 0.0,
             normal: [0.0, 1.0, 0.0],
+            place: 0,
         }]);
         let (_, young) = coast_beside_trench(3.0, &ridge);
         let (_, old) = coast_beside_trench(3.0, &Seafloor::new(&[]));

@@ -142,6 +142,7 @@ mod tests {
                 convergence_cm_yr: -opening,
                 shear_cm_yr: 0.0,
                 normal: [0.0, 0.0, 1.0],
+                place: 0,
             }])
         };
         let p = [0.98_f64.sqrt(), 0.0, 0.02_f64.sqrt()];
