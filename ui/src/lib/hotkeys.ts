@@ -179,6 +179,22 @@ export interface HotkeyHandlers {
   exportPack?: () => void;
 }
 
+/** Keys whose meaning depends on whether terrain or plates are being edited. */
+export type ToolHotkeys = Pick<
+  HotkeyHandlers,
+  | "selectTool"
+  | "toggleLastBrush"
+  | "adjustBrushRadius"
+  | "toggleZenMode"
+  | "toggleErosionPopover"
+  | "editPlates"
+  | "selectPlateTool"
+  | "toggleLayersPopover"
+  | "toggleRightPanel"
+  | "togglePlayTimeline"
+  | "stepMonth"
+>;
+
 export function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
