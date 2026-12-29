@@ -33,7 +33,7 @@ import { TopBar } from "./components/TopBar";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
-import { usePlateEditor, type PlateTool } from "./hooks/usePlateEditor";
+import { usePlateEditor } from "./hooks/usePlateEditor";
 import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useTheme } from "./hooks/useTheme";
 import { UnitSystemContext, useUnitSystemState } from "./hooks/useUnitSystem";
@@ -368,8 +368,6 @@ export function App() {
       // Tools for finished terrain rest while plates are being edited.
       const onTerrain = <Args extends unknown[]>(action: (...args: Args) => void) =>
         editingPlates ? noop : action;
-      const plateToolKey = (tool: PlateTool) =>
-        editingPlates && !rebuildingPlates ? () => togglePlateTool(tool) : undefined;
       const handled = dispatchHotkey(event, {
         selectTool: (tool) => {
           if (!editingPlates) selectTool(tool);
@@ -377,10 +375,7 @@ export function App() {
         },
         editPlates:
           canEditPlates && !editingPlates && !plateEditorBusy ? startEditingPlates : undefined,
-        addOceanPlate: plateToolKey("add"),
-        paintContinent: plateToolKey("continent"),
-        splitPlate: plateToolKey("split"),
-        joinPlates: plateToolKey("join"),
+        selectPlateTool: editingPlates && !rebuildingPlates ? togglePlateTool : undefined,
         toggleLastBrush: onTerrain(() => {
           setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
         }),
@@ -651,9 +646,11 @@ export function App() {
     [closeLayersPopover, hasSimulation, selectLayer, session.activeLayer, session.overlays, session.toggleOverlay],
   );
 
+  // Not on `plateMap` itself: that changes with every drag, and new overlays redraw the whole map.
+  const showsPlates = plateMap !== null;
   const mapOverlays = useMemo(
-    () => (plateMap ? platesOverlays(session.overlays) : session.overlays),
-    [plateMap, session.overlays],
+    () => (showsPlates ? platesOverlays(session.overlays) : session.overlays),
+    [showsPlates, session.overlays],
   );
   const topInsetRightPx = editingPlates
     ? PLATE_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
@@ -865,7 +862,7 @@ export function App() {
               selected={plates.selected}
               boundary={plates.boundary}
               isBlank={plates.isBlank}
-              onJoin={rebuildingPlates ? null : plates.joinPlates}
+              onJoin={plates.joinPlates}
               editable={!rebuildingPlates}
               onEdit={plates.apply}
               onRemoveContinent={plates.removeContinent}
@@ -905,7 +902,7 @@ export function App() {
         ref={telemetryFooterRef}
         renderedLayer={renderedLayer}
         showBrushBar={showBrushBar}
-        editingPlates={plateMap !== null}
+        editingPlates={showsPlates}
         meta={session.meta}
         runtimeMode={runtimeMode}
       />

@@ -733,6 +733,19 @@ export function useWorldSession({
   const handleUndo = useCallback(() => enqueueHistoryOp("undo"), [enqueueHistoryOp]);
   const handleRedo = useCallback(() => enqueueHistoryOp("redo"), [enqueueHistoryOp]);
 
+  /** Drops everything on show that a simulation of earlier terrain left behind. */
+  const clearSimulatedViews = useCallback(() => {
+    setActiveLayer("elevation");
+    setSelectedMonth(null);
+    setSimSummary(null);
+    setLakeMask(null);
+    setRivers(null);
+    setWindField(null);
+    setOceanCurrentField(null);
+    setPinnedPoint(null);
+    setInspection(null);
+  }, []);
+
   const resetWorldSession = useCallback(
     async (newMeta: WorldMeta) => {
       const session = ++worldSessionRef.current;
@@ -751,18 +764,10 @@ export function useWorldSession({
       setParamsDirty(false);
       setTerrainDirty(false);
       setProjectDirty(false);
-      setActiveLayer("elevation");
-      setSelectedMonth(null);
+      clearSimulatedViews();
       setTimelinePlaying(false);
-      setSimSummary(null);
       setLastErosionSummary(null);
       setErosionProgress(null);
-      setLakeMask(null);
-      setRivers(null);
-      setWindField(null);
-      setOceanCurrentField(null);
-      setPinnedPoint(null);
-      setInspection(null);
       onCloseInspector();
 
       await reloadElevation(session, true);
@@ -770,7 +775,7 @@ export function useWorldSession({
         canvasHandleRef.current?.resetCamera();
       }
     },
-    [applyMeta, canvasHandleRef, onCloseInspector, reloadElevation],
+    [applyMeta, canvasHandleRef, clearSimulatedViews, onCloseInspector, reloadElevation],
   );
 
   const confirmDiscardIfDirty = useCallback(
@@ -1087,15 +1092,7 @@ export function useWorldSession({
         setTerrainDirty(true);
         setProjectDirty(true);
         // The engine drops the climate of the old continents.
-        setSelectedMonth(null);
-        setSimSummary(null);
-        setLakeMask(null);
-        setRivers(null);
-        setWindField(null);
-        setOceanCurrentField(null);
-        setPinnedPoint(null);
-        setInspection(null);
-        setActiveLayer("elevation");
+        clearSimulatedViews();
         // From here on the edits are part of the world, whether or not the map can show it.
         try {
           await reloadElevation(session, true);
@@ -1115,7 +1112,7 @@ export function useWorldSession({
         setRebuildingPlates(false);
       }
     },
-    [applyMeta, bridge, flushPendingParams, onShowToast, reloadElevation, reportError],
+    [applyMeta, bridge, clearSimulatedViews, flushPendingParams, onShowToast, reloadElevation, reportError],
   );
 
   const handleRunExport = useCallback(

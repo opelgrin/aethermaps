@@ -5,7 +5,7 @@ import {
   PLATE_SEGMENT_FLOATS,
   rasterAsFloat32,
 } from "../bridge";
-import { globePositionFromLatLon, wrapLonDeg } from "../webgl/camera";
+import { cellIndexAt, globePositionFromLatLon } from "../webgl/camera";
 import { BOUNDARY_SETTINGS } from "./engine.generated";
 import { courseTo, destination, KM_PER_DEG, type GlobePath, type LatLon } from "./globe";
 import { PLATE_COLORS, type Rgb } from "./palette.generated";
@@ -14,6 +14,14 @@ const DEG_TO_RAD = Math.PI / 180;
 
 /** Identifiers of the two plates that meet at a boundary. */
 export type PlatePair = readonly [number, number];
+
+/** What a click or drag on the map does while plates are being edited. */
+export type PlateTool = "select" | "add" | "continent" | "split" | "join" | "remove_continent";
+
+/** Whether a boundary between plates `lower` and `upper` is the one where `pair` meets. */
+export function isBetween([a, b]: PlatePair, lower: number, upper: number): boolean {
+  return (lower === a && upper === b) || (lower === b && upper === a);
+}
 
 export function plateColor(id: number): Rgb {
   return PLATE_COLORS[id % PLATE_COLORS.length] ?? [0, 0, 0];
@@ -63,7 +71,7 @@ export function nearestBoundary(
   for (let i = 0; i * PLATE_SEGMENT_FLOATS < segments.length; i++) {
     const lower = segmentClasses[i * PLATE_SEGMENT_CLASSES + 1] ?? 0;
     const upper = segmentClasses[i * PLATE_SEGMENT_CLASSES + 2] ?? 0;
-    if (pair && !(pair.includes(lower) && pair.includes(upper))) continue;
+    if (pair && !isBetween(pair, lower, upper)) continue;
     // Pieces are far shorter than a pointer can tell apart, so their middle stands for them.
     const at = i * PLATE_SEGMENT_FLOATS;
     const a = globePositionFromLatLon(segments[at] ?? 0, segments[at + 1] ?? 0);
@@ -88,21 +96,18 @@ export function nearestBoundary(
 /** Plate under a point of the preview, and whether there is land. */
 export function plateAt(
   preview: PlatePreview,
-  { lat, lon }: LatLon,
+  point: LatLon,
 ): { id: number; isLand: boolean } {
   const { width, height, plate } = preview;
-  const x = Math.min(width - 1, Math.floor(((wrapLonDeg(lon) + 180) / 360) * width));
-  const y = Math.max(0, Math.min(height - 1, Math.floor(((90 - lat) / 180) * height)));
-  const cell = y * width + x;
+  const cell = cellIndexAt(width, height, point);
   const elevationM = rasterAsFloat32(preview.elevation)[cell] ?? 0;
   return { id: plate[cell] ?? 0, isLand: elevationM >= 0 };
 }
 
 /** Whether two plates share a boundary. */
-export function areNeighbours({ segmentClasses }: PlatePreview, [a, b]: PlatePair): boolean {
+export function areNeighbours({ segmentClasses }: PlatePreview, pair: PlatePair): boolean {
   for (let at = 0; at < segmentClasses.length; at += PLATE_SEGMENT_CLASSES) {
-    const [lower, upper] = [segmentClasses[at + 1], segmentClasses[at + 2]];
-    if ((lower === a && upper === b) || (lower === b && upper === a)) return true;
+    if (isBetween(pair, segmentClasses[at + 1] ?? 0, segmentClasses[at + 2] ?? 0)) return true;
   }
   return false;
 }

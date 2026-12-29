@@ -322,29 +322,10 @@ pub(super) fn too_many_plates() -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::super::OPEN_OCEAN_LEVEL_KM;
-    use super::super::provinces::CrustColumn;
+    use super::super::PlateEdit;
     use super::super::sphere::{from_lat_lon_deg, lat_lon_deg, norm, north_east, walk};
-    use super::super::{Archetype, PlateEdit, PlateInfo, TectonicParams, crust_column};
+    use super::super::tests::{crust_km, edited, info, ocean_id, tilted_layout as layout};
     use super::*;
-
-    fn layout() -> PlateLayout {
-        PlateLayout::generate(&TectonicParams {
-            globe_tilt_deg: 50.0,
-            globe_tilt_lon_deg: 30.0,
-            ..Archetype::EarthLike.params()
-        })
-        .expect("layout")
-    }
-
-    fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
-        let infos = layout.plate_infos();
-        *infos.iter().find(|p| p.id == id).expect("plate exists")
-    }
-
-    fn ocean_id(layout: &PlateLayout) -> u8 {
-        let ocean = layout.plates.iter().find(|p| !p.ocean_caps.is_empty());
-        ocean.expect("ocean plate").id
-    }
 
     /// A line through the point a plate is held by.
     fn split(layout: &PlateLayout, plate: u8, bearing_deg: f64) -> PlateEdit {
@@ -363,23 +344,12 @@ mod tests {
         }
     }
 
-    fn edited(layout: &PlateLayout, edits: &[PlateEdit]) -> PlateLayout {
-        layout.edited(edits).expect("valid edit")
-    }
-
     fn new_id(before: &PlateLayout) -> u8 {
         free_plate_id(&before.plates)
     }
 
     fn mesh() -> Vec<(Vec3, f64)> {
         SphereMesh::new(LAYOUT_MESH_N).cells()
-    }
-
-    /// Thickness of the continents (`km`), before plate boundaries act on them.
-    fn crust_km(layout: &PlateLayout) -> Vec<f64> {
-        let (map, column) = (PlateMap::of(layout), CrustColumn::new(layout));
-        let at = |p| crust_column(layout, &map, &column, p, 0.0, 0.03).thickness_km;
-        mesh().par_iter().map(|&(p, _)| at(p)).collect()
     }
 
     fn plate_ids(layout: &PlateLayout) -> Vec<u8> {

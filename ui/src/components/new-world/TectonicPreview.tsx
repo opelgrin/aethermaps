@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { LayoutPreview, LayoutPreviewRequest, TectonicParams } from "../../bridge";
+import { cssRgb } from "../../lib/colorscales";
 import { BOUNDARY_NAMES, PROVINCE_NAMES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS, PROVINCE_COLORS } from "../../lib/palette.generated";
 import type { Rgb } from "../../lib/palette.generated";
@@ -134,7 +135,7 @@ export function TectonicPreview({
                 <span
                   aria-hidden="true"
                   className="h-2 w-2 rounded-xs"
-                  style={{ backgroundColor: color ? `rgb(${color.join(" ")})` : undefined }}
+                  style={{ backgroundColor: color ? cssRgb(color) : undefined }}
                 />
                 {name}
               </li>

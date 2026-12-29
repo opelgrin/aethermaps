@@ -27,6 +27,39 @@ fn ocean_share(maps: &LayoutMaps) -> f64 {
     maps.base_elevation_m.area_weighted_fraction(|e| e < 0.0)
 }
 
+/// Generated layout whose globe is tilted, so that no edit gets away with ignoring that.
+pub(super) fn tilted_layout() -> PlateLayout {
+    PlateLayout::generate(&TectonicParams {
+        globe_tilt_deg: 50.0,
+        globe_tilt_lon_deg: 30.0,
+        ..Archetype::EarthLike.params()
+    })
+    .expect("layout")
+}
+
+/// The layout after `edits`, each of which must leave a valid one.
+pub(super) fn edited(layout: &PlateLayout, edits: &[PlateEdit]) -> PlateLayout {
+    layout.edited(edits).expect("valid edits")
+}
+
+pub(super) fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
+    let infos = layout.plate_infos();
+    *infos.iter().find(|p| p.id == id).expect("plate exists")
+}
+
+pub(super) fn ocean_id(layout: &PlateLayout) -> u8 {
+    let ocean = layout.plates.iter().find(|p| !p.ocean_caps.is_empty());
+    ocean.expect("ocean plate").id
+}
+
+/// Thickness of the continents (`km`), before plate boundaries act on them.
+pub(super) fn crust_km(layout: &PlateLayout) -> Vec<f64> {
+    let (map, column) = (PlateMap::of(layout), CrustColumn::new(layout));
+    let at = |p| crust_column(layout, &map, &column, p, 0.0, 0.03).thickness_km;
+    let cells = SphereMesh::new(layout::LAYOUT_MESH_N).cells();
+    cells.par_iter().map(|&(p, _)| at(p)).collect()
+}
+
 /// Largest jump in `f` along great circles, found by bisecting every step towards its steeper half
 /// until it is about 10 cm long. A continuous field leaves next to nothing at that length.
 pub(super) fn largest_jump(f: impl Fn(Vec3) -> f64 + Sync, circles: u64) -> f64 {

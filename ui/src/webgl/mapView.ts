@@ -23,14 +23,20 @@ export interface ScreenPoint {
   y: number;
 }
 
-/** Position on the screen; `null` where the globe hides the point or it is out of view. */
-export function toScreen(view: MapView, point: LatLon): ScreenPoint | null {
+/** Position on the screen, and whether the point can be seen there. */
+function project(view: MapView, { lat, lon }: LatLon): { at: ScreenPoint; visible: boolean } {
   const aspect = view.widthPx / view.heightPx;
   const { nx, ny, visible } =
     view.viewMode === "2d"
-      ? latLonToScreen2D(point.lat, point.lon, aspect, view.cam2d)
-      : latLonToScreen3D(point.lat, point.lon, aspect, view.cam3d);
-  return visible ? { x: nx * view.widthPx, y: ny * view.heightPx } : null;
+      ? latLonToScreen2D(lat, lon, aspect, view.cam2d)
+      : latLonToScreen3D(lat, lon, aspect, view.cam3d);
+  return { at: { x: nx * view.widthPx, y: ny * view.heightPx }, visible };
+}
+
+/** Position on the screen; `null` where the globe hides the point or it is out of view. */
+export function toScreen(view: MapView, point: LatLon): ScreenPoint | null {
+  const { at, visible } = project(view, point);
+  return visible ? at : null;
 }
 
 /** Point on the globe at a position on the screen; `null` beside the map or the globe. */
@@ -52,12 +58,8 @@ function pxPerLonDeg2D(view: MapView): number {
 /** Screen positions of a path; `null` where the globe hides a point. */
 export function pathOnScreen(view: MapView, { points, middle }: GlobePath): (ScreenPoint | null)[] {
   if (view.viewMode === "3d") return points.map((point) => toScreen(view, point));
-  const aspect = view.widthPx / view.heightPx;
   const pxPerLonDeg = pxPerLonDeg2D(view);
-  const flat = points.map(({ lat, lon }) => {
-    const { nx, ny } = latLonToScreen2D(lat, lon, aspect, view.cam2d);
-    return { x: nx * view.widthPx, y: ny * view.heightPx };
-  });
+  const flat = points.map((point) => project(view, point).at);
   // Follow the path across the edge of the map instead of jumping to its other side.
   const follow = (at: number, previous: number) => {
     const [point, before] = [points[at], points[previous]];
@@ -77,15 +79,17 @@ function visiblePath(path: readonly (ScreenPoint | null)[]): string {
     .join("");
 }
 
+/** The map repeats sideways, and so does everything on it: `path` where each copy shows it. */
+function mapCopies(view: MapView, path: readonly (ScreenPoint | null)[]): (ScreenPoint | null)[][] {
+  const worldPx = 360 * pxPerLonDeg2D(view);
+  return [-worldPx, 0, worldPx].map((shift) => path.map((p) => p && { x: p.x + shift, y: p.y }));
+}
+
 /** SVG path data of a path on the ground, as the map or the globe shows it. */
 export function surfacePath(view: MapView, path: GlobePath): string {
   const onScreen = pathOnScreen(view, path);
   if (view.viewMode === "3d") return visiblePath(onScreen);
-  // The map repeats sideways, and so does everything on it.
-  const worldPx = 360 * pxPerLonDeg2D(view);
-  return [-worldPx, 0, worldPx]
-    .map((shift) => visiblePath(onScreen.map((p) => p && { x: p.x + shift, y: p.y })))
-    .join("");
+  return mapCopies(view, onScreen).map(visiblePath).join("");
 }
 
 const RING_POINTS = 96;
@@ -119,10 +123,9 @@ const LIMB_INSET_DEG = 0.5;
 function onVisibleSide(view: MapView, points: readonly LatLon[]): LatLon[] {
   const aspect = view.widthPx / view.heightPx;
   const facing = screenToLatLon3D(0.5, 0.5, aspect, view.cam3d);
-  const reachDeg = Math.acos(1 / view.cam3d.distance) * (180 / Math.PI);
   // Drawings float slightly above the ground, so they vanish a little before the ground does.
   const visibleDeg = Math.acos(1.025 / view.cam3d.distance) * (180 / Math.PI);
-  const limbDeg = Math.min(reachDeg, visibleDeg) - LIMB_INSET_DEG;
+  const limbDeg = visibleDeg - LIMB_INSET_DEG;
   return points.map((point) => {
     const course = courseTo(facing, point);
     return course.distanceDeg <= limbDeg ? point : destination(facing, course.bearingDeg, limbDeg);
@@ -132,12 +135,8 @@ function onVisibleSide(view: MapView, points: readonly LatLon[]): LatLon[] {
 /** SVG path data of the ground within `radiusDeg` of `center`, to be filled. */
 function surfaceDisc(view: MapView, center: LatLon, radiusDeg: number): string {
   const ring = ringAround(center, radiusDeg, DISC_POINTS);
-  const aspect = view.widthPx / view.heightPx;
   if (view.viewMode === "3d") {
-    const outline = onVisibleSide(view, ring.points).map(({ lat, lon }) => {
-      const { nx, ny } = latLonToScreen3D(lat, lon, aspect, view.cam3d);
-      return { x: nx * view.widthPx, y: ny * view.heightPx };
-    });
+    const outline = onVisibleSide(view, ring.points).map((point) => project(view, point).at);
     return `${visiblePath(outline)}Z`;
   }
   const outline = pathOnScreen(view, ring);
@@ -145,12 +144,10 @@ function surfaceDisc(view: MapView, center: LatLon, radiusDeg: number): string {
   if (first && last && Math.abs(center.lat) + radiusDeg > 90) {
     // Around a pole, the ground goes on to the edge of the map.
     const poleLat = Math.sign(center.lat) * 90;
-    const y = latLonToScreen2D(poleLat, 0, aspect, view.cam2d).ny * view.heightPx;
+    const { y } = project(view, { lat: poleLat, lon: 0 }).at;
     outline.push({ x: last.x, y }, { x: first.x, y });
   }
-  const worldPx = 360 * pxPerLonDeg2D(view);
-  return [-worldPx, 0, worldPx]
-    .map((shift) => outline.map((p) => p && { x: p.x + shift, y: p.y }))
+  return mapCopies(view, outline)
     .filter((copy) => copy.some((p) => p && p.x >= 0) && copy.some((p) => p && p.x <= view.widthPx))
     .map((copy) => `${visiblePath(copy)}Z`)
     .join("");

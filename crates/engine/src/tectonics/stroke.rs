@@ -1,6 +1,6 @@
 //! A painted stroke: the ground within half its width of a line on the globe.
 
-use super::sphere::{Vec3, add_scaled, angle, dot, norm, sub, tangent_towards, unit, walk};
+use super::sphere::{Vec3, angle, dot, nearest_on_chord, norm, sub, tangent_towards, walk};
 
 /// Spacing of the points a stroke is reduced to, relative to its half-width. This also drops the
 /// jitter of the hand that drew it.
@@ -73,7 +73,7 @@ impl Stroke {
                 let dir = tangent_towards(ends[0], ends[1]);
                 let point = walk(ends[0], dir, left);
                 // Carried along, so that it stays level at the point reached.
-                let ahead = unit(add_scaled(ends[1], point, -dot(ends[1], point)));
+                let ahead = tangent_towards(point, ends[1]);
                 let is_at_end = angle(point, ends[1]) < 1.0e-9;
                 return Station {
                     point,
@@ -108,11 +108,9 @@ impl Stroke {
         let mut best = (dot(p, self.line[0]), 0.0);
         for ends in self.line.windows(2) {
             // Pieces are short enough for their chords to stand for them.
-            let along = sub(ends[1], ends[0]);
-            let t = dot(sub(p, ends[0]), along) / dot(along, along).max(1.0e-12);
-            let t = t.clamp(0.0, 1.0);
-            let cos = dot(p, unit(add_scaled(ends[0], along, t)));
-            let length = norm(along);
+            let (closest, t) = nearest_on_chord([ends[0], ends[1]], p);
+            let cos = dot(p, closest);
+            let length = norm(sub(ends[1], ends[0]));
             if cos > best.0 {
                 best = (cos, passed + t * length);
             }

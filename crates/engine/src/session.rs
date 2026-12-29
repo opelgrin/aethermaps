@@ -11,6 +11,7 @@ use crate::climate::{SimConfig, SimObserver, SimProgress};
 use crate::erosion::{ErosionObserver, ErosionProgress, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::params::PlanetParams;
+use crate::tectonics::EditReplay;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 use crate::world_state::{
     ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, SimProgressEvent,
@@ -26,16 +27,19 @@ pub struct WorldSession {
     /// Counts world builds. They are separate from simulations because the open world stays usable
     /// until a build finishes.
     build_generation: AtomicU64,
+    /// Where the last plate preview got to, so that the next one need not start over.
+    plate_replay: Mutex<EditReplay>,
 }
 
 impl WorldSession {
     /// Wraps `world` in a new session.
     #[must_use]
-    pub const fn new(world: WorldState) -> Self {
+    pub fn new(world: WorldState) -> Self {
         Self {
             world: Mutex::new(world),
             sim_generation: AtomicU64::new(0),
             build_generation: AtomicU64::new(0),
+            plate_replay: Mutex::default(),
         }
     }
 
@@ -79,6 +83,15 @@ impl WorldSession {
         self.build_generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Claims the build slot, which supersedes any earlier build.
+    fn begin_build<F>(&self, on_progress: F) -> SessionObserver<'_, F> {
+        SessionObserver {
+            latest: &self.build_generation,
+            generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
+            on_progress,
+        }
+    }
+
     /// Generates a world and replaces the open one with it, superseding any earlier build.
     ///
     /// The open world stays available, and its simulations keep running, until the new one is
@@ -88,11 +101,7 @@ impl WorldSession {
         spec: &NewWorldSpec,
         on_progress: impl FnMut(WorldBuildProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let mut observer = SessionObserver {
-            latest: &self.build_generation,
-            generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
-            on_progress,
-        };
+        let mut observer = self.begin_build(on_progress);
         let built = build_world(spec, &mut observer)?;
         self.with_world(|w| {
             if observer.is_superseded() {
@@ -108,7 +117,16 @@ impl WorldSession {
     /// See [`preview_plates_wire`] for the layout of the returned frame.
     pub fn preview_plates(&self, req: &PlatePreviewRequest) -> Result<Vec<u8>, EngineError> {
         let snapshot = self.with_world(|w| w.plates_snapshot())?;
-        preview_plates_wire(&snapshot, req)
+        let replay_slot = || {
+            self.plate_replay
+                .lock()
+                .map_err(|_| EngineError::SessionPoisoned)
+        };
+        // Taken out while in use, so that a second preview starts over instead of waiting.
+        let mut replay = std::mem::take(&mut *replay_slot()?);
+        let frame = preview_plates_wire(&snapshot, req, &mut replay);
+        *replay_slot()? = replay;
+        frame
     }
 
     /// Edits the plates of the open world and rebuilds its terrain from them in one undo step.
@@ -120,11 +138,7 @@ impl WorldSession {
         req: &PlateEditRequest,
         on_progress: impl FnMut(WorldBuildProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let mut observer = SessionObserver {
-            latest: &self.build_generation,
-            generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
-            on_progress,
-        };
+        let mut observer = self.begin_build(on_progress);
         let snapshot = self.with_world(|w| w.plates_snapshot())?;
         let built = build_from_plates(&snapshot, req, &mut observer)?;
         self.with_world(|w| {

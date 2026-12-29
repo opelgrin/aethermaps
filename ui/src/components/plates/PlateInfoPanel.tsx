@@ -2,6 +2,7 @@ import { memo } from "react";
 
 import type { ContinentGeology, PlateEdit, PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
+import { cssRgb } from "../../lib/colorscales";
 import { BOUNDARY_NAMES, CONTINENT_GEOLOGIES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS } from "../../lib/palette.generated";
 import { boundarySetting, plateName, type BoundaryPiece } from "../../lib/plates";
@@ -14,8 +15,15 @@ export const PLATE_PANEL_WIDTH_PX = 256;
 /** Speeds below this read as "0.0" and are left out (`cm/yr`). */
 const SHOWN_CM_YR = 0.05;
 
-function kindColor(kind: number): string {
-  return `rgb(${(BOUNDARY_COLORS[kind - 1] ?? [0, 0, 0]).join(" ")})`;
+/** Piece of boundary line as the map draws it. */
+function BoundarySwatch({ kind }: { kind: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="h-1 w-5 rounded-full ring-1 ring-backdrop/60"
+      style={{ background: cssRgb(BOUNDARY_COLORS[kind - 1] ?? [0, 0, 0]) }}
+    />
+  );
 }
 
 /** Colour key of the boundary lines; takes the place of the layer legend. */
@@ -28,11 +36,7 @@ export function BoundaryLegend() {
       <span className="font-medium">Plate boundaries</span>
       {BOUNDARY_NAMES.map((name, index) => (
         <span key={name} className="flex items-center gap-2 text-ink-muted">
-          <span
-            aria-hidden="true"
-            className="h-1 w-5 rounded-full ring-1 ring-backdrop/60"
-            style={{ background: kindColor(index + 1) }}
-          />
+          <BoundarySwatch kind={index + 1} />
           {name}
         </span>
       ))}
@@ -42,7 +46,15 @@ export function BoundaryLegend() {
 
 type JoinPlates = (plate: number, other: number) => void;
 
-function BoundaryDetails({ piece, onJoin }: { piece: BoundaryPiece; onJoin: JoinPlates | null }) {
+function BoundaryDetails({
+  piece,
+  editable,
+  onJoin,
+}: {
+  piece: BoundaryPiece;
+  editable: boolean;
+  onJoin: JoinPlates;
+}) {
   const units = useUnitSystem();
   const { name, kind, sinks, description } = boundarySetting(piece.setting);
   const { convergenceCmYr: closing, shearCmYr: sliding } = piece;
@@ -55,11 +67,7 @@ function BoundaryDetails({ piece, onJoin }: { piece: BoundaryPiece; onJoin: Join
   return (
     <div data-testid="boundary-details" className="flex flex-col gap-2">
       <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
-        <span
-          aria-hidden="true"
-          className="h-1 w-5 rounded-full ring-1 ring-backdrop/60"
-          style={{ background: kindColor(kind) }}
-        />
+        <BoundarySwatch kind={kind} />
         {name}
       </div>
       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-ink">
@@ -71,7 +79,7 @@ function BoundaryDetails({ piece, onJoin }: { piece: BoundaryPiece; onJoin: Join
         <div className="font-mono text-[11px] text-ink-muted">{speeds.join(" · ")}</div>
       )}
       <p className="leading-relaxed text-ink-muted">{description}</p>
-      {onJoin && (
+      {editable && (
         <button
           type="button"
           data-testid="join-boundary-btn"
@@ -133,9 +141,9 @@ interface PlateInfoPanelProps {
   boundary: BoundaryPiece | null;
   /** Whether the world is a single plate of ocean floor. */
   isBlank: boolean;
-  /** Joins the plates of the selected boundary; `null` while that is not possible. */
-  onJoin: JoinPlates | null;
-  /** Whether the selected plate can be changed. */
+  /** Joins the plates of the selected boundary. */
+  onJoin: JoinPlates;
+  /** Whether what is selected can be changed. */
   editable: boolean;
   onEdit: (edit: PlateEdit, gesture: string) => void;
   onRemoveContinent: () => void;
@@ -162,7 +170,7 @@ export const PlateInfoPanel = memo(function PlateInfoPanel({
       {painting ? (
         <PaintDetails geology={painting} />
       ) : boundary ? (
-        <BoundaryDetails piece={boundary} onJoin={onJoin} />
+        <BoundaryDetails piece={boundary} editable={editable} onJoin={onJoin} />
       ) : selected ? (
         <PlateDetails plate={selected}>
           {editable && (

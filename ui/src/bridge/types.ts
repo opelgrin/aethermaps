@@ -562,6 +562,8 @@ export interface PlatePreview {
    * and above. */
   segmentClasses: Uint8Array;
   plates: readonly PlateInfo[];
+  /** `PlateInfo.id` of the plate that the next change to add or split one creates. */
+  next_plate_id: number;
   sea_level_crust_km: number;
   ocean_fraction: number;
   /** Share the world started with; `null` if it had no continents. */

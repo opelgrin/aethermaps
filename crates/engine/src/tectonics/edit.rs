@@ -3,26 +3,27 @@
 //! Positions and directions are given on the finished globe, never on a map, so every view edits
 //! plates alike. Edits only touch the [`PlateLayout`]; boundaries and terrain follow from it.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::params::BoundedParam;
 
+use super::OPEN_OCEAN_LEVEL_KM;
 use super::checks::MAX_PLATES;
 use super::continents::ContinentGeology;
 use super::crust::OutlineWarp;
-use super::layout::{Craton, OceanCap, Plate, PlateLayout, fragment_hold};
+use super::layout::{Craton, OceanCap, Plate, PlateLayout, blocks_of, fragment_hold};
 use super::plates::{cm_per_yr_to_rad_per_myr, free_plate_id, velocity_cm_yr};
+use super::replay::EditReplay;
 use super::reshape::{SplitLine, too_many_plates};
 use super::sphere::{
     RADIUS_KM, Rotation, Vec3, add_scaled, cross, dot, from_lat_lon_deg, km_to_rad, lat_lon_deg,
     norm, north_east, unit,
 };
 use super::stroke::Stroke;
-use super::{OPEN_OCEAN_LEVEL_KM, TectonicWorld};
 
-/// Most edits accepted at once.
-const MAX_EDITS: usize = 2_048;
 /// Most points that describe one stroke; the editor sends far fewer.
 const MAX_STROKE_POINTS: usize = 1_024;
 /// Motion of an ocean plate that was just added, typical of today's ocean plates.
@@ -172,7 +173,8 @@ const fn spin_bound(value: f32) -> BoundedParam {
     bound("spin_deg_per_myr", value, -1.0, 1.0)
 }
 
-const fn radius_bound(value: f32) -> BoundedParam {
+/// Reach of an ocean plate (`km`).
+pub(super) const fn radius_bound(value: f32) -> BoundedParam {
     bound("radius_km", value, 300.0, 12_000.0)
 }
 
@@ -368,29 +370,32 @@ impl PlateLayout {
         edits: &[PlateEdit],
         sea_level_crust_km: Option<f64>,
     ) -> Result<Self, EngineError> {
-        if edits.len() > MAX_EDITS {
-            return Err(rejected("too many edits at once"));
-        }
-        let paints = |edit: &PlateEdit| matches!(edit, PlateEdit::PaintContinent { .. });
-        let sea_level_crust_km = sea_level_crust_km.unwrap_or_else(|| {
-            if edits.iter().any(paints) {
-                TectonicWorld::from_layout(self.clone()).sea_level_crust_km()
-            } else {
-                OPEN_OCEAN_LEVEL_KM
-            }
-        });
-        let frame = EditFrame::new(self, sea_level_crust_km);
-        let mut layout = self.clone();
-        for (index, edit) in edits.iter().enumerate() {
+        EditReplay::default().replay(&Arc::new(self.clone()), edits, sea_level_crust_km)
+    }
+
+    /// Applies all of `edits` but the first `done`, which this layout already went through.
+    pub(super) fn apply_from(
+        &mut self,
+        frame: &EditFrame,
+        edits: &[PlateEdit],
+        done: usize,
+    ) -> Result<(), EngineError> {
+        for (index, edit) in edits.iter().enumerate().skip(done) {
             edit.check()
-                .and_then(|()| layout.apply(&frame, edit))
-                .and_then(|()| layout.validate())
+                .and_then(|()| self.apply(frame, edit))
+                .and_then(|()| self.validate())
                 .map_err(|err| EngineError::RejectedEdit {
                     index,
                     source: Box::new(err),
                 })?;
         }
-        Ok(layout)
+        Ok(())
+    }
+
+    /// Identifier that the next plate to be added or split off gets.
+    #[must_use]
+    pub fn next_plate_id(&self) -> u8 {
+        free_plate_id(&self.plates)
     }
 
     /// Position and motion of every plate.
@@ -538,12 +543,7 @@ impl PlateLayout {
         self.plates.push(Plate {
             id: free_plate_id(&self.plates),
             angular_velocity: frame.angular_velocity(anchor, NEW_PLATE_MOTION),
-            ocean_caps: vec![OceanCap {
-                center: frame.warp.coarse(anchor),
-                radius_rad,
-                handle: anchor,
-                cuts: Vec::new(),
-            }],
+            ocean_caps: vec![OceanCap::around(&frame.warp, anchor, radius_rad)],
         });
         self.uncover_handles(frame);
         Ok(())
@@ -569,7 +569,7 @@ impl PlateLayout {
     fn fragment_size(&self, index: usize) -> f64 {
         let fragment = &self.fragments[index];
         let whole = fragment.whole(index);
-        let blocks = self.cratons.iter().filter(|c| c.fragment == whole);
+        let blocks = blocks_of(&self.cratons, whole);
         let share = fragment.part.as_ref().map_or(1.0, |part| part.share);
         share * blocks.map(Craton::size).sum::<f64>()
     }
@@ -594,27 +594,9 @@ impl PlateLayout {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{info, ocean_id, tilted_layout};
     use super::super::{Archetype, TectonicParams, TectonicWorld};
     use super::*;
-
-    fn tilted_layout() -> PlateLayout {
-        PlateLayout::generate(&TectonicParams {
-            globe_tilt_deg: 50.0,
-            globe_tilt_lon_deg: 30.0,
-            ..Archetype::EarthLike.params()
-        })
-        .expect("layout")
-    }
-
-    fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
-        let infos = layout.plate_infos();
-        *infos.iter().find(|p| p.id == id).expect("plate exists")
-    }
-
-    fn ocean_id(layout: &PlateLayout) -> u8 {
-        let ocean = layout.plates.iter().find(|p| !p.ocean_caps.is_empty());
-        ocean.expect("ocean plate").id
-    }
 
     fn assert_near(a: f64, b: f64) {
         assert!((a - b).abs() < 1.0e-6, "{a} is not {b}");

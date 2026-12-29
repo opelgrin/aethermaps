@@ -2,7 +2,8 @@ import { memo } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { Hand, HelpCircle } from "lucide-react";
 
-import type { PlateTool } from "../../hooks/usePlateEditor";
+import { PLATE_TOOL_ORDER } from "../../lib/hotkeys";
+import type { PlateTool } from "../../lib/plates";
 import { RailButton } from "../ToolRail";
 import {
   AddContinentIcon,
@@ -10,6 +11,13 @@ import {
   JoinPlatesIcon,
   SplitPlateIcon,
 } from "../ui/PlateToolIcons";
+
+const TOOL_ICONS = {
+  add: AddPlateIcon,
+  continent: AddContinentIcon,
+  split: SplitPlateIcon,
+  join: JoinPlatesIcon,
+};
 
 interface PlateToolRailProps {
   tool: PlateTool;
@@ -45,50 +53,23 @@ export const PlateToolRail = memo(function PlateToolRail({
         >
           <Hand className="h-4 w-4" />
         </RailButton>
-        <RailButton
-          testId="plate-tool-add"
-          active={tool === "add"}
-          disabled={disabled}
-          label="Add Ocean Plate"
-          hotkey="A"
-          description="Click open ocean to split off a new plate there"
-          onClick={() => onToggleTool("add")}
-        >
-          <AddPlateIcon className="h-4 w-4" />
-        </RailButton>
-        <RailButton
-          testId="plate-tool-continent"
-          active={tool === "continent"}
-          disabled={disabled}
-          label="Paint Continent"
-          hotkey="C"
-          description="Paint where land goes, or click for a round continent. Paint on from its coast to extend it"
-          onClick={() => onToggleTool("continent")}
-        >
-          <AddContinentIcon className="h-4 w-4" />
-        </RailButton>
-        <RailButton
-          testId="plate-tool-split"
-          active={tool === "split"}
-          disabled={disabled}
-          label="Split Plate"
-          hotkey="S"
-          description="Drag a line across a plate to break it in two, continent and all"
-          onClick={() => onToggleTool("split")}
-        >
-          <SplitPlateIcon className="h-4 w-4" />
-        </RailButton>
-        <RailButton
-          testId="plate-tool-join"
-          active={tool === "join"}
-          disabled={disabled}
-          label="Join Plates"
-          hotkey="J"
-          description="Click two neighbouring plates to make them one"
-          onClick={() => onToggleTool("join")}
-        >
-          <JoinPlatesIcon className="h-4 w-4" />
-        </RailButton>
+        {PLATE_TOOL_ORDER.map(({ tool: id, label, hotkey, description }) => {
+          const Icon = TOOL_ICONS[id];
+          return (
+            <RailButton
+              key={id}
+              testId={`plate-tool-${id}`}
+              active={tool === id}
+              disabled={disabled}
+              label={label}
+              hotkey={hotkey}
+              description={description}
+              onClick={() => onToggleTool(id)}
+            >
+              <Icon className="h-4 w-4" />
+            </RailButton>
+          );
+        })}
         <div className="my-1 h-px w-5 bg-line" />
         <RailButton
           testId="shortcuts-help-btn"

@@ -9,7 +9,7 @@ use crate::noise::SphericalNoise;
 use super::layout::Craton;
 use super::params::TectonicParams;
 use super::random::{Fractal, NO_BAND_LIMIT_RAD, salts};
-use super::sphere::{Vec3, add_scaled, angle, dot, km_to_rad, sub, unit};
+use super::sphere::{Vec3, add_scaled, angle, dot, km_to_rad, nearest_on_chord, sub, unit};
 
 /// Octaves below this index bend plate boundaries and coasts alike and belong to the layout;
 /// the rest only roughen coastlines and belong to the detail seed.
@@ -104,10 +104,8 @@ fn displace(at: Vec3, base: Vec3, noise: impl Fn(Vec3) -> f64) -> Vec3 {
 /// Signed distance (`rad`) from a craton's rim, negative inside.
 #[inline]
 pub(super) fn rim_distance(craton: &Craton, q: Vec3) -> f64 {
-    let [a, b] = craton.spine;
-    let along = sub(b, a);
-    let t = dot(sub(q, a), along) / dot(along, along).max(1.0e-12);
-    angle(q, unit(add_scaled(a, along, t.clamp(0.0, 1.0)))) - craton.radius_rad
+    let (closest, _) = nearest_on_chord(craton.spine, q);
+    angle(q, closest) - craton.radius_rad
 }
 
 /// Distance beyond which `(-distance / Union::WELD_RAD).exp()` is below `1e-18` (negligible in `f64`).

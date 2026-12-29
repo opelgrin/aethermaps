@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef } from "react";
 
 import type { PlateInfo } from "../../bridge";
+import { cssRgb } from "../../lib/colorscales";
 import {
   arrowLengthDeg,
   arrowScale,
@@ -98,8 +99,6 @@ function headPoints(tip: ScreenPoint, before: ScreenPoint, size: number): string
     `${tip.x + length * Math.cos(angle + turn)},${tip.y + length * Math.sin(angle + turn)}`;
   return [corner(0, size), corner(2.45, size), corner(-2.45, size)].join(" ");
 }
-
-const cssColor = (id: number) => `rgb(${plateColor(id).join(" ")})`;
 
 /**
  * Handles of the plates being edited, drawn above the map. Positions are always converted to and
@@ -267,7 +266,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
               )}
               <circle
                 r={HANDLE_RADIUS_PX}
-                fill={cssColor(info.id)}
+                fill={cssRgb(plateColor(info.id))}
                 stroke={isSelected ? "#fff" : "#000"}
                 strokeOpacity={isSelected ? 1 : 0.6}
                 strokeWidth={isSelected ? 2 : 1.5}

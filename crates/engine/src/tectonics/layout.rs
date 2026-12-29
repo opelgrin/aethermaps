@@ -72,7 +72,7 @@ impl Craton {
 }
 
 /// Block centered on `center` whose long axis points along unit tangent `dir`.
-pub(super) fn block(center: Vec3, dir: Vec3, half_length_rad: f64, radius_rad: f64) -> Craton {
+fn block(center: Vec3, dir: Vec3, half_length_rad: f64, radius_rad: f64) -> Craton {
     Craton {
         spine: [half_length_rad, -half_length_rad].map(|d| walk(center, dir, d)),
         radius_rad,
@@ -193,6 +193,18 @@ pub struct OceanCap {
     pub cuts: Vec<[f64; 3]>,
 }
 
+impl OceanCap {
+    /// Uncut patch around the point it is held by.
+    pub(super) fn around(warp: &OutlineWarp, handle: Vec3, radius_rad: f64) -> Self {
+        Self {
+            center: warp.coarse(handle),
+            radius_rad,
+            handle,
+            cuts: Vec::new(),
+        }
+    }
+}
+
 /// Mantle hotspot, fixed while plates move over it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Hotspot {
@@ -246,24 +258,34 @@ impl WorldPlates {
     }
 }
 
+/// Blocks of one fragment.
+pub(super) fn blocks_of(
+    cratons: &[Craton],
+    fragment: usize,
+) -> impl Iterator<Item = &Craton> + Clone {
+    cratons.iter().filter(move |c| c.fragment == fragment)
+}
+
 /// Point in the crust of a fragment to hold it by, in the assembled frame and before outline
 /// irregularity: its middle or, if a painted continent bends around open sea there, the nearest
 /// block.
 pub(super) fn fragment_hold(cratons: &[Craton], fragment: usize) -> Vec3 {
     let middle = fragment_center(cratons, fragment);
-    let own = || cratons.iter().filter(|c| c.fragment == fragment);
-    if own().any(|c| !c.standalone || rim_distance(c, middle) < -0.3 * c.radius_rad) {
+    let own = blocks_of(cratons, fragment);
+    if own
+        .clone()
+        .any(|c| !c.standalone || rim_distance(c, middle) < -0.3 * c.radius_rad)
+    {
         return middle;
     }
-    own()
-        .map(Craton::center)
+    own.map(Craton::center)
         .min_by(|&a, &b| angle(a, middle).total_cmp(&angle(b, middle)))
         .unwrap_or(middle)
 }
 
 /// Middle of a fragment's blocks in the assembled frame, before outline irregularity.
 pub(super) fn fragment_center(cratons: &[Craton], fragment: usize) -> Vec3 {
-    let own = cratons.iter().filter(|c| c.fragment == fragment);
+    let own = blocks_of(cratons, fragment);
     unit(own.fold([0.0; 3], |acc, c| {
         add_scaled(acc, c.center(), c.radius_rad.max(LEAST_WEIGHT_RAD))
     }))

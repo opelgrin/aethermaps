@@ -6,7 +6,7 @@ use crate::math::smoothstep;
 
 use super::crust::{AssembledCrust, OutlineWarp};
 use super::drift::MovedFragment;
-use super::layout::{Fragment, OceanCap, Plate, PlateLayout, fragment_center};
+use super::layout::{Fragment, OceanCap, Plate, PlateLayout, blocks_of, fragment_center};
 use super::params::TectonicParams;
 use super::random::{Rng, streams};
 use super::sphere::{
@@ -154,7 +154,7 @@ impl PlateMap {
             .enumerate()
             .map(|(i, f)| {
                 let whole = f.whole(i);
-                let own = || crust.cratons.iter().filter(|c| c.fragment == whole);
+                let own = || blocks_of(&crust.cratons, whole);
                 let center = fragment_center(&crust.cratons, whole);
                 let reach = own()
                     .flat_map(|c| c.spine.map(|end| angle(center, end) + c.radius_rad))

@@ -35,6 +35,17 @@ export function wrapLonDeg(lonDeg: number): number {
   return shifted >= 180 ? -180 : shifted;
 }
 
+/** Index of the raster cell that holds a point, in a grid of `width` by `height` cells. */
+export function cellIndexAt(
+  width: number,
+  height: number,
+  { lat, lon }: { lat: number; lon: number },
+): number {
+  const x = Math.min(width - 1, Math.floor(((wrapLonDeg(lon) + 180) / 360) * width));
+  const y = Math.max(0, Math.min(height - 1, Math.floor(((90 - lat) / 180) * height)));
+  return y * width + x;
+}
+
 export function clampLatDeg(latDeg: number, limit = 89.999): number {
   return Math.max(-limit, Math.min(limit, latDeg));
 }

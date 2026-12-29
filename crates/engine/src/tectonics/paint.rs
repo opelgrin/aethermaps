@@ -15,7 +15,7 @@ use super::continents::ContinentGeology;
 use super::edit::{EditFrame, rejected};
 use super::land_fit::Sections;
 use super::layout::{
-    Craton, Fragment, PlateLayout, Suture, Warping, drowned_margin_rad, join_neighbours,
+    Craton, Fragment, PlateLayout, Suture, Warping, blocks_of, drowned_margin_rad, join_neighbours,
     scatter_warpings,
 };
 use super::plates::PlateMap;
@@ -294,7 +294,7 @@ impl PlateLayout {
         };
         let extended = extends.and_then(|index| {
             let added = lay_out(self.fragments[index].rotation, &mut rng);
-            let blocks = self.cratons.iter().filter(|c| c.fragment == index).count();
+            let blocks = blocks_of(&self.cratons, index).count();
             (blocks + added.cratons.len() <= MAX_BLOCKS).then_some((index, added))
         });
         let mut painted = self.clone();
@@ -360,7 +360,7 @@ impl PlateLayout {
         if let Some((_, i, plate)) = touched {
             // Parts of a split continent share their blocks, so new ones would show up in each.
             let is_whole = self.fragments[i].part.is_none();
-            let mut blocks = self.cratons.iter().filter(|c| c.fragment == i);
+            let mut blocks = blocks_of(&self.cratons, i);
             return Destination {
                 plate,
                 extends: (is_whole && blocks.any(|c| c.standalone)).then_some(i),
@@ -383,7 +383,8 @@ mod tests {
     use rayon::prelude::*;
 
     use super::super::sphere::{angle, cells_near, from_lat_lon_deg};
-    use super::super::{Archetype, PlateEdit, PlateInfo, TectonicParams, TectonicWorld};
+    use super::super::tests::{edited, info};
+    use super::super::{Archetype, PlateEdit, TectonicParams, TectonicWorld};
     use super::*;
 
     type Line = Vec<[f64; 2]>;
@@ -398,17 +399,6 @@ mod tests {
 
     fn plains(line: &[[f64; 2]], width_km: f64) -> PlateEdit {
         paint(line, width_km, ContinentGeology::Plains)
-    }
-
-    fn edited(layout: &PlateLayout, edits: &[PlateEdit]) -> PlateLayout {
-        let edited = layout.edited(edits).expect("valid edits");
-        edited.validate().expect("valid layout");
-        edited
-    }
-
-    fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
-        let infos = layout.plate_infos();
-        *infos.iter().find(|p| p.id == id).expect("plate exists")
     }
 
     /// Part of a circle around a point on the equator.
@@ -545,9 +535,7 @@ mod tests {
         let extension = plains(&[[0.0, 60.0], [30.0, 60.0]], 1_500.0);
         let extended = edited(&both, &[extension]);
         assert_eq!(info(&extended, 0).continents, 2);
-        let blocks = |layout: &PlateLayout, i: usize| {
-            layout.cratons.iter().filter(|c| c.fragment == i).count()
-        };
+        let blocks = |layout: &PlateLayout, i: usize| blocks_of(&layout.cratons, i).count();
         assert_eq!(blocks(&extended, 0), blocks(&both, 0));
         assert!(blocks(&extended, 1) > blocks(&both, 1));
     }

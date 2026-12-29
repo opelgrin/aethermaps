@@ -48,6 +48,10 @@ impl PlateLayout {
     pub(super) fn uncover_handles(&mut self, frame: &EditFrame) {
         /// Open water that keeps a handle clear of other plates.
         const CLEAR_RAD: f64 = km_to_rad(1_500.0);
+        let mut caps = self.plates.iter().flat_map(|p| &p.ocean_caps);
+        if !caps.any(OceanCap::reaches_around_globe) {
+            return;
+        }
         let map = PlateMap::of(self);
         let added = self.plates.len() - 1;
         for (index, plate) in self.plates.iter_mut().enumerate() {
@@ -80,8 +84,8 @@ impl PlateLayout {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::sphere::from_lat_lon_deg;
-    use super::super::tests::{FINE, MAX_JUMP_KM, largest_jump};
-    use super::super::{ContinentGeology, PlateEdit, PlateInfo, PlateMotion, TectonicWorld};
+    use super::super::tests::{FINE, MAX_JUMP_KM, info, largest_jump};
+    use super::super::{ContinentGeology, PlateEdit, PlateMotion, TectonicWorld};
     use super::*;
 
     const WIDTH: usize = 512;
@@ -93,11 +97,6 @@ pub(super) mod tests {
         let read: PlateLayout = serde_json::from_str(&text).expect("reads back");
         assert_eq!(read, edited, "files keep the layout");
         edited
-    }
-
-    fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
-        let infos = layout.plate_infos();
-        *infos.iter().find(|p| p.id == id).expect("plate exists")
     }
 
     const fn add_plate(lat_deg: f64, lon_deg: f64, radius_km: f64) -> PlateEdit {

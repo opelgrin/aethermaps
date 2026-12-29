@@ -44,6 +44,7 @@ const PREVIEW: PlatePreview = {
   sea_level_crust_km: 30,
   ocean_fraction: 0.7,
   original_ocean_fraction: 0.7,
+  next_plate_id: 0,
   sculpted: false,
 };
 

@@ -1,6 +1,6 @@
 import type { PlatePreview } from "../bridge";
 import { PLATE_SEGMENT_CLASSES, PLATE_SEGMENT_FLOATS } from "../bridge";
-import { boundarySetting, plateColor, type PlatePair } from "../lib/plates";
+import { boundarySetting, isBetween, plateColor, type PlatePair } from "../lib/plates";
 import {
   BOUNDARY_COLORS,
   PLATE_SEA_RGB,
@@ -76,10 +76,7 @@ export function buildBoundaryGeometry(
         i * PLATE_SEGMENT_CLASSES,
         (i + 1) * PLATE_SEGMENT_CLASSES,
       );
-      const isSelected =
-        selected !== null &&
-        Math.min(lower, upper) === Math.min(...selected) &&
-        Math.max(lower, upper) === Math.max(...selected);
+      const isSelected = selected !== null && isBetween(selected, lower, upper);
       const color =
         halfWidthDeg === EDGE_DEG ? edge : (colors[boundarySetting(setting).kind - 1] ?? edge);
       const width = halfWidthDeg * (isSelected ? SELECTED_SCALE : 1);

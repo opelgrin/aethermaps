@@ -1,19 +1,18 @@
 //! What painted continents are made of (see [`super::paint`]), and removing any continent.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 
-use super::edit::{EditFrame, rejected};
-use super::layout::{Fragment, LAYOUT_MESH_N, OceanCap, PlateLayout};
+use super::edit::{EditFrame, radius_bound, rejected};
+use super::layout::{Fragment, LAYOUT_MESH_N, OceanCap, PlateLayout, blocks_of};
 use super::plates::PlateMap;
 use super::sphere::{SphereMesh, Vec3, add_scaled, km_to_rad, unit};
 
 /// How far outside its layout-scale outline a continent still counts as pointed at: coastline detail
 /// shifts coasts by about this much.
 const POINTING_SLACK_RAD: f64 = km_to_rad(150.0);
-/// Reach of the ocean floor left behind by a plate's last continent, as edits allow it.
-const LEFT_FLOOR_RAD: [f64; 2] = [km_to_rad(300.0), km_to_rad(12_000.0)];
 
 /// What the crust of a painted continent is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -125,14 +124,13 @@ impl PlateLayout {
     /// another continent. A continent the user added has none: what it covers was there before.
     fn slivers_merged_with(&self, frame: &EditFrame, map: &PlateMap, index: usize) -> Vec<usize> {
         let whole = self.fragments[index].whole(index);
-        let blocks = |fragment: usize| self.cratons.iter().filter(move |c| c.fragment == fragment);
-        if blocks(whole).any(|c| c.standalone) {
+        if blocks_of(&self.cratons, whole).any(|c| c.standalone) {
             return Vec::new();
         }
         let meets = |sliver: usize, continent: usize| {
-            blocks(sliver).any(|block| {
+            blocks_of(&self.cratons, sliver).any(|block| {
                 let [a, b] = block.spine;
-                [a, unit(add_scaled(a, b, 1.0)), b].into_iter().any(|end| {
+                [a, block.center(), b].into_iter().any(|end| {
                     let today = self.fragments[sliver]
                         .rotation
                         .apply(frame.warp.uncoarse(end));
@@ -155,8 +153,12 @@ impl PlateLayout {
     /// Patch of ocean floor about as large as plate `index` and in the same place.
     fn floor_of(&self, frame: &EditFrame, map: &PlateMap, index: usize) -> OceanCap {
         let cells = SphereMesh::new(LAYOUT_MESH_N).cells();
-        let own = cells.iter().filter(|&&(p, _)| map.plate_at(p) == index);
-        let (area, sum) = own.fold((0.0, [0.0; 3]), |(area, sum), &(p, w)| {
+        let own: Vec<(Vec3, f64)> = cells
+            .into_par_iter()
+            .filter(|&(p, _)| map.plate_at(p) == index)
+            .collect();
+        // Summed in order, so that the result does not depend on how the work was shared out.
+        let (area, sum) = own.iter().fold((0.0, [0.0; 3]), |(area, sum), &(p, w)| {
             (area + w, add_scaled(sum, p, w))
         });
         let handle = if area > 0.0 {
@@ -166,12 +168,9 @@ impl PlateLayout {
         };
         // A cap of radius `r` covers `(1 - cos r) / 2` of the sphere.
         let radius_rad = (1.0 - 2.0 * area).clamp(-1.0, 1.0).acos();
-        OceanCap {
-            center: frame.warp.coarse(handle),
-            radius_rad: radius_rad.clamp(LEFT_FLOOR_RAD[0], LEFT_FLOOR_RAD[1]),
-            handle,
-            cuts: Vec::new(),
-        }
+        let allowed = radius_bound(0.0);
+        let [least, most] = [allowed.min, allowed.max].map(|km| km_to_rad(f64::from(km)));
+        OceanCap::around(&frame.warp, handle, radius_rad.clamp(least, most))
     }
 
     /// Forgets removed fragments that shape nothing else. The blocks of a generated continent stay,
@@ -198,38 +197,24 @@ impl PlateLayout {
         for warping in &mut self.warpings {
             warping.fragment = shifted(warping.fragment);
         }
-        let mut kept = 0;
-        let new_places: Vec<Option<usize>> = self
-            .cratons
-            .iter()
-            .map(|c| {
-                (c.fragment != index).then(|| {
-                    kept += 1;
-                    kept - 1
-                })
-            })
-            .collect();
+        let cratons = &self.cratons;
+        self.sutures
+            .retain(|s| s.cratons.iter().all(|&c| cratons[c].fragment != index));
+        for craton in self.sutures.iter_mut().flat_map(|s| &mut s.cratons) {
+            *craton -= blocks_of(&cratons[..*craton], index).count();
+        }
         self.cratons.retain(|c| c.fragment != index);
         for craton in &mut self.cratons {
             craton.fragment = shifted(craton.fragment);
         }
-        self.sutures.retain_mut(|s| {
-            let [a, b] = s.cratons.map(|c| new_places[c]);
-            let places = a.zip(b);
-            if let Some((a, b)) = places {
-                s.cratons = [a, b];
-            }
-            places.is_some()
-        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rayon::prelude::*;
-
     use super::super::provinces::CrustColumn;
     use super::super::sphere::{angle, cross, from_lat_lon_deg, lat_lon_deg, walk};
+    use super::super::tests::{crust_km, edited, info, tilted_layout as layout};
     use super::super::{
         Archetype, LayoutMaps, PlateEdit, PlateInfo, Province, TectonicParams, TectonicWorld,
         crust_column,
@@ -238,26 +223,6 @@ mod tests {
 
     const EARTH_AREA_KM2: f64 = 5.1e8;
     const RADIUS_KM: f64 = 1_500.0;
-
-    fn layout() -> PlateLayout {
-        PlateLayout::generate(&TectonicParams {
-            globe_tilt_deg: 50.0,
-            globe_tilt_lon_deg: 30.0,
-            ..Archetype::EarthLike.params()
-        })
-        .expect("layout")
-    }
-
-    fn edited(layout: &PlateLayout, edits: &[PlateEdit]) -> PlateLayout {
-        let edited = layout.edited(edits).expect("valid edit");
-        edited.validate().expect("valid layout");
-        edited
-    }
-
-    fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
-        let infos = layout.plate_infos();
-        *infos.iter().find(|p| p.id == id).expect("plate exists")
-    }
 
     /// An ocean plate, whose handle lies in open water.
     fn ocean(layout: &PlateLayout) -> PlateInfo {
@@ -282,14 +247,6 @@ mod tests {
             lat_deg: at.lat_deg,
             lon_deg: at.lon_deg,
         }
-    }
-
-    /// Thickness of the continents (`km`), before plate boundaries act on them.
-    fn crust_km(layout: &PlateLayout) -> Vec<f64> {
-        let (map, column) = (PlateMap::of(layout), CrustColumn::new(layout));
-        let at = |p| crust_column(layout, &map, &column, p, 0.0, 0.03).thickness_km;
-        let cells = SphereMesh::new(LAYOUT_MESH_N).cells();
-        cells.par_iter().map(|&(p, _)| at(p)).collect()
     }
 
     /// The land within reach of an added continent.

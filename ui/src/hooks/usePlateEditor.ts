@@ -25,12 +25,10 @@ import {
   type LandStroke,
   type PlatePair,
   type PlateStep,
+  type PlateTool,
 } from "../lib/plates";
 import type { LatLon } from "../lib/globe";
 import { CONTINENT_GEOLOGIES, DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
-
-/** What a click or drag on the map does. */
-export type PlateTool = "select" | "add" | "continent" | "split" | "join" | "remove_continent";
 
 /** Grid of the live preview: the largest the engine offers, still about ten a second. */
 const PREVIEW_WIDTH = 512;
@@ -102,12 +100,14 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
       ? { edits }
       : { edits, sea_level_crust_km: startSeaLevelKm };
   }, [active, keepOceanShare, startSeaLevelKm, steps]);
+  // On its own, so that another geology only asks for a preview while a stroke shows it.
+  const draft = useMemo(() => (stroke ? paintEdit(stroke, geology) : null), [geology, stroke]);
   /** The same, with the stroke being painted. */
   const wanted = useMemo<Wanted | null>(() => {
     if (!request) return null;
-    const edits = stroke ? [...request.edits, paintEdit(stroke, geology)] : request.edits;
-    return { ...request, edits, isDraft: stroke !== null };
-  }, [geology, request, stroke]);
+    const edits = draft ? [...request.edits, draft] : request.edits;
+    return { ...request, edits, isDraft: draft !== null };
+  }, [draft, request]);
 
   // One preview runs at a time; when it is done, the latest request follows and older ones are skipped.
   const wantedRef = useRef<Wanted | null>(null);
@@ -237,14 +237,6 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setBoundaryPick(null);
   }, []);
 
-  /** Selects the plate that the next change creates: the engine hands out the lowest free number. */
-  const selectNewPlate = useCallback(() => {
-    const used = new Set(plates.map((plate) => plate.id));
-    let id = 0;
-    while (used.has(id)) id++;
-    selectPlate(id);
-  }, [plates, selectPlate]);
-
   const joinPlates = useCallback(
     (plate: number, other: number) => {
       if (!preview || plate === other) return;
@@ -283,10 +275,10 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         to_lon_deg: to.lon,
       };
       apply(split, newGesture());
-      selectNewPlate();
+      selectPlate(preview.next_plate_id);
       setTool("select");
     },
-    [apply, preview, selectNewPlate],
+    [apply, preview, selectPlate],
   );
   const cutLine = useMemo(
     () => (preview && drawnLine ? splitLine(preview, ...drawnLine) : null),
@@ -342,7 +334,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
           radius_km: DEFAULT_PLATE_EDIT.radius_km,
         };
         apply(added, newGesture());
-        selectNewPlate();
+        selectPlate(preview.next_plate_id);
         return;
       }
       if (tool === "continent") {
@@ -377,7 +369,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         pickPlate(under.id);
       }
     },
-    [apply, onShowToast, paintLand, pickPlate, preview, selectNewPlate, selected, tool],
+    [apply, onShowToast, paintLand, pickPlate, preview, selectPlate, selected, tool],
   );
 
   /** Takes up a tool, or puts it down if it is already in use. */

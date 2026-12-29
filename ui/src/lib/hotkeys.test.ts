@@ -45,16 +45,11 @@ describe("creative studio hotkey dispatcher", () => {
       dispatchHotkey(new KeyboardEvent("keydown", { key }), h);
     expect(press("t", makeHandlers())).toBe(false);
     for (const key of ["a", "c", "s", "j"]) expect(press(key, makeHandlers())).toBe(false);
-    const tools = {
-      addOceanPlate: vi.fn(),
-      paintContinent: vi.fn(),
-      splitPlate: vi.fn(),
-      joinPlates: vi.fn(),
-    };
-    const h = { ...makeHandlers(), editPlates: vi.fn(), ...tools };
+    const selectPlateTool = vi.fn();
+    const h = { ...makeHandlers(), editPlates: vi.fn(), selectPlateTool };
     for (const key of ["t", "a", "c", "s", "j"]) expect(press(key, h)).toBe(true);
     expect(h.editPlates).toHaveBeenCalledTimes(1);
-    for (const tool of Object.values(tools)) expect(tool).toHaveBeenCalledTimes(1);
+    expect(selectPlateTool.mock.calls).toEqual([["add"], ["continent"], ["split"], ["join"]]);
   });
 
   it("takes a tool up once while its key is held, but keeps resizing", () => {

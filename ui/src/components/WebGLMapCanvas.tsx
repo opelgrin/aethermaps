@@ -13,6 +13,7 @@ import { mapResolution, type RenderPreferences } from "../lib/renderQuality";
 import { useMapInteraction } from "../hooks/useMapInteraction";
 import type { ResolvedTheme } from "../lib/theme";
 import {
+  cellIndexAt,
   clampDistance3D,
   clampLatDeg,
   clampZoom2D,
@@ -21,7 +22,6 @@ import {
   latLonToScreen2D,
   latLonToScreen3D,
   screenToLatLon2D,
-  screenToLatLon3D,
   worldHalfSpan2D,
   wrapLonDeg,
   zoomFromDistance3D,
@@ -34,6 +34,7 @@ import type { LayerShaderParams } from "../webgl/luts";
 import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
 import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
 import { clampTextureDims } from "../webgl/textureScale";
+import { fromScreen } from "../webgl/mapView";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
 import type {
   Camera2D,
@@ -666,39 +667,15 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       if (rect.width <= 0 || rect.height <= 0) {
         return null;
       }
-      const nx = (clientX - rect.left) / rect.width;
-      const ny = (clientY - rect.top) / rect.height;
-      const aspect = rect.width / rect.height;
-
-      let lat: number;
-      let lon: number;
-      if (viewMode === "2d") {
-        const hit = screenToLatLon2D(nx, ny, aspect, cam2d);
-        if (!hit.inside) return null;
-        lat = hit.lat;
-        lon = hit.lon;
-      } else {
-        const hit = screenToLatLon3D(nx, ny, aspect, cam3d);
-        if (!hit.hit) return null;
-        lat = hit.lat;
-        lon = hit.lon;
-      }
-
-      const u = (wrapLonDeg(lon) + 180) / 360;
-      const v = Math.max(0, Math.min(0.999999, (90 - lat) / 180));
-
-      const dx = Math.max(0, Math.min(dataWidth - 1, Math.floor(u * dataWidth)));
-      const dy = Math.max(0, Math.min(dataHeight - 1, Math.floor(v * dataHeight)));
-      const value = dataView[dy * dataWidth + dx] ?? 0;
-
-      let elevationM: number | null = null;
-      if (elevView && editWidth > 0 && editHeight > 0) {
-        const ex = Math.max(0, Math.min(editWidth - 1, Math.floor(u * editWidth)));
-        const ey = Math.max(0, Math.min(editHeight - 1, Math.floor(v * editHeight)));
-        elevationM = elevView[ey * editWidth + ex] ?? null;
-      }
-
-      return { lat, lon, value, elevationM };
+      const view = { viewMode, widthPx: rect.width, heightPx: rect.height, cam2d, cam3d };
+      const point = fromScreen(view, { x: clientX - rect.left, y: clientY - rect.top });
+      if (!point) return null;
+      const value = dataView[cellIndexAt(dataWidth, dataHeight, point)] ?? 0;
+      const elevationM =
+        elevView && editWidth > 0 && editHeight > 0
+          ? (elevView[cellIndexAt(editWidth, editHeight, point)] ?? null)
+          : null;
+      return { ...point, value, elevationM };
     },
     [cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
   );
@@ -751,85 +728,104 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     }
   };
 
-  const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
-      const pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      // What is being drawn shows its own outline.
-      const drawing = dragRef.current?.mode === "line";
-      const isOnGround = brushRingRef.current?.follow(drawing ? null : pointer) ?? true;
-      // The ring stands in for the cursor, but only where there is ground to draw it on.
-      const besideGround = drawing || dragRef.current?.mode === "brush" ? "crosshair" : "grab";
-      event.currentTarget.style.cursor =
-        isOnGround || dragRef.current?.mode === "pan" ? "" : besideGround;
+  /** Places the brush ring and picks the cursor that goes with it. */
+  const followPointer = (event: React.PointerEvent<HTMLCanvasElement>, rect: DOMRect) => {
+    const pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const mode = dragRef.current?.mode;
+    // What is being drawn shows its own outline.
+    const isOnGround = brushRingRef.current?.follow(mode === "line" ? null : pointer) ?? true;
+    // The ring stands in for the cursor, but only where there is ground to draw it on.
+    const besideGround = mode === "line" || mode === "brush" ? "crosshair" : "grab";
+    event.currentTarget.style.cursor = isOnGround || mode === "pan" ? "" : besideGround;
+  };
 
-      const drag = dragRef.current;
-      if (drag && drag.pointerId === event.pointerId) {
-        const dx = event.clientX - drag.lastX;
-        const dy = event.clientY - drag.lastY;
-        drag.lastX = event.clientX;
-        drag.lastY = event.clientY;
-        drag.movedPx += Math.hypot(dx, dy);
-        if (drag.movedPx > 0) startDrag();
-
-        if (drag.mode === "brush" && onBrushStamp) {
-          // Distance on the ground keeps a stroke even, also near the poles and the globe's edge.
-          const minStepDeg = Math.max(
-            STAMP_STEP * brushRadiusDeg,
-            MIN_STAMP_STEP_PX *
-              degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d),
-          );
-          // A fast drag skips ground between two pointer events, so look at what lies between.
-          const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / MIN_STAMP_STEP_PX));
-          for (let i = 1; i <= steps; i++) {
-            const back = 1 - i / steps;
-            const sample = sampleAtClientPos(event.clientX - dx * back, event.clientY - dy * back);
-            if (!sample) continue;
-            const { lastStamp } = drag;
-            if (lastStamp && courseTo(lastStamp, sample).distanceDeg < minStepDeg) continue;
-            drag.lastStamp = sample;
-            onBrushStamp({
-              lat: sample.lat,
-              lon: sample.lon,
-              strokeId: drag.strokeId,
-              flattenAnchorM: drag.flattenAnchorM,
-            });
-          }
-        } else if (drag.mode === "line" && drag.line && drag.movedPx >= CLICK_SLOP_PX) {
-          // Beyond the edge of the globe the line stays where it left it.
-          const end = sampleAtClientPos(event.clientX, event.clientY);
-          if (end) {
-            drag.line = [drag.line[0], end];
-            plateView?.onDraw?.(...drag.line, "drawing");
-          }
-        } else if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
-          const aspect = rect.width / rect.height;
-          if (viewMode === "2d") {
-            setCam2d((prev) => {
-              const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
-              const dLon = (-dx / rect.width) * (2 * halfLonDeg);
-              const dLat = (dy / rect.height) * (2 * halfLatDeg);
-              return {
-                ...prev,
-                centerLon: wrapLonDeg(prev.centerLon + dLon),
-                centerLat: clampLatDeg(prev.centerLat + dLat, 85),
-              };
-            });
-          } else {
-            setCam3d((prev) => {
-              const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
-              return {
-                ...prev,
-                yaw: prev.yaw - dx * sensitivity,
-                pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
-              };
-            });
-          }
-        }
-      }
+  /** Stamps the brush along the last `dx` and `dy` pixels of a stroke. */
+  const stampAlong = (
+    drag: DragState,
+    event: React.PointerEvent<HTMLCanvasElement>,
+    dx: number,
+    dy: number,
+  ) => {
+    if (!onBrushStamp) return;
+    // Distance on the ground keeps a stroke even, also near the poles and the globe's edge.
+    const minStepDeg = Math.max(
+      STAMP_STEP * brushRadiusDeg,
+      MIN_STAMP_STEP_PX * degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d),
+    );
+    // A fast drag skips ground between two pointer events, so look at what lies between.
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / MIN_STAMP_STEP_PX));
+    for (let i = 1; i <= steps; i++) {
+      const back = 1 - i / steps;
+      const sample = sampleAtClientPos(event.clientX - dx * back, event.clientY - dy * back);
+      if (!sample) continue;
+      const { lastStamp } = drag;
+      if (lastStamp && courseTo(lastStamp, sample).distanceDeg < minStepDeg) continue;
+      drag.lastStamp = sample;
+      onBrushStamp({
+        lat: sample.lat,
+        lon: sample.lon,
+        strokeId: drag.strokeId,
+        flattenAnchorM: drag.flattenAnchorM,
+      });
     }
+  };
 
+  const extendLine = (drag: DragState, event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!drag.line || drag.movedPx < CLICK_SLOP_PX) return;
+    // Beyond the edge of the globe the line stays where it left it.
+    const end = sampleAtClientPos(event.clientX, event.clientY);
+    if (!end) return;
+    drag.line = [drag.line[0], end];
+    plateView?.onDraw?.(...drag.line, "drawing");
+  };
+
+  const panBy = (rect: DOMRect, dx: number, dy: number) => {
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (viewMode === "2d") {
+      const aspect = rect.width / rect.height;
+      setCam2d((prev) => {
+        const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
+        const dLon = (-dx / rect.width) * (2 * halfLonDeg);
+        const dLat = (dy / rect.height) * (2 * halfLatDeg);
+        return {
+          ...prev,
+          centerLon: wrapLonDeg(prev.centerLon + dLon),
+          centerLat: clampLatDeg(prev.centerLat + dLat, 85),
+        };
+      });
+    } else {
+      setCam3d((prev) => {
+        const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
+        return {
+          ...prev,
+          yaw: prev.yaw - dx * sensitivity,
+          pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
+        };
+      });
+    }
+  };
+
+  const continueDrag = (event: React.PointerEvent<HTMLCanvasElement>, rect: DOMRect) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.lastX;
+    const dy = event.clientY - drag.lastY;
+    drag.lastX = event.clientX;
+    drag.lastY = event.clientY;
+    drag.movedPx += Math.hypot(dx, dy);
+    if (drag.movedPx > 0) startDrag();
+
+    if (drag.mode === "brush") stampAlong(drag, event, dx, dy);
+    else if (drag.mode === "line") extendLine(drag, event);
+    else panBy(rect, dx, dy);
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = canvasRectRef.current ?? canvasRef.current?.getBoundingClientRect();
+    if (rect) {
+      followPointer(event, rect);
+      continueDrag(event, rect);
+    }
     onHover(sampleAtClientPos(event.clientX, event.clientY));
   };
 

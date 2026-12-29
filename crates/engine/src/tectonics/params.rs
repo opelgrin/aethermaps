@@ -57,8 +57,6 @@ impl Default for TectonicParams {
 impl TectonicParams {
     /// Largest supported [`Self::craton_count`].
     pub(super) const MAX_CRATONS: u32 = 28;
-    const MIN_OCEAN_FRACTION: f32 = 0.40;
-    const MAX_OCEAN_FRACTION: f32 = 0.92;
 
     /// Rotation from the frame plates are generated in to the finished globe.
     pub(super) fn globe_rotation(&self) -> Rotation {
@@ -99,12 +97,7 @@ impl TectonicParams {
         };
         let count = |name, value: u32, min, max| param(name, value as f32, min, max);
         [
-            param(
-                "ocean_fraction",
-                ocean_fraction,
-                Self::MIN_OCEAN_FRACTION,
-                Self::MAX_OCEAN_FRACTION,
-            ),
+            param("ocean_fraction", ocean_fraction, 0.40, 0.92),
             count("continent_count", continent_count, 1.0, 8.0),
             count("craton_count", craton_count, 8.0, Self::MAX_CRATONS as f32),
             count("microcontinent_count", microcontinent_count, 0.0, 12.0),

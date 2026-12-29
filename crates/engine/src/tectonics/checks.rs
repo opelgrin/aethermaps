@@ -3,7 +3,7 @@
 use crate::error::EngineError;
 
 use super::land_fit::LEAST_RADIUS_RAD;
-use super::layout::{Plate, PlateLayout};
+use super::layout::{Plate, PlateLayout, blocks_of};
 use super::params::TectonicParams;
 use super::plates::cm_per_yr_to_rad_per_myr;
 use super::provinces::MAX_BLOCKS;
@@ -115,7 +115,7 @@ impl PlateLayout {
                 "a part of a continent is out of range",
             )?;
             let whole = fragment.whole(i);
-            let blocks = self.cratons.iter().filter(|c| c.fragment == whole).count();
+            let blocks = blocks_of(&self.cratons, whole).count();
             ensure(
                 (1..=MAX_BLOCKS).contains(&blocks),
                 "a continent has too few or too many blocks",

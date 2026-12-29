@@ -30,6 +30,7 @@ mod progress;
 mod provinces;
 mod random;
 mod relief;
+mod replay;
 mod reshape;
 mod seafloor;
 mod sphere;
@@ -53,6 +54,7 @@ pub use layout::{
 };
 pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
+pub use replay::EditReplay;
 pub use sphere::{Rotation, lat_lon_deg};
 
 use boundaries::{Ground, Influence, InfluenceField, trace_boundaries};

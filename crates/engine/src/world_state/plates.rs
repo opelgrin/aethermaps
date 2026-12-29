@@ -6,8 +6,8 @@ use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::{Grid, extend_f32_slice_le_bytes, to_f32};
 use crate::tectonics::{
-    BoundaryRole, BoundarySegment, PlateEdit, PlateInfo, PlateLayout, Rotation, TectonicWorld,
-    WorldPlates, lat_lon_deg, rebuild_tectonic_world,
+    BoundaryRole, BoundarySegment, EditReplay, PlateEdit, PlateInfo, PlateLayout, Rotation,
+    TectonicWorld, WorldPlates, lat_lon_deg, rebuild_tectonic_world,
 };
 use crate::world_build::WorldBuildObserver;
 
@@ -73,6 +73,8 @@ pub(crate) struct RebuiltTerrain {
 #[derive(Debug, Serialize)]
 struct PreviewInfo {
     plates: Vec<PlateInfo>,
+    /// Identifier of the plate that the next edit to add or split one creates.
+    next_plate_id: u8,
     sea_level_crust_km: f64,
     /// Share of the surface under water, before the world's sea-level offset.
     ocean_fraction: f64,
@@ -97,16 +99,19 @@ const SEGMENT_CLASSES: usize = 3;
 pub(crate) fn preview_plates_wire(
     snapshot: &PlatesSnapshot,
     req: &PlatePreviewRequest,
+    replay: &mut EditReplay,
 ) -> Result<Vec<u8>, EngineError> {
     check_preview_size(req.width, req.height)?;
     req.request.check()?;
     let original = &snapshot.plates.layout;
-    let layout = original.edited_at(&req.request.edits, req.request.sea_level_crust_km)?;
+    let layout = replay.replay(original, &req.request.edits, req.request.sea_level_crust_km)?;
     let plates = layout.plate_infos();
+    let next_plate_id = layout.next_plate_id();
     let world = TectonicWorld::from_layout_at(layout, req.request.sea_level_crust_km);
     let maps = world.rasterize(req.width, req.height)?;
     let info = PreviewInfo {
         plates,
+        next_plate_id,
         sea_level_crust_km: world.sea_level_crust_km(),
         ocean_fraction: maps.base_elevation_m.area_weighted_fraction(|e| e < 0.0),
         original_ocean_fraction: original
@@ -296,7 +301,8 @@ mod tests {
             width: 256,
             height: 128,
         };
-        let frame = preview_plates_wire(snapshot, &request).expect("preview");
+        let frame =
+            preview_plates_wire(snapshot, &request, &mut EditReplay::default()).expect("preview");
         let start = frame.windows(10).rposition(|w| w == b"{\"plates\":");
         serde_json::from_slice(&frame[start.expect("info")..]).expect("JSON")
     }
@@ -413,7 +419,8 @@ mod tests {
             width: 64,
             height: 32,
         };
-        let frame = preview_plates_wire(&snapshot, &request).expect("preview");
+        let frame =
+            preview_plates_wire(&snapshot, &request, &mut EditReplay::default()).expect("preview");
 
         let word = |i: usize| {
             let bytes = frame[4 * i..4 * i + 4].try_into().expect("four bytes");

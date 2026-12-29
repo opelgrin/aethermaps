@@ -1,4 +1,5 @@
 import type { BrushFalloff, BrushKind, BrushLock, ErosionBrushMode } from "../bridge";
+import type { PlateTool } from "./plates";
 import { matchShortcut } from "./shortcuts";
 import type { ShortcutId } from "./shortcuts";
 
@@ -113,6 +114,40 @@ export const BRUSH_TOOL_ORDER: readonly {
   },
 ];
 
+/** Tools of the plate editor that change something, in the order they are offered. */
+export const PLATE_TOOL_ORDER = [
+  {
+    tool: "add",
+    label: "Add Ocean Plate",
+    hotkey: "A",
+    description: "Click open ocean to split off a new plate there",
+  },
+  {
+    tool: "continent",
+    label: "Paint Continent",
+    hotkey: "C",
+    description:
+      "Paint where land goes, or click for a round continent. Paint on from its coast to extend it",
+  },
+  {
+    tool: "split",
+    label: "Split Plate",
+    hotkey: "S",
+    description: "Drag a line across a plate to break it in two, continent and all",
+  },
+  {
+    tool: "join",
+    label: "Join Plates",
+    hotkey: "J",
+    description: "Click two neighbouring plates to make them one",
+  },
+] as const satisfies readonly {
+  tool: PlateTool;
+  label: string;
+  hotkey: string;
+  description: string;
+}[];
+
 export interface HotkeyHandlers {
   selectTool: (tool: ActiveTool) => void;
   toggleLastBrush: () => void;
@@ -122,10 +157,7 @@ export interface HotkeyHandlers {
   /** Starts the plate editor; absent where it cannot start. */
   editPlates?: () => void;
   /** Only present while plates are being edited. */
-  addOceanPlate?: () => void;
-  paintContinent?: () => void;
-  splitPlate?: () => void;
-  joinPlates?: () => void;
+  selectPlateTool?: (tool: PlateTool) => void;
   toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
@@ -276,18 +308,6 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case "t":
       handlers.editPlates?.();
       return handlers.editPlates !== undefined;
-    case "a":
-      handlers.addOceanPlate?.();
-      return handlers.addOceanPlate !== undefined;
-    case "c":
-      handlers.paintContinent?.();
-      return handlers.paintContinent !== undefined;
-    case "s":
-      handlers.splitPlate?.();
-      return handlers.splitPlate !== undefined;
-    case "j":
-      handlers.joinPlates?.();
-      return handlers.joinPlates !== undefined;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;
@@ -323,7 +343,11 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case ".":
       handlers.stepMonth(1);
       return true;
-    default:
-      return false;
+    default: {
+      const plateTool = PLATE_TOOL_ORDER.find(({ hotkey }) => hotkey.toLowerCase() === lower);
+      if (!plateTool || !handlers.selectPlateTool) return false;
+      handlers.selectPlateTool(plateTool.tool);
+      return true;
+    }
   }
 }

@@ -26,6 +26,7 @@ const PREVIEW: PlatePreview = {
     continents: id === 4 ? 0 : 1,
     radius_km: id === 4 ? 3000 : null,
   })),
+  next_plate_id: 1,
   sea_level_crust_km: 31,
   ocean_fraction: 0.5,
   original_ocean_fraction: 0.5,

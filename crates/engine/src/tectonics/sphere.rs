@@ -91,6 +91,14 @@ pub(super) fn tangent_towards(from: Vec3, to: Vec3) -> Vec3 {
     unit(add_scaled(to, from, -dot(from, to)))
 }
 
+/// Point of the chord between `ends` nearest to `q`, on the sphere, and how far along it lies (`0..=1`).
+#[inline]
+pub(super) fn nearest_on_chord([a, b]: [Vec3; 2], q: Vec3) -> (Vec3, f64) {
+    let along = sub(b, a);
+    let t = (dot(sub(q, a), along) / dot(along, along).max(1.0e-12)).clamp(0.0, 1.0);
+    (unit(add_scaled(a, along, t)), t)
+}
+
 /// Moves `p` along unit tangent `dir` by `angle_rad`.
 pub(super) fn walk(p: Vec3, dir: Vec3, angle_rad: f64) -> Vec3 {
     let (s, c) = angle_rad.sin_cos();
