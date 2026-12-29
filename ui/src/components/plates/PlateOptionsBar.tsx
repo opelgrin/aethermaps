@@ -1,13 +1,11 @@
 import { memo } from "react";
-import { RotateCcw, RotateCw, Trash2 } from "lucide-react";
 
 import { PLATE_EDIT_BOUNDS } from "../../bridge";
-import type { ContinentGeology, PlateEdit, PlateInfo } from "../../bridge";
+import type { ContinentGeology, PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import type { PlateTool } from "../../hooks/usePlateEditor";
 import { CONTINENT_GEOLOGIES } from "../../lib/engine.generated";
-import { compassPoint, newGesture, plateName } from "../../lib/plates";
-import { formatDistanceKm, formatPlateSpeed } from "../../lib/units";
+import { formatDistanceKm } from "../../lib/units";
 import { StudioSlider } from "../ui/StudioSlider";
 import { PlateSwatch } from "./PlateSwatch";
 
@@ -17,7 +15,7 @@ interface PlateOptionsBarProps {
   /** Kind of land to paint, and the width of the stroke. */
   geology: ContinentGeology;
   widthKm: number;
-  /** Whether the world is a single plate of ocean floor, which cannot be removed. */
+  /** Whether the world is a single plate of ocean floor. */
   isBlank: boolean;
   /** Share of the surface under water; `null` until the first preview arrives. */
   oceanFraction: number | null;
@@ -28,17 +26,8 @@ interface PlateOptionsBarProps {
   onKeepOceanShare: (keep: boolean) => void;
   onGeology: (geology: ContinentGeology) => void;
   onWidth: (widthKm: number) => void;
-  onRemoveContinent: () => void;
-  onEdit: (edit: PlateEdit, gesture: string) => void;
   onCancel: () => void;
   onBuild: () => void;
-}
-
-/** Signed spin; a value that rounds to zero has no sign. */
-function formatSpin(degPerMyr: number): string {
-  const size = Math.abs(degPerMyr).toFixed(2);
-  if (Number(size) === 0) return size;
-  return `${degPerMyr > 0 ? "+" : "−"}${size}`;
 }
 
 /** What to do next; the side panel explains how to paint, as that takes more words. */
@@ -52,128 +41,6 @@ const TOOL_HINTS: Record<Exclude<PlateTool, "continent">, string> = {
 
 /** Where to start in a world without plates or land. */
 const BLANK_HINT = "Split this ocean (S), add plates (A), or paint continents (C)";
-
-const TURN_STEP_DEG = 10;
-const ICON_BUTTON =
-  "rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink";
-
-function PlateControls({
-  plate,
-  isBlank,
-  onRemoveContinent,
-  onEdit,
-}: {
-  plate: PlateInfo;
-  isBlank: boolean;
-  onRemoveContinent: () => void;
-  onEdit: (edit: PlateEdit, gesture: string) => void;
-}) {
-  const units = useUnitSystem();
-  const { id, speed_cm_yr, bearing_deg, spin_deg_per_myr, radius_km, continents } = plate;
-  const cargo = continents > 1 ? "these continents" : "this continent";
-  const setMotion = (change: Partial<PlateInfo>, control: string) =>
-    onEdit(
-      { kind: "set_motion", plate: id, speed_cm_yr, bearing_deg, spin_deg_per_myr, ...change },
-      `${control}-${id}`,
-    );
-  const turn = (turn_deg: number) => onEdit({ kind: "turn", plate: id, turn_deg }, newGesture());
-
-  return (
-    <>
-      <span data-testid="selected-plate" className="font-medium text-ink">
-        <PlateSwatch id={id} />
-      </span>
-      <div className="h-3.5 w-px bg-line" />
-      <StudioSlider
-        label="Speed"
-        layout="inline"
-        value={speed_cm_yr}
-        {...PLATE_EDIT_BOUNDS.speed_cm_yr}
-        valueText={`${formatPlateSpeed(speed_cm_yr, units)} ${compassPoint(bearing_deg)}`}
-        trackWidthClass="w-20"
-        valueWidthClass="w-20"
-        onChange={(value) => setMotion({ speed_cm_yr: value }, "speed")}
-      />
-      <StudioSlider
-        label="Spin"
-        layout="inline"
-        value={spin_deg_per_myr}
-        {...PLATE_EDIT_BOUNDS.spin_deg_per_myr}
-        valueText={`${formatSpin(spin_deg_per_myr)}°/Myr`}
-        trackWidthClass="w-14"
-        valueWidthClass="w-20"
-        onChange={(value) => setMotion({ spin_deg_per_myr: value }, "spin")}
-      />
-      {continents > 0 ? (
-        <div className="flex items-center gap-0.5">
-          <span className="mr-0.5 text-[11px] text-ink-muted">Turn</span>
-          <button
-            type="button"
-            data-testid="turn-left-btn"
-            title={`Turn ${cargo} ${TURN_STEP_DEG}° counterclockwise`}
-            aria-label="Turn continent counterclockwise"
-            onClick={() => turn(-TURN_STEP_DEG)}
-            className={ICON_BUTTON}
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            data-testid="turn-right-btn"
-            title={`Turn ${cargo} ${TURN_STEP_DEG}° clockwise`}
-            aria-label="Turn continent clockwise"
-            onClick={() => turn(TURN_STEP_DEG)}
-            className={ICON_BUTTON}
-          >
-            <RotateCw className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            data-testid="remove-continent-btn"
-            title={`Remove ${continents > 1 ? "one of these continents" : "this continent"}; ocean floor takes its place`}
-            aria-label="Remove continent"
-            onClick={onRemoveContinent}
-            className={`${ICON_BUTTON} ml-1`}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      ) : (
-        <>
-          {radius_km !== null && (
-            <StudioSlider
-              label="Reach"
-              layout="inline"
-              value={radius_km}
-              {...PLATE_EDIT_BOUNDS.radius_km}
-              valueText={formatDistanceKm(radius_km, units)}
-              trackWidthClass="w-16"
-              valueWidthClass="w-14"
-              onChange={(value) =>
-                onEdit({ kind: "resize_ocean_plate", plate: id, radius_km: value }, `reach-${id}`)
-              }
-            />
-          )}
-          <button
-            type="button"
-            data-testid="remove-plate-btn"
-            disabled={isBlank}
-            title={
-              isBlank
-                ? "A world needs at least one plate"
-                : `Remove ${plateName(id)}; its neighbours take over the ocean floor`
-            }
-            aria-label={`Remove ${plateName(id)}`}
-            onClick={() => onEdit({ kind: "remove_ocean_plate", plate: id }, newGesture())}
-            className={`${ICON_BUTTON} disabled:cursor-not-allowed disabled:opacity-40`}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        </>
-      )}
-    </>
-  );
-}
 
 /** Kind of land and width of the stroke for the continent tool. */
 function ContinentControls({
@@ -222,7 +89,10 @@ function ContinentControls({
   );
 }
 
-/** Controls of the "Edit plates" task: the selected plate, the ocean, and how to finish. */
+/**
+ * Settings of the plate tool in hand, the ocean, and how to finish. What is selected has its controls
+ * in the side panel.
+ */
 export const PlateOptionsBar = memo(function PlateOptionsBar({
   selected,
   tool,
@@ -236,8 +106,6 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
   onKeepOceanShare,
   onGeology,
   onWidth,
-  onRemoveContinent,
-  onEdit,
   onCancel,
   onBuild,
 }: PlateOptionsBarProps) {
@@ -247,16 +115,8 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
       data-testid="plate-options-bar"
       className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-xs whitespace-nowrap shadow-atlas backdrop-blur-md"
     >
-      <div className="flex items-center gap-2.5">
-        {tool === "select" && selected ? (
-          <PlateControls
-            key={selected.id}
-            plate={selected}
-            isBlank={isBlank}
-            onRemoveContinent={onRemoveContinent}
-            onEdit={onEdit}
-          />
-        ) : tool === "continent" ? (
+      <div className="flex items-center gap-2.5 empty:hidden">
+        {tool === "select" && selected ? null : tool === "continent" ? (
           <ContinentControls
             geology={geology}
             widthKm={widthKm}

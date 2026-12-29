@@ -833,8 +833,6 @@ export function App() {
                   onKeepOceanShare={plates.setKeepOceanShare}
                   onGeology={plates.setGeology}
                   onWidth={setStrokeWidthKm}
-                  onRemoveContinent={plates.removeContinent}
-                  onEdit={plates.apply}
                   onCancel={cancelPlates}
                   onBuild={requestBuildPlates}
                 />
@@ -849,6 +847,9 @@ export function App() {
               boundary={plates.boundary}
               isBlank={plates.isBlank}
               onJoin={rebuildingPlates ? null : plates.joinPlates}
+              editable={!rebuildingPlates}
+              onEdit={plates.apply}
+              onRemoveContinent={plates.removeContinent}
             />
           )}
           {layout.rightPanelOpen && !editingPlates && (

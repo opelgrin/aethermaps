@@ -1,11 +1,12 @@
 import { memo } from "react";
 
-import type { ContinentGeology, PlateInfo } from "../../bridge";
+import type { ContinentGeology, PlateEdit, PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { BOUNDARY_NAMES, CONTINENT_GEOLOGIES } from "../../lib/engine.generated";
 import { BOUNDARY_COLORS } from "../../lib/palette.generated";
-import { boundarySetting, compassPoint, plateName, type BoundaryPiece } from "../../lib/plates";
+import { boundarySetting, plateName, type BoundaryPiece } from "../../lib/plates";
 import { formatPlateSpeed } from "../../lib/units";
+import { PANEL_BUTTON, PlateControls } from "./PlateControls";
 import { PlateSwatch } from "./PlateSwatch";
 
 export const PLATE_PANEL_WIDTH_PX = 256;
@@ -76,7 +77,7 @@ function BoundaryDetails({ piece, onJoin }: { piece: BoundaryPiece; onJoin: Join
           data-testid="join-boundary-btn"
           title={`Make ${plateName(piece.lower)} part of ${plateName(piece.upper)}`}
           onClick={() => onJoin(piece.upper, piece.lower)}
-          className="self-start rounded-sm border border-line-strong bg-panel-raised px-2 py-1 font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
+          className={`${PANEL_BUTTON} self-start`}
         >
           Join these plates
         </button>
@@ -85,8 +86,7 @@ function BoundaryDetails({ piece, onJoin }: { piece: BoundaryPiece; onJoin: Join
   );
 }
 
-function PlateDetails({ plate }: { plate: PlateInfo }) {
-  const units = useUnitSystem();
+function PlateDetails({ plate, children }: { plate: PlateInfo; children: React.ReactNode }) {
   const { continents } = plate;
   const what = continents === 0 ? "plate" : continents === 1 ? "continent" : "continents";
   const cargo =
@@ -97,17 +97,13 @@ function PlateDetails({ plate }: { plate: PlateInfo }) {
         : `Carries ${continents} continents`;
   return (
     <div data-testid="plate-details" className="flex flex-col gap-2">
-      <div className="text-[13px] font-semibold text-ink">
+      <div data-testid="selected-plate" className="text-[13px] font-semibold text-ink">
         <PlateSwatch id={plate.id} />
       </div>
-      <div className="font-mono text-[11px] text-ink-muted">
-        {cargo}
-        {" · "}
-        {formatPlateSpeed(plate.speed_cm_yr, units)} {compassPoint(plate.bearing_deg)}
-      </div>
+      <div className="font-mono text-[11px] text-ink-muted">{cargo}</div>
+      {children}
       <p className="leading-relaxed text-ink-muted">
-        Drag the arrow to change where the plate is heading and how fast. Drag the numbered handle
-        to move the {what} {continents > 1 ? "together" : "itself"}.
+        Drag the arrow to steer the plate, or its number to move the {what}.
       </p>
     </div>
   );
@@ -139,15 +135,22 @@ interface PlateInfoPanelProps {
   isBlank: boolean;
   /** Joins the plates of the selected boundary; `null` while that is not possible. */
   onJoin: JoinPlates | null;
+  /** Whether the selected plate can be changed. */
+  editable: boolean;
+  onEdit: (edit: PlateEdit, gesture: string) => void;
+  onRemoveContinent: () => void;
 }
 
-/** Explains the land being painted, or the selected boundary or plate, in plain words. */
+/** Explains the land being painted or what is selected, and holds the controls of the latter. */
 export const PlateInfoPanel = memo(function PlateInfoPanel({
   painting,
   selected,
   boundary,
   isBlank,
   onJoin,
+  editable,
+  onEdit,
+  onRemoveContinent,
 }: PlateInfoPanelProps) {
   return (
     <aside
@@ -161,7 +164,17 @@ export const PlateInfoPanel = memo(function PlateInfoPanel({
       ) : boundary ? (
         <BoundaryDetails piece={boundary} onJoin={onJoin} />
       ) : selected ? (
-        <PlateDetails plate={selected} />
+        <PlateDetails plate={selected}>
+          {editable && (
+            <PlateControls
+              key={selected.id}
+              plate={selected}
+              isBlank={isBlank}
+              onEdit={onEdit}
+              onRemoveContinent={onRemoveContinent}
+            />
+          )}
+        </PlateDetails>
       ) : (
         <div className="flex flex-col gap-2">
           <div className="text-[13px] font-semibold text-ink">Edit plates</div>

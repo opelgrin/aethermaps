@@ -61,6 +61,20 @@ async function createPlateWorld(page: Page) {
   expect(await created.text()).toContain('"complete"');
 }
 
+/** The controls in the bar fit beside each other, so that it hides little of the map. */
+async function expectOneRow(page: Page) {
+  const bar = await page.getByTestId("plate-options-bar").boundingBox();
+  expect(bar?.height).toBeLessThan(45);
+}
+
+/** Runs `check` in the smallest window the app allows. */
+async function inSmallWindow(page: Page, check: () => Promise<void>) {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 1024, height: 680 });
+  await check();
+  if (size) await page.setViewportSize(size);
+}
+
 test.describe("Edit plates", () => {
   test.beforeAll(() => mkdirSync(SCREENSHOT_DIR, { recursive: true }));
 
@@ -83,15 +97,20 @@ test.describe("Edit plates", () => {
 
     // Motion: dragging the arrow changes speed and heading.
     await page.getByTestId("plate-handle-1").click();
-    const bar = page.getByTestId("plate-options-bar");
+    const controls = page.getByTestId("plate-controls");
     await expect(page.getByTestId("selected-plate")).toHaveText("Plate 2");
-    const speed = bar.getByRole("slider", { name: "Speed" });
+    const speed = controls.getByRole("slider", { name: "Speed" });
     const speedBefore = Number(await speed.getAttribute("aria-valuenow"));
     await dragBy(page, "plate-motion-handle", 90, 60);
     await expect.poll(async () => Number(await speed.getAttribute("aria-valuenow"))).not.toBe(
       speedBefore,
     );
+    await expectOneRow(page);
     await shot(page, "02_motion");
+    await inSmallWindow(page, async () => {
+      await expectOneRow(page);
+      await shot(page, "02_motion_small_window");
+    });
 
     // Position: dragging the handle moves the continent; undo brings it back.
     const before = await position(page, 1);
@@ -124,8 +143,13 @@ test.describe("Edit plates", () => {
     const plates = page.locator("[data-testid^='plate-handle-']");
     await expect(plates).toHaveCount(11);
     await expect(page.getByTestId("selected-plate")).toHaveText("Plate 11");
-    await bar.getByRole("slider", { name: "Reach" }).press("End");
+    await controls.getByRole("slider", { name: "Reach" }).press("End");
+    await expectOneRow(page);
     await shot(page, "05_ocean_plate");
+    await inSmallWindow(page, async () => {
+      await expectOneRow(page);
+      await shot(page, "05_ocean_plate_small_window");
+    });
     await expect(page.getByTestId("build-terrain-btn")).toBeInViewport({ ratio: 1 });
     await page.getByTestId("remove-plate-btn").click();
     await expect(plates).toHaveCount(10);
@@ -237,12 +261,6 @@ test.describe("Edit plates", () => {
       await expect(page.getByTestId("land-stroke")).toHaveCount(0);
     };
 
-    /** The controls fit beside each other, so that the bar hides little of the map. */
-    const expectOneRow = async () => {
-      const bar = await page.getByTestId("plate-options-bar").boundingBox();
-      expect(bar?.height).toBeLessThan(45);
-    };
-
     await page.keyboard.press("c");
     const bow: readonly Spot[] = [[0.4, 0.32], [0.5, 0.24], [0.62, 0.3]];
     for (const { id, description } of CONTINENT_GEOLOGIES) {
@@ -255,7 +273,7 @@ test.describe("Edit plates", () => {
         await shot(page, "20_continent_pointer");
       }
       await paint(bow, `21_continent_${id}_stroke`);
-      await expectOneRow();
+      await expectOneRow(page);
       await page.waitForTimeout(500);
       await shot(page, `22_continent_${id}`);
       if (id !== "inland_basin") await page.getByTestId("undo-btn").click();
@@ -263,11 +281,10 @@ test.describe("Edit plates", () => {
     }
 
     // Also in the smallest window.
-    const size = page.viewportSize();
-    await page.setViewportSize({ width: 1024, height: 680 });
-    await expectOneRow();
-    await shot(page, "22_continent_small_window");
-    if (size) await page.setViewportSize(size);
+    await inSmallWindow(page, async () => {
+      await expectOneRow(page);
+      await shot(page, "22_continent_small_window");
+    });
 
     // Another stroke makes the continent larger, with a width set by the keys.
     const width = page.getByRole("slider", { name: "Width" });
