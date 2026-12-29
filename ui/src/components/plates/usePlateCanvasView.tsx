@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 
 import type { PlateInfo } from "../../bridge";
 import type { PlateEditor } from "../../hooks/usePlateEditor";
-import type { LatLon } from "../../lib/plates";
+import type { LatLon } from "../../lib/globe";
 import { buildBoundaryGeometry, buildPlateLut, plateClassIds } from "../../webgl/plateLayer";
 import type { OverlayOptions } from "../../webgl/types";
 import type { PlateCanvasView } from "../WebGLMapCanvas";

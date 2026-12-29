@@ -19,10 +19,10 @@ import {
   withStep,
   type BoundaryPiece,
   type DrawPhase,
-  type LatLon,
   type PlatePair,
   type PlateStep,
 } from "../lib/plates";
+import type { LatLon } from "../lib/globe";
 import { DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
 
 /** What a click or drag on the map does. */

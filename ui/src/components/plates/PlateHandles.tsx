@@ -4,26 +4,22 @@ import type { PlateInfo } from "../../bridge";
 import {
   arrowLengthDeg,
   arrowScale,
-  destination,
   motionFromTip,
   newGesture,
   plateColor,
   plateName,
   type DrawPhase,
-  type GlobePath,
-  type LatLon,
   type SplitLine,
 } from "../../lib/plates";
+import { destination, type LatLon } from "../../lib/globe";
+import { degreesPerPixel, screenToLatLon2D, screenToLatLon3D } from "../../webgl/camera";
 import {
-  degreesPerPixel,
-  latLonToScreen2D,
-  latLonToScreen3D,
-  screenToLatLon2D,
-  screenToLatLon3D,
-  wrapLonDeg,
-  worldHalfSpan2D,
-} from "../../webgl/camera";
-import type { Camera2D, Camera3D, ViewMode } from "../../webgl/types";
+  pathOnScreen,
+  toScreen,
+  visiblePath,
+  type MapView,
+  type ScreenPoint,
+} from "../../webgl/mapView";
 
 export interface PlateHandlesProps {
   plates: readonly PlateInfo[];
@@ -44,19 +40,6 @@ export interface PlateHandlesProps {
   ) => void;
 }
 
-interface ViewProps {
-  viewMode: ViewMode;
-  widthPx: number;
-  heightPx: number;
-  cam2d: Camera2D;
-  cam3d: Camera3D;
-}
-
-interface ScreenPoint {
-  x: number;
-  y: number;
-}
-
 /** Points along an arrow's shaft, enough to follow its curve on the map. */
 const SHAFT_POINTS = 12;
 const HANDLE_RADIUS_PX = 11;
@@ -64,38 +47,8 @@ const TIP_RADIUS_PX = 9;
 /** Speeds below this get no arrow (`cm/yr`); it still shows on the selected plate, to be dragged. */
 const MIN_ARROW_CM_YR = 0.05;
 
-function toScreen(view: ViewProps, point: LatLon): ScreenPoint | null {
-  const aspect = view.widthPx / view.heightPx;
-  const { nx, ny, visible } =
-    view.viewMode === "2d"
-      ? latLonToScreen2D(point.lat, point.lon, aspect, view.cam2d)
-      : latLonToScreen3D(point.lat, point.lon, aspect, view.cam3d);
-  return visible ? { x: nx * view.widthPx, y: ny * view.heightPx } : null;
-}
-
-/** Screen positions of a path; `null` where the globe hides a point. */
-function pathOnScreen(view: ViewProps, { points, middle }: GlobePath): (ScreenPoint | null)[] {
-  if (view.viewMode === "3d") return points.map((point) => toScreen(view, point));
-  const aspect = view.widthPx / view.heightPx;
-  const pxPerLonDeg = view.widthPx / (2 * worldHalfSpan2D(aspect, view.cam2d.zoom).halfLonDeg);
-  const flat = points.map(({ lat, lon }) => {
-    const { nx, ny } = latLonToScreen2D(lat, lon, aspect, view.cam2d);
-    return { x: nx * view.widthPx, y: ny * view.heightPx };
-  });
-  // Follow the path across the edge of the map instead of jumping to its other side.
-  const follow = (at: number, previous: number) => {
-    const [point, before] = [points[at], points[previous]];
-    const [here, there] = [flat[at], flat[previous]];
-    if (!point || !before || !here || !there) return;
-    here.x = there.x + wrapLonDeg(point.lon - before.lon) * pxPerLonDeg;
-  };
-  for (let i = middle + 1; i < points.length; i++) follow(i, i - 1);
-  for (let i = middle - 1; i >= 0; i--) follow(i, i + 1);
-  return flat;
-}
-
 /** Path on the screen from a handle to `tip`; `null` where the globe hides part of it. */
-function arrowPath(view: ViewProps, info: PlateInfo, lengthDeg: number): ScreenPoint[] | null {
+function arrowPath(view: MapView, info: PlateInfo, lengthDeg: number): ScreenPoint[] | null {
   const from = { lat: info.lat_deg, lon: info.lon_deg };
   if (!toScreen(view, from)) return null;
   const points = Array.from({ length: SHAFT_POINTS + 1 }, (_, i) =>
@@ -105,15 +58,8 @@ function arrowPath(view: ViewProps, info: PlateInfo, lengthDeg: number): ScreenP
   return path.length === points.length ? path : null;
 }
 
-/** SVG path data of the visible stretches of a path. */
-function visiblePath(path: readonly (ScreenPoint | null)[]): string {
-  return path
-    .map((p, i) => (p ? `${path[i - 1] ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}` : ""))
-    .join("");
-}
-
 /** The line being drawn, and the course on which the cut carries on through the plate. */
-function CutLine({ view, line }: { view: ViewProps; line: SplitLine }) {
+function CutLine({ view, line }: { view: MapView; line: SplitLine }) {
   const cut = visiblePath(pathOnScreen(view, line.cut));
   const drawn = visiblePath(pathOnScreen(view, line.drawn));
   return (
@@ -139,7 +85,7 @@ const cssColor = (id: number) => `rgb(${plateColor(id).join(" ")})`;
  * Handles of the plates being edited, drawn above the map. Positions are always converted to and
  * from the globe, so the flat map and the globe work alike.
  */
-export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps & ViewProps) {
+export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps & MapView) {
   const { plates, selected, cutLine, onDrawLine, onSelect, onMove, onSetMotion } = props;
   const { viewMode, widthPx, heightPx } = props;
   const grab = onDrawLine ? "" : "pointer-events-auto";

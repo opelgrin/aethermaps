@@ -26,7 +26,7 @@ import {
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
-import type { LatLon } from "../lib/plates";
+import type { LatLon } from "../lib/globe";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import type { LayerShaderParams } from "../webgl/luts";

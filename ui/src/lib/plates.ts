@@ -7,14 +7,10 @@ import {
 } from "../bridge";
 import { globePositionFromLatLon, wrapLonDeg } from "../webgl/camera";
 import { BOUNDARY_SETTINGS } from "./engine.generated";
+import { courseTo, destination, type GlobePath, type LatLon } from "./globe";
 import { PLATE_COLORS, type Rgb } from "./palette.generated";
 
 const DEG_TO_RAD = Math.PI / 180;
-
-export interface LatLon {
-  lat: number;
-  lon: number;
-}
 
 /** Identifiers of the two plates that meet at a boundary. */
 export type PlatePair = readonly [number, number];
@@ -32,42 +28,6 @@ export function boundarySetting(id: number): (typeof BOUNDARY_SETTINGS)[number] 
   const setting = BOUNDARY_SETTINGS[id];
   if (!setting) throw new Error(`Unknown plate boundary setting ${id}`);
   return setting;
-}
-
-/** Point reached from `from` after `distanceDeg` along the great circle that starts at `bearingDeg`. */
-export function destination(from: LatLon, bearingDeg: number, distanceDeg: number): LatLon {
-  const [lat, bearing, distance] = [from.lat, bearingDeg, distanceDeg].map((d) => d * DEG_TO_RAD) as [
-    number,
-    number,
-    number,
-  ];
-  const sinLat =
-    Math.sin(lat) * Math.cos(distance) + Math.cos(lat) * Math.sin(distance) * Math.cos(bearing);
-  const turn = Math.atan2(
-    Math.sin(bearing) * Math.sin(distance) * Math.cos(lat),
-    Math.cos(distance) - Math.sin(lat) * sinLat,
-  );
-  return {
-    lat: Math.asin(Math.max(-1, Math.min(1, sinLat))) / DEG_TO_RAD,
-    lon: wrapLonDeg(from.lon + turn / DEG_TO_RAD),
-  };
-}
-
-/** Length and starting direction of the shortest path between two points (`deg`). */
-export function courseTo(from: LatLon, to: LatLon): { distanceDeg: number; bearingDeg: number } {
-  const [lat1, lat2, dLon] = [from.lat, to.lat, to.lon - from.lon].map((d) => d * DEG_TO_RAD) as [
-    number,
-    number,
-    number,
-  ];
-  const east = Math.sin(dLon) * Math.cos(lat2);
-  const north =
-    Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
-  const along = Math.sin(lat1) * Math.sin(lat2) + Math.cos(lat1) * Math.cos(lat2) * Math.cos(dLon);
-  return {
-    distanceDeg: Math.atan2(Math.hypot(east, north), along) / DEG_TO_RAD,
-    bearingDeg: (Math.atan2(east, north) / DEG_TO_RAD + 360) % 360,
-  };
 }
 
 const COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
@@ -145,12 +105,6 @@ export function areNeighbours({ segmentClasses }: PlatePreview, [a, b]: PlatePai
     if ((lower === a && upper === b) || (lower === b && upper === a)) return true;
   }
   return false;
-}
-
-/** Points on the globe that form a line, and the one in its middle. */
-export interface GlobePath {
-  points: readonly LatLon[];
-  middle: number;
 }
 
 export type DrawPhase = "drawing" | "done" | "cancelled";

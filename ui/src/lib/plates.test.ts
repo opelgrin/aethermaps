@@ -3,13 +3,12 @@ import { describe, expect, it } from "vitest";
 import type { PlateEdit, PlateInfo, PlatePreview } from "../bridge";
 import { buildBoundaryGeometry, buildPlateLut, plateClassIds } from "../webgl/plateLayer";
 import { OVERLAY_VERTEX_STRIDE } from "../webgl/streamlines";
+import { courseTo, destination } from "./globe";
 import { PLATE_COLORS } from "./palette.generated";
 import {
   areNeighbours,
   arrowLengthDeg,
   arrowScale,
-  courseTo,
-  destination,
   motionFromTip,
   nearestBoundary,
   plateAt,
