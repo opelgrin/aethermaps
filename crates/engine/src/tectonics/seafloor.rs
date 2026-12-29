@@ -12,7 +12,7 @@ use super::sphere::{RADIUS_KM, SphereMesh, Vec3, add_scaled, dot, sample_cube_bi
 /// Depth of a spreading ridge (`m`), GDH1 cooling model (Stein & Stein 1992).
 const RIDGE_DEPTH_M: f64 = 2_600.0;
 /// Depth that old sea floor approaches (`m`).
-const OLD_FLOOR_DEPTH_M: f64 = 5_651.0;
+pub(super) const OLD_FLOOR_DEPTH_M: f64 = 5_651.0;
 /// Oldest floor that survives before it sinks into the mantle (`Myr`).
 const OLDEST_FLOOR_MYR: f64 = 180.0;
 /// Age spread of the newest floor across a ridge axis (`Myr`), which rounds off its crest.
@@ -142,6 +142,7 @@ mod tests {
                 convergence_cm_yr: -opening,
                 shear_cm_yr: 0.0,
                 normal: [0.0, 0.0, 1.0],
+                place: 0,
             }])
         };
         let p = [0.98_f64.sqrt(), 0.0, 0.02_f64.sqrt()];

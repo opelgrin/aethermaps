@@ -6,7 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Plate Editor (Beta):** Worlds built from plates have a new **Edit Plates** tool (`T`) that works on the 2D map and the 3D globe. Drag arrows to change where plates head and how fast, move and turn continents, and add, move, resize, or remove ocean plates, with a live preview. Split a plate by drawing a line across it (`S`), continent and all, and pull the halves apart to open a new sea between matching coasts, or join neighbours into one plate (`J`). Paint continents (`C`) with a wide brush: pick a kind of land (mixed, ancient shield, plains, old mountains, highland, or inland basin) and a width, then paint where the land goes, or click for a round continent. You paint about how much land there is and where, and natural coasts form while you paint. Further strokes extend a continent into any shape. Remove continents to leave open ocean. Click a boundary to read what happens there. **Build terrain** then makes new mountains, coasts, and islands from the edited plates, in a single step you can undo.
+- **Plates from Scratch (Beta):** A new **Blank Ocean** world now starts as a single plate of ocean floor. Open **Edit Plates** to split it or add plates of any size, paint continents, set everything moving, and build the terrain. Blank worlds can still be sculpted with brushes as before.
+- **Brushes on the Globe:** All terrain brushes now also work on the 3D globe, so you can sculpt across the poles and the date line. Turn the globe with right-drag, by holding `Space`, or by dragging beside it. The brush outline now shows its true reach on the ground, also near the poles of the 2D map.
+- **Plates in Project Files:** `.aether` files now keep the plates a world was built from. Projects saved by earlier versions still open, but their plates cannot be edited.
+
+### Changed
+- **Consistent Tool Controls:** The brush bar now shows the full width of a brush, like the continent brush, instead of its radius; brushes themselves work as before. Pressing the key of a brush again, or clicking its button again, puts it down. In tight windows the bar gets more compact or wraps instead of hiding controls.
+- **Volcanic Islands:** Each volcano of an island arc now depends only on its own stretch of boundary, so that editing one plate leaves the islands of all others alone. The same seed gives slightly different islands than in v0.5.0.
+
 ### Fixed
+- **Gaps in Quick Strokes:** Fast brush strokes no longer break up into dots. A stroke now has the same strength however fast it is drawn.
 - **Keyboard Shortcuts on Linux & Windows:** Menus, tooltips, and the shortcuts window now show `Ctrl` shortcuts instead of macOS `⌘` symbols, including `Ctrl+Y` for redo on Windows.
 
 ## [0.5.0] - 2026-12-26

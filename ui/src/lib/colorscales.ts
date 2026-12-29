@@ -24,6 +24,11 @@ import {
 // `crates/engine/src/palette.rs`. Only the sampling logic lives here.
 export type { Rgb };
 
+/** CSS notation of a colour. */
+export function cssRgb(rgb: Rgb): string {
+  return `rgb(${rgb.join(" ")})`;
+}
+
 export const MONTH_LABELS = [
   "Jan",
   "Feb",

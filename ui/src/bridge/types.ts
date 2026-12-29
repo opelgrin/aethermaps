@@ -1,4 +1,5 @@
 import {
+  CONTINENT_GEOLOGIES,
   CUSTOM_TERRAIN_LIMITS,
   DEFAULT_CUSTOM_TERRAIN_PARAMS as ENGINE_TERRAIN_DEFAULTS,
   DEFAULT_EROSION_PARAMS as ENGINE_EROSION_DEFAULTS,
@@ -6,6 +7,7 @@ import {
   EROSION_PARAM_LIMITS,
   EROSION_PRESETS as ENGINE_EROSION_PRESETS,
   PLANET_PARAM_LIMITS,
+  PLATE_EDIT_LIMITS,
   TECTONIC_ARCHETYPES as ENGINE_TECTONIC_ARCHETYPES,
   TECTONIC_LIMITS,
 } from "../lib/engine.generated";
@@ -277,6 +279,8 @@ export interface WorldMeta {
   has_simulation: boolean;
   simulation_stale: boolean;
   terrain_revision: number;
+  /** Whether the world has plates to edit: it was built from them, or began as a blank ocean. */
+  has_plates: boolean;
   min_elevation_m: number;
   max_elevation_m: number;
   land_fraction: number;
@@ -483,6 +487,103 @@ export interface LayoutPreview {
   boundary: Uint8Array;
 }
 
+/** How a plate moves, seen from the point it is held by. */
+export interface PlateMotion {
+  speed_cm_yr: number;
+  /** Heading, clockwise from north. */
+  bearing_deg: number;
+  /** Turning on the spot; positive is clockwise. */
+  spin_deg_per_myr: number;
+}
+
+/** One change to the plates of the open world; mirrors `PlateEdit` in the engine. */
+export type PlateEdit =
+  | ({ kind: "set_motion"; plate: number } & PlateMotion)
+  | { kind: "move"; plate: number; lat_deg: number; lon_deg: number }
+  | { kind: "turn"; plate: number; turn_deg: number }
+  | { kind: "add_ocean_plate"; lat_deg: number; lon_deg: number; radius_km: number }
+  | { kind: "resize_ocean_plate"; plate: number; radius_km: number }
+  | { kind: "remove_ocean_plate"; plate: number }
+  | {
+      kind: "split_plate";
+      plate: number;
+      from_lat_deg: number;
+      from_lon_deg: number;
+      to_lat_deg: number;
+      to_lon_deg: number;
+    }
+  | { kind: "join_plates"; plate: number; with: number }
+  | {
+      kind: "paint_continent";
+      /** Course of the stroke as latitude and longitude; a single point for a click. */
+      points: readonly (readonly [number, number])[];
+      width_km: number;
+      geology: ContinentGeology;
+    }
+  | { kind: "remove_continent"; plate: number; lat_deg: number; lon_deg: number };
+
+/** What the crust of a painted continent is made of. */
+export type ContinentGeology = (typeof CONTINENT_GEOLOGIES)[number]["id"];
+
+export interface PlateInfo extends PlateMotion {
+  id: number;
+  lat_deg: number;
+  lon_deg: number;
+  /** Number of continents, or parts of them, that the plate carries. */
+  continents: number;
+  /** Reach of an ocean plate; `null` where there is no single reach to change. */
+  radius_km: number | null;
+}
+
+export interface PlateEditRequest {
+  /** Edits in order, starting from the world's own plates. */
+  edits: readonly PlateEdit[];
+  /** Holds the sea at a level reported by an earlier preview instead of keeping the ocean share. */
+  sea_level_crust_km?: number;
+}
+
+export interface PlatePreviewRequest extends PlateEditRequest {
+  width: number;
+  height: number;
+}
+
+/** Quick look at edited plates; the rasters share one grid. */
+export interface PlatePreview {
+  width: number;
+  height: number;
+  /** Bytes of the crust's effective height (`f32`, `m`) before mountains and rivers form. */
+  elevation: Uint8Array;
+  /** `PlateInfo.id` of the plate in each cell. */
+  plate: Uint8Array;
+  /** `PLATE_SEGMENT_FLOATS` values per piece of boundary: both ends as latitude and longitude
+   * (`deg`), closing speed (negative where plates part), and sliding speed (`cm/yr`). */
+  segments: Float32Array;
+  /** `PLATE_SEGMENT_CLASSES` values per piece: index into `BOUNDARY_SETTINGS`, and the plates below
+   * and above. */
+  segmentClasses: Uint8Array;
+  plates: readonly PlateInfo[];
+  /** `PlateInfo.id` of the plate that the next change to add or split one creates. */
+  next_plate_id: number;
+  sea_level_crust_km: number;
+  ocean_fraction: number;
+  /** Share the world started with; `null` if it had no continents. */
+  original_ocean_fraction: number | null;
+  /** Whether rebuilding would discard changes made to the terrain by other means. */
+  sculpted: boolean;
+}
+
+export const PLATE_SEGMENT_FLOATS = 6;
+export const PLATE_SEGMENT_CLASSES = 3;
+
+/** Engine-enforced limits plus the slider step of each control. */
+export const PLATE_EDIT_BOUNDS = {
+  speed_cm_yr: { ...PLATE_EDIT_LIMITS.speed_cm_yr, step: 0.1 },
+  spin_deg_per_myr: { ...PLATE_EDIT_LIMITS.spin_deg_per_myr, step: 0.05 },
+  radius_km: { ...PLATE_EDIT_LIMITS.radius_km, step: 100 },
+  continent_width_km: { ...PLATE_EDIT_LIMITS.continent_width_km, step: 50 },
+  continent_length_km: { ...PLATE_EDIT_LIMITS.continent_length_km, step: 100 },
+} as const;
+
 /** Progress of world creation; stage names come from the engine. */
 export interface WorldBuildProgress {
   stage: "terrain" | "layout" | "mountains" | "valleys";
@@ -501,6 +602,8 @@ export type NewWorldTerrain =
       mode: "blank_ocean";
       name: string;
       depth_m?: number;
+      /** Shapes the outlines of plates and continents that are added later. */
+      seed?: number;
     }
   | {
       mode: "procedural";
@@ -657,6 +760,8 @@ export const ERROR_CODES = {
   invalidImage: "invalid_image",
   invalidProject: "invalid_project",
   exportFailed: "export_failed",
+  invalidPlates: "invalid_plates",
+  noPlates: "no_plates",
   notImplemented: "not_implemented",
   // Shell (`CODE_*`).
   badRequest: "bad_request",
@@ -674,24 +779,35 @@ export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
 export class BridgeError extends Error {
   /** Known codes are listed in `ERROR_CODES`; a newer backend may send others. */
   readonly code: string;
+  /** Position of the plate edit at fault in the list that was sent, where the engine names it. */
+  readonly editIndex: number | undefined;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, editIndex?: number) {
     super(message);
     this.name = "BridgeError";
     this.code = code;
+    this.editIndex = editIndex;
   }
 }
 
 /**
  * Normalizes anything thrown across the engine boundary into a `BridgeError`. Understands the
- * `{ code, message }` payload Tauri rejects with, legacy plain-string rejections, and `Error`s.
+ * `{ code, message, edit_index? }` payload Tauri rejects with, legacy plain-string rejections, and `Error`s.
  */
 export function toBridgeError(err: unknown): BridgeError {
   if (err instanceof BridgeError) return err;
   if (typeof err === "object" && err !== null) {
-    const { code, message } = err as { code?: unknown; message?: unknown };
+    const { code, message, edit_index } = err as {
+      code?: unknown;
+      message?: unknown;
+      edit_index?: unknown;
+    };
     if (typeof code === "string" && typeof message === "string") {
-      return new BridgeError(code, message);
+      return new BridgeError(
+        code,
+        message,
+        typeof edit_index === "number" ? edit_index : undefined,
+      );
     }
   }
   if (err instanceof Error) return new BridgeError(ERROR_CODES.unknown, err.message);
@@ -717,7 +833,11 @@ export interface EngineBridge {
   previewTerrain(req: TerrainPreviewRequest): Promise<LayerRaster>;
   previewLayout(req: LayoutPreviewRequest): Promise<LayoutPreview>;
   createWorld(spec: NewWorldSpec, onProgress: WorldBuildProgressCb): Promise<WorldMeta>;
-  /** Stops a running `createWorld`, which then rejects as cancelled and changes nothing. */
+  previewPlates(req: PlatePreviewRequest): Promise<PlatePreview>;
+  /** Replaces the open world's terrain with one built from its edited plates. */
+  rebuildPlates(req: PlateEditRequest, onProgress: WorldBuildProgressCb): Promise<WorldMeta>;
+  /** Stops a running `createWorld` or `rebuildPlates`, which then rejects as cancelled and changes
+   * nothing. */
   cancelCreateWorld(): Promise<void>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   renameWorld(name: string): Promise<WorldMeta>;
@@ -816,6 +936,43 @@ export function decodeLayoutPreviewWire(frame: ArrayBuffer): LayoutPreview {
     province: classes(0),
     plate: classes(1),
     boundary: classes(2),
+  };
+}
+
+const PLATE_PREVIEW_HEADER_BYTES = 16;
+
+type PlatePreviewInfo = Omit<
+  PlatePreview,
+  "width" | "height" | "elevation" | "plate" | "segments" | "segmentClasses"
+>;
+
+/** Decodes the frame of `preview_plates_wire()` in Rust; rasters and boundaries are not copied. */
+export function decodePlatePreviewWire(frame: ArrayBuffer): PlatePreview {
+  if (frame.byteLength < PLATE_PREVIEW_HEADER_BYTES) {
+    throw new Error(`Plate preview payload too small (${frame.byteLength} bytes)`);
+  }
+  const view = new DataView(frame);
+  const word = (index: number) => view.getUint32(4 * index, true);
+  const [width, height, count, infoBytes] = [word(0), word(1), word(2), word(3)];
+  const cells = width * height;
+  const segmentsAt = PLATE_PREVIEW_HEADER_BYTES + 4 * cells;
+  const plateAt = segmentsAt + 4 * PLATE_SEGMENT_FLOATS * count;
+  const classesAt = plateAt + cells;
+  const infoAt = classesAt + PLATE_SEGMENT_CLASSES * count;
+  if (frame.byteLength !== infoAt + infoBytes) {
+    throw new Error(
+      `Plate preview length mismatch: ${frame.byteLength} bytes for a ${width}×${height} grid`,
+    );
+  }
+  const info = new TextDecoder().decode(new Uint8Array(frame, infoAt, infoBytes));
+  return {
+    ...(JSON.parse(info) as PlatePreviewInfo),
+    width,
+    height,
+    elevation: new Uint8Array(frame, PLATE_PREVIEW_HEADER_BYTES, 4 * cells),
+    segments: new Float32Array(frame, segmentsAt, PLATE_SEGMENT_FLOATS * count),
+    plate: new Uint8Array(frame, plateAt, cells),
+    segmentClasses: new Uint8Array(frame, classesAt, PLATE_SEGMENT_CLASSES * count),
   };
 }
 

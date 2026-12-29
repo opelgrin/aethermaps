@@ -11,7 +11,7 @@ use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
 use crate::project::ViewportBookmark;
-use crate::tectonics::{TectonicParams, TectonicWorld, generate_tectonic_world};
+use crate::tectonics::{PlateLayout, TectonicParams, TectonicWorld, generate_tectonic_world};
 use crate::terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
@@ -161,6 +161,8 @@ pub struct WorldMeta {
     pub redo_depth: usize,
     /// Saved camera bookmarks and regional export crops.
     pub bookmarks: Vec<ViewportBookmark>,
+    /// Whether the world has plates to edit: it was built from them, or began as a blank ocean.
+    pub has_plates: bool,
 }
 
 /// Request specification for creating a fresh world in the editor.
@@ -191,13 +193,16 @@ pub struct NewWorldSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum NewWorldTerrain {
-    /// Uniform ocean basin ready to sculpt from scratch.
+    /// Uniform ocean basin on a single plate, ready to sculpt or to build plates on from scratch.
     BlankOcean {
         /// Human-readable world name.
         name: String,
         /// Initial seabed depth (`m`, defaults to `-2500.0`).
         #[serde(default)]
         depth_m: Option<f32>,
+        /// Seed for the irregular outlines of plates and continents added later (defaults to `0`).
+        #[serde(default)]
+        seed: u64,
     },
     /// Deterministic FBM + ridged multifractal procedural planet.
     Procedural {
@@ -262,11 +267,11 @@ pub struct TerrainPreviewRequest {
     pub height: usize,
 }
 
-const fn default_preview_width() -> usize {
+pub(super) const fn default_preview_width() -> usize {
     256
 }
 
-const fn default_preview_height() -> usize {
+pub(super) const fn default_preview_height() -> usize {
     128
 }
 
@@ -278,7 +283,7 @@ pub fn generate_terrain_preview_wire(req: &TerrainPreviewRequest) -> Result<Vec<
         let maps = TectonicWorld::generate(tectonics)?.rasterize(req.width, req.height)?;
         return Ok(encode_f32_wire(&maps.base_elevation_m));
     }
-    let elev = build_terrain_elevation(
+    let (elev, _) = build_terrain(
         &req.terrain,
         req.width,
         req.height,
@@ -287,7 +292,7 @@ pub fn generate_terrain_preview_wire(req: &TerrainPreviewRequest) -> Result<Vec<
     Ok(encode_f32_wire(elev.sculpted_grid()))
 }
 
-fn check_preview_size(width: usize, height: usize) -> Result<(), EngineError> {
+pub(super) fn check_preview_size(width: usize, height: usize) -> Result<(), EngineError> {
     if !(16..=512).contains(&width) {
         return Err(EngineError::InvalidParameter {
             name: "preview_width",
@@ -335,17 +340,18 @@ pub fn generate_layout_preview_wire(req: &LayoutPreviewRequest) -> Result<Vec<u8
     Ok(frame)
 }
 
-pub(super) fn build_terrain_elevation(
+/// Builds the terrain, along with its plates if it has any.
+pub(super) fn build_terrain(
     terrain: &NewWorldTerrain,
     width: usize,
     height: usize,
     observer: &mut dyn WorldBuildObserver,
-) -> Result<WorldElevation, EngineError> {
+) -> Result<(WorldElevation, Option<PlateLayout>), EngineError> {
     if !matches!(terrain, NewWorldTerrain::Tectonic { .. }) {
         observer.on_progress(WorldBuildProgress::new(WorldBuildStage::Terrain, 0.0, ""));
     }
-    match terrain {
-        NewWorldTerrain::BlankOcean { depth_m, .. } => {
+    let elevation = match terrain {
+        NewWorldTerrain::BlankOcean { depth_m, seed, .. } => {
             let depth = depth_m.unwrap_or(-2_500.0);
             if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
                 return Err(EngineError::InvalidParameter {
@@ -356,19 +362,22 @@ pub(super) fn build_terrain_elevation(
                 });
             }
             let grid = Grid::new(width, height, depth)?;
-            WorldElevation::new(grid)
+            let plates = PlateLayout::blank_ocean(*seed);
+            return Ok((WorldElevation::new(grid)?, Some(plates)));
         }
         NewWorldTerrain::Procedural { seed, custom, .. } => {
             generate_procedural_world(width, height, *seed, &custom.unwrap_or_default())
-        }
-        NewWorldTerrain::Tectonic { tectonics, .. } => {
-            generate_tectonic_world(tectonics, width, height, observer)
         }
         NewWorldTerrain::Synthetic { preset, seed, .. } => {
             let actual_seed = seed.unwrap_or_else(|| preset.default_seed());
             generate_synthetic_world(*preset, width, height, actual_seed)
         }
-    }
+        NewWorldTerrain::Tectonic { tectonics, .. } => {
+            let (elevation, layout) = generate_tectonic_world(tectonics, width, height, observer)?;
+            return Ok((elevation, Some(layout)));
+        }
+    }?;
+    Ok((elevation, None))
 }
 
 /// Serializable progress event emitted during [`WorldState::run_simulation`].

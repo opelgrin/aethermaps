@@ -13,10 +13,11 @@ use std::thread;
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
-    ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId, LayoutPreviewRequest,
-    NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SyntheticWorldKind, TerrainPreviewRequest,
-    ViewportBookmark, WorldSession, WorldState, generate_layout_preview_wire,
-    generate_terrain_preview_wire, sanitize_filename,
+    ErrorPayload, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
+    LayoutPreviewRequest, NewWorldSpec, NoopObserver, PlanetParams, PlateEditRequest,
+    PlatePreviewRequest, SimConfig, SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark,
+    WorldSession, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
+    sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -89,6 +90,19 @@ struct ErrorBody {
     error: String,
     /// Stable machine-readable code; clients branch on this, never on `error`.
     code: &'static str,
+    /// Position of the plate edit at fault in the list that was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_index: Option<usize>,
+}
+
+impl From<ErrorPayload> for ErrorBody {
+    fn from(payload: ErrorPayload) -> Self {
+        Self {
+            error: payload.message,
+            code: payload.code,
+            edit_index: payload.edit_index,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,10 +134,7 @@ enum StreamLine<P, R> {
         #[serde(flatten)]
         result: BTreeMap<&'static str, R>,
     },
-    Error {
-        code: &'static str,
-        error: String,
-    },
+    Error(ErrorBody),
 }
 
 /// Handler failure mapped onto an HTTP status + JSON `{error, code}` body.
@@ -260,6 +271,10 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         handle_create_world(request, session);
         return;
     }
+    if method == Method::Post && path == "/api/world/plates/rebuild" {
+        handle_rebuild_plates(request, session);
+        return;
+    }
 
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
@@ -336,6 +351,10 @@ fn route(
         (Method::Post, "/api/world/preview-layout") => {
             let req: LayoutPreviewRequest = read_json_body(request)?;
             Ok(binary_octet_response(generate_layout_preview_wire(&req)?))
+        }
+        (Method::Post, "/api/world/plates/preview") => {
+            let req: PlatePreviewRequest = read_json_body(request)?;
+            Ok(binary_octet_response(session.preview_plates(&req)?))
         }
         (Method::Post, "/api/world/new/cancel") => {
             session.cancel_world_build();
@@ -438,10 +457,7 @@ fn stream_run<P: Serialize, R: Serialize>(
         Ok(result) => StreamLine::<P, R>::Complete {
             result: BTreeMap::from([(result_name, result)]),
         },
-        Err(err) => StreamLine::Error {
-            code: err.code(),
-            error: err.to_string(),
-        },
+        Err(err) => StreamLine::Error(ErrorPayload::from(err).into()),
     };
     let _ = write_stream_line(&mut writer, &last);
     let _ = write_stream_end(&mut writer);
@@ -464,6 +480,16 @@ fn handle_create_world(mut request: Request, session: &WorldSession) {
     match read_json_body::<NewWorldSpec>(&mut request) {
         Ok(spec) => stream_run(request, "meta", |on_progress| {
             session.create_world(&spec, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
+/// Rebuilds the terrain from edited plates, streaming progress like [`handle_create_world`].
+fn handle_rebuild_plates(mut request: Request, session: &WorldSession) {
+    match read_json_body::<PlateEditRequest>(&mut request) {
+        Ok(edits) => stream_run(request, "meta", |on_progress| {
+            session.rebuild_plates(&edits, on_progress)
         }),
         Err(err) => respond(request, error_response(&err)),
     }
@@ -660,7 +686,8 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> ResponseBox {
 
 const fn engine_error_status(err: &EngineError) -> u16 {
     match err {
-        EngineError::SimulationRequired => 409,
+        EngineError::RejectedEdit { source, .. } => engine_error_status(source),
+        EngineError::SimulationRequired | EngineError::NoPlates => 409,
         EngineError::UnknownLayer { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,
@@ -671,19 +698,20 @@ const fn engine_error_status(err: &EngineError) -> u16 {
         | EngineError::GridDimensionMismatch { .. }
         | EngineError::InvalidImage { .. }
         | EngineError::InvalidProject { .. }
+        | EngineError::InvalidPlates { .. }
         | EngineError::ExportFailed { .. } => 400,
         EngineError::SolverNotConverged { .. } | EngineError::SessionPoisoned => 500,
     }
 }
 
 fn error_response(err: &HttpError) -> ResponseBox {
-    let (status, code, error) = match err {
-        HttpError::BadRequest(msg) => (400, CODE_BAD_REQUEST, msg.clone()),
-        HttpError::NotFound(msg) => (404, CODE_NOT_FOUND, msg.clone()),
-        HttpError::Internal(msg) => (500, CODE_INTERNAL, msg.clone()),
-        HttpError::Engine(err) => (engine_error_status(err), err.code(), err.to_string()),
+    let (status, payload) = match err {
+        HttpError::BadRequest(msg) => (400, ErrorPayload::new(CODE_BAD_REQUEST, msg)),
+        HttpError::NotFound(msg) => (404, ErrorPayload::new(CODE_NOT_FOUND, msg)),
+        HttpError::Internal(msg) => (500, ErrorPayload::new(CODE_INTERNAL, msg)),
+        HttpError::Engine(err) => (engine_error_status(err), err.into()),
     };
-    json_response(status, &ErrorBody { error, code })
+    json_response(status, &ErrorBody::from(payload))
 }
 
 const CORS_HEADERS: [(&str, &str); 4] = [
@@ -862,6 +890,15 @@ mod tests {
         let (status, v) = body(&HttpError::Engine(EngineError::Cancelled));
         assert_eq!((status, v["code"].as_str()), (499, Some("cancelled")));
 
+        assert_eq!(v.get("edit_index"), None);
+
+        let (status, v) = body(&HttpError::Engine(EngineError::RejectedEdit {
+            index: 3,
+            source: Box::new(EngineError::InvalidPlates { detail: "d".into() }),
+        }));
+        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_plates")));
+        assert_eq!(v["edit_index"], 3);
+
         let (status, v) = body(&bad_request("bad query"));
         assert_eq!((status, v["code"].as_str()), (400, Some("bad_request")));
 
@@ -875,13 +912,13 @@ mod tests {
     #[test]
     fn stream_error_line_carries_code() {
         let mut wire = FlushRecorder::default();
-        let err = EngineError::Cancelled;
+        let err = EngineError::RejectedEdit {
+            index: 2,
+            source: Box::new(EngineError::Cancelled),
+        };
         write_stream_line(
             &mut wire,
-            &StreamLine::<(), ()>::Error {
-                code: err.code(),
-                error: err.to_string(),
-            },
+            &StreamLine::<(), ()>::Error(ErrorPayload::from(err).into()),
         )
         .expect("write");
         let raw = chunk_body(&wire.flushed[0]);
@@ -889,5 +926,6 @@ mod tests {
         assert_eq!(line["type"], "error");
         assert_eq!(line["code"], "cancelled");
         assert_eq!(line["error"], "simulation cancelled");
+        assert_eq!(line["edit_index"], 2);
     }
 }

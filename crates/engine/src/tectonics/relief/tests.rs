@@ -1,6 +1,7 @@
 //! Invariants of finished terrain: gravity limits height, and every resolution shows one world.
 
-use super::super::{Archetype, TectonicParams};
+use super::super::blank::tests::world_from_scratch;
+use super::super::{Archetype, PlateEdit, PlateLayout, TectonicParams};
 use super::*;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 
@@ -233,6 +234,43 @@ fn extreme_controls_give_sound_terrain() {
         assert!(peak.is_finite() && peak < 10_000.0, "peak {peak} m");
         assert!(deepest.is_finite() && deepest > -13_000.0, "{deepest} m");
         assert!((ocean_share(&map) - f64::from(params.ocean_fraction)).abs() < 0.005);
+    }
+}
+
+#[test]
+fn nearly_empty_worlds_keep_their_sea_level() {
+    let blank = PlateLayout::blank_ocean(4);
+    let sea_level_km = TectonicWorld::from_layout(blank.clone()).sea_level_crust_km();
+    let arcs = blank
+        .edited(&[PlateEdit::AddOceanPlate {
+            lat_deg: 0.0,
+            lon_deg: 60.0,
+            radius_km: 3_000.0,
+        }])
+        .expect("valid edit");
+    let expected = [
+        (blank, 0.0..=0.0),
+        (arcs, 0.0..=0.01),
+        (world_from_scratch(), 0.03..=0.12),
+    ];
+    for (layout, land) in expected {
+        let mut world = TectonicWorld::from_layout_at(layout, Some(sea_level_km));
+        world.adopt_ocean_share();
+        let map = world
+            .build_finest(128, &mut Progress::new(&mut NoopWorldBuildObserver))
+            .expect("valid dimensions");
+        let share = 1.0 - ocean_share(&map);
+        assert!(land.contains(&share), "{share} is land, not {land:?}");
+        let asked = 1.0 - f64::from(world.layout().params.ocean_fraction);
+        assert!(
+            (share - asked).abs() < 0.005,
+            "{share} is land, not {asked}"
+        );
+        let (deepest, peak) = map.min_max();
+        assert!(
+            deepest > -13_000.0 && peak < 10_000.0,
+            "{deepest}..{peak} m"
+        );
     }
 }
 

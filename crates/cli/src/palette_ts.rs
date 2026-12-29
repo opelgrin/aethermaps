@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use aether_engine::tectonics::{Archetype, BoundaryKind, Province, TectonicParams};
+use aether_engine::tectonics::{
+    Archetype, BoundaryKind, BoundarySetting, ContinentGeology, PlateEdit, Province, TectonicParams,
+};
 use aether_engine::{
     Biome, BoundedParam, CustomTerrainParams, ErosionPreset, GlobalErosionConfig, KoppenClass,
     PlanetParams,
@@ -20,9 +22,10 @@ use aether_engine::{
 
 use aether_engine::palette::{
     CATEGORICAL_TABLES, DISCHARGE_LOG10_MAX, LAYOUT_COAST_BLEND, LAYOUT_TABLES, OCEAN_FILL_RGB,
-    PLATE_SEA_BLEND, PLATE_SEA_RGB, PRECIP_MONTHLY_SCALE, RAMPS, RUNOFF_PRECIP_SCALE,
-    SEA_ICE_THRESHOLD_C, SST_ICE_RGB, discharge_color, elevation_color, precip_annual_color,
-    precip_monthly_color, runoff_color, soil_moisture_color, sst_color, temperature_color,
+    PLATE_SEA_BLEND, PLATE_SEA_RGB, PLATE_SELECTED_BLEND, PRECIP_MONTHLY_SCALE, RAMPS,
+    RUNOFF_PRECIP_SCALE, SEA_ICE_THRESHOLD_C, SST_ICE_RGB, discharge_color, elevation_color,
+    precip_annual_color, precip_monthly_color, runoff_color, soil_moisture_color, sst_color,
+    temperature_color,
 };
 use anyhow::{Context, Result, bail};
 
@@ -152,9 +155,10 @@ fn render_palette() -> String {
 
     let _ = writeln!(
         out,
-        "/** Plate layout preview: colour and share of water over plates, and share of black on coasts. */\n\
+        "/** Plates: colour and share of water over them, share of white when selected, and share of black on coasts. */\n\
          export const PLATE_SEA_RGB: Rgb = {};\n\
          export const PLATE_SEA_BLEND = {PLATE_SEA_BLEND};\n\
+         export const PLATE_SELECTED_BLEND = {PLATE_SELECTED_BLEND};\n\
          export const LAYOUT_COAST_BLEND = {LAYOUT_COAST_BLEND};",
         rgb(PLATE_SEA_RGB)
     );
@@ -238,6 +242,53 @@ fn push_tectonics(out: &mut String) {
         "Plate boundary names in engine id order, starting at id 1 (`0 = none`)",
         BoundaryKind::ALL.map(BoundaryKind::display_name),
     );
+    push_boundary_settings(out);
+    push_continent_geologies(out);
+    push_bounded_params(
+        out,
+        "DEFAULT_PLATE_EDIT",
+        "PLATE_EDIT_LIMITS",
+        &PlateEdit::bounded_fields(),
+    );
+}
+
+/// Appends what the plate editor says about each boundary setting.
+fn push_boundary_settings(out: &mut String) {
+    out.push_str(
+        "\n/** What happens along a plate boundary, in engine id order; `kind` is an id of `BOUNDARY_NAMES`. */\n\
+         export const BOUNDARY_SETTINGS: readonly {\n  readonly name: string;\n  \
+         readonly kind: number;\n  /** Whether one plate sinks beneath the other. */\n  \
+         readonly sinks: boolean;\n  readonly description: string;\n}[] = [\n",
+    );
+    for setting in BoundarySetting::ALL {
+        let _ = writeln!(
+            out,
+            "  {{\n    name: \"{}\",\n    kind: {},\n    sinks: {},\n    description: \"{}\",\n  }},",
+            setting.display_name(),
+            setting.kind() as u8,
+            setting.sinks(),
+            setting.description(),
+        );
+    }
+    out.push_str("];\n");
+}
+
+/// Appends the kinds of continent the plate editor offers.
+fn push_continent_geologies(out: &mut String) {
+    out.push_str(
+        "\n/** Kinds of continent that can be added, in the order they are offered; the first is the default. */\n\
+         export const CONTINENT_GEOLOGIES = [\n",
+    );
+    for geology in ContinentGeology::ALL {
+        let _ = writeln!(
+            out,
+            "  {{\n    id: \"{}\",\n    name: \"{}\",\n    description: \"{}\",\n  }},",
+            geology.slug(),
+            geology.display_name(),
+            geology.description(),
+        );
+    }
+    out.push_str("] as const;\n");
 }
 
 fn push_names(

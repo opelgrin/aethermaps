@@ -66,6 +66,20 @@ pub fn lat_lon_deg([x, y, z]: [f64; 3]) -> (f64, f64) {
     (z.atan2(x.hypot(y)).to_degrees(), y.atan2(x).to_degrees())
 }
 
+/// Unit vector at a latitude and longitude (`deg`).
+pub(super) fn from_lat_lon_deg(lat_deg: f64, lon_deg: f64) -> Vec3 {
+    let (sin_lat, cos_lat) = lat_deg.to_radians().sin_cos();
+    let (sin_lon, cos_lon) = lon_deg.to_radians().sin_cos();
+    [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
+}
+
+/// Unit tangents at `p` pointing north and east. At a pole they follow the 0° meridian.
+pub(super) fn north_east(p: Vec3) -> [Vec3; 2] {
+    let lon = p[1].atan2(p[0]);
+    let east = [-lon.sin(), lon.cos(), 0.0];
+    [cross(p, east), east]
+}
+
 /// Great-circle angle (`rad`) between two unit vectors, accurate at every separation.
 #[inline]
 pub(super) fn angle(a: Vec3, b: Vec3) -> f64 {
@@ -75,6 +89,14 @@ pub(super) fn angle(a: Vec3, b: Vec3) -> f64 {
 /// Unit tangent at `from` pointing along the great circle towards `to`.
 pub(super) fn tangent_towards(from: Vec3, to: Vec3) -> Vec3 {
     unit(add_scaled(to, from, -dot(from, to)))
+}
+
+/// Point of the chord between `ends` nearest to `q`, on the sphere, and how far along it lies (`0..=1`).
+#[inline]
+pub(super) fn nearest_on_chord([a, b]: [Vec3; 2], q: Vec3) -> (Vec3, f64) {
+    let along = sub(b, a);
+    let t = (dot(sub(q, a), along) / dot(along, along).max(1.0e-12)).clamp(0.0, 1.0);
+    (unit(add_scaled(a, along, t)), t)
 }
 
 /// Moves `p` along unit tangent `dir` by `angle_rad`.
@@ -102,6 +124,29 @@ impl Rotation {
             [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
             [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
         ])
+    }
+
+    /// Shortest rotation that carries unit vector `from` onto `to`.
+    pub(super) fn between(from: Vec3, to: Vec3) -> Self {
+        // Every direction is equally short to the opposite point, so any tangent will do there.
+        let dir = if norm(cross(from, to)) > 1.0e-9 {
+            tangent_towards(from, to)
+        } else {
+            north_east(from)[0]
+        };
+        Self::about(cross(from, dir), angle(from, to))
+    }
+
+    /// Whether this is a proper rotation up to rounding.
+    pub(super) fn is_valid(&self) -> bool {
+        /// Rounding error allowed after thousands of compositions.
+        const TOLERANCE: f64 = 1.0e-6;
+        let [x, y, z] = self.0;
+        let near = |a: f64, b: f64| (a - b).abs() < TOLERANCE;
+        near(norm(x), 1.0)
+            && near(norm(y), 1.0)
+            && near(dot(x, y), 0.0)
+            && norm(sub(cross(x, y), z)) < TOLERANCE
     }
 
     /// Rotates `v` forwards.
@@ -260,6 +305,41 @@ impl SphereMesh {
         }
         cells
     }
+}
+
+/// Cells of about `cell_rad` with their share of the sphere's area, wherever `is_near` says so. It is
+/// asked about points with the size (`rad`) of the ground they stand for.
+pub(super) fn cells_near(
+    cell_rad: f64,
+    is_near: impl Fn(Vec3, f64) -> bool + Sync,
+) -> Vec<(Vec3, f64)> {
+    /// Quads per cube face that are looked at first.
+    const COARSE_N: usize = 24;
+    /// Width of such a quad, and a bound on the distance from its center to its corners (`rad`).
+    const COARSE_RAD: f64 = std::f64::consts::FRAC_PI_2 / COARSE_N as f64;
+    let coarse = 2.0 / COARSE_N as f64;
+    let parts = (COARSE_RAD / cell_rad).ceil().max(1.0);
+    let fine = coarse / parts;
+    let steps = || std::iter::successors(Some(0.0), |i| Some(i + 1.0)).take_while(|&i| i < parts);
+    (0..6 * COARSE_N * COARSE_N)
+        .into_par_iter()
+        .flat_map_iter(|quad| {
+            let (face, cell) = (quad / (COARSE_N * COARSE_N), quad % (COARSE_N * COARSE_N));
+            let corner = [cell % COARSE_N, cell / COARSE_N].map(|i| i as f64 * coarse - 1.0);
+            let [u, v] = corner.map(|c| c + 0.5 * coarse);
+            let near = is_near(cube_point(face, u, v), COARSE_RAD);
+            let rows = near.then(|| steps().flat_map(move |j| steps().map(move |i| [i, j])));
+            rows.into_iter().flatten().map(move |at| {
+                let [u, v] = [0, 1].map(|k| corner[k] + at[k] * fine);
+                let [a, b, c, d] = [(u, v), (u + fine, v + fine), (u + fine, v), (u, v + fine)]
+                    .map(|(u, v)| cube_point(face, u, v));
+                // Half the product of the diagonals, over the area of the sphere.
+                let area = norm(cross(sub(b, a), sub(d, c))) / (8.0 * std::f64::consts::PI);
+                (cube_point(face, u + 0.5 * fine, v + 0.5 * fine), area)
+            })
+        })
+        .filter(|&(p, _)| is_near(p, 0.0))
+        .collect()
 }
 
 /// Value below which `quantile` of the total weight lies (expected `O(N)` 3-way weighted quickselect).

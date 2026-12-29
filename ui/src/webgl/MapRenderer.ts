@@ -167,7 +167,7 @@ function surfacePrograms<const Names extends readonly string[]>(
 
 /**
  * Single-context WebGL2 renderer powering both the seamless-wrap 2D equirectangular editor
- * canvas and the read-only 3D WebGL Globe preview using the exact same GPU textures.
+ * canvas and the 3D WebGL globe using the exact same GPU textures.
  */
 export class MapRenderer {
   private readonly gl: WebGL2RenderingContext;
@@ -200,6 +200,7 @@ export class MapRenderer {
   private readonly riverBuf: OverlayBuffer;
   private readonly windBuf: OverlayBuffer;
   private readonly oceanBuf: OverlayBuffer;
+  private readonly plateBuf: OverlayBuffer;
 
   private elevSrcSize: [number, number] = [1, 1];
   private elevSize: [number, number] = [1, 1];
@@ -308,6 +309,7 @@ export class MapRenderer {
     this.riverBuf = createOverlayBuffer(gl);
     this.windBuf = createOverlayBuffer(gl);
     this.oceanBuf = createOverlayBuffer(gl);
+    this.plateBuf = createOverlayBuffer(gl);
   }
 
   getGpuCapabilities(): GpuCapabilities {
@@ -481,6 +483,11 @@ export class MapRenderer {
     this.setVectorField(this.oceanBuf, "ocean", uBytes, vBytes, width, height);
   }
 
+  /** Shows plate boundaries built by `buildBoundaryGeometry`; `null` removes them. */
+  setPlateBoundaries(vertices: Float32Array | null): void {
+    uploadOverlayVertices(this.gl, this.plateBuf, vertices ?? new Float32Array(0));
+  }
+
   private setVectorField(
     target: OverlayBuffer,
     kind: "wind" | "ocean",
@@ -567,6 +574,7 @@ export class MapRenderer {
     deleteOverlayBuffer(gl, this.riverBuf);
     deleteOverlayBuffer(gl, this.windBuf);
     deleteOverlayBuffer(gl, this.oceanBuf);
+    deleteOverlayBuffer(gl, this.plateBuf);
   }
 
   private render2D(
@@ -626,6 +634,7 @@ export class MapRenderer {
     if (overlays.rivers) drawWrapped(this.riverBuf, 1.0);
     if (overlays.oceanCurrents) drawWrapped(this.oceanBuf, 1.15);
     if (overlays.winds) drawWrapped(this.windBuf, 1.0);
+    drawWrapped(this.plateBuf, 1.0);
 
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
@@ -678,6 +687,7 @@ export class MapRenderer {
     if (overlays.rivers) drawShell(this.riverBuf, 1.003, 0.95);
     if (overlays.oceanCurrents) drawShell(this.oceanBuf, 1.005, 1.15);
     if (overlays.winds) drawShell(this.windBuf, 1.008, 1.0);
+    drawShell(this.plateBuf, 1.004, 1.0);
 
     gl.bindVertexArray(null);
     gl.depthMask(true);

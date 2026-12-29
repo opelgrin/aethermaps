@@ -14,18 +14,27 @@
 //! outlines and crust thickness rather than to the resulting height. Mountain growth, erosion, and
 //! flooding then run on grids (`relief`).
 
+mod blank;
 mod boundaries;
+mod checks;
+mod continents;
 mod crust;
 mod drift;
+mod edit;
+mod land_fit;
 mod layout;
+mod paint;
 mod params;
 mod plates;
 mod progress;
 mod provinces;
 mod random;
 mod relief;
+mod replay;
+mod reshape;
 mod seafloor;
 mod sphere;
+mod stroke;
 #[cfg(test)]
 mod tests;
 
@@ -36,18 +45,23 @@ use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::world_build::{WorldBuildObserver, WorldBuildStage};
 
-pub use boundaries::{BoundaryKind, BoundarySegment};
-pub use layout::{Craton, Fragment, Hotspot, Plate, PlateLayout, Suture, Warping};
+pub use boundaries::{BoundaryKind, BoundaryRole, BoundarySegment, BoundarySetting};
+pub use continents::ContinentGeology;
+pub use edit::{PlateEdit, PlateInfo, PlateMotion};
+pub use layout::{
+    ContinentPart, Craton, Fragment, Hotspot, OceanCap, Plate, PlateLayout, Suture, Warping,
+    WorldPlates,
+};
 pub use params::{Archetype, TectonicParams};
 pub use provinces::{CrustSample, Province};
+pub use replay::EditReplay;
 pub use sphere::{Rotation, lat_lon_deg};
 
 use boundaries::{Ground, Influence, InfluenceField, trace_boundaries};
-use crust::{AssembledCrust, OutlineWarp};
 use plates::PlateMap;
 use progress::Progress;
-use provinces::{Column, CrustColumn, MAX_BLOCKS};
-use seafloor::Seafloor;
+use provinces::{Column, CrustColumn, MAX_BLOCKS, OCEANIC_CRUST_KM};
+use seafloor::{OLD_FLOOR_DEPTH_M, Seafloor};
 use sphere::{SphereMesh, Vec3, weighted_quantile};
 
 /// Quads per cube face when solving for sea level (about 60 km).
@@ -61,7 +75,11 @@ const LAND_M_PER_KM: f64 = 151.5;
 /// Depth change per kilometre of crust under water (`m/km`): `(3300 - 2800) / (3300 - 1030)`.
 const SEABED_M_PER_KM: f64 = 220.3;
 
-/// Generates finished terrain, with progress reports and cancellation.
+/// Crust thickness (`km`) that floats at sea level where there is no land to solve it from: old, cold
+/// sea floor then lies as deep as on Earth. Generated worlds have about the same level.
+const OPEN_OCEAN_LEVEL_KM: f64 = OCEANIC_CRUST_KM + OLD_FLOOR_DEPTH_M / SEABED_M_PER_KM;
+
+/// Generates plates and finished terrain, with progress reports and cancellation.
 ///
 /// The edit grid must be `1024 x 512` or a doubling of it up to `4096 x 2048`; every size shows the
 /// same world.
@@ -70,14 +88,46 @@ pub fn generate_tectonic_world(
     width: usize,
     height: usize,
     observer: &mut dyn WorldBuildObserver,
-) -> Result<WorldElevation, EngineError> {
+) -> Result<(WorldElevation, PlateLayout), EngineError> {
     params.validate()?;
+    let generate = || TectonicWorld::generate(params);
+    build_finished_world(generate, (width, height), observer)
+}
+
+/// Builds finished terrain from plates that were edited, on the same edit grids as
+/// [`generate_tectonic_world`].
+///
+/// The ocean covers the share the layout asks for or, with `held_sea_level_crust_km`, whatever lies
+/// below that level; the returned layout then asks for that share.
+pub(crate) fn rebuild_tectonic_world(
+    layout: PlateLayout,
+    held_sea_level_crust_km: Option<f64>,
+    (width, height): (usize, usize),
+    observer: &mut dyn WorldBuildObserver,
+) -> Result<(WorldElevation, PlateLayout), EngineError> {
+    layout.validate()?;
+    let prepare = || {
+        let mut world = TectonicWorld::from_layout_at(layout, held_sea_level_crust_km);
+        if held_sea_level_crust_km.is_some() {
+            world.adopt_ocean_share();
+        }
+        Ok(world)
+    };
+    build_finished_world(prepare, (width, height), observer)
+}
+
+fn build_finished_world(
+    prepare: impl FnOnce() -> Result<TectonicWorld, EngineError>,
+    (width, height): (usize, usize),
+    observer: &mut dyn WorldBuildObserver,
+) -> Result<(WorldElevation, PlateLayout), EngineError> {
     TectonicWorld::check_edit_size(width, height)?;
     let mut progress = Progress::new(observer);
     progress.begin(WorldBuildStage::Layout, "")?;
-    let world = TectonicWorld::generate(params)?;
+    let world = prepare()?;
     progress.layout_done();
-    WorldElevation::new(world.build_terrain(height, &mut progress)?)
+    let elevation = WorldElevation::new(world.build_terrain(height, &mut progress)?)?;
+    Ok((elevation, world.layout))
 }
 
 /// Rasterized layout. All grids share the same dimensions.
@@ -87,7 +137,7 @@ pub struct LayoutMaps {
     pub base_elevation_m: Grid<f32>,
     /// [`Province`] discriminants.
     pub province: Grid<u8>,
-    /// Plate indices.
+    /// Plate identifiers ([`Plate::id`]).
     pub plate: Grid<u8>,
     /// [`BoundaryKind`] discriminants along plate boundaries, `0` elsewhere.
     pub boundary: Grid<u8>,
@@ -115,21 +165,18 @@ impl TectonicWorld {
     /// Prepares an existing layout for sampling.
     #[must_use]
     pub fn from_layout(layout: PlateLayout) -> Self {
+        Self::from_layout_at(layout, None)
+    }
+
+    /// Like [`Self::from_layout`], with the sea at `sea_level_crust_km` instead of where it covers
+    /// the share of the surface the layout asks for. A world without land has no such level, and its
+    /// sea stands at [`OPEN_OCEAN_LEVEL_KM`].
+    #[must_use]
+    pub fn from_layout_at(layout: PlateLayout, sea_level_crust_km: Option<f64>) -> Self {
         let params = layout.params;
-        let warp = OutlineWarp::new(
-            params.layout_seed,
-            params.detail_seed,
-            f64::from(params.coastline_detail),
-        );
-        let crust = AssembledCrust::new(layout.cratons.clone(), layout.rim_offset_rad, warp);
-        let plates = PlateMap::new(crust, &layout.fragments, layout.plates.clone());
+        let plates = PlateMap::of(&layout);
         let segments = trace_boundaries(&plates);
         let column = CrustColumn::new(&layout);
-        let tilt_axis = f64::from(params.globe_tilt_lon_deg + 90.0).to_radians();
-        let globe = Rotation::about(
-            [tilt_axis.cos(), tilt_axis.sin(), 0.0],
-            f64::from(params.globe_tilt_deg).to_radians(),
-        );
         let seafloor = Seafloor::new(&segments);
         let influence = InfluenceField::new(&segments, &layout, &plates, &seafloor, |p| {
             let ground_col = crust_column(
@@ -147,7 +194,7 @@ impl TectonicWorld {
         });
         let mut world = Self {
             layout,
-            globe,
+            globe: params.globe_rotation(),
             plates,
             column,
             segments,
@@ -155,8 +202,25 @@ impl TectonicWorld {
             seafloor,
             sea_level_crust_km: 0.0,
         };
-        world.sea_level_crust_km = world.solve_sea_level(f64::from(params.ocean_fraction));
+        world.sea_level_crust_km = sea_level_crust_km.unwrap_or_else(|| {
+            if world.layout.ocean_share_sets_sea_level() {
+                world.solve_sea_level(f64::from(params.ocean_fraction))
+            } else {
+                OPEN_OCEAN_LEVEL_KM
+            }
+        });
         world
+    }
+
+    /// Makes the layout ask for the ocean share it has at the current sea level.
+    fn adopt_ocean_share(&mut self) {
+        let share: f64 = self
+            .crust_levels_km()
+            .iter()
+            .filter(|&&(level_km, _)| level_km < self.sea_level_crust_km)
+            .map(|&(_, w)| w)
+            .sum();
+        self.layout.params.ocean_fraction = to_f32(share).min(1.0);
     }
 
     /// The layout this world was built from.
@@ -169,6 +233,12 @@ impl TectonicWorld {
     #[must_use]
     pub fn boundaries(&self) -> &[BoundarySegment] {
         &self.segments
+    }
+
+    /// What each of [`Self::boundaries`] builds, in the same order.
+    #[must_use]
+    pub fn boundary_roles(&self) -> &[BoundaryRole] {
+        &self.influence.roles
     }
 
     /// Rotation from the generated frame to the finished globe.
@@ -230,12 +300,7 @@ impl TectonicWorld {
                     let sample = self.sample_untilted(p, min_wavelength_rad);
                     elev_row[x] = to_f32(self.elevation_m(&sample));
                     prov_row[x] = sample.province as u8;
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "parameter bounds keep the plate count below 20"
-                    )]
-                    let plate_id = self.plates.plate_at(p) as u8;
-                    plate_row[x] = plate_id;
+                    plate_row[x] = self.plates.plates[self.plates.plate_at(p)].id;
                 }
             });
 
@@ -315,10 +380,15 @@ impl TectonicWorld {
 
     /// Finds the crust thickness that leaves the requested share of the surface under water.
     fn solve_sea_level(&self, ocean_fraction: f64) -> f64 {
+        weighted_quantile(self.crust_levels_km(), ocean_fraction)
+    }
+
+    /// Crust thickness (`km`) that would float at the height of the surface, with the share of the
+    /// sphere it stands for, at evenly spread points.
+    fn crust_levels_km(&self) -> Vec<(f64, f64)> {
         let mesh = SphereMesh::new(SEA_LEVEL_MESH_N);
         let min_wavelength_rad = std::f64::consts::PI / SEA_LEVEL_MESH_N as f64;
-        let samples: Vec<(f64, f64)> = mesh
-            .cells()
+        mesh.cells()
             .par_iter()
             .map(|&(p, w)| {
                 let sample = self.sample_untilted(p, min_wavelength_rad);
@@ -326,8 +396,7 @@ impl TectonicWorld {
                 let level_km = sample.thickness_km + sample.seabed_offset_m / SEABED_M_PER_KM;
                 (level_km, w)
             })
-            .collect();
-        weighted_quantile(samples, ocean_fraction)
+            .collect()
     }
 }
 
@@ -347,19 +416,24 @@ fn crust_column(
         if plates.fragment_gap(i, p) > FINE_WARP_BOUND_RAD {
             return;
         }
-        let q = layout.fragments[i].rotation.apply_inverse(p);
+        let fragment = &layout.fragments[i];
+        let whole = fragment.whole(i);
+        let q = fragment.rotation.apply_inverse(p);
         let coarse = crust.warp.coarse(q);
-        if crust.margin(i, coarse) < -FINE_WARP_BOUND_RAD {
+        if crust.margin(whole, coarse) < -FINE_WARP_BOUND_RAD {
             return;
         }
         let refined = crust.warp.refine(q, coarse, min_wavelength_rad);
-        let inside = crust.margin_with_own_rims(i, refined, &mut rims);
+        let reach_rad = column.widest_margin_rad();
+        let inside = crust
+            .margin_with_own_rims(whole, refined, &mut rims)
+            .min(plates.room_to_cuts(i, [p, q, refined], reach_rad));
         if inside <= 0.0 {
             return;
         }
         let next = column.continental(
             layout,
-            i,
+            whole,
             refined,
             &rims,
             inside,

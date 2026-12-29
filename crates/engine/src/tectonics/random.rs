@@ -18,11 +18,13 @@ pub(super) mod streams {
     pub(crate) const JOIN_BLOCKS: u64 = 6;
     pub(crate) const WARP_INTERIORS: u64 = 7;
     pub(crate) const PLACE_HOTSPOTS: u64 = 8;
-    pub(crate) const ARC_VOLCANOES: u64 = 9;
+    pub(crate) const ADD_CONTINENT: u64 = 9;
     /// Base stream for hotspot chains (offset by hotspot index).
     pub(crate) const HOTSPOT_BASE: u64 = 100;
     /// Base stream for per-plate-pair subduction polarity (offset by `lo * 64 + hi`).
     pub(crate) const SUBDUCTION_PAIR_BASE: u64 = 10_000;
+    /// Base stream for arc volcanoes (offset by the place on the boundary tracing mesh).
+    pub(crate) const ARC_VOLCANO_BASE: u64 = 1_000_000;
 }
 
 /// Distinct 3D-noise seed salts (ASCII mnemonics) across tectonic stages.

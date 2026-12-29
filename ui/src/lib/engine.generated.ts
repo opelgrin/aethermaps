@@ -246,6 +246,120 @@ export const BOUNDARY_NAMES: readonly string[] = [
   "Sliding or slow",
 ];
 
+/** What happens along a plate boundary, in engine id order; `kind` is an id of `BOUNDARY_NAMES`. */
+export const BOUNDARY_SETTINGS: readonly {
+  readonly name: string;
+  readonly kind: number;
+  /** Whether one plate sinks beneath the other. */
+  readonly sinks: boolean;
+  readonly description: string;
+}[] = [
+  {
+    name: "Mid-ocean ridge",
+    kind: 1,
+    sinks: false,
+    description: "New ocean floor forms here, leaving a broad ridge deep under water.",
+  },
+  {
+    name: "Continental rift",
+    kind: 1,
+    sinks: false,
+    description: "The plates part inside a continent. The land stays as it is until you move the continents apart.",
+  },
+  {
+    name: "Continental collision",
+    kind: 2,
+    sinks: false,
+    description: "Two continents press together, raising high mountains with a plateau behind them.",
+  },
+  {
+    name: "Coastal range",
+    kind: 2,
+    sinks: true,
+    description: "The ocean floor sinks beneath a continent that pushes against it, raising a high range along the coast.",
+  },
+  {
+    name: "Stretched coast",
+    kind: 2,
+    sinks: true,
+    description: "The ocean floor sinks here, but the continent above draws back, so its coast grows only low volcanic hills.",
+  },
+  {
+    name: "Island arc",
+    kind: 2,
+    sinks: true,
+    description: "Ocean floor sinks beneath other ocean floor, leaving a trench and a chain of volcanic islands.",
+  },
+  {
+    name: "Blocked boundary",
+    kind: 2,
+    sinks: false,
+    description: "The plate that should sink carries a continent, which is too light to go down, so little rises here.",
+  },
+  {
+    name: "Sliding fault",
+    kind: 3,
+    sinks: false,
+    description: "The plates slide past each other, leaving faults and broken ridges but no large mountains.",
+  },
+  {
+    name: "Quiet boundary",
+    kind: 3,
+    sinks: false,
+    description: "The plates barely move against each other, so little happens here.",
+  },
+];
+
+/** Kinds of continent that can be added, in the order they are offered; the first is the default. */
+export const CONTINENT_GEOLOGIES = [
+  {
+    id: "mixed",
+    name: "Mixed",
+    description: "A bit of everything, like generated continents.",
+  },
+  {
+    id: "ancient_shield",
+    name: "Ancient shield",
+    description: "Low, bare, worn-down old rock.",
+  },
+  {
+    id: "plains",
+    name: "Plains",
+    description: "A flat interior covered in sediment.",
+  },
+  {
+    id: "old_mountains",
+    name: "Old mountains",
+    description: "Old crust with a worn range along its length.",
+  },
+  {
+    id: "highland",
+    name: "Highland",
+    description: "A broad raised interior.",
+  },
+  {
+    id: "inland_basin",
+    name: "Inland basin",
+    description: "A wide, low interior that shallow sea may flood.",
+  },
+] as const;
+
+export const DEFAULT_PLATE_EDIT = {
+  speed_cm_yr: 5,
+  spin_deg_per_myr: 0,
+  radius_km: 2500,
+  continent_width_km: 2200,
+  continent_length_km: 0,
+} as const;
+
+export const PLATE_EDIT_LIMITS = {
+  speed_cm_yr: { min: 0, max: 15 },
+  spin_deg_per_myr: { min: -1, max: 1 },
+  radius_km: { min: 300, max: 12000 },
+  continent_width_km: { min: 500, max: 6000 },
+  continent_length_km: { min: 0, max: 20000 },
+} as const;
+
 export const DEFAULT_EROSION_PARAMS = {
   iterations: 16,
   hydraulic_strength: 0.55,

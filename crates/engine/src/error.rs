@@ -14,6 +14,9 @@ pub const CODE_INTERNAL: &str = "internal";
 pub struct ErrorPayload {
     pub code: &'static str,
     pub message: String,
+    /// Position of the plate edit at fault in the list that was sent, if it was one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_index: Option<usize>,
 }
 
 impl ErrorPayload {
@@ -22,13 +25,17 @@ impl ErrorPayload {
         Self {
             code,
             message: message.into(),
+            edit_index: None,
         }
     }
 }
 
 impl From<&EngineError> for ErrorPayload {
     fn from(err: &EngineError) -> Self {
-        Self::new(err.code(), err.to_string())
+        Self {
+            edit_index: err.edit_index(),
+            ..Self::new(err.code(), err.to_string())
+        }
     }
 }
 
@@ -108,6 +115,22 @@ pub enum EngineError {
     #[error("invalid project archive: {detail}")]
     InvalidProject { detail: String },
 
+    /// Plate layout or plate edit that no world can be built from.
+    #[error("invalid plates: {detail}")]
+    InvalidPlates { detail: String },
+
+    /// One of several plate edits could not be applied. Reads like the error that `source` holds.
+    #[error("{source}")]
+    RejectedEdit {
+        /// Position of the edit in the list.
+        index: usize,
+        source: Box<Self>,
+    },
+
+    /// The open world has no plates.
+    #[error("this world has no plates to edit")]
+    NoPlates,
+
     /// Export operation failed (invalid option, crop bounds, or I/O error).
     #[error("export failed: {detail}")]
     ExportFailed { detail: String },
@@ -123,7 +146,7 @@ impl EngineError {
     /// Codes are part of the IPC contract with the UI: never rename one, and never reuse a
     /// retired code for a different meaning. The human-readable text is [`Display`](std::fmt::Display).
     #[must_use]
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidDimensions { .. } => "invalid_dimensions",
             Self::BufferLengthMismatch { .. } => "buffer_length_mismatch",
@@ -137,8 +160,20 @@ impl EngineError {
             Self::UnknownLayer { .. } => "unknown_layer",
             Self::InvalidImage { .. } => "invalid_image",
             Self::InvalidProject { .. } => "invalid_project",
+            Self::InvalidPlates { .. } => "invalid_plates",
+            Self::RejectedEdit { source, .. } => source.code(),
+            Self::NoPlates => "no_plates",
             Self::ExportFailed { .. } => "export_failed",
             Self::NotImplemented { .. } => "not_implemented",
+        }
+    }
+
+    /// Position of the plate edit at fault, if the error comes from one of several.
+    #[must_use]
+    pub const fn edit_index(&self) -> Option<usize> {
+        match self {
+            Self::RejectedEdit { index, .. } => Some(*index),
+            _ => None,
         }
     }
 }
@@ -210,6 +245,11 @@ mod tests {
                 "invalid_project",
             ),
             (
+                EngineError::InvalidPlates { detail: "d".into() },
+                "invalid_plates",
+            ),
+            (EngineError::NoPlates, "no_plates"),
+            (
                 EngineError::ExportFailed { detail: "d".into() },
                 "export_failed",
             ),
@@ -251,6 +291,23 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&payload).expect("serializes"),
             serde_json::json!({ "code": "cancelled", "message": "simulation cancelled" })
+        );
+    }
+
+    #[test]
+    fn rejected_edits_read_like_their_cause_and_name_the_edit() {
+        let source = EngineError::InvalidPlates { detail: "d".into() };
+        let payload = ErrorPayload::from(EngineError::RejectedEdit {
+            index: 2,
+            source: Box::new(source),
+        });
+        assert_eq!(
+            serde_json::to_value(&payload).expect("serializes"),
+            serde_json::json!({
+                "code": "invalid_plates",
+                "message": "invalid plates: d",
+                "edit_index": 2,
+            })
         );
     }
 }

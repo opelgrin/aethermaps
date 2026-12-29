@@ -1,4 +1,5 @@
 import type { BrushFalloff, BrushKind, BrushLock, ErosionBrushMode } from "../bridge";
+import type { PlateTool } from "./plates";
 import { matchShortcut } from "./shortcuts";
 import type { ShortcutId } from "./shortcuts";
 
@@ -13,6 +14,9 @@ export interface BrushSettings {
   targetElevationM: number;
   erosionMode: ErosionBrushMode;
 }
+
+/** Limits of the brush radius (`km`). The user sees and sets its width. */
+export const BRUSH_RADIUS_KM = { min: 40, max: 1800 } as const;
 
 export const DEFAULT_BRUSH_SETTINGS: BrushSettings = {
   radiusKm: 350,
@@ -35,8 +39,10 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "B", label: "Toggle last sculpting brush", category: "Tools" },
   { keys: "1 – 7", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge, Erode)", category: "Tools" },
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
-  { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
-  { keys: "Space + Drag", label: "Temporary pan while brushing", category: "Tools" },
+  { keys: "T", label: "Edit plates (worlds built from plates and blank oceans)", category: "Tools" },
+  { keys: "A / C / S / J", label: "Add a plate, paint a continent, split or join plates while editing plates", category: "Tools" },
+  { keys: "[ / ]", label: "Decrease / Increase brush width", category: "Tools" },
+  { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
   { keys: "L / I", label: "Toggle Layers popover / Inspector & Planet panel", category: "Navigation & Panels" },
   { keys: "G", label: "Toggle 2D Map / 3D Globe", category: "Navigation & Panels" },
@@ -62,7 +68,7 @@ export const BRUSH_TOOL_ORDER: readonly {
     label: "Raise Terrain",
     shortLabel: "Raise",
     hotkey: "1",
-    description: "Elevate land or seabed smoothly inside brush radius",
+    description: "Elevate land or seabed smoothly inside the brush",
   },
   {
     kind: "lower",
@@ -108,12 +114,50 @@ export const BRUSH_TOOL_ORDER: readonly {
   },
 ];
 
+/** Tools of the plate editor that change something, in the order they are offered. */
+export const PLATE_TOOL_ORDER = [
+  {
+    tool: "add",
+    label: "Add Ocean Plate",
+    hotkey: "A",
+    description: "Click open ocean to split off a new plate there",
+  },
+  {
+    tool: "continent",
+    label: "Paint Continent",
+    hotkey: "C",
+    description:
+      "Paint where land goes, or click for a round continent. Paint on from its coast to extend it",
+  },
+  {
+    tool: "split",
+    label: "Split Plate",
+    hotkey: "S",
+    description: "Drag a line across a plate to break it in two, continent and all",
+  },
+  {
+    tool: "join",
+    label: "Join Plates",
+    hotkey: "J",
+    description: "Click two neighbouring plates to make them one",
+  },
+] as const satisfies readonly {
+  tool: PlateTool;
+  label: string;
+  hotkey: string;
+  description: string;
+}[];
+
 export interface HotkeyHandlers {
   selectTool: (tool: ActiveTool) => void;
   toggleLastBrush: () => void;
   adjustBrushRadius: (deltaScale: number) => void;
   toggleZenMode: () => void;
   toggleErosionPopover?: () => void;
+  /** Starts the plate editor; absent where it cannot start. */
+  editPlates?: () => void;
+  /** Only present while plates are being edited. */
+  selectPlateTool?: (tool: PlateTool) => void;
   toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
@@ -224,6 +268,9 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     return true;
   }
 
+  // These take something up or put it down again, which must not flicker while a key is held.
+  if (event.repeat && /^[1-7abcegijlstv]$/.test(lower)) return true;
+
   switch (lower) {
     case "v":
       handlers.selectTool("inspect");
@@ -258,6 +305,9 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
         return true;
       }
       return false;
+    case "t":
+      handlers.editPlates?.();
+      return handlers.editPlates !== undefined;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;
@@ -293,7 +343,11 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case ".":
       handlers.stepMonth(1);
       return true;
-    default:
-      return false;
+    default: {
+      const plateTool = PLATE_TOOL_ORDER.find(({ hotkey }) => hotkey.toLowerCase() === lower);
+      if (!plateTool || !handlers.selectPlateTool) return false;
+      handlers.selectPlateTool(plateTool.tool);
+      return true;
+    }
   }
 }

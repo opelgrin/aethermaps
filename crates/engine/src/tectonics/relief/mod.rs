@@ -334,13 +334,16 @@ impl TectonicWorld {
             });
     }
 
-    /// Height that leaves the requested share of the surface under water (`m`). `heights` holds one
-    /// value per cell of `grid`.
+    /// Height that leaves the requested share of the surface under water (`m`). Without land the sea
+    /// stays where it was. `heights` holds one value per cell of `grid`.
     fn flooded_sea_level<T: Copy + Sync + Into<f64>>(
         &self,
         heights: &[T],
         grid: &Grid<f32>,
     ) -> f64 {
+        if !self.layout.ocean_share_sets_sea_level() {
+            return 0.0;
+        }
         let row_area_m2: Vec<f64> = (0..grid.height()).map(|y| grid.cell_area_m2(y)).collect();
         weighted_quantile_by_row(
             heights,

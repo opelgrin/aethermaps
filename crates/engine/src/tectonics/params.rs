@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::EngineError;
 use crate::params::BoundedParam;
 
+use super::sphere::Rotation;
+
 /// Everything that determines a tectonic layout.
 ///
 /// An archetype is only a set of these values ([`Archetype::params`]); the generator never
@@ -55,6 +57,15 @@ impl Default for TectonicParams {
 impl TectonicParams {
     /// Largest supported [`Self::craton_count`].
     pub(super) const MAX_CRATONS: u32 = 28;
+
+    /// Rotation from the frame plates are generated in to the finished globe.
+    pub(super) fn globe_rotation(&self) -> Rotation {
+        let axis = f64::from(self.globe_tilt_lon_deg + 90.0).to_radians();
+        Rotation::about(
+            [axis.cos(), axis.sin(), 0.0],
+            f64::from(self.globe_tilt_deg).to_radians(),
+        )
+    }
 
     /// Every bounded control with its supported range, in declaration order.
     #[must_use]

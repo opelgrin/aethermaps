@@ -16,6 +16,7 @@ use crate::grid::{
     wrap_lon_deg,
 };
 use crate::noise::SphericalNoise;
+use crate::tectonics::WorldPlates;
 
 /// Minimum allowed sculpted elevation (`m`).
 pub const MIN_SCULPT_ELEVATION_M: f32 = -9_500.0;
@@ -224,6 +225,8 @@ struct TileDiff {
 struct UndoEntry {
     stroke_id: Option<u64>,
     tiles: BTreeMap<(usize, usize), TileDiff>,
+    /// Plates before and after the step, for worlds built from plates.
+    plates: Option<(WorldPlates, WorldPlates)>,
 }
 
 /// Memory-efficient `64×64` tile-diff Undo/Redo stack retaining up to [`MAX_UNDO_STEPS`] strokes.
@@ -285,6 +288,7 @@ impl TileUndoStack {
             self.undo.push_back(UndoEntry {
                 stroke_id,
                 tiles: BTreeMap::new(),
+                plates: None,
             });
         }
 
@@ -353,8 +357,30 @@ impl TileUndoStack {
         self.undo.push_back(UndoEntry {
             stroke_id: None,
             tiles,
+            plates: None,
         });
         true
+    }
+
+    /// Stores the plates before and after the newest step. A stroke recorded in several parts keeps
+    /// the plates from before its first part.
+    pub(crate) fn tie_plates(&mut self, before: WorldPlates, after: WorldPlates) {
+        if let Some(entry) = self.undo.back_mut() {
+            let first = entry.plates.take().map_or(before, |(first, _)| first);
+            entry.plates = Some((first, after));
+        }
+    }
+
+    /// Plates that the next [`Self::undo`] goes back to, if it concerns them.
+    pub(crate) fn plates_after_undo(&self) -> Option<WorldPlates> {
+        let (before, _) = self.undo.back()?.plates.as_ref()?;
+        Some(before.clone())
+    }
+
+    /// Plates that the next [`Self::redo`] goes back to, if it concerns them.
+    pub(crate) fn plates_after_redo(&self) -> Option<WorldPlates> {
+        let (_, after) = self.redo.last()?.plates.as_ref()?;
+        Some(after.clone())
     }
 
     /// Undoes the most recent stroke, returning the modified `(x, y, width, height)` bounding box.

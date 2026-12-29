@@ -6,6 +6,7 @@
 //! browser/Playwright dev modes.
 
 mod cache;
+mod plates;
 mod runner;
 mod types;
 mod wire;
@@ -33,19 +34,22 @@ use crate::hydrology::{DEFAULT_RIVER_MIN_DISCHARGE_M3PS, LakeKind, RiverNetwork}
 use crate::import::{HeightmapImportConfig, import_heightmap_png};
 use crate::params::PlanetParams;
 use crate::project::{
-    AETHER_PROJECT_SCHEMA_VERSION, ProjectManifest, ViewportBookmark, decode_project_archive,
-    encode_project_archive, load_project_file, save_project_file,
+    AETHER_PROJECT_SCHEMA_VERSION, ProjectArchive, ProjectManifest, ViewportBookmark,
+    decode_project_archive, encode_project_archive, load_project_file, save_project_file,
 };
 use crate::sculpt::{
     BrushStroke, DirtyPatch, DirtyRect, TileUndoStack, apply_brush_to_grid,
     encode_dirty_patch_wire_bytes, encode_effective_rect_f32,
 };
+use crate::tectonics::WorldPlates;
 use crate::terrain::{
     CustomTerrainParams, SyntheticWorldKind, generate_procedural_world, generate_synthetic_world,
 };
 use crate::world_build::NoopWorldBuildObserver;
 use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
+pub use plates::{PlateEditRequest, PlatePreviewRequest};
+pub(crate) use plates::{build_from_plates, preview_plates_wire};
 pub use runner::ErosionRunResult;
 pub(crate) use runner::{
     BuiltWorld, ErosionOutput, ErosionSnapshot, SimulationOutput, SimulationSnapshot, build_world,
@@ -74,6 +78,9 @@ pub struct WorldState {
     cache: Option<SimulationCache>,
     history: TileUndoStack,
     bookmarks: Vec<ViewportBookmark>,
+    /// Plates the terrain was built from, or the single one of a blank ocean; `None` for worlds made
+    /// in other ways.
+    plates: Option<WorldPlates>,
     /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
     /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a
     /// simulation can adopt new params without a terrain revision bump.
@@ -101,6 +108,7 @@ impl WorldState {
             cache: None,
             history: TileUndoStack::default(),
             bookmarks: Vec::new(),
+            plates: None,
             elevation_stats_cache: Mutex::new(None),
         }
     }
@@ -168,6 +176,7 @@ impl WorldState {
             undo_depth: self.history.undo_depth(),
             redo_depth: self.history.redo_depth(),
             bookmarks: self.bookmarks.clone(),
+            has_plates: self.plates.is_some(),
         }
     }
 
@@ -231,6 +240,7 @@ impl WorldState {
         self.replace_elevation(built.name, built.elevation);
         self.params = built.params;
         self.sim_config = built.sim_config;
+        self.plates = built.plates;
         self.meta()
     }
 
@@ -291,34 +301,40 @@ impl WorldState {
 
     /// Encodes the current world into `.aether` archive bytes.
     pub fn save_project_bytes(&self) -> Result<Vec<u8>, EngineError> {
-        encode_project_archive(&self.project_manifest(), &self.elevation)
+        let manifest = self.project_manifest();
+        encode_project_archive(&manifest, &self.elevation, self.plates.as_ref())
     }
 
     /// Saves the current world to a `.aether` file on disk, returning the archive size in bytes.
     pub fn save_project_path(&self, path: &Path) -> Result<usize, EngineError> {
-        save_project_file(path, &self.project_manifest(), &self.elevation)
+        let manifest = self.project_manifest();
+        save_project_file(path, &manifest, &self.elevation, self.plates.as_ref())
     }
 
     /// Loads a `.aether` archive from memory bytes, replacing the active world session.
     pub fn load_project_bytes(&mut self, bytes: &[u8]) -> Result<WorldMeta, EngineError> {
-        let (manifest, elevation) = decode_project_archive(bytes)?;
-        self.apply_loaded_project(manifest, elevation);
+        self.apply_loaded_project(decode_project_archive(bytes)?);
         Ok(self.meta())
     }
 
     /// Loads a `.aether` archive from disk, replacing the active world session.
     pub fn load_project_path(&mut self, path: &Path) -> Result<WorldMeta, EngineError> {
-        let (manifest, elevation) = load_project_file(path)?;
-        self.apply_loaded_project(manifest, elevation);
+        self.apply_loaded_project(load_project_file(path)?);
         Ok(self.meta())
     }
 
-    fn apply_loaded_project(&mut self, manifest: ProjectManifest, elevation: WorldElevation) {
+    fn apply_loaded_project(&mut self, archive: ProjectArchive) {
+        let ProjectArchive {
+            manifest,
+            elevation,
+            plates,
+        } = archive;
         self.name = manifest.name;
         self.elevation = elevation;
         self.params = manifest.params;
         self.sim_config = SimConfig::new(manifest.sim_width, manifest.sim_height);
         self.bookmarks = manifest.bookmarks;
+        self.plates = plates;
         self.terrain_revision = self.terrain_revision.saturating_add(1);
         self.simulation_stale = true;
         self.cache = None;
@@ -334,6 +350,31 @@ impl WorldState {
         self.cache = None;
         self.history.clear();
         self.bookmarks.clear();
+        self.plates = None;
+    }
+
+    /// Records that the newest undo step changed the terrain apart from its plates.
+    fn mark_sculpted(&mut self) {
+        if let Some(plates) = &mut self.plates {
+            let before = plates.clone();
+            plates.sculpted = true;
+            self.history.tie_plates(before, plates.clone());
+        }
+    }
+
+    /// Takes back the newest step in the terrain and its plates.
+    fn undo_step(&mut self) -> Option<(usize, usize, usize, usize)> {
+        if let Some(plates) = self.history.plates_after_undo() {
+            self.plates = Some(plates);
+        }
+        self.history.undo(self.elevation.sculpted_grid_mut())
+    }
+
+    fn redo_step(&mut self) -> Option<(usize, usize, usize, usize)> {
+        if let Some(plates) = self.history.plates_after_redo() {
+            self.plates = Some(plates);
+        }
+        self.history.redo(self.elevation.sculpted_grid_mut())
     }
 
     /// Snapshots immutable terrain and optional cached weather so [`execute_global_erosion`] can run
@@ -376,6 +417,7 @@ impl WorldState {
             .history
             .record_grid_diff(self.elevation.sculpted_grid(), &output.eroded_sculpted_m);
         if changed {
+            self.mark_sculpted();
             self.elevation = WorldElevation::new(output.eroded_sculpted_m)?;
             self.terrain_revision = self.terrain_revision.saturating_add(1);
             self.simulation_stale = true;
@@ -714,20 +756,21 @@ impl WorldState {
             stroke,
             &mut self.history,
         )?;
+        self.mark_sculpted();
         Ok(self.finish_terrain_wire(bounds))
     }
 
     /// Undoes the most recent terrain sculpting stroke, returning its encoded [`DirtyPatch`] wire
     /// frame in a single allocation if history was non-empty.
     pub fn undo_wire_bytes(&mut self) -> Option<Vec<u8>> {
-        let bounds = self.history.undo(self.elevation.sculpted_grid_mut())?;
+        let bounds = self.undo_step()?;
         Some(self.finish_terrain_wire(bounds))
     }
 
     /// Reapplies the most recently undone sculpting stroke, returning its encoded [`DirtyPatch`]
     /// wire frame in a single allocation if history was non-empty.
     pub fn redo_wire_bytes(&mut self) -> Option<Vec<u8>> {
-        let bounds = self.history.redo(self.elevation.sculpted_grid_mut())?;
+        let bounds = self.redo_step()?;
         Some(self.finish_terrain_wire(bounds))
     }
 
@@ -741,19 +784,20 @@ impl WorldState {
             stroke,
             &mut self.history,
         )?;
+        self.mark_sculpted();
         Ok(self.finish_terrain_patch(bounds))
     }
 
     /// Undoes the most recent terrain sculpting stroke, returning its incremental [`DirtyPatch`]
     /// if history was non-empty.
     pub fn undo_patch(&mut self) -> Option<DirtyPatch> {
-        let bounds = self.history.undo(self.elevation.sculpted_grid_mut())?;
+        let bounds = self.undo_step()?;
         Some(self.finish_terrain_patch(bounds))
     }
 
     /// Reapplies the most recently undone sculpting stroke, returning its incremental [`DirtyPatch`].
     pub fn redo_patch(&mut self) -> Option<DirtyPatch> {
-        let bounds = self.history.redo(self.elevation.sculpted_grid_mut())?;
+        let bounds = self.redo_step()?;
         Some(self.finish_terrain_patch(bounds))
     }
 

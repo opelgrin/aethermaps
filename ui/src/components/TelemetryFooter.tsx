@@ -4,6 +4,7 @@ import { Compass } from "lucide-react";
 import { LAYER_SPECS } from "../bridge";
 import type { LayerId, RuntimeMode, WorldMeta } from "../bridge";
 import { biomeNameById, koppenById } from "../lib/climateClasses";
+import { plateName } from "../lib/plates";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
   formatDischarge,
@@ -23,6 +24,8 @@ interface TelemetryFooterProps {
   ref?: React.Ref<TelemetryFooterHandle>;
   renderedLayer: LayerId;
   showBrushBar: boolean;
+  /** Whether the map shows plates being edited instead of `renderedLayer`. */
+  editingPlates: boolean;
   meta: WorldMeta | null;
   runtimeMode: RuntimeMode;
 }
@@ -65,6 +68,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   ref,
   renderedLayer,
   showBrushBar,
+  editingPlates,
   meta,
   runtimeMode,
 }: TelemetryFooterProps) {
@@ -90,7 +94,9 @@ export const TelemetryFooter = memo(function TelemetryFooter({
               </span>
             )}
             <span className="text-ink-muted">
-              {` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value, unitSystem)}`}
+              {editingPlates
+                ? ` · ${plateName(hoverSample.value - 1).toLowerCase()}`
+                : ` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value, unitSystem)}`}
             </span>
           </span>
         ) : (
@@ -98,8 +104,12 @@ export const TelemetryFooter = memo(function TelemetryFooter({
         )}
       </div>
       <div className="hidden min-w-0 items-center gap-3 pl-3 text-[11px] text-ink-subtle md:flex">
-        {showBrushBar ? (
-          <span className="truncate">Space+drag pan · [ ] radius · V inspect · Tab zen</span>
+        {editingPlates ? (
+          <span className="truncate">
+            Drag pan/orbit · Click plate or boundary · A add plate · C paint continent · S split · J join · G map/globe · Esc back
+          </span>
+        ) : showBrushBar ? (
+          <span className="truncate">Space+drag or right-drag pan/orbit · [ ] width · V inspect · Tab zen</span>
         ) : (
           <span className="truncate">
             Drag pan/orbit · Click inspect · 1–7 brushes · E erosion · Tab zen · ? hotkeys

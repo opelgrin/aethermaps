@@ -7,6 +7,7 @@ import {
   decodeDirtyPatchWire,
   decodeLayerWire,
   decodeLayoutPreviewWire,
+  decodePlatePreviewWire,
   ERROR_CODES,
   errorText,
   hasErrorCode,
@@ -37,6 +38,7 @@ describe("HttpDevBridge", () => {
       has_simulation: false,
       simulation_stale: true,
       terrain_revision: 1,
+      has_plates: false,
       min_elevation_m: -3000,
       max_elevation_m: 4500,
       land_fraction: 0.28,
@@ -201,6 +203,25 @@ describe("HttpDevBridge", () => {
     expect(() => decodeLayoutPreviewWire(frame.slice(0, 20))).toThrow("length mismatch");
   });
 
+  it("splits a plate preview frame into rasters, boundaries, and plates", () => {
+    const info = new TextEncoder().encode(
+      JSON.stringify({ plates: [{ id: 3 }], sea_level_crust_km: 31.5, sculpted: true }),
+    );
+    const frame = new ArrayBuffer(16 + 8 + 24 + 2 + 3 + info.length);
+    new Uint32Array(frame, 0, 4).set([2, 1, 1, info.length]);
+    new Float32Array(frame, 16, 8).set([-4000, 250, 10, 170, 11, -170, 4.5, 1]);
+    new Uint8Array(frame, 48).set([3, 0, 5, 3, 0, ...info]);
+    const preview = decodePlatePreviewWire(frame);
+    expect([preview.width, preview.height]).toEqual([2, 1]);
+    expect(Array.from(rasterAsFloat32(preview.elevation))).toEqual([-4000, 250]);
+    expect(Array.from(preview.segments)).toEqual([10, 170, 11, -170, 4.5, 1]);
+    expect(Array.from(preview.plate)).toEqual([3, 0]);
+    expect(Array.from(preview.segmentClasses)).toEqual([5, 3, 0]);
+    expect(preview.plates[0]?.id).toBe(3);
+    expect([preview.sea_level_crust_km, preview.sculpted]).toEqual([31.5, true]);
+    expect(() => decodePlatePreviewWire(frame.slice(0, 60))).toThrow("length mismatch");
+  });
+
   it("reports world creation progress across split chunks and rejects when cancelled", async () => {
     const step = (fraction: number) => ({
       stage: "mountains",
@@ -339,6 +360,8 @@ describe("HttpDevBridge", () => {
     const err = toBridgeError({ code: "cancelled", message: "simulation cancelled" });
     expect(err).toBeInstanceOf(BridgeError);
     expect(err.code).toBe(ERROR_CODES.cancelled);
+    expect(err.editIndex).toBeUndefined();
+    expect(toBridgeError({ code: "invalid_plates", message: "m", edit_index: 2 }).editIndex).toBe(2);
     expect(toBridgeError("plain string").message).toBe("plain string");
     expect(toBridgeError("plain string").code).toBe(ERROR_CODES.unknown);
     expect(toBridgeError(new Error("e")).message).toBe("e");
@@ -379,6 +402,7 @@ describe("HttpDevBridge", () => {
         has_simulation: true,
         simulation_stale: true,
         terrain_revision: 5,
+        has_plates: false,
         min_elevation_m: -4000,
         max_elevation_m: 5800,
         land_fraction: 0.3,

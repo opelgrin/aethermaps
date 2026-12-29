@@ -8,6 +8,7 @@ import {
   decodeDirtyPatchWire,
   decodeLayerWire,
   decodeLayoutPreviewWire,
+  decodePlatePreviewWire,
   ERROR_CODES,
   slugifyFilename,
   toBridgeError,
@@ -31,6 +32,9 @@ import type {
   LayoutPreviewRequest,
   NewWorldSpec,
   PlanetParams,
+  PlateEditRequest,
+  PlatePreview,
+  PlatePreviewRequest,
   ProgressCb,
   RiverNetwork,
   SaveProjectOutcome,
@@ -133,6 +137,20 @@ export class TauriBridge implements EngineBridge {
       onProgress,
       "create_world",
       { spec },
+    );
+  }
+
+  async previewPlates(req: PlatePreviewRequest): Promise<PlatePreview> {
+    const raw = await invoke<BinaryIpcResult>("preview_plates", { req });
+    return decodePlatePreviewWire(toArrayBuffer(raw));
+  }
+
+  rebuildPlates(req: PlateEditRequest, onProgress: WorldBuildProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<WorldBuildProgress, WorldMeta>(
+      WORLD_BUILD_PROGRESS_EVENT,
+      onProgress,
+      "rebuild_plates",
+      { req },
     );
   }
 

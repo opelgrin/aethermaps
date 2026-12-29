@@ -318,7 +318,7 @@ function normalizedTangent(x0: number, y0: number, x1: number, y1: number): [num
   return [dx / len, dy / len];
 }
 
-function computePerpDeg(tx: number, ty: number, latDeg: number): [number, number] {
+export function computePerpDeg(tx: number, ty: number, latDeg: number): [number, number] {
   const cosLat = Math.max(Math.cos(latDeg * DEG_TO_RAD), 0.25);
   return [-ty / cosLat, tx];
 }
@@ -348,7 +348,7 @@ function streamlineColor(
   return [0.90, 0.96, 1.0, alpha * 0.9];
 }
 
-function writeQuad(
+export function writeQuad(
   out: Float32Array,
   offset: number,
   ax: number,

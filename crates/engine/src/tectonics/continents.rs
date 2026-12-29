@@ -1,0 +1,609 @@
+//! What painted continents are made of (see [`super::paint`]), and removing any continent.
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::error::EngineError;
+
+use super::edit::{EditFrame, radius_bound, rejected};
+use super::layout::{Fragment, LAYOUT_MESH_N, OceanCap, PlateLayout, blocks_of};
+use super::plates::PlateMap;
+use super::sphere::{SphereMesh, Vec3, add_scaled, km_to_rad, unit};
+
+/// How far outside its layout-scale outline a continent still counts as pointed at: coastline detail
+/// shifts coasts by about this much.
+const POINTING_SLACK_RAD: f64 = km_to_rad(150.0);
+
+/// What the crust of a painted continent is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinentGeology {
+    /// A bit of everything, as in generated continents.
+    #[default]
+    Mixed,
+    /// Bare, worn-down ancient crust throughout.
+    AncientShield,
+    /// Old crust buried under level sediment.
+    Plains,
+    /// Two blocks welded together along a worn mountain belt.
+    OldMountains,
+    /// Interior warped up into one broad upland.
+    Highland,
+    /// Interior sagging into one broad sedimentary basin.
+    InlandBasin,
+}
+
+impl ContinentGeology {
+    /// All kinds in the order they are offered.
+    pub const ALL: [Self; 6] = [
+        Self::Mixed,
+        Self::AncientShield,
+        Self::Plains,
+        Self::OldMountains,
+        Self::Highland,
+        Self::InlandBasin,
+    ];
+
+    /// Identifier in files and requests.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::AncientShield => "ancient_shield",
+            Self::Plains => "plains",
+            Self::OldMountains => "old_mountains",
+            Self::Highland => "highland",
+            Self::InlandBasin => "inland_basin",
+        }
+    }
+
+    /// Human-readable name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Mixed => "Mixed",
+            Self::AncientShield => "Ancient shield",
+            Self::Plains => "Plains",
+            Self::OldMountains => "Old mountains",
+            Self::Highland => "Highland",
+            Self::InlandBasin => "Inland basin",
+        }
+    }
+
+    /// One plain sentence on the terrain it gives.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Mixed => "A bit of everything, like generated continents.",
+            Self::AncientShield => "Low, bare, worn-down old rock.",
+            Self::Plains => "A flat interior covered in sediment.",
+            Self::OldMountains => "Old crust with a worn range along its length.",
+            Self::Highland => "A broad raised interior.",
+            Self::InlandBasin => "A wide, low interior that shallow sea may flood.",
+        }
+    }
+}
+
+impl PlateLayout {
+    /// Removes the continent that plate `index` carries at `p`, or its only one wherever `p` is. Sea
+    /// floor takes its place, and the plate stays.
+    pub(super) fn remove_continent(
+        &mut self,
+        frame: &EditFrame,
+        index: usize,
+        p: Vec3,
+    ) -> Result<(), EngineError> {
+        let map = PlateMap::of(self);
+        let fragments = || self.fragments.iter().enumerate();
+        let carried = || fragments().filter(|(_, f)| f.plate == Some(index));
+        let is_last = carried().count() == 1;
+        let nearest = carried()
+            .map(|(i, f)| {
+                let q = frame.warp.coarse(f.rotation.apply_inverse(p));
+                (map.fragment_distance(i, q), i)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, removed)) = nearest.filter(|n| is_last || n.0 < POINTING_SLACK_RAD) else {
+            return Err(rejected("this plate has no continent here"));
+        };
+        if is_last && self.plates[index].ocean_caps.is_empty() {
+            let floor = self.floor_of(frame, &map, index);
+            self.plates[index].ocean_caps.push(floor);
+        }
+        let slivers = self.slivers_merged_with(frame, &map, removed);
+        self.fragments[removed].plate = None;
+        for i in slivers.into_iter().chain([removed]) {
+            self.fragments[i].removed = true;
+        }
+        self.drop_unused_fragments();
+        self.limit_motion(frame, index);
+        Ok(())
+    }
+
+    /// Slivers that look like part of continent `index` because their crust meets it, but not that of
+    /// another continent. A continent the user added has none: what it covers was there before.
+    fn slivers_merged_with(&self, frame: &EditFrame, map: &PlateMap, index: usize) -> Vec<usize> {
+        let whole = self.fragments[index].whole(index);
+        if blocks_of(&self.cratons, whole).any(|c| c.standalone) {
+            return Vec::new();
+        }
+        let meets = |sliver: usize, continent: usize| {
+            blocks_of(&self.cratons, sliver).any(|block| {
+                let [a, b] = block.spine;
+                [a, block.center(), b].into_iter().any(|end| {
+                    let today = self.fragments[sliver]
+                        .rotation
+                        .apply(frame.warp.uncoarse(end));
+                    let q = self.fragments[continent].rotation.apply_inverse(today);
+                    map.fragment_distance(continent, frame.warp.coarse(q)) < block.radius_rad
+                })
+            })
+        };
+        let fragments = || self.fragments.iter().enumerate();
+        let is_sliver = |f: &Fragment| f.plate.is_none() && !f.removed;
+        fragments()
+            .filter(|&(i, f)| is_sliver(f) && meets(i, index))
+            .filter(|&(i, _)| {
+                !fragments().any(|(k, f)| k != index && f.plate.is_some() && meets(i, k))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Patch of ocean floor about as large as plate `index` and in the same place.
+    fn floor_of(&self, frame: &EditFrame, map: &PlateMap, index: usize) -> OceanCap {
+        let cells = SphereMesh::new(LAYOUT_MESH_N).cells();
+        let own: Vec<(Vec3, f64)> = cells
+            .into_par_iter()
+            .filter(|&(p, _)| map.plate_at(p) == index)
+            .collect();
+        // Summed in order, so that the result does not depend on how the work was shared out.
+        let (area, sum) = own.iter().fold((0.0, [0.0; 3]), |(area, sum), &(p, w)| {
+            (area + w, add_scaled(sum, p, w))
+        });
+        let handle = if area > 0.0 {
+            unit(sum)
+        } else {
+            frame.anchor(self, index)
+        };
+        // A cap of radius `r` covers `(1 - cos r) / 2` of the sphere.
+        let radius_rad = (1.0 - 2.0 * area).clamp(-1.0, 1.0).acos();
+        let allowed = radius_bound(0.0);
+        let [least, most] = [allowed.min, allowed.max].map(|km| km_to_rad(f64::from(km)));
+        OceanCap::around(&frame.warp, handle, radius_rad.clamp(least, most))
+    }
+
+    /// Forgets removed fragments that shape nothing else. The blocks of a generated continent stay,
+    /// because they still trim the coasts that once faced it.
+    fn drop_unused_fragments(&mut self) {
+        for index in (0..self.fragments.len()).rev() {
+            let mut fragments = self.fragments.iter().enumerate();
+            let has_parts = fragments.any(|(i, f)| i != index && f.whole(i) == index);
+            let mut cratons = self.cratons.iter();
+            let faced_others = cratons.any(|c| c.fragment == index && !c.standalone);
+            if self.fragments[index].removed && !has_parts && !faced_others {
+                self.drop_fragment(index);
+            }
+        }
+    }
+
+    fn drop_fragment(&mut self, index: usize) {
+        let shifted = |i: usize| i - usize::from(i > index);
+        self.fragments.remove(index);
+        for part in self.fragments.iter_mut().filter_map(|f| f.part.as_mut()) {
+            part.whole = shifted(part.whole);
+        }
+        self.warpings.retain(|w| w.fragment != index);
+        for warping in &mut self.warpings {
+            warping.fragment = shifted(warping.fragment);
+        }
+        let cratons = &self.cratons;
+        self.sutures
+            .retain(|s| s.cratons.iter().all(|&c| cratons[c].fragment != index));
+        for craton in self.sutures.iter_mut().flat_map(|s| &mut s.cratons) {
+            *craton -= blocks_of(&cratons[..*craton], index).count();
+        }
+        self.cratons.retain(|c| c.fragment != index);
+        for craton in &mut self.cratons {
+            craton.fragment = shifted(craton.fragment);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::provinces::CrustColumn;
+    use super::super::sphere::{angle, cross, from_lat_lon_deg, lat_lon_deg, walk};
+    use super::super::tests::{crust_km, edited, info, tilted_layout as layout};
+    use super::super::{
+        Archetype, LayoutMaps, PlateEdit, PlateInfo, Province, TectonicParams, TectonicWorld,
+        crust_column,
+    };
+    use super::*;
+
+    const EARTH_AREA_KM2: f64 = 5.1e8;
+    const RADIUS_KM: f64 = 1_500.0;
+
+    /// An ocean plate, whose handle lies in open water.
+    fn ocean(layout: &PlateLayout) -> PlateInfo {
+        let infos = layout.plate_infos();
+        let widest = infos.iter().filter(|p| p.radius_km.is_some());
+        *widest
+            .max_by(|a, b| a.radius_km.partial_cmp(&b.radius_km).expect("finite"))
+            .expect("ocean plate")
+    }
+
+    fn add(at: &PlateInfo, radius_km: f64, geology: ContinentGeology) -> PlateEdit {
+        PlateEdit::PaintContinent {
+            points: vec![[at.lat_deg, at.lon_deg]],
+            width_km: 2.0 * radius_km,
+            geology,
+        }
+    }
+
+    const fn remove(at: &PlateInfo) -> PlateEdit {
+        PlateEdit::RemoveContinent {
+            plate: at.id,
+            lat_deg: at.lat_deg,
+            lon_deg: at.lon_deg,
+        }
+    }
+
+    /// The land within reach of an added continent.
+    struct Land {
+        area_km2: f64,
+        mean_m: f64,
+        /// Share of the land, and of the shallow sea around it, that each province covers.
+        shares: [f64; Province::ALL.len()],
+    }
+
+    fn land_around(world: &TectonicWorld, at: &PlateInfo, reach_km: f64) -> Land {
+        const WIDTH: usize = 512;
+        const HEIGHT: usize = 256;
+        let maps: LayoutMaps = world.rasterize(WIDTH, HEIGHT).expect("maps");
+        let center = from_lat_lon_deg(at.lat_deg, at.lon_deg);
+        let mut land = Land {
+            area_km2: 0.0,
+            mean_m: 0.0,
+            shares: [0.0; Province::ALL.len()],
+        };
+        let mut crust = 0.0;
+        for y in 0..HEIGHT {
+            let lat = 90.0 - (y as f64 + 0.5) * 180.0 / HEIGHT as f64;
+            let cell_km2 = EARTH_AREA_KM2 * lat.to_radians().cos() * std::f64::consts::PI
+                / (2 * WIDTH * HEIGHT) as f64;
+            for x in 0..WIDTH {
+                let lon = (x as f64 + 0.5) * 360.0 / WIDTH as f64 - 180.0;
+                if angle(center, from_lat_lon_deg(lat, lon)) > km_to_rad(reach_km) {
+                    continue;
+                }
+                let i = y * WIDTH + x;
+                let elevation_m = f64::from(maps.base_elevation_m.as_slice()[i]);
+                let province = usize::from(maps.province.as_slice()[i]);
+                if elevation_m >= 0.0 {
+                    land.area_km2 += cell_km2;
+                    land.mean_m += elevation_m * cell_km2;
+                }
+                if province != Province::OceanFloor as usize {
+                    land.shares[province] += cell_km2;
+                    crust += cell_km2;
+                }
+            }
+        }
+        land.mean_m /= land.area_km2;
+        land.shares = land.shares.map(|share| share / crust);
+        land
+    }
+
+    /// Turns a point on the finished globe into the frame layouts are made in.
+    fn layout_point(layout: &PlateLayout, p: Vec3) -> Vec3 {
+        layout.params.globe_rotation().apply_inverse(p)
+    }
+
+    /// Largest change of crust (`km`) at least `beyond_rad` away from `p`.
+    fn change_beyond(before: &[f64], after: &[f64], p: Vec3, beyond_rad: f64) -> f64 {
+        let cells = SphereMesh::new(LAYOUT_MESH_N).cells();
+        let changes = cells.iter().zip(before.iter().zip(after));
+        changes
+            .filter(|((q, _), _)| angle(p, *q) > beyond_rad)
+            .map(|(_, (a, b))| (a - b).abs())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn each_geology_gives_its_own_land() {
+        let before = layout();
+        let at = ocean(&before);
+        let sea = TectonicWorld::from_layout(before.clone()).sea_level_crust_km();
+        let lands = ContinentGeology::ALL.map(|geology| {
+            let layout = edited(&before, &[add(&at, RADIUS_KM, geology)]);
+            let world = TectonicWorld::from_layout_at(layout, Some(sea));
+            land_around(&world, &at, 1.6 * RADIUS_KM)
+        });
+        let share = |geology: ContinentGeology, province: Province| {
+            lands[geology as usize].shares[province as usize]
+        };
+        for (geology, province, least) in [
+            (ContinentGeology::AncientShield, Province::Shield, 0.35),
+            (ContinentGeology::Plains, Province::Platform, 0.45),
+            (ContinentGeology::OldMountains, Province::AncientRange, 0.04),
+            (ContinentGeology::Highland, Province::Highland, 0.25),
+            (ContinentGeology::InlandBasin, Province::Basin, 0.12),
+        ] {
+            let found = share(geology, province);
+            assert!(found > least, "{geology:?} has only {found} {province:?}");
+            // Whatever a kind stands for is missing from plains.
+            if geology != ContinentGeology::Plains {
+                assert!(share(ContinentGeology::Plains, province) < 0.25 * found);
+            }
+        }
+        let mean_m = |geology: ContinentGeology| lands[geology as usize].mean_m;
+        assert!(mean_m(ContinentGeology::Highland) > mean_m(ContinentGeology::Plains) + 150.0);
+        assert!(mean_m(ContinentGeology::InlandBasin) < mean_m(ContinentGeology::Plains));
+    }
+
+    #[test]
+    fn land_reaches_about_as_far_as_asked() {
+        let before = layout();
+        let sea = TectonicWorld::from_layout(before.clone()).sea_level_crust_km();
+        // Far from other land, so that only the new continent is measured.
+        let at = info(&before, 6);
+        for radius_km in [700.0, 1_500.0, 3_000.0] {
+            let layout = edited(&before, &[add(&at, radius_km, ContinentGeology::Plains)]);
+            let world = TectonicWorld::from_layout_at(layout, Some(sea));
+            let land = land_around(&world, &at, 1.6 * radius_km);
+            let reach_km = (land.area_km2 / std::f64::consts::PI).sqrt();
+            let ratio = reach_km / radius_km;
+            assert!((0.8..1.25).contains(&ratio), "{radius_km} km: {ratio}");
+        }
+    }
+
+    #[test]
+    fn new_continents_leave_the_others_alone() {
+        let before = layout();
+        let crust = crust_km(&before);
+        for id in [0, 6] {
+            let at = info(&before, id);
+            let center = layout_point(&before, from_lat_lon_deg(at.lat_deg, at.lon_deg));
+            let after = edited(&before, &[add(&at, RADIUS_KM, ContinentGeology::Mixed)]);
+            let change = change_beyond(&crust, &crust_km(&after), center, km_to_rad(3_500.0));
+            assert!(change < 1.0e-9, "crust changed by {change} km far away");
+            assert_eq!(
+                info(&after, id).continents,
+                info(&before, id).continents + 1
+            );
+        }
+    }
+
+    #[test]
+    fn removing_an_added_continent_undoes_it() {
+        let before = layout();
+        let at = ocean(&before);
+        let added = edited(&before, &[add(&at, RADIUS_KM, ContinentGeology::Mixed)]);
+        assert_ne!(added, before);
+        assert_eq!(edited(&added, &[remove(&at)]), before);
+    }
+
+    /// Share of the surface that belonged to one continent alone, which is gone, and is still land.
+    fn left_over(before: &PlateLayout, after: &PlateLayout, sea: f64) -> f64 {
+        let map = PlateMap::of(before);
+        let warp = &map.crust().warp;
+        let inside = |i: usize, p: Vec3| {
+            let q = before.fragments[i].rotation.apply_inverse(p);
+            map.fragment_distance(i, warp.coarse(q)) < 0.0
+        };
+        let carried =
+            || (0..before.fragments.len()).filter(|&i| before.fragments[i].plate.is_some());
+        let gone = |i: usize| after.fragments[i].removed;
+        let cells = SphereMesh::new(LAYOUT_MESH_N).cells();
+        let land = crust_km(after);
+        let left = cells.iter().zip(land).filter(|&(&(p, _), crust)| {
+            crust > sea
+                && carried().any(|i| gone(i) && inside(i, p))
+                && !carried().any(|i| !gone(i) && inside(i, p))
+        });
+        left.map(|((_, w), _)| w).sum()
+    }
+
+    #[test]
+    fn slivers_that_merged_with_a_continent_go_with_it() {
+        // In both worlds, a sliver lies inside the outline of a continent.
+        for layout_seed in [0, 2] {
+            let before = PlateLayout::generate(&TectonicParams {
+                layout_seed,
+                ..Archetype::EarthLike.params()
+            })
+            .expect("layout");
+            let sea = TectonicWorld::from_layout(before.clone()).sea_level_crust_km();
+            for at in before.plate_infos().iter().filter(|p| p.continents > 0) {
+                let after = edited(&before, &[remove(at)]);
+                let left = left_over(&before, &after, sea);
+                assert!(left < 1.0e-4, "{left} of the surface is left over");
+            }
+        }
+    }
+
+    #[test]
+    fn all_continents_can_be_removed() {
+        let mut layout = layout();
+        let sea = TectonicWorld::from_layout(layout.clone()).sea_level_crust_km();
+        let plates = layout.plates.len();
+        loop {
+            let infos = layout.plate_infos();
+            let Some(&at) = infos.iter().find(|p| p.continents > 0) else {
+                break;
+            };
+            let after = edited(&layout, &[remove(&at)]);
+            assert_eq!(after.plates.len(), plates, "its plate stays");
+            assert_eq!(info(&after, at.id).continents, at.continents - 1);
+
+            let [old, new] = [&layout, &after].map(crust_km);
+            let cells = SphereMesh::new(LAYOUT_MESH_N).cells();
+            let grown = old.iter().zip(&new).filter(|(a, b)| **b > **a + 1.0e-9);
+            assert_eq!(grown.count(), 0, "nothing grows into the gap");
+            let lost: f64 = cells
+                .iter()
+                .zip(old.iter().zip(&new))
+                .filter(|(_, (a, b))| **a > sea && **b < sea)
+                .map(|((_, w), _)| w)
+                .sum();
+            assert!(lost > 0.003, "{lost} of the surface turned into sea");
+            layout = after;
+        }
+        assert!(!layout.has_continents());
+        let empty = TectonicWorld::from_layout(layout);
+        let maps = empty.rasterize(256, 128).expect("maps");
+        let land = maps.base_elevation_m.area_weighted_fraction(|e| e >= 0.0);
+        assert!(land < 0.02, "{land} of the surface is still land");
+    }
+
+    #[test]
+    fn one_half_of_a_split_continent_can_be_removed() {
+        let before = layout();
+        let at = ocean(&before);
+        let whole = edited(&before, &[add(&at, 2_500.0, ContinentGeology::Plains)]);
+        let held = info(&whole, at.id);
+        // Cut from south to north through the point the plate is held by.
+        let split = PlateEdit::SplitPlate {
+            plate: held.id,
+            from_lat_deg: held.lat_deg - 6.0,
+            from_lon_deg: held.lon_deg,
+            to_lat_deg: held.lat_deg + 6.0,
+            to_lon_deg: held.lon_deg,
+        };
+        let halves = edited(&whole, &[split]);
+        let center = from_lat_lon_deg(held.lat_deg, held.lon_deg);
+        let east_dir = unit(cross([0.0, 0.0, 1.0], center));
+        let [west, east] = [-0.15, 0.15].map(|d| walk(center, east_dir, d));
+        let crust_at = |layout: &PlateLayout, p: Vec3| {
+            let (map, column) = (PlateMap::of(layout), CrustColumn::new(layout));
+            crust_column(layout, &map, &column, layout_point(layout, p), 0.0, 0.03).thickness_km
+        };
+
+        // The plate found at a point, held right there.
+        let half_at = |layout: &PlateLayout, p: Vec3| {
+            let plate = PlateMap::of(layout).plate_at(layout_point(layout, p));
+            let (lat_deg, lon_deg) = lat_lon_deg(p);
+            PlateInfo {
+                lat_deg,
+                lon_deg,
+                ..info(layout, layout.plates[plate].id)
+            }
+        };
+        let one_left = edited(&halves, &[remove(&half_at(&halves, west))]);
+        assert!(crust_at(&one_left, west) < 25.0);
+        assert!(crust_at(&one_left, east) > 30.0);
+        let none_left = edited(&one_left, &[remove(&half_at(&one_left, east))]);
+        assert!(crust_at(&none_left, east) < 25.0);
+        assert_eq!(none_left.fragments, before.fragments);
+        assert_eq!(none_left.cratons, before.cratons);
+    }
+
+    #[test]
+    fn of_several_continents_the_one_pointed_at_goes() {
+        let before = layout();
+        let both = edited(&before, &[PlateEdit::JoinPlates { plate: 0, with: 1 }]);
+        let joined = info(&both, 0);
+        assert_eq!(joined.continents, 2);
+        for [gone, kept] in [[0, 1], [1, 0]] {
+            let PlateInfo {
+                lat_deg, lon_deg, ..
+            } = info(&before, gone);
+            let at = PlateInfo {
+                lat_deg,
+                lon_deg,
+                ..joined
+            };
+            let after = edited(&both, &[remove(&at)]);
+            let plates = [gone, kept].map(|i| after.fragments[usize::from(i)].plate);
+            assert_eq!(plates, [None, Some(0)]);
+        }
+        let antipode = PlateInfo {
+            lat_deg: -joined.lat_deg,
+            lon_deg: joined.lon_deg + 180.0,
+            ..joined
+        };
+        assert!(both.edited(&[remove(&antipode)]).is_err());
+    }
+
+    #[test]
+    fn added_continents_travel_with_their_plate() {
+        let before = layout();
+        let at = ocean(&before);
+        let edits = [
+            add(&at, RADIUS_KM, ContinentGeology::OldMountains),
+            PlateEdit::Move {
+                plate: at.id,
+                lat_deg: at.lat_deg * 0.5,
+                lon_deg: at.lon_deg + 25.0,
+            },
+            PlateEdit::Turn {
+                plate: at.id,
+                turn_deg: 40.0,
+            },
+        ];
+        let moved = edited(&before, &edits);
+        let after = info(&moved, at.id);
+        assert_eq!(after.continents, 1);
+        let shape = |layout: &PlateLayout| *layout.cratons.last().expect("block");
+        assert_eq!(shape(&moved), shape(&edited(&before, &edits[..1])));
+        // It is found, and can be removed, where it lies now.
+        assert_eq!(
+            info(&edited(&moved, &[remove(&after)]), at.id).continents,
+            0
+        );
+    }
+
+    #[test]
+    fn the_layout_of_blocks_does_not_depend_on_the_geology() {
+        let before = layout();
+        let at = ocean(&before);
+        let blocks = ContinentGeology::ALL.map(|geology| {
+            let layout = edited(&before, &[add(&at, RADIUS_KM, geology)]);
+            let added = layout.cratons[before.cratons.len()..].to_vec();
+            added.iter().map(|c| c.spine).collect::<Vec<_>>()
+        });
+        assert!(blocks.iter().all(|b| *b == blocks[0]));
+    }
+
+    #[test]
+    fn impossible_continents_are_rejected() {
+        let before = layout();
+        let at = ocean(&before);
+        for radius_km in [0.0, 10_000.0, f64::NAN] {
+            let edit = add(&at, radius_km, ContinentGeology::Mixed);
+            assert!(before.edited(&[edit]).is_err());
+        }
+        let error = before.edited(&[remove(&at)]).expect_err("ocean floor only");
+        assert!(error.to_string().contains("no continent here"));
+    }
+
+    #[test]
+    fn files_only_mention_continents_that_were_added_or_removed() {
+        let before = layout();
+        let json = serde_json::to_string(&before).expect("serialize");
+        assert!(!json.contains("standalone") && !json.contains("removed"));
+
+        let at = ocean(&before);
+        let first = before.plate_infos()[0];
+        let after = edited(
+            &before,
+            &[
+                add(&at, RADIUS_KM, ContinentGeology::Highland),
+                remove(&first),
+            ],
+        );
+        let json = serde_json::to_string(&after).expect("serialize");
+        let loaded: PlateLayout = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(loaded, after);
+    }
+
+    #[test]
+    fn slugs_match_the_serialized_names() {
+        for geology in ContinentGeology::ALL {
+            let json = serde_json::to_value(geology).expect("serialize");
+            assert_eq!(json, geology.slug());
+        }
+        assert_eq!(ContinentGeology::default(), ContinentGeology::ALL[0]);
+    }
+}

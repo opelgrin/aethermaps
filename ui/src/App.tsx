@@ -8,6 +8,7 @@ import type {
   LayerId,
   TerrainPreviewRequest,
   ViewportBookmark,
+  WorldBuildProgress,
 } from "./bridge";
 import { BrushOptionsBar } from "./components/BrushOptionsBar";
 import { CellInspectorPanel } from "./components/CellInspectorPanel";
@@ -15,6 +16,12 @@ import { ErosionPopover } from "./components/ErosionPopover";
 import { ExportModal } from "./components/ExportModal";
 import { LayerSwitcherPopover } from "./components/LayerSwitcherPopover";
 import { NewWorldModal } from "./components/NewWorldModal";
+import { PlateConfirmDialog } from "./components/plates/PlateConfirmDialog";
+import { PLATE_PANEL_WIDTH_PX, PlateInfoPanel } from "./components/plates/PlateInfoPanel";
+import { PlateOptionsBar } from "./components/plates/PlateOptionsBar";
+import { PlateToolRail } from "./components/plates/PlateToolRail";
+import { platesOverlays, usePlateCanvasView } from "./components/plates/usePlateCanvasView";
+import { BuildProgressFooter } from "./components/new-world/BuildProgressFooter";
 import { PreferencesModal } from "./components/PreferencesModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TelemetryFooter } from "./components/TelemetryFooter";
@@ -26,12 +33,14 @@ import { TopBar } from "./components/TopBar";
 import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
+import { usePlateEditor } from "./hooks/usePlateEditor";
 import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useTheme } from "./hooks/useTheme";
 import { UnitSystemContext, useUnitSystemState } from "./hooks/useUnitSystem";
 import { useUnsavedChangesWarning } from "./hooks/useUnsavedChangesWarning";
 import { useWorldSession } from "./hooks/useWorldSession";
 import {
+  BRUSH_RADIUS_KM,
   DEFAULT_BRUSH_SETTINGS,
   dispatchHotkey,
   forwardMenuEditToTextField,
@@ -42,6 +51,18 @@ import { listenUntilCleanup } from "./lib/listenUntilCleanup";
 import { PLATFORM } from "./lib/platform";
 import { readRenderPreferences, saveRenderPreferences } from "./lib/renderQuality";
 import type { ViewMode } from "./webgl/types";
+
+/** Shown until the engine reports the first stage of building terrain. */
+const STARTING_BUILD: WorldBuildProgress = {
+  stage: "layout",
+  stage_label: "Starting",
+  step: 1,
+  steps: 1,
+  fraction: 0,
+  message: "",
+};
+/** Gap between floating panels and the edge of the map. */
+const PANEL_GAP_PX = 12;
 
 const SHOW_WELCOME_STORAGE_KEY = "aethermaps.showWelcome";
 
@@ -126,6 +147,25 @@ export function App() {
   });
   // `session` is a fresh object every render; depend on its stable callbacks/values instead so
   // memoized panels, the timeline and the global key listeners don't churn on every App render.
+  const plates = usePlateEditor({ bridge, worldId: session.worldCount, onShowToast: showToast });
+  const plateMap = usePlateCanvasView(plates, session.rebuildingPlates);
+  const [plateDialog, setPlateDialog] = useState<"replace" | "discard" | null>(null);
+  const {
+    active: editingPlates,
+    start: startPlateEditor,
+    stop: stopPlateEditor,
+    changeCount: plateChangeCount,
+    request: plateRequest,
+    escape: escapePlates,
+    undo: undoPlates,
+    redo: redoPlates,
+    toggleTool: togglePlateTool,
+    tool: plateTool,
+    widthKm: strokeWidthKm,
+    setWidthKm: setStrokeWidthKm,
+  } = plates;
+  const { rebuildingPlates, handleRebuildPlates, settleTerrain } = session;
+
   const {
     handleOpenProject: openProjectInSession,
     handleOpenProjectPath: openProjectPathInSession,
@@ -135,8 +175,8 @@ export function App() {
     handleInspectPoint,
     handleSimulate,
     handleRunGlobalErosion,
-    handleUndo,
-    handleRedo,
+    handleUndo: undoTerrain,
+    handleRedo: redoTerrain,
     handleSelectLayer,
     handleRenameWorld,
     handleDeleteBookmark,
@@ -144,6 +184,37 @@ export function App() {
   } = session;
   const hasSimulation = Boolean(session.meta?.has_simulation);
   const { creatingWorld, selectedMonth, timelinePlaying } = session;
+
+  /** Holds back actions on the whole project while plate changes are neither built nor dropped. */
+  const plateEditsBlock = useCallback((): boolean => {
+    if (editingPlates) showToast("Build the terrain or cancel your plate changes first");
+    return editingPlates;
+  }, [editingPlates, showToast]);
+
+  const cancelPlates = useCallback(() => {
+    if (plateChangeCount > 0) setPlateDialog("discard");
+    else stopPlateEditor();
+  }, [plateChangeCount, stopPlateEditor]);
+
+  const buildPlates = useCallback(async () => {
+    setPlateDialog(null);
+    if (plateRequest && (await handleRebuildPlates(plateRequest))) stopPlateEditor();
+  }, [handleRebuildPlates, plateRequest, stopPlateEditor]);
+
+  const replacesSculpting = plates.preview?.sculpted ?? false;
+  const requestBuildPlates = useCallback(() => {
+    if (replacesSculpting) setPlateDialog("replace");
+    else void buildPlates();
+  }, [buildPlates, replacesSculpting]);
+
+  const handleUndo = useCallback(() => {
+    if (!editingPlates) undoTerrain();
+    else if (!rebuildingPlates) undoPlates();
+  }, [editingPlates, rebuildingPlates, undoPlates, undoTerrain]);
+  const handleRedo = useCallback(() => {
+    if (!editingPlates) redoTerrain();
+    else if (!rebuildingPlates) redoPlates();
+  }, [editingPlates, rebuildingPlates, redoPlates, redoTerrain]);
 
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);
@@ -156,24 +227,27 @@ export function App() {
 
   const handleOpenProject = useCallback(() => {
     setAppMenuOpen(false);
+    if (plateEditsBlock()) return;
     void openProjectInSession(() => projectFileInputRef.current?.click());
-  }, [openProjectInSession]);
+  }, [openProjectInSession, plateEditsBlock]);
 
   const handleSaveProject = useCallback(
     (forceSaveAs = false) => {
       setAppMenuOpen(false);
+      if (plateEditsBlock()) return;
       void saveProjectInSession(forceSaveAs);
     },
-    [saveProjectInSession],
+    [plateEditsBlock, saveProjectInSession],
   );
 
+  /** Takes up a tool, or puts it down if it is already in hand. */
   const selectTool = useCallback((tool: ActiveTool) => {
-    setActiveTool(tool);
-    if (tool !== "inspect") {
-      setLastBrush(tool);
-      setViewMode("2d");
-    }
+    setActiveTool((current) => (current === tool ? "inspect" : tool));
+    if (tool !== "inspect") setLastBrush(tool);
   }, []);
+
+  const putDownBrush = useCallback(() => setActiveTool("inspect"), []);
+  const putDownPlateTool = useCallback(() => togglePlateTool("select"), [togglePlateTool]);
 
   const handleSelectMonthStopped = useCallback(
     (month: number | null) => {
@@ -201,9 +275,10 @@ export function App() {
 
   // Stable handlers for memoized chrome (inline arrows would defeat their React.memo)
   const openNewProject = useCallback(() => {
+    if (plateEditsBlock()) return;
     setNewWorldInitialTab("tectonic");
     setNewWorldOpen(true);
-  }, []);
+  }, [plateEditsBlock]);
   const previewTerrain = useCallback(
     (req: TerrainPreviewRequest) => bridge.previewTerrain(req),
     [bridge],
@@ -212,8 +287,12 @@ export function App() {
     (req: LayoutPreviewRequest) => bridge.previewLayout(req),
     [bridge],
   );
-  const openExport = useCallback(() => setExportOpen(true), []);
-  const openWelcome = useCallback(() => setWelcomeOpen(true), []);
+  const openExport = useCallback(() => {
+    if (!plateEditsBlock()) setExportOpen(true);
+  }, [plateEditsBlock]);
+  const openWelcome = useCallback(() => {
+    if (!plateEditsBlock()) setWelcomeOpen(true);
+  }, [plateEditsBlock]);
   const openPreferences = useCallback(() => {
     setAppMenuOpen(false);
     setBookmarksMenuOpen(false);
@@ -231,7 +310,9 @@ export function App() {
     (id: string) => void handleDeleteBookmark(id),
     [handleDeleteBookmark],
   );
-  const simulate = useCallback(() => void handleSimulate(), [handleSimulate]);
+  const simulate = useCallback(() => {
+    if (!plateEditsBlock()) void handleSimulate();
+  }, [handleSimulate, plateEditsBlock]);
   const runGlobalErosion = useCallback(
     (cfg: GlobalErosionConfig) => void handleRunGlobalErosion(cfg),
     [handleRunGlobalErosion],
@@ -243,6 +324,19 @@ export function App() {
       return next;
     });
   }, [closeLayersPopover]);
+  const canEditPlates = Boolean(session.meta?.has_plates);
+  const plateEditorBusy = session.eroding || session.simRunning || creatingWorld;
+  const startEditingPlates = useCallback(async () => {
+    setErosionPopoverOpen(false);
+    closeLayersPopover();
+    setTimelinePlaying(false);
+    setActiveTool("inspect");
+    setPlateDialog(null);
+    // The preview takes the place of the terrain on the map, so brush stamps have to land first.
+    if (!(await settleTerrain())) return;
+    setActiveTool("inspect");
+    startPlateEditor();
+  }, [closeLayersPopover, setTimelinePlaying, settleTerrain, startPlateEditor]);
   const closeErosionPopover = useCallback(() => setErosionPopoverOpen(false), []);
   const handleToggleLayersPopover = useCallback(() => {
     setErosionPopoverOpen(false);
@@ -271,27 +365,37 @@ export function App() {
 
       // In Tauri desktop, native OS menu accelerators handle every `shortcuts.json` entry directly.
       const noop = () => {};
+      // Tools for finished terrain rest while plates are being edited.
+      const onTerrain = <Args extends unknown[]>(action: (...args: Args) => void) =>
+        editingPlates ? noop : action;
       const handled = dispatchHotkey(event, {
-        selectTool,
-        toggleLastBrush: () => {
-          setActiveTool((prev) => {
-            if (prev === "inspect") {
-              setViewMode("2d");
-              return lastBrush;
-            }
-            return "inspect";
-          });
+        selectTool: (tool) => {
+          if (!editingPlates) selectTool(tool);
+          else if (tool === "inspect" && plateTool !== "select") togglePlateTool("select");
         },
-        adjustBrushRadius: (scale) => {
+        editPlates:
+          canEditPlates && !editingPlates && !plateEditorBusy ? startEditingPlates : undefined,
+        selectPlateTool: editingPlates && !rebuildingPlates ? togglePlateTool : undefined,
+        toggleLastBrush: onTerrain(() => {
+          setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
+        }),
+        adjustBrushRadius: (scale: number) => {
+          if (editingPlates) {
+            if (plateTool === "continent") setStrokeWidthKm(strokeWidthKm * scale);
+            return;
+          }
           setBrushSettings((prev) => ({
             ...prev,
-            radiusKm: Math.max(40, Math.min(1800, Math.round((prev.radiusKm * scale) / 10) * 10)),
+            radiusKm: Math.max(
+              BRUSH_RADIUS_KM.min,
+              Math.min(BRUSH_RADIUS_KM.max, Math.round((prev.radiusKm * scale) / 10) * 10),
+            ),
           }));
         },
-        toggleZenMode,
-        toggleErosionPopover,
-        toggleLayersPopover: handleToggleLayersPopover,
-        toggleRightPanel,
+        toggleZenMode: onTerrain(toggleZenMode),
+        toggleErosionPopover: onTerrain(toggleErosionPopover),
+        toggleLayersPopover: onTerrain(handleToggleLayersPopover),
+        toggleRightPanel: onTerrain(toggleRightPanel),
         toggleViewMode: () => setViewMode((m) => (m === "2d" ? "3d" : "2d")),
         zoomIn: () => canvasHandleRef.current?.zoomIn(),
         zoomOut: () => canvasHandleRef.current?.zoomOut(),
@@ -299,25 +403,25 @@ export function App() {
         simulate: isTauri ? noop : simulate,
         undo: isTauri ? noop : handleUndo,
         redo: isTauri ? noop : handleRedo,
-        togglePlayTimeline: () => {
+        togglePlayTimeline: onTerrain(() => {
           if (hasSimulation) {
             toggleTimelinePlaying();
           }
-        },
-        stepMonth: (delta) => {
+        }),
+        stepMonth: onTerrain((delta: -1 | 1) => {
           if (!hasSimulation) return;
           setTimelinePlaying(false);
           const cur = selectedMonth ?? 0;
           const next = (cur + delta + 12) % 12;
           void handleSelectMonth(next);
-        },
+        }),
         preferences: isTauri ? undefined : openPreferences,
         toggleShortcutsHelp: () => setShortcutsOpen((o) => !o),
-        newProject: isTauri ? undefined : () => setNewWorldOpen(true),
+        newProject: isTauri ? undefined : openNewProject,
         openProject: isTauri ? undefined : handleOpenProject,
         saveProject: isTauri ? undefined : () => handleSaveProject(false),
         saveProjectAs: isTauri ? undefined : () => handleSaveProject(true),
-        exportPack: isTauri ? undefined : () => setExportOpen(true),
+        exportPack: isTauri ? undefined : openExport,
         closeModals: () => {
           if (welcomeOpen) {
             setWelcomeOpen(false);
@@ -332,6 +436,10 @@ export function App() {
             setAppMenuOpen(false);
           } else if (bookmarksMenuOpen) {
             setBookmarksMenuOpen(false);
+          } else if (plateDialog) {
+            setPlateDialog(null);
+          } else if (editingPlates) {
+            if (!rebuildingPlates && !escapePlates()) cancelPlates();
           } else if (erosionPopoverOpen) {
             setErosionPopoverOpen(false);
           } else if (layersPopoverOpen) {
@@ -366,7 +474,21 @@ export function App() {
     activeTool,
     appMenuOpen,
     bookmarksMenuOpen,
+    canEditPlates,
+    cancelPlates,
     creatingWorld,
+    editingPlates,
+    escapePlates,
+    openExport,
+    openNewProject,
+    plateDialog,
+    plateEditorBusy,
+    plateTool,
+    rebuildingPlates,
+    setStrokeWidthKm,
+    startEditingPlates,
+    strokeWidthKm,
+    togglePlateTool,
     erosionPopoverOpen,
     exportOpen,
     handleOpenProject,
@@ -405,7 +527,7 @@ export function App() {
           openPreferences();
           break;
         case "file.new":
-          setNewWorldOpen(true);
+          openNewProject();
           break;
         case "file.open":
           handleOpenProject();
@@ -417,7 +539,7 @@ export function App() {
           handleSaveProject(true);
           break;
         case "file.export":
-          setExportOpen(true);
+          openExport();
           break;
         case "edit.undo":
           if (!forwardMenuEditToTextField("undo", document.activeElement, PLATFORM === "macos")) {
@@ -436,7 +558,7 @@ export function App() {
           setViewMode((m) => (m === "2d" ? "3d" : "2d"));
           break;
         case "view.toggle_zen":
-          toggleZenMode();
+          if (!editingPlates) toggleZenMode();
           break;
         case "help.shortcuts":
           setShortcutsOpen(true);
@@ -445,7 +567,7 @@ export function App() {
           break;
       }
     };
-  }, [handleOpenProject, handleRedo, handleSaveProject, handleUndo, openPreferences, preferencesOpen, simulate, toggleZenMode]);
+  }, [editingPlates, handleOpenProject, handleRedo, handleSaveProject, handleUndo, openExport, openNewProject, openPreferences, preferencesOpen, simulate, toggleZenMode]);
 
   useEffect(
     () =>
@@ -457,22 +579,32 @@ export function App() {
     [bridge],
   );
 
-  useUnsavedChangesWarning(session.projectDirty);
+  const hasPlateChanges = editingPlates && plateChangeCount > 0;
+  useUnsavedChangesWarning(session.projectDirty || hasPlateChanges);
 
   useEffect(
     () =>
       listenUntilCleanup(() =>
-        bridge.onCloseRequested?.(() => confirmDiscardIfDirty("close AetherMaps")),
+        bridge.onCloseRequested?.(() =>
+          confirmDiscardIfDirty("close AetherMaps", hasPlateChanges),
+        ),
       ),
-    [bridge, confirmDiscardIfDirty],
+    [bridge, confirmDiscardIfDirty, hasPlateChanges],
   );
+
+  // The listener below must not start over when plate editing begins or ends: it would open the last
+  // file the OS asked for once more.
+  const plateEditsBlockRef = useRef(plateEditsBlock);
+  useEffect(() => {
+    plateEditsBlockRef.current = plateEditsBlock;
+  }, [plateEditsBlock]);
 
   // Handle `.aether` OS file-association opens (cold-launch CLI arg + warm macOS open-with).
   useEffect(
     () =>
       listenUntilCleanup((isActive) => {
         const openOsPath = (path: string) => {
-          if (!isActive()) return;
+          if (!isActive() || plateEditsBlockRef.current()) return;
           setWelcomeOpen(false);
           void openProjectPathInSession(path);
         };
@@ -485,11 +617,11 @@ export function App() {
   );
 
   const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;
-  const showBrushBar = activeTool !== "inspect" && viewMode === "2d";
+  const showBrushBar = activeTool !== "inspect";
 
   const timelineElement = useMemo(
     () =>
-      hasSimulation ? (
+      hasSimulation && !editingPlates ? (
         <TimelineBar
           selectedMonth={selectedMonth}
           playing={timelinePlaying}
@@ -497,7 +629,7 @@ export function App() {
           onTogglePlay={toggleTimelinePlaying}
         />
       ) : null,
-    [handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying],
+    [editingPlates, handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying],
   );
 
   const layerPopoverElement = useMemo(
@@ -513,6 +645,16 @@ export function App() {
     ),
     [closeLayersPopover, hasSimulation, selectLayer, session.activeLayer, session.overlays, session.toggleOverlay],
   );
+
+  // Not on `plateMap` itself: that changes with every drag, and new overlays redraw the whole map.
+  const showsPlates = plateMap !== null;
+  const mapOverlays = useMemo(
+    () => (showsPlates ? platesOverlays(session.overlays) : session.overlays),
+    [showsPlates, session.overlays],
+  );
+  const topInsetRightPx = editingPlates
+    ? PLATE_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
+    : layout.hudInsetRightPx;
 
   return (
     <UnitSystemContext value={unitSystem}>
@@ -541,12 +683,13 @@ export function App() {
         meta={session.meta}
         runtimeMode={runtimeMode}
         projectDirty={session.projectDirty}
-        canUndo={session.canUndo}
-        canRedo={session.canRedo}
+        canUndo={editingPlates ? plates.canUndo && !rebuildingPlates : session.canUndo}
+        canRedo={editingPlates ? plates.canRedo && !rebuildingPlates : session.canRedo}
         viewMode={viewMode}
         simGrid={session.simGrid}
         simRunning={session.simRunning}
         eroding={session.eroding}
+        editingPlates={editingPlates}
         simStale={session.simStale}
         isZen={layout.isZen}
         onOpenPreferences={openPreferences}
@@ -596,20 +739,21 @@ export function App() {
           spacePanActive={spacePanActive}
           layer={renderedLayer}
           month={session.loadedRaster?.month ?? null}
-          editWidth={session.elevation?.width ?? 0}
-          editHeight={session.elevation?.height ?? 0}
-          dataWidth={session.loadedRaster?.width ?? 0}
-          dataHeight={session.loadedRaster?.height ?? 0}
-          elevationBuffer={session.elevation?.bytes ?? null}
-          dataBuffer={session.loadedRaster?.bytes ?? null}
-          lakeMaskBuffer={session.lakeMask?.bytes ?? null}
+          editWidth={plateMap?.width ?? session.elevation?.width ?? 0}
+          editHeight={plateMap?.height ?? session.elevation?.height ?? 0}
+          dataWidth={plateMap?.width ?? session.loadedRaster?.width ?? 0}
+          dataHeight={plateMap?.height ?? session.loadedRaster?.height ?? 0}
+          elevationBuffer={plateMap?.elevation ?? session.elevation?.bytes ?? null}
+          dataBuffer={plateMap?.classIds ?? session.loadedRaster?.bytes ?? null}
+          lakeMaskBuffer={plateMap ? null : (session.lakeMask?.bytes ?? null)}
+          plateView={plateMap?.view}
           rivers={session.rivers}
           windField={session.windField}
           oceanCurrentField={session.oceanCurrentField}
-          overlays={session.overlays}
-          pinnedPoint={session.pinnedPoint}
+          overlays={mapOverlays}
+          pinnedPoint={editingPlates ? null : session.pinnedPoint}
           hudInsetLeftPx={layout.hudInsetLeftPx}
-          hudInsetRightPx={layout.hudInsetRightPx}
+          hudInsetRightPx={editingPlates ? PANEL_GAP_PX : layout.hudInsetRightPx}
           hudTransitionDisabled={layout.resizing}
           layerPopoverOpen={layersPopoverOpen}
           layerPopoverContent={layerPopoverElement}
@@ -624,18 +768,29 @@ export function App() {
         {/* Floating Overlay Chrome Layer */}
         <div className="pointer-events-none absolute inset-0">
           <div className="absolute top-3 left-3 z-20 flex items-start gap-2">
-            <ToolRail
-              viewMode={viewMode}
-              activeTool={activeTool}
-              erosionPopoverOpen={erosionPopoverOpen}
-              layersPopoverOpen={layersPopoverOpen}
-              rightPanelOpen={layout.rightPanelOpen}
-              onSelectTool={selectTool}
-              onToggleErosionPopover={toggleErosionPopover}
-              onToggleLayersPopover={handleToggleLayersPopover}
-              onToggleRightPanel={toggleRightPanel}
-              onOpenShortcuts={openShortcuts}
-            />
+            {editingPlates ? (
+              <PlateToolRail
+                tool={plateTool}
+                disabled={rebuildingPlates}
+                onToggleTool={togglePlateTool}
+                onOpenShortcuts={openShortcuts}
+              />
+            ) : (
+              <ToolRail
+                viewMode={viewMode}
+                activeTool={activeTool}
+                erosionPopoverOpen={erosionPopoverOpen}
+                layersPopoverOpen={layersPopoverOpen}
+                rightPanelOpen={layout.rightPanelOpen}
+                onSelectTool={selectTool}
+                onToggleErosionPopover={toggleErosionPopover}
+                onToggleLayersPopover={handleToggleLayersPopover}
+                onToggleRightPanel={toggleRightPanel}
+                onOpenShortcuts={openShortcuts}
+                onEditPlates={canEditPlates ? startEditingPlates : undefined}
+                editPlatesDisabled={plateEditorBusy}
+              />
+            )}
             {erosionPopoverOpen && (
               <ErosionPopover
                 config={erosionConfig}
@@ -656,9 +811,9 @@ export function App() {
           <div
             style={{
               left: `${layout.hudInsetLeftPx + (erosionPopoverOpen ? 296 : 0)}px`,
-              right: `${layout.hudInsetRightPx}px`,
+              right: `${topInsetRightPx}px`,
             }}
-            className={`pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
+            className={`@container pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
               layout.resizing ? "" : "transition-[left,right] duration-150"
             }`}
           >
@@ -667,13 +822,53 @@ export function App() {
                 brushKind={activeTool}
                 settings={brushSettings}
                 onChange={setBrushSettings}
-                onExitBrush={() => setActiveTool("inspect")}
+                onExitBrush={putDownBrush}
               />
             )}
+            {editingPlates &&
+              (rebuildingPlates ? (
+                <div className="pointer-events-auto w-120 max-w-full overflow-hidden rounded-md border border-line-strong/80 shadow-atlas">
+                  <BuildProgressFooter
+                    progress={session.worldBuildProgress ?? STARTING_BUILD}
+                    onCancel={session.handleCancelCreateWorld}
+                  />
+                </div>
+              ) : (
+                <PlateOptionsBar
+                  selected={plates.selected}
+                  tool={plateTool}
+                  geology={plates.geology}
+                  widthKm={strokeWidthKm}
+                  hasBoundary={plates.boundary !== null}
+                  isBlank={plates.isBlank}
+                  oceanFraction={plates.preview?.ocean_fraction ?? null}
+                  originalOceanFraction={plates.preview?.original_ocean_fraction ?? null}
+                  keepOceanShare={plates.keepOceanShare}
+                  changeCount={plateChangeCount}
+                  onKeepOceanShare={plates.setKeepOceanShare}
+                  onGeology={plates.setGeology}
+                  onWidth={setStrokeWidthKm}
+                  onPutDownTool={putDownPlateTool}
+                  onCancel={cancelPlates}
+                  onBuild={requestBuildPlates}
+                />
+              ))}
             {session.simRunning && <SimProgressCard progress={session.simProgress} />}
           </div>
 
-          {layout.rightPanelOpen && (
+          {editingPlates && (
+            <PlateInfoPanel
+              painting={plateTool === "continent" && !rebuildingPlates ? plates.geology : null}
+              selected={plates.selected}
+              boundary={plates.boundary}
+              isBlank={plates.isBlank}
+              onJoin={plates.joinPlates}
+              editable={!rebuildingPlates}
+              onEdit={plates.apply}
+              onRemoveContinent={plates.removeContinent}
+            />
+          )}
+          {layout.rightPanelOpen && !editingPlates && (
             <CellInspectorPanel
               widthPx={layout.rightPanelWidth}
               resizing={layout.resizing}
@@ -707,6 +902,7 @@ export function App() {
         ref={telemetryFooterRef}
         renderedLayer={renderedLayer}
         showBrushBar={showBrushBar}
+        editingPlates={showsPlates}
         meta={session.meta}
         runtimeMode={runtimeMode}
       />
@@ -726,6 +922,27 @@ export function App() {
           rendering={rendering}
           onRendering={setRendering}
           graphicsInfo={graphicsInfo}
+        />
+      )}
+      {editingPlates && plateDialog && (
+        <PlateConfirmDialog
+          {...(plateDialog === "replace"
+            ? {
+                title: "Replace your terrain edits?",
+                text: "Building from plates makes new terrain for the whole world, so what you sculpted or eroded will be gone. You can undo it afterwards.",
+                confirmLabel: "Build terrain",
+                onConfirm: () => void buildPlates(),
+              }
+            : {
+                title: "Discard your plate changes?",
+                text: "The world stays as it was before you started editing plates.",
+                confirmLabel: "Discard changes",
+                onConfirm: () => {
+                  setPlateDialog(null);
+                  stopPlateEditor();
+                },
+              })}
+          onClose={() => setPlateDialog(null)}
         />
       )}
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

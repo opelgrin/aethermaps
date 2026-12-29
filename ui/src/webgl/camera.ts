@@ -1,4 +1,4 @@
-import type { Camera2D, Camera3D } from "./types";
+import type { Camera2D, Camera3D, ViewMode } from "./types";
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -33,6 +33,17 @@ export function distanceFromZoom2D(zoom: number): number {
 export function wrapLonDeg(lonDeg: number): number {
   const shifted = ((((lonDeg + 180) % 360) + 360) % 360) - 180;
   return shifted >= 180 ? -180 : shifted;
+}
+
+/** Index of the raster cell that holds a point, in a grid of `width` by `height` cells. */
+export function cellIndexAt(
+  width: number,
+  height: number,
+  { lat, lon }: { lat: number; lon: number },
+): number {
+  const x = Math.min(width - 1, Math.floor(((wrapLonDeg(lon) + 180) / 360) * width));
+  const y = Math.max(0, Math.min(height - 1, Math.floor(((90 - lat) / 180) * height)));
+  return y * width + x;
 }
 
 export function clampLatDeg(latDeg: number, limit = 89.999): number {
@@ -165,6 +176,21 @@ function orbitBasis3D(cam: Camera3D): OrbitBasis3D {
     right[0] * forward[1] - right[1] * forward[0],
   ];
   return { eye, right, up, forward };
+}
+
+/** Length on the globe covered by one CSS pixel in the middle of the view (`deg`). */
+export function degreesPerPixel(
+  viewMode: ViewMode,
+  widthPx: number,
+  heightPx: number,
+  cam2d: Camera2D,
+  cam3d: Camera3D,
+): number {
+  if (viewMode === "2d") {
+    return (2 * worldHalfSpan2D(widthPx / heightPx, cam2d.zoom).halfLatDeg) / heightPx;
+  }
+  const spanRad = 2 * Math.tan(FOV_Y_RAD * 0.5) * (cam3d.distance - 1);
+  return (spanRad * RAD_TO_DEG) / heightPx;
 }
 
 /**

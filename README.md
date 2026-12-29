@@ -46,18 +46,19 @@ If no release is posted yet for your platform, see [Building from Source](#build
 
 - **Sculpt & generate worlds**
   - Start from a blank ocean, a plate-tectonic world (beta), a procedural FBM/ridged world generator (`1024×512`, `2048×1024`, or `4096×2048`), or import an 8/16-bit PNG heightmap with sea-level calibration.
-  - Shape terrain with 6 brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`), land/ocean lock, seamless horizontal wrapping, and Undo/Redo.
+  - Edit the plates of a plate-tectonic world, or lay out your own on a blank ocean, on the map or the globe: steer them, paint, move, or remove continents, split or join plates, add ocean plates, and rebuild the terrain from them (beta).
+  - Shape terrain on the map or the globe with 6 brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`), land/ocean lock, seamless horizontal wrapping, and Undo/Redo.
 - **Simulate a living climate**
   - Adjust four bounded planetary knobs — global temperature offset, axial tilt, sea-level offset, and moisture factor — and re-simulate on a fast background worker thread with selectable simulation resolution.
   - Scrub through all 12 months to watch seasonal winds, temperatures, precipitation, soil moisture, runoff, and sea ice shift across your map.
 - **Inspect & explore**
-  - Switch between the seamless-wrap 2D canvas (with hillshading, bathymetry, coastlines, rivers, wind/current streamlines, and isolines) and a read-only 3D globe preview sharing the same textures.
+  - Switch between the seamless-wrap 2D canvas (with hillshading, bathymetry, coastlines, rivers, wind/current streamlines, and isolines) and a 3D globe sharing the same textures.
   - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport bookmarks, and press `?` for keyboard shortcuts.
   - Open **Preferences** from the AetherMaps menu (`Ctrl+,` or `Cmd+,`) to choose units and theme, manage startup and panel width, or adjust rendering quality.
     - **Auto** accounts for display density, map size and GPU support. **Adaptive quality** pauses extra sampling and uses lighter Cartographic smoothing during navigation, sculpting and timeline playback.
     - Under **Classification boundaries**, choose **Scientific** for original grid cells or **Cartographic** for smoother biome and Köppen boundaries. These settings affect the editor preview only.
 - **Save & export anywhere**
-  - Save compact `.aether` project files (heightfield, parameters, and bookmarks).
+  - Save compact `.aether` project files (heightfield, plates, parameters, and bookmarks).
   - Export visual PNG renders (with optional 12-month sequences), 16-bit heightmaps, categorical masks (biome, Köppen, land/sea/lake, rivers), or self-describing static + 12-month **Game Data Bundles** for engines and GIS tools.
 
 ## How the Simulation Works

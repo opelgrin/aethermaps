@@ -13,23 +13,28 @@ import { mapResolution, type RenderPreferences } from "../lib/renderQuality";
 import { useMapInteraction } from "../hooks/useMapInteraction";
 import type { ResolvedTheme } from "../lib/theme";
 import {
+  cellIndexAt,
   clampDistance3D,
   clampLatDeg,
   clampZoom2D,
+  degreesPerPixel,
   distanceFromZoom2D,
   latLonToScreen2D,
   latLonToScreen3D,
   screenToLatLon2D,
-  screenToLatLon3D,
   worldHalfSpan2D,
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
+import { courseTo, KM_PER_DEG, type LatLon } from "../lib/globe";
+import type { DrawPhase } from "../lib/plates";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
+import type { LayerShaderParams } from "../webgl/luts";
 import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
 import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
 import { clampTextureDims } from "../webgl/textureScale";
+import { fromScreen } from "../webgl/mapView";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
 import type {
   Camera2D,
@@ -38,7 +43,9 @@ import type {
   VectorFieldData,
   ViewMode,
 } from "../webgl/types";
+import { BrushRing, type BrushRingHandle } from "./BrushRing";
 import { MapHudOverlay } from "./MapHudOverlay";
+import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
 
 export interface HoverSample {
   lat: number;
@@ -77,6 +84,21 @@ export interface WebGLMapCanvasHandle {
   jumpToBookmark: (bm: ViewportBookmark) => void;
 }
 
+/** Plates shown for editing in place of a data layer; the raster props then hold their preview. */
+export interface PlateCanvasView extends PlateHandlesProps {
+  /** Colours of the plate raster. */
+  lut: LayerShaderParams;
+  /** Boundary lines from `buildBoundaryGeometry`. */
+  boundaries: Float32Array | null;
+  legend: React.ReactNode;
+  /** Set while the user can draw on the map, which then takes the place of panning. */
+  onDraw: ((from: LatLon, to: LatLon, phase: DrawPhase) => void) | null;
+  /** Size of the ring around the pointer that shows what a click would place; `null` for none. */
+  pointerRadiusKm: number | null;
+  /** `reachDeg` is how far from a boundary a click still means that boundary. */
+  onClickMap: (point: { lat: number; lon: number }, reachDeg: number) => void;
+}
+
 interface WebGLMapCanvasProps {
   ref?: React.Ref<WebGLMapCanvasHandle>;
   viewMode: ViewMode;
@@ -111,6 +133,8 @@ interface WebGLMapCanvasProps {
   onCloseLayerPopover?: () => void;
   /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
   bottomCenterSlot?: React.ReactNode;
+  /** Set while plates are being edited. */
+  plateView?: PlateCanvasView | null;
   onHover: (sample: HoverSample | null) => void;
   onSelectPoint: (lat: number, lon: number) => void;
   onBrushStamp?: (stamp: BrushStampEvent) => void;
@@ -118,11 +142,13 @@ interface WebGLMapCanvasProps {
 
 interface DragState {
   pointerId: number;
-  mode: "pan" | "brush";
+  mode: "pan" | "brush" | "line";
+  /** Where a line starts and where it was last seen on the globe. */
+  line: readonly [LatLon, LatLon] | null;
   strokeId: number;
   flattenAnchorM: number | null;
-  lastStampX: number;
-  lastStampY: number;
+  /** Where the brush last changed the ground. */
+  lastStamp: LatLon | null;
   startX: number;
   startY: number;
   lastX: number;
@@ -130,9 +156,15 @@ interface DragState {
   movedPx: number;
 }
 
-const KM_PER_DEG_LAT = 111.195;
+/** A press that moves less than this is a click (`px`). */
+const CLICK_SLOP_PX = 5;
+/** Distance between the stamps of a stroke, as a share of the brush radius. */
+const STAMP_STEP = 0.22;
+const MIN_STAMP_STEP_PX = 4;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
+/** Distance from a plate boundary at which a click still selects it. */
+const BOUNDARY_REACH_PX = 9;
 
 export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   ref,
@@ -166,13 +198,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   onToggleLayerPopover,
   onCloseLayerPopover,
   bottomCenterSlot,
+  plateView = null,
   onHover,
   onSelectPoint,
   onBrushStamp,
 }: WebGLMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const reticleRef = useRef<HTMLDivElement | null>(null);
+  const brushRingRef = useRef<BrushRingHandle | null>(null);
   const rendererRef = useRef<MapRenderer | null>(null);
   const canvasRectRef = useRef<DOMRect | null>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -191,10 +224,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const [contextVersion, setContextVersion] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
-  const isBrushMode = viewMode === "2d" && activeTool !== "inspect" && !spacePanActive;
+  const isBrushMode = activeTool !== "inspect" && !spacePanActive;
+  const placedRadiusKm = spacePanActive ? null : (plateView?.pointerRadiusKm ?? null);
+  const showsRing = isBrushMode || placedRadiusKm !== null;
   const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
-  const lutPreview = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+  const layerLut = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+  const lutPreview = plateView?.lut ?? layerLut;
+  const dtype = plateView ? "u8" : spec.dtype;
   const legendLabels = useMemo(
     () => getLayerLegendLabels(layer, month !== null, unitSystem),
     [layer, month, unitSystem],
@@ -214,20 +251,20 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
   const dataView = useMemo(() => {
     if (!dataBuffer || dataWidth <= 0 || dataHeight <= 0) return null;
-    if (spec.dtype === "u8") {
+    if (dtype === "u8") {
       return dataBuffer.byteLength === dataWidth * dataHeight ? dataBuffer : null;
     }
     return dataBuffer.byteLength === dataWidth * dataHeight * 4
       ? rasterAsFloat32(dataBuffer)
       : null;
-  }, [dataBuffer, dataWidth, dataHeight, spec.dtype]);
+  }, [dataBuffer, dataWidth, dataHeight, dtype]);
 
   const classKey = useMemo(
     () =>
-      (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
+      !plateView && (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
         ? { layer, presentIds: presentClassIds(dataView) }
         : null,
-    [layer, dataView],
+    [plateView, layer, dataView],
   );
 
   const { active, zoom: markZoom, startDrag, endDrag } = useMapInteraction();
@@ -237,8 +274,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     : { width: 0, height: 0, supersampling: 1 };
   const redrawRef = useRef<() => void>(() => {});
 
+  // Plate edges follow the smooth boundary lines, whatever the preference for data layers.
+  const classification = plateView ? "cartographic" : rendering.classification;
   const interactive =
-    rendering.adaptive && renderingActive && rendering.classification === "cartographic";
+    rendering.adaptive && renderingActive && classification === "cartographic";
   // Camera events and brush patches share one frame, using the latest committed view.
   const scheduleRedraw = useCallback(() => {
     if (frameRef.current !== null) return;
@@ -569,6 +608,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     );
   }, [oceanCurrentField, contextVersion]);
 
+  const plateBoundaries = plateView?.boundaries ?? null;
+  useEffect(() => {
+    rendererRef.current?.setPlateBoundaries(plateBoundaries);
+  }, [plateBoundaries, contextVersion]);
+
   // Camera changes and queued brush patches share the same backing size and theme.
   const redraw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -580,12 +624,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     renderer.render(viewMode, pixelWidth, pixelHeight, cam2d, cam3d, overlays, theme, {
       supersampling,
-      classification: rendering.classification,
+      classification,
       interactive,
     });
   }, [
     viewMode, theme, pixelWidth, pixelHeight, supersampling,
-    rendering.classification, interactive, cam2d, cam3d, overlays,
+    classification, interactive, cam2d, cam3d, overlays,
   ]);
 
   useEffect(() => {
@@ -600,6 +644,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     rivers,
     windField,
     oceanCurrentField,
+    plateBoundaries,
+    lutPreview,
     layer,
     month,
     contextVersion,
@@ -621,59 +667,21 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       if (rect.width <= 0 || rect.height <= 0) {
         return null;
       }
-      const nx = (clientX - rect.left) / rect.width;
-      const ny = (clientY - rect.top) / rect.height;
-      const aspect = rect.width / rect.height;
-
-      let lat: number;
-      let lon: number;
-      if (viewMode === "2d") {
-        const hit = screenToLatLon2D(nx, ny, aspect, cam2d);
-        if (!hit.inside) return null;
-        lat = hit.lat;
-        lon = hit.lon;
-      } else {
-        const hit = screenToLatLon3D(nx, ny, aspect, cam3d);
-        if (!hit.hit) return null;
-        lat = hit.lat;
-        lon = hit.lon;
-      }
-
-      const u = (wrapLonDeg(lon) + 180) / 360;
-      const v = Math.max(0, Math.min(0.999999, (90 - lat) / 180));
-
-      const dx = Math.max(0, Math.min(dataWidth - 1, Math.floor(u * dataWidth)));
-      const dy = Math.max(0, Math.min(dataHeight - 1, Math.floor(v * dataHeight)));
-      const value = dataView[dy * dataWidth + dx] ?? 0;
-
-      let elevationM: number | null = null;
-      if (elevView && editWidth > 0 && editHeight > 0) {
-        const ex = Math.max(0, Math.min(editWidth - 1, Math.floor(u * editWidth)));
-        const ey = Math.max(0, Math.min(editHeight - 1, Math.floor(v * editHeight)));
-        elevationM = elevView[ey * editWidth + ex] ?? null;
-      }
-
-      return { lat, lon, value, elevationM };
+      const view = { viewMode, widthPx: rect.width, heightPx: rect.height, cam2d, cam3d };
+      const point = fromScreen(view, { x: clientX - rect.left, y: clientY - rect.top });
+      if (!point) return null;
+      const value = dataView[cellIndexAt(dataWidth, dataHeight, point)] ?? 0;
+      const elevationM =
+        elevView && editWidth > 0 && editHeight > 0
+          ? (elevView[cellIndexAt(editWidth, editHeight, point)] ?? null)
+          : null;
+      return { ...point, value, elevationM };
     },
     [cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
   );
 
-  // Brush reticle screen radius derived from physical km radius at current zoom
-  let brushRadiusPx = 0;
-  if (isBrushMode && viewport.width > 0 && viewport.height > 0) {
-    const aspect = viewport.width / viewport.height;
-    const { halfLatDeg } = worldHalfSpan2D(aspect, cam2d.zoom);
-    const radiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
-    brushRadiusPx = Math.max(8, Math.min(260, (radiusDeg / halfLatDeg) * (viewport.height * 0.5)));
-  }
-
-  // Hide brush reticle DOM element cleanly when leaving brush mode
-  useEffect(() => {
-    const el = reticleRef.current;
-    if (el && (!isBrushMode || brushRadiusPx <= 0)) {
-      el.style.display = "none";
-    }
-  }, [isBrushMode, brushRadiusPx]);
+  const brushRadiusDeg = brushRadiusKm / KM_PER_DEG;
+  const ringRadiusDeg = placedRadiusKm === null ? brushRadiusDeg : placedRadiusKm / KM_PER_DEG;
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -684,18 +692,21 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     if (event.button !== 0 && !isAuxPan) return;
 
     event.currentTarget.setPointerCapture(event.pointerId);
-    const shouldBrush = event.button === 0 && isBrushMode;
-    const strokeId = shouldBrush ? nextStrokeIdRef.current++ : 0;
-    const sample = shouldBrush ? sampleAtClientPos(event.clientX, event.clientY) : null;
-    const flattenAnchorM = sample?.elevationM ?? null;
+    // A drag that starts beside the globe turns it, whatever the tool.
+    const brushStart =
+      event.button === 0 && isBrushMode ? sampleAtClientPos(event.clientX, event.clientY) : null;
+    const strokeId = brushStart ? nextStrokeIdRef.current++ : 0;
+    const flattenAnchorM = brushStart?.elevationM ?? null;
+    const drawsLine = event.button === 0 && !spacePanActive && Boolean(plateView?.onDraw);
+    const lineStart = drawsLine ? sampleAtClientPos(event.clientX, event.clientY) : null;
 
     dragRef.current = {
       pointerId: event.pointerId,
-      mode: shouldBrush ? "brush" : "pan",
+      mode: brushStart ? "brush" : lineStart ? "line" : "pan",
+      line: lineStart && [lineStart, lineStart],
       strokeId,
       flattenAnchorM,
-      lastStampX: event.clientX,
-      lastStampY: event.clientY,
+      lastStamp: brushStart,
       startX: event.clientX,
       startY: event.clientY,
       lastX: event.clientX,
@@ -703,87 +714,118 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       movedPx: 0,
     };
 
-    if (!shouldBrush) {
+    if (lineStart) return;
+    if (!brushStart) {
       setIsPanning(true);
-    } else if (sample && onBrushStamp) {
+    } else if (onBrushStamp) {
       startDrag();
       onBrushStamp({
-        lat: sample.lat,
-        lon: sample.lon,
+        lat: brushStart.lat,
+        lon: brushStart.lon,
         strokeId,
         flattenAnchorM,
       });
     }
   };
 
-  const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (canvas) {
-      const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
-      // Imperative DOM reticle positioning: zero React state updates on 120 Hz pointermove
-      const reticle = reticleRef.current;
-      if (reticle && isBrushMode && brushRadiusPx > 0) {
-        const localX = event.clientX - rect.left;
-        const localY = event.clientY - rect.top;
-        reticle.style.display = "block";
-        reticle.style.transform = `translate3d(${localX - brushRadiusPx}px, ${localY - brushRadiusPx}px, 0)`;
-      }
+  /** Places the brush ring and picks the cursor that goes with it. */
+  const followPointer = (event: React.PointerEvent<HTMLCanvasElement>, rect: DOMRect) => {
+    const pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const mode = dragRef.current?.mode;
+    // What is being drawn shows its own outline.
+    const isOnGround = brushRingRef.current?.follow(mode === "line" ? null : pointer) ?? true;
+    // The ring stands in for the cursor, but only where there is ground to draw it on.
+    const besideGround = mode === "line" || mode === "brush" ? "crosshair" : "grab";
+    event.currentTarget.style.cursor = isOnGround || mode === "pan" ? "" : besideGround;
+  };
 
-      const drag = dragRef.current;
-      if (drag && drag.pointerId === event.pointerId) {
-        const dx = event.clientX - drag.lastX;
-        const dy = event.clientY - drag.lastY;
-        drag.lastX = event.clientX;
-        drag.lastY = event.clientY;
-        drag.movedPx += Math.hypot(dx, dy);
-        if (drag.movedPx > 0) startDrag();
-
-        if (drag.mode === "brush" && onBrushStamp) {
-          const distSinceStamp = Math.hypot(
-            event.clientX - drag.lastStampX,
-            event.clientY - drag.lastStampY,
-          );
-          const minStepPx = Math.max(4, brushRadiusPx * 0.22);
-          if (distSinceStamp >= minStepPx) {
-            const sample = sampleAtClientPos(event.clientX, event.clientY);
-            if (sample) {
-              drag.lastStampX = event.clientX;
-              drag.lastStampY = event.clientY;
-              onBrushStamp({
-                lat: sample.lat,
-                lon: sample.lon,
-                strokeId: drag.strokeId,
-                flattenAnchorM: drag.flattenAnchorM,
-              });
-            }
-          }
-        } else if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
-          const aspect = rect.width / rect.height;
-          if (viewMode === "2d") {
-            setCam2d((prev) => {
-              const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
-              const dLon = (-dx / rect.width) * (2 * halfLonDeg);
-              const dLat = (dy / rect.height) * (2 * halfLatDeg);
-              return {
-                ...prev,
-                centerLon: wrapLonDeg(prev.centerLon + dLon),
-                centerLat: clampLatDeg(prev.centerLat + dLat, 85),
-              };
-            });
-          } else {
-            setCam3d((prev) => {
-              const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
-              return {
-                ...prev,
-                yaw: prev.yaw - dx * sensitivity,
-                pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
-              };
-            });
-          }
-        }
-      }
+  /** Stamps the brush along the last `dx` and `dy` pixels of a stroke. */
+  const stampAlong = (
+    drag: DragState,
+    event: React.PointerEvent<HTMLCanvasElement>,
+    dx: number,
+    dy: number,
+  ) => {
+    if (!onBrushStamp) return;
+    // Distance on the ground keeps a stroke even, also near the poles and the globe's edge.
+    const minStepDeg = Math.max(
+      STAMP_STEP * brushRadiusDeg,
+      MIN_STAMP_STEP_PX * degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d),
+    );
+    // A fast drag skips ground between two pointer events, so look at what lies between.
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / MIN_STAMP_STEP_PX));
+    for (let i = 1; i <= steps; i++) {
+      const back = 1 - i / steps;
+      const sample = sampleAtClientPos(event.clientX - dx * back, event.clientY - dy * back);
+      if (!sample) continue;
+      const { lastStamp } = drag;
+      if (lastStamp && courseTo(lastStamp, sample).distanceDeg < minStepDeg) continue;
+      drag.lastStamp = sample;
+      onBrushStamp({
+        lat: sample.lat,
+        lon: sample.lon,
+        strokeId: drag.strokeId,
+        flattenAnchorM: drag.flattenAnchorM,
+      });
     }
+  };
 
+  const extendLine = (drag: DragState, event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!drag.line || drag.movedPx < CLICK_SLOP_PX) return;
+    // Beyond the edge of the globe the line stays where it left it.
+    const end = sampleAtClientPos(event.clientX, event.clientY);
+    if (!end) return;
+    drag.line = [drag.line[0], end];
+    plateView?.onDraw?.(...drag.line, "drawing");
+  };
+
+  const panBy = (rect: DOMRect, dx: number, dy: number) => {
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (viewMode === "2d") {
+      const aspect = rect.width / rect.height;
+      setCam2d((prev) => {
+        const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, prev.zoom);
+        const dLon = (-dx / rect.width) * (2 * halfLonDeg);
+        const dLat = (dy / rect.height) * (2 * halfLatDeg);
+        return {
+          ...prev,
+          centerLon: wrapLonDeg(prev.centerLon + dLon),
+          centerLat: clampLatDeg(prev.centerLat + dLat, 85),
+        };
+      });
+    } else {
+      setCam3d((prev) => {
+        const sensitivity = 0.0052 * Math.max(0.45, (prev.distance - 0.8) / 1.75);
+        return {
+          ...prev,
+          yaw: prev.yaw - dx * sensitivity,
+          pitch: Math.max(-1.45, Math.min(1.45, prev.pitch + dy * sensitivity)),
+        };
+      });
+    }
+  };
+
+  const continueDrag = (event: React.PointerEvent<HTMLCanvasElement>, rect: DOMRect) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.lastX;
+    const dy = event.clientY - drag.lastY;
+    drag.lastX = event.clientX;
+    drag.lastY = event.clientY;
+    drag.movedPx += Math.hypot(dx, dy);
+    if (drag.movedPx > 0) startDrag();
+
+    if (drag.mode === "brush") stampAlong(drag, event, dx, dy);
+    else if (drag.mode === "line") extendLine(drag, event);
+    else panBy(rect, dx, dy);
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = canvasRectRef.current ?? canvasRef.current?.getBoundingClientRect();
+    if (rect) {
+      followPointer(event, rect);
+      continueDrag(event, rect);
+    }
     onHover(sampleAtClientPos(event.clientX, event.clientY));
   };
 
@@ -794,14 +836,23 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     const wasInspectClick =
-      event.type === "pointerup" && drag.mode === "pan" && event.button === 0 && drag.movedPx < 5;
+      event.type === "pointerup" &&
+      drag.mode !== "brush" &&
+      event.button === 0 &&
+      drag.movedPx < CLICK_SLOP_PX;
     dragRef.current = null;
     endDrag();
     setIsPanning(false);
 
+    if (drag.line && !wasInspectClick) {
+      plateView?.onDraw?.(...drag.line, event.type === "pointerup" ? "done" : "cancelled");
+    }
     if (wasInspectClick) {
       const sample = sampleAtClientPos(event.clientX, event.clientY);
-      if (sample) {
+      if (sample && plateView) {
+        const degPerPx = degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d);
+        plateView.onClickMap({ lat: sample.lat, lon: sample.lon }, BOUNDARY_REACH_PX * degPerPx);
+      } else if (sample) {
         onSelectPoint(sample.lat, sample.lon);
       }
     }
@@ -822,7 +873,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     ? "cursor-grabbing"
     : spacePanActive
       ? "cursor-grab"
-      : isBrushMode
+      : showsRing
         ? "cursor-none"
         : "cursor-crosshair";
 
@@ -840,7 +891,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         ref={canvasRef}
         data-testid="map-webgl-canvas"
         data-view-mode={viewMode}
-        data-rendered-layer={dataBuffer ? layer : ""}
+        data-rendered-layer={dataBuffer ? (plateView ? "plates" : layer) : ""}
         data-camera-lon={cam2d.centerLon.toFixed(1)}
         data-camera-zoom={cam2d.zoom.toFixed(2)}
         className={`block h-full w-full ${cursorClass}`}
@@ -851,9 +902,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         onPointerCancel={handlePointerUp}
         onLostPointerCapture={handlePointerUp}
         onPointerLeave={() => {
-          if (reticleRef.current) {
-            reticleRef.current.style.display = "none";
-          }
+          brushRingRef.current?.follow(null);
           onHover(null);
         }}
       />
@@ -879,19 +928,17 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         </div>
       )}
 
-      {/* Physically Scaled Sculpting Brush Cursor Reticle (positioned imperatively via transform) */}
-      <div
-        ref={reticleRef}
-        data-testid="brush-reticle"
-        className="pointer-events-none absolute top-0 left-0 rounded-full border border-brass bg-brass/10 shadow-[0_0_0_1px_rgba(13,14,15,0.65)] will-change-transform"
-        style={{
-          display: "none",
-          width: `${brushRadiusPx * 2}px`,
-          height: `${brushRadiusPx * 2}px`,
-        }}
-      >
-        <div className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-pin-ring" />
-      </div>
+      {showsRing && (
+        <BrushRing
+          ref={brushRingRef}
+          radiusDeg={ringRadiusDeg}
+          viewMode={viewMode}
+          widthPx={viewport.width}
+          heightPx={viewport.height}
+          cam2d={cam2d}
+          cam3d={cam3d}
+        />
+      )}
 
       {markerScreen?.visible && (
         <div
@@ -906,7 +953,26 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         </div>
       )}
 
+      {plateView && (
+        <PlateHandles
+          plates={plateView.plates}
+          selected={plateView.selected}
+          cutLine={plateView.cutLine}
+          stroke={plateView.stroke}
+          pressThrough={plateView.pressThrough}
+          onSelect={plateView.onSelect}
+          onMove={plateView.onMove}
+          onSetMotion={plateView.onSetMotion}
+          viewMode={viewMode}
+          widthPx={viewport.width}
+          heightPx={viewport.height}
+          cam2d={cam2d}
+          cam3d={cam3d}
+        />
+      )}
+
       <MapHudOverlay
+        legend={plateView?.legend}
         layerLabel={spec.label}
         viewMode={viewMode}
         zoom2d={cam2d.zoom}

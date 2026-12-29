@@ -3,6 +3,7 @@ import {
   decodeDirtyPatchWire,
   decodeLayerWire,
   decodeLayoutPreviewWire,
+  decodePlatePreviewWire,
   ERROR_CODES,
 } from "./types";
 import type {
@@ -23,6 +24,9 @@ import type {
   LayoutPreviewRequest,
   NewWorldSpec,
   PlanetParams,
+  PlateEditRequest,
+  PlatePreview,
+  PlatePreviewRequest,
   ProgressCb,
   RiverNetwork,
   SaveProjectOutcome,
@@ -39,13 +43,14 @@ import type {
 interface ErrorPayload {
   error?: string;
   code?: string;
+  edit_index?: number;
 }
 
 /** One NDJSON line of a streamed run; `Done` holds the fields of its final line. */
 type StreamEvent<Progress, Done> =
   | { type: "progress"; progress: Progress }
   | ({ type: "complete" } & Done)
-  | { type: "error"; error: string; code?: string };
+  | ({ type: "error" } & ErrorPayload);
 
 const DEFAULT_DEV_API_URL = "http://127.0.0.1:41731";
 
@@ -90,7 +95,7 @@ export class HttpDevBridge implements EngineBridge {
       } else if (event.type === "complete") {
         done = event;
       } else {
-        throw new BridgeError(event.code ?? ERROR_CODES.unknown, event.error);
+        throw reportedError(event, "The engine failed without saying why");
       }
     }
     if (!done) {
@@ -160,6 +165,23 @@ export class HttpDevBridge implements EngineBridge {
     const { meta } = await this.postStream<WorldBuildProgress, { meta: WorldMeta }>(
       "/api/world/new",
       spec,
+      onProgress,
+    );
+    return meta;
+  }
+
+  async previewPlates(req: PlatePreviewRequest): Promise<PlatePreview> {
+    const resp = await this.postJsonRaw("/api/world/plates/preview", req);
+    return decodePlatePreviewWire(await resp.arrayBuffer());
+  }
+
+  async rebuildPlates(
+    req: PlateEditRequest,
+    onProgress: WorldBuildProgressCb,
+  ): Promise<WorldMeta> {
+    const { meta } = await this.postStream<WorldBuildProgress, { meta: WorldMeta }>(
+      "/api/world/plates/rebuild",
+      req,
       onProgress,
     );
     return meta;
@@ -321,18 +343,15 @@ async function assertOk(resp: Response): Promise<void> {
   if (resp.ok) {
     return;
   }
-  let code: string = ERROR_CODES.unknown;
-  let message = `${resp.status} ${resp.statusText}`;
+  let payload: ErrorPayload | null = null;
   try {
-    const payload = (await resp.json()) as ErrorPayload;
-    if (typeof payload.error === "string" && payload.error.length > 0) {
-      message = payload.error;
-    }
-    if (typeof payload.code === "string" && payload.code.length > 0) {
-      code = payload.code;
-    }
+    payload = (await resp.json()) as ErrorPayload | null;
   } catch {
     // Response was not JSON; fall back to HTTP status text.
   }
-  throw new BridgeError(code, message);
+  throw reportedError(payload ?? {}, `${resp.status} ${resp.statusText}`);
+}
+
+function reportedError({ error, code, edit_index }: ErrorPayload, fallback: string): BridgeError {
+  return new BridgeError(code || ERROR_CODES.unknown, error || fallback, edit_index);
 }

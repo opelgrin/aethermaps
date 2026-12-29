@@ -1,7 +1,9 @@
 //! Generates the compact, serializable description of a world's plates and crust history.
 
+use std::sync::Arc;
+
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::EngineError;
 
@@ -13,22 +15,27 @@ use super::params::TectonicParams;
 use super::plates;
 use super::random::{Rng, streams};
 use super::sphere::{
-    Rotation, SphereMesh, Vec3, angle, cross, midpoint, tangent_towards, walk, weighted_quantile,
+    Rotation, SphereMesh, Vec3, add_scaled, angle, cross, midpoint, tangent_towards, unit, walk,
+    weighted_quantile,
 };
 
 /// Quads per cube face when integrating over the sphere during layout (about 2° cells).
-const LAYOUT_MESH_N: usize = 48;
+pub(super) const LAYOUT_MESH_N: usize = 48;
 /// Largest share of the sphere covered by continental crust.
 const MAX_CRUST_FRACTION: f64 = 0.80;
 /// Share of the crust budget covered by the blocks themselves before they are grown together.
 const CRATON_COVER: f64 = 0.80;
+
+/// Radius (`rad`) that the smallest blocks count with when blocks are weighed against each other.
+const LEAST_WEIGHT_RAD: f64 = 1.0e-3;
 
 /// Ancient, often elongated block of crust in the assembled, pre-drift frame.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Craton {
     /// End points of the block's long axis (unit vectors).
     pub spine: [[f64; 3]; 2],
-    /// Distance from the long axis to the rim (`rad`).
+    /// Distance from the long axis to the rim (`rad`). It is negative for painted blocks so small
+    /// that crust is only left where they weld with others.
     pub radius_rad: f64,
     /// Fragment the block belongs to after breakup.
     pub fragment: usize,
@@ -36,6 +43,10 @@ pub struct Craton {
     pub shield: f64,
     /// Crystallization age (`Ma`).
     pub age_ma: f64,
+    /// Set if the block belongs to a continent a user added, which never was part of the assembled
+    /// crust: its rim lies where it says, and it neither trims other continents nor is trimmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone: bool,
 }
 
 impl Craton {
@@ -44,9 +55,10 @@ impl Craton {
     }
 
     /// Area relative to other blocks.
-    fn size(&self) -> f64 {
+    pub(super) fn size(&self) -> f64 {
         let [a, b] = self.spine;
-        std::f64::consts::PI * self.radius_rad.powi(2) + 2.0 * self.radius_rad * angle(a, b)
+        let radius = self.radius_rad.max(LEAST_WEIGHT_RAD);
+        std::f64::consts::PI * radius.powi(2) + 2.0 * radius * angle(a, b)
     }
 
     /// Closest approach (`rad`) of this block's rim to another's, negative where they overlap.
@@ -67,16 +79,47 @@ fn block(center: Vec3, dir: Vec3, half_length_rad: f64, radius_rad: f64) -> Crat
         fragment: 0,
         shield: 0.0,
         age_ma: 0.0,
+        standalone: false,
     }
 }
 
 /// Piece of crust that moved as one since breakup.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fragment {
     /// Rotation from the assembled frame to the present position.
     pub rotation: Rotation,
-    /// Plate built around the fragment. Slivers have none and ride whichever plate lies beneath.
+    /// Plate that carries the fragment. Slivers have none and ride whichever plate lies beneath.
     pub plate: Option<usize>,
+    /// Set if the fragment is only a part of what broke off, because a user split it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<ContinentPart>,
+    /// Set if a user removed the fragment. It carries no crust any more, but its blocks still
+    /// explain the coasts of its former neighbours and of other parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+impl Fragment {
+    /// Fragment whose blocks, joins, and warpings describe this one, which has the given `index`.
+    pub(super) fn whole(&self, index: usize) -> usize {
+        self.part.as_ref().map_or(index, |part| part.whole)
+    }
+}
+
+/// Part of a fragment that was split.
+///
+/// All parts keep the history of the whole, so their coasts match once they have moved apart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinentPart {
+    /// Fragment that holds the blocks, joins, and warpings of all parts.
+    pub whole: usize,
+    /// Great circles that bound the part, as unit normals that point into it, in the assembled frame
+    /// before outline irregularity. Whatever lies across a cut has the opposite normal.
+    pub cuts: Vec<[f64; 3]>,
+    /// Middle of the part (unit vector) in the assembled frame, on the finished outline.
+    pub middle: [f64; 3],
+    /// Share of the whole's area.
+    pub share: f64,
 }
 
 /// Join between two blocks of the same fragment: an old mountain belt or a present-day rift.
@@ -106,12 +149,60 @@ pub struct Warping {
 }
 
 /// Rigid plate and its present motion.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+///
+/// It carries any number of fragments (see [`Fragment::plate`]) and patches of ocean floor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plate {
+    /// Identifier that stays the same when other plates are added or removed.
+    pub id: u8,
     /// Rotation vector (`rad/Myr`).
     pub angular_velocity: [f64; 3],
-    /// Center and radius (`rad`) of a plate that carries no continent.
-    pub ocean_cap: Option<([f64; 3], f64)>,
+    /// Ocean floor that belongs to the plate wherever its continents are. A plate without continents
+    /// has at least one patch.
+    #[serde(default, alias = "ocean_cap", deserialize_with = "one_or_many")]
+    pub ocean_caps: Vec<OceanCap>,
+}
+
+/// Reads a list that used to be a single optional value.
+fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<OceanCap>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Caps {
+        Many(Vec<OceanCap>),
+        One(Option<OceanCap>),
+    }
+    Ok(match Caps::deserialize(deserializer)? {
+        Caps::Many(caps) => caps,
+        Caps::One(cap) => cap.into_iter().collect(),
+    })
+}
+
+/// Patch of ocean floor; coasts and other plates cut it short.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OceanCap {
+    /// Center (unit vector) before outline irregularity.
+    pub center: [f64; 3],
+    /// Reach from the center (`rad`).
+    pub radius_rad: f64,
+    /// Where the center lies on the finished outline (unit vector): the point the plate is held by
+    /// when a user moves it. Several points can share one center, so it cannot be worked out again.
+    pub handle: [f64; 3],
+    /// Great circles that bound the patch, as unit normals that point into it, before outline
+    /// irregularity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<[f64; 3]>,
+}
+
+impl OceanCap {
+    /// Uncut patch around the point it is held by.
+    pub(super) fn around(warp: &OutlineWarp, handle: Vec3, radius_rad: f64) -> Self {
+        Self {
+            center: warp.coarse(handle),
+            radius_rad,
+            handle,
+            cuts: Vec::new(),
+        }
+    }
 }
 
 /// Mantle hotspot, fixed while plates move over it.
@@ -135,25 +226,95 @@ pub struct PlateLayout {
     pub cratons: Vec<Craton>,
     /// Growth of every block's rim that meets the crust budget (`rad`).
     pub rim_offset_rad: f64,
-    /// Pieces the crust split into: continents first, then slivers.
+    /// Pieces the crust split into: continents first, then slivers, then what a user split
+    /// off or added.
     pub fragments: Vec<Fragment>,
     /// Joins inside fragments.
     pub sutures: Vec<Suture>,
     /// Interior highlands and basins.
     pub warpings: Vec<Warping>,
-    /// Plates, one per continent followed by ocean plates.
+    /// Plates; generated layouts have one per continent followed by ocean plates.
     pub plates: Vec<Plate>,
     /// Hotspots.
     pub hotspots: Vec<Hotspot>,
 }
 
+/// Plates of an open world: what its terrain was built from, or the single plate of a blank ocean.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldPlates {
+    /// The plates and their history.
+    pub layout: Arc<PlateLayout>,
+    /// Whether the terrain was changed by other means since it was built from them.
+    pub sculpted: bool,
+}
+
+impl WorldPlates {
+    /// Plates of terrain that was just built from `layout`.
+    pub(crate) fn fresh(layout: PlateLayout) -> Self {
+        Self {
+            layout: Arc::new(layout),
+            sculpted: false,
+        }
+    }
+}
+
+/// Blocks of one fragment.
+pub(super) fn blocks_of(
+    cratons: &[Craton],
+    fragment: usize,
+) -> impl Iterator<Item = &Craton> + Clone {
+    cratons.iter().filter(move |c| c.fragment == fragment)
+}
+
+/// Point in the crust of a fragment to hold it by, in the assembled frame and before outline
+/// irregularity: its middle or, if a painted continent bends around open sea there, the nearest
+/// block.
+pub(super) fn fragment_hold(cratons: &[Craton], fragment: usize) -> Vec3 {
+    let middle = fragment_center(cratons, fragment);
+    let own = blocks_of(cratons, fragment);
+    if own
+        .clone()
+        .any(|c| !c.standalone || rim_distance(c, middle) < -0.3 * c.radius_rad)
+    {
+        return middle;
+    }
+    own.map(Craton::center)
+        .min_by(|&a, &b| angle(a, middle).total_cmp(&angle(b, middle)))
+        .unwrap_or(middle)
+}
+
+/// Middle of a fragment's blocks in the assembled frame, before outline irregularity.
+pub(super) fn fragment_center(cratons: &[Craton], fragment: usize) -> Vec3 {
+    let own = blocks_of(cratons, fragment);
+    unit(own.fold([0.0; 3], |acc, c| {
+        add_scaled(acc, c.center(), c.radius_rad.max(LEAST_WEIGHT_RAD))
+    }))
+}
+
 impl PlateLayout {
+    /// Whether plate `index` carries a continent.
+    pub(super) fn carries_continent(&self, index: usize) -> bool {
+        self.fragments.iter().any(|f| f.plate == Some(index))
+    }
+
+    /// Whether any plate carries a continent.
+    #[must_use]
+    pub fn has_continents(&self) -> bool {
+        self.fragments.iter().any(|f| f.plate.is_some())
+    }
+
+    /// Whether the ocean share tells where the sea stands. It takes land for that: otherwise, any
+    /// level above the sea floor gives the same share.
+    pub(super) fn ocean_share_sets_sea_level(&self) -> bool {
+        self.has_continents() && self.params.ocean_fraction < 1.0
+    }
+
     /// Generates the layout described by `params`.
     pub fn generate(params: &TectonicParams) -> Result<Self, EngineError> {
         params.validate()?;
         let seed = params.layout_seed;
         let mesh = SphereMesh::new(LAYOUT_MESH_N).cells();
-        let warp = OutlineWarp::new(seed, params.detail_seed, f64::from(params.coastline_detail));
+        let warp = OutlineWarp::of(params);
 
         let crust_fraction = crust_fraction(params);
         let mut cratons = place_cratons(
@@ -210,12 +371,16 @@ impl PlateLayout {
 /// `n` round continents sharing a land fraction `a` have a margin of width `w` covering
 /// `sqrt(n a) w` of the sphere, so many small continents need more crust for the same land.
 fn crust_fraction(params: &TectonicParams) -> f64 {
-    /// Drowned part of the margin, times how much longer real coasts are than circles.
-    const DROWNED_MARGIN: f64 = 0.9;
     let land = 1.0 - f64::from(params.ocean_fraction);
     let pieces = f64::from(params.continent_count) + 0.5 * f64::from(params.microcontinent_count);
-    let margin_rad = DROWNED_MARGIN * quiet_margin_rad(f64::from(params.shelf_width));
-    (land + (pieces * land).sqrt() * margin_rad).min(MAX_CRUST_FRACTION)
+    (land + (pieces * land).sqrt() * drowned_margin_rad(params)).min(MAX_CRUST_FRACTION)
+}
+
+/// Mean width (`rad`) of continental crust below the sea around a coast.
+pub(super) fn drowned_margin_rad(params: &TectonicParams) -> f64 {
+    /// Drowned part of the margin, times how much longer real coasts are than circles.
+    const DROWNED_MARGIN: f64 = 0.9;
+    DROWNED_MARGIN * quiet_margin_rad(f64::from(params.shelf_width))
 }
 
 /// Grows a loose cluster of touching blocks whose total area matches the crust budget.
@@ -376,8 +541,8 @@ fn fragment_shapes(
         .collect()
 }
 
-/// Describes every join inside a fragment, picking the youngest-looking few as active rifts.
-fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Vec<Suture> {
+/// Describes the worn belt at every join inside a fragment.
+pub(super) fn join_neighbours(cratons: &[Craton], rng: &mut Rng) -> Vec<Suture> {
     let mut sutures = Vec::new();
     for (a, ca) in cratons.iter().enumerate() {
         for (b, cb) in cratons.iter().enumerate().skip(a + 1) {
@@ -395,6 +560,12 @@ fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Ve
             });
         }
     }
+    sutures
+}
+
+/// Describes every join inside a fragment, picking the youngest-looking few as active rifts.
+fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Vec<Suture> {
+    let mut sutures = join_neighbours(cratons, rng);
     // Rifts tear through the longest joins, between the largest blocks.
     let mut ranked: Vec<(f64, usize)> = sutures
         .iter()
@@ -414,27 +585,41 @@ fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Ve
 
 /// Scatters sedimentary basins and broad highlands over the continents.
 fn warp_interiors(shapes: &[FragmentShape], rng: &mut Rng) -> Vec<Warping> {
+    let mut warpings = Vec::new();
+    for (fragment, shape) in shapes.iter().enumerate() {
+        // A continent too small for the mesh has no samples and an area of zero.
+        let site = |rng: &mut Rng| shape.samples[rng.index(shape.samples.len())].0;
+        warpings.extend(scatter_warpings(fragment, shape.area, site, rng));
+    }
+    warpings
+}
+
+/// Basins and highlands for a fragment covering `area` of the sphere, each at a random `site`.
+pub(super) fn scatter_warpings(
+    fragment: usize,
+    area: f64,
+    site: impl Fn(&mut Rng) -> Vec3,
+    rng: &mut Rng,
+) -> Vec<Warping> {
     /// Crust area per basin or highland (`km²`).
     const AREA_PER_WARPING_KM2: f64 = 7.0e6;
     const EARTH_AREA_KM2: f64 = 5.1e8;
     let mut warpings = Vec::new();
-    for (fragment, shape) in shapes.iter().enumerate() {
-        let expected = shape.area * EARTH_AREA_KM2 / AREA_PER_WARPING_KM2;
-        let mut remaining = expected + rng.range(-0.5, 0.5);
-        while remaining > 0.5 && !shape.samples.is_empty() {
-            let is_basin = rng.range(0.0, 1.0) < 0.55;
-            warpings.push(Warping {
-                center: shape.samples[rng.index(shape.samples.len())].0,
-                fragment,
-                reach_rad: rng.range(0.10, 0.22),
-                thickness_km: if is_basin {
-                    rng.range(-4.5, -2.0)
-                } else {
-                    rng.range(4.0, 9.0)
-                },
-            });
-            remaining -= 1.0;
-        }
+    let expected = area * EARTH_AREA_KM2 / AREA_PER_WARPING_KM2;
+    let mut remaining = expected + rng.range(-0.5, 0.5);
+    while remaining > 0.5 {
+        let is_basin = rng.range(0.0, 1.0) < 0.55;
+        warpings.push(Warping {
+            center: site(rng),
+            fragment,
+            reach_rad: rng.range(0.10, 0.22),
+            thickness_km: if is_basin {
+                rng.range(-4.5, -2.0)
+            } else {
+                rng.range(4.0, 9.0)
+            },
+        });
+        remaining -= 1.0;
     }
     warpings
 }

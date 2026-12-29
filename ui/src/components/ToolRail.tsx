@@ -19,6 +19,7 @@ import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { ActiveTool } from "../lib/hotkeys";
 import type { ViewMode } from "../webgl/types";
 import { ErodeBrushIcon, GlobalErosionIcon } from "./ui/ErosionIcons";
+import { PlatesIcon } from "./ui/PlatesIcon";
 
 interface ToolRailProps {
   viewMode: ViewMode;
@@ -28,6 +29,9 @@ interface ToolRailProps {
   rightPanelOpen: boolean;
   onSelectTool: (tool: ActiveTool) => void;
   onToggleErosionPopover: () => void;
+  /** Starts editing plates; absent for worlds without plates. */
+  onEditPlates?: () => void;
+  editPlatesDisabled: boolean;
   onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
   onOpenShortcuts: () => void;
@@ -51,6 +55,8 @@ export const ToolRail = memo(function ToolRail({
   rightPanelOpen,
   onSelectTool,
   onToggleErosionPopover,
+  onEditPlates,
+  editPlatesDisabled,
   onToggleLayersPopover,
   onToggleRightPanel,
   onOpenShortcuts,
@@ -66,7 +72,7 @@ export const ToolRail = memo(function ToolRail({
       >
         <RailButton
           testId="tool-btn-inspect"
-          active={activeTool === "inspect" || is3D}
+          active={activeTool === "inspect"}
           label="Inspect & Pan"
           hotkey="V"
           description={is3D ? "Orbit 3D globe & click to inspect" : "Drag to pan, click to inspect"}
@@ -81,11 +87,10 @@ export const ToolRail = memo(function ToolRail({
           <RailButton
             key={brush.kind}
             testId={`tool-btn-${brush.kind}`}
-            active={!is3D && activeTool === brush.kind}
-            disabled={is3D}
+            active={activeTool === brush.kind}
             label={brush.label}
             hotkey={brush.hotkey}
-            description={is3D ? "Switch to 2D Map to sculpt terrain" : brush.description}
+            description={brush.description}
             onClick={() => onSelectTool(brush.kind)}
           >
             {BRUSH_ICONS[brush.kind]}
@@ -105,6 +110,22 @@ export const ToolRail = memo(function ToolRail({
         >
           <GlobalErosionIcon className="h-4 w-4" />
         </RailButton>
+
+        {onEditPlates && (
+          <RailButton
+            testId="edit-plates-btn"
+            active={false}
+            disabled={editPlatesDisabled}
+            label="Edit Plates"
+            hotkey="T"
+            description="Add, move, and split plates and continents, then build new terrain from them"
+            onClick={onEditPlates}
+          >
+            <PlatesIcon className="h-4 w-4" />
+          </RailButton>
+        )}
+
+        {onEditPlates && <div className="my-1 h-px w-5 bg-line" />}
 
         <RailButton
           testId="toggle-layers-btn"
@@ -157,7 +178,7 @@ interface RailButtonProps {
   children: ReactNode;
 }
 
-function RailButton({
+export function RailButton({
   testId,
   active,
   subtleActive = false,

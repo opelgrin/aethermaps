@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BridgeError, DEFAULT_GLOBAL_EROSION_CONFIG, DEFAULT_PLANET_PARAMS } from "../bridge";
 import type {
+  BrushStroke,
+  DirtyPatch,
   EngineBridge,
   ErosionRunResult,
   LayerRaster,
@@ -14,6 +16,7 @@ import type {
 } from "../bridge";
 import type { WebGLMapCanvasHandle } from "../components/WebGLMapCanvas";
 import { DEFAULT_BRUSH_SETTINGS } from "../lib/hotkeys";
+import type { ActiveTool } from "../lib/hotkeys";
 import { useWorldSession } from "./useWorldSession";
 
 type Session = ReturnType<typeof useWorldSession>;
@@ -46,6 +49,7 @@ const META: WorldMeta = {
   has_simulation: false,
   simulation_stale: true,
   terrain_revision: 1,
+  has_plates: false,
   min_elevation_m: -3000,
   max_elevation_m: 4500,
   land_fraction: 0.28,
@@ -56,6 +60,13 @@ const META: WorldMeta = {
 
 const RASTER: LayerRaster = { bytes: new Uint8Array(8), width: 2, height: 1 };
 
+const PATCH: DirtyPatch = {
+  rect: { x: 0, y: 0, width: 1, height: 1 },
+  elevation: new Float32Array(1),
+  canUndo: true,
+  canRedo: false,
+} as DirtyPatch;
+
 /** Only the bridge methods these flows reach; engine runs and param syncs stay under test control. */
 function createBridge() {
   return {
@@ -65,23 +76,32 @@ function createBridge() {
       Promise.resolve({ min_discharge_m3ps: 0, max_discharge_m3ps: 0, polylines: [] }),
     ),
     createWorld: vi.fn(() => Promise.resolve({ ...META, name: "Replacement" })),
+    rebuildPlates: vi.fn(() => deferred<WorldMeta>().promise),
     cancelCreateWorld: vi.fn(() => Promise.resolve()),
     confirmDiscardChanges: vi.fn(() => Promise.resolve(true)),
     setPlanetParams: vi.fn<EngineBridge["setPlanetParams"]>(() => Promise.resolve(META)),
     runSimulation: vi.fn(() => deferred<SimSummary>().promise),
     runGlobalErosion: vi.fn(() => deferred<ErosionRunResult>().promise),
+    applyBrush: vi.fn<EngineBridge["applyBrush"]>(() => deferred<DirtyPatch>().promise),
+    undoTerrain: vi.fn(() => Promise.resolve(PATCH)),
   };
 }
 
 const canvasHandleRef = createRef<WebGLMapCanvasHandle>();
 const noop = () => undefined;
 
-function Harness({ bridge, onRender }: { bridge: EngineBridge; onRender: (s: Session) => void }) {
+interface HarnessProps {
+  bridge: EngineBridge;
+  activeTool?: ActiveTool;
+  onRender: (s: Session) => void;
+}
+
+function Harness({ bridge, activeTool = "inspect", onRender }: HarnessProps) {
   const session = useWorldSession({
     bridge,
     runtimeMode: "http-dev",
     canvasHandleRef,
-    activeTool: "inspect",
+    activeTool,
     brushSettings: DEFAULT_BRUSH_SETTINGS,
     onOpenInspector: noop,
     onCloseInspector: noop,
@@ -236,5 +256,123 @@ describe("useWorldSession engine runs with a pending parameter edit", () => {
     expect(session.meta?.name).toBe("Cordillera");
     expect(session.simRunning).toBe(true);
     expect(session.errorMessage).toBeNull();
+  });
+
+  it("shows terrain rebuilt from plates, and keeps the old one when that is cancelled", async () => {
+    const run = async (settle: (build: Deferred<WorldMeta>) => void) => {
+      const build = deferred<WorldMeta>();
+      bridge.rebuildPlates.mockReturnValueOnce(build.promise);
+      let changed: boolean | null = null;
+      await act(async () => {
+        void session.handleRebuildPlates({ edits: [] }).then((result) => {
+          changed = result;
+        });
+      });
+      expect(session.rebuildingPlates).toBe(true);
+      await act(async () => settle(build));
+      expect(session.rebuildingPlates).toBe(false);
+      expect(session.errorMessage).toBeNull();
+      return changed;
+    };
+
+    const loads = bridge.fetchLayerBinary.mock.calls.length;
+    const cancelled = new BridgeError("cancelled", "cancelled");
+    expect(await run((build) => build.reject(cancelled))).toBe(false);
+    expect(session.projectDirty).toBe(false);
+    expect(bridge.fetchLayerBinary).toHaveBeenCalledTimes(loads);
+
+    expect(await run((build) => build.resolve({ ...META, undo_depth: 1 }))).toBe(true);
+    expect(session.projectDirty && session.canUndo).toBe(true);
+    expect(bridge.fetchLayerBinary).toHaveBeenCalledTimes(loads + 1);
+  });
+
+  it("counts plates as rebuilt even if the new terrain cannot be loaded", async () => {
+    bridge.rebuildPlates.mockResolvedValueOnce({ ...META, undo_depth: 1 });
+    bridge.fetchLayerBinary.mockRejectedValueOnce(new Error("connection lost"));
+    let changed: boolean | null = null;
+    await act(async () => {
+      changed = await session.handleRebuildPlates({ edits: [] });
+    });
+    expect(changed).toBe(true);
+    expect(session.errorMessage).toContain("connection lost");
+    expect(session.projectDirty).toBe(true);
+  });
+});
+
+describe("useWorldSession brush queue", () => {
+  let bridge: ReturnType<typeof createBridge>;
+  let root: Root;
+  let session: Session;
+  let calls: string[];
+  let applied: Deferred<DirtyPatch>[];
+
+  const stamp = (strokeId: number) =>
+    act(async () =>
+      session.handleBrushStamp({ lat: 0, lon: 0, strokeId, flattenAnchorM: null }),
+    );
+  const finishOne = () => act(async () => applied.shift()?.resolve(PATCH));
+
+  beforeEach(async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    calls = [];
+    applied = [];
+    bridge = createBridge();
+    bridge.applyBrush.mockImplementation((stroke: BrushStroke) => {
+      calls.push(`stamp ${stroke.stroke_id}`);
+      const next = deferred<DirtyPatch>();
+      applied.push(next);
+      return next.promise;
+    });
+    bridge.undoTerrain.mockImplementation(() => {
+      calls.push("undo");
+      return Promise.resolve(PATCH);
+    });
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root.render(
+        <Harness
+          bridge={bridge as unknown as EngineBridge}
+          activeTool="raise"
+          onRender={(next) => {
+            session = next;
+          }}
+        />,
+      );
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  it("goes on after a stamp fails while others wait", async () => {
+    for (const id of [1, 1, 1]) await stamp(id);
+    await act(async () => applied.shift()?.reject(new Error("engine hiccup")));
+    expect(session.errorMessage).toBe("engine hiccup");
+    await stamp(2);
+    expect(calls.at(-1)).toBe("stamp 2");
+  });
+
+  it("undoes the stroke before it, not one made while stamps still waited", async () => {
+    for (const id of [1, 1]) await stamp(id);
+    await act(async () => session.handleUndo());
+    await stamp(2);
+    while (applied.length > 0) await finishOne();
+    expect(calls).toEqual(["stamp 1", "stamp 1", "undo", "stamp 2"]);
+  });
+
+  it("settles once every waiting stamp has reached the map", async () => {
+    for (const id of [1, 1]) await stamp(id);
+    let settled: boolean | null = null;
+    await act(async () => {
+      void session.settleTerrain().then((result) => {
+        settled = result;
+      });
+    });
+    await finishOne();
+    expect(settled).toBeNull();
+    await finishOne();
+    expect(settled).toBe(true);
   });
 });

@@ -30,7 +30,7 @@ import { HeightmapImportPanel } from "./new-world/HeightmapImportPanel";
 import { INITIAL_PROCEDURAL_FORM, terrainForArchetype } from "./new-world/procedural";
 import { ProceduralPanel } from "./new-world/ProceduralPanel";
 import { ProceduralPreview } from "./new-world/ProceduralPreview";
-import { parseSeed, SEED_ERROR } from "./new-world/seed";
+import { parseSeed, randomSeed, SEED_ERROR } from "./new-world/seed";
 import { TectonicPanel } from "./new-world/TectonicPanel";
 import { TectonicPreview } from "./new-world/TectonicPreview";
 import { INITIAL_TECTONIC_FORM, tectonicParamsOf } from "./new-world/tectonics";
@@ -254,7 +254,7 @@ export function NewWorldModal({
           return;
         }
         replaced = await onCreateWorld(
-          { ...common, mode: "blank_ocean", depth_m: blankDepthM },
+          { ...common, mode: "blank_ocean", depth_m: blankDepthM, seed: randomSeed() },
           options,
         );
       } else if (tab === "tectonic") {
@@ -467,7 +467,12 @@ export function NewWorldModal({
                   <kbd className="rounded-xs border border-line bg-panel-raised px-1 font-mono text-[10px] text-ink">
                     6
                   </kbd>
-                  .
+                  . Or open{" "}
+                  <strong className="font-medium text-ink">Edit Plates</strong>{" "}
+                  <kbd className="rounded-xs border border-line bg-panel-raised px-1 font-mono text-[10px] text-ink">
+                    T
+                  </kbd>{" "}
+                  to lay out plates and continents, and build the terrain from them.
                 </p>
               </Tabs.Content>
             </div>

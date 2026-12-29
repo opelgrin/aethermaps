@@ -6,6 +6,8 @@ import type { ViewMode } from "../webgl/types";
 import { ClassKey, type ClassKeyData } from "./ClassKey";
 
 interface MapHudOverlayProps {
+  /** Shown in place of the layer legend and its layer switcher. */
+  legend?: React.ReactNode;
   layerLabel: string;
   viewMode: ViewMode;
   zoom2d: number;
@@ -29,6 +31,7 @@ interface MapHudOverlayProps {
 }
 
 export const MapHudOverlay = memo(function MapHudOverlay({
+  legend,
   layerLabel,
   viewMode,
   zoom2d,
@@ -75,75 +78,79 @@ export const MapHudOverlay = memo(function MapHudOverlay({
     >
       {/* Engraved Map-Collar Active Layer Legend + Upward Layers Popover */}
       <div className="pointer-events-auto relative shrink-0">
-        {classKey && classKey.presentIds.size > 0 && (
-          <div className="absolute bottom-full left-0 mb-2">
-            <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
-          </div>
-        )}
-
-        {layerPopoverOpen && layerPopoverContent && (
+        {legend ?? (
           <>
-            <div
-              aria-hidden="true"
-              className="fixed inset-0 z-30"
-              onClick={onCloseLayerPopover}
-            />
-            <div className="absolute bottom-full left-0 z-40 mb-2">{layerPopoverContent}</div>
+            {classKey && classKey.presentIds.size > 0 && (
+              <div className="absolute bottom-full left-0 mb-2">
+                <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
+              </div>
+            )}
+
+            {layerPopoverOpen && layerPopoverContent && (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="fixed inset-0 z-30"
+                  onClick={onCloseLayerPopover}
+                />
+                <div className="absolute bottom-full left-0 z-40 mb-2">{layerPopoverContent}</div>
+              </>
+            )}
+
+            <button
+              type="button"
+              data-testid="map-legend"
+              aria-haspopup="dialog"
+              aria-expanded={layerPopoverOpen}
+              title="Switch data layer & overlays (L)"
+              onClick={onToggleLayerPopover}
+              className={`relative z-40 flex flex-col gap-1 rounded-md border bg-panel/92 px-2.5 py-1.5 text-left text-[11px] text-ink shadow-atlas backdrop-blur-md transition ${
+                layerPopoverOpen
+                  ? "border-verdigris-line"
+                  : "border-line-strong/80 hover:border-line-strong hover:bg-panel-raised/95"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3 font-medium">
+                <span className="flex items-center gap-1.5">
+                  <Layers className="h-3 w-3 text-verdigris" />
+                  <span>{layerLabel}</span>
+                </span>
+                <span className="flex items-center gap-1 font-mono text-[10px] text-ink-subtle uppercase">
+                  <span>{viewMode === "2d" ? `${zoom2d.toFixed(1)}×` : "3D"}</span>
+                  <ChevronUp
+                    className={`h-3 w-3 transition-transform duration-150 ${
+                      layerPopoverOpen ? "rotate-180 text-verdigris" : "text-ink-subtle"
+                    }`}
+                  />
+                </span>
+              </div>
+              {legendGradientCss ? (
+                <div className="flex flex-col gap-0.5">
+                  <div
+                    className="h-2 w-40 rounded-xs border border-line-strong/80"
+                    style={{ background: legendGradientCss }}
+                  />
+                  {/* Engraved scale-collar tick marks */}
+                  <div aria-hidden="true" className="flex justify-between px-px">
+                    <span className="h-1 w-px bg-ink-subtle/70" />
+                    <span className="h-0.5 w-px bg-ink-subtle/40" />
+                    <span className="h-1 w-px bg-ink-subtle/60" />
+                    <span className="h-0.5 w-px bg-ink-subtle/40" />
+                    <span className="h-1 w-px bg-ink-subtle/70" />
+                  </div>
+                  <div className="flex justify-between font-mono text-[9px] text-ink-muted">
+                    <span>{legendMinLabel}</span>
+                    <span>{legendMaxLabel}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="font-mono text-[10px] text-ink-muted">
+                  {legendMinLabel}
+                </div>
+              )}
+            </button>
           </>
         )}
-
-        <button
-          type="button"
-          data-testid="map-legend"
-          aria-haspopup="dialog"
-          aria-expanded={layerPopoverOpen}
-          title="Switch data layer & overlays (L)"
-          onClick={onToggleLayerPopover}
-          className={`relative z-40 flex flex-col gap-1 rounded-md border bg-panel/92 px-2.5 py-1.5 text-left text-[11px] text-ink shadow-atlas backdrop-blur-md transition ${
-            layerPopoverOpen
-              ? "border-verdigris-line"
-              : "border-line-strong/80 hover:border-line-strong hover:bg-panel-raised/95"
-          }`}
-        >
-          <div className="flex items-center justify-between gap-3 font-medium">
-            <span className="flex items-center gap-1.5">
-              <Layers className="h-3 w-3 text-verdigris" />
-              <span>{layerLabel}</span>
-            </span>
-            <span className="flex items-center gap-1 font-mono text-[10px] text-ink-subtle uppercase">
-              <span>{viewMode === "2d" ? `${zoom2d.toFixed(1)}×` : "3D"}</span>
-              <ChevronUp
-                className={`h-3 w-3 transition-transform duration-150 ${
-                  layerPopoverOpen ? "rotate-180 text-verdigris" : "text-ink-subtle"
-                }`}
-              />
-            </span>
-          </div>
-          {legendGradientCss ? (
-            <div className="flex flex-col gap-0.5">
-              <div
-                className="h-2 w-40 rounded-xs border border-line-strong/80"
-                style={{ background: legendGradientCss }}
-              />
-              {/* Engraved scale-collar tick marks */}
-              <div aria-hidden="true" className="flex justify-between px-px">
-                <span className="h-1 w-px bg-ink-subtle/70" />
-                <span className="h-0.5 w-px bg-ink-subtle/40" />
-                <span className="h-1 w-px bg-ink-subtle/60" />
-                <span className="h-0.5 w-px bg-ink-subtle/40" />
-                <span className="h-1 w-px bg-ink-subtle/70" />
-              </div>
-              <div className="flex justify-between font-mono text-[9px] text-ink-muted">
-                <span>{legendMinLabel}</span>
-                <span>{legendMaxLabel}</span>
-              </div>
-            </div>
-          ) : (
-            <div className="font-mono text-[10px] text-ink-muted">
-              {legendMinLabel}
-            </div>
-          )}
-        </button>
       </div>
 
       {/* Center Slot (e.g. TimelineBar) */}

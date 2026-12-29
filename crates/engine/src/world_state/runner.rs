@@ -14,10 +14,11 @@ use crate::erosion::{
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
+use crate::tectonics::WorldPlates;
 use crate::world_build::WorldBuildObserver;
 
 use super::cache::{SimulationCache, caches_all_months};
-use super::types::{NewWorldSpec, SimSummary, WorldMeta, build_terrain_elevation};
+use super::types::{NewWorldSpec, SimSummary, WorldMeta, build_terrain};
 
 /// Immutable inputs snapshotted from [`WorldState`] so a climate + hydrology simulation can run
 /// on a worker thread without holding the session lock.
@@ -48,6 +49,7 @@ pub(crate) struct SimulationOutput {
 pub(crate) struct BuiltWorld {
     pub(super) name: String,
     pub(super) elevation: WorldElevation,
+    pub(super) plates: Option<WorldPlates>,
     pub(super) params: PlanetParams,
     pub(super) sim_config: SimConfig,
 }
@@ -60,9 +62,11 @@ pub(crate) fn build_world(
     let params = spec.params.unwrap_or_default();
     params.validate()?;
     let sim_config = SimConfig::from_optional(spec.sim_width, spec.sim_height)?.unwrap_or_default();
+    let (elevation, layout) = build_terrain(&spec.terrain, spec.width, spec.height, observer)?;
     Ok(BuiltWorld {
         name: spec.terrain.world_name(),
-        elevation: build_terrain_elevation(&spec.terrain, spec.width, spec.height, observer)?,
+        elevation,
+        plates: layout.map(WorldPlates::fresh),
         params,
         sim_config,
     })

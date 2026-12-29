@@ -7,7 +7,7 @@ use crate::noise::SphericalNoise;
 
 use super::boundaries::Influence;
 use super::crust::{ALL_OCTAVES, quiet_margin_rad};
-use super::layout::PlateLayout;
+use super::layout::{PlateLayout, Warping};
 use super::params::TectonicParams;
 use super::random::{Fractal, NO_BAND_LIMIT_RAD, salts};
 use super::sphere::{Vec3, angle, km_to_rad};
@@ -74,8 +74,12 @@ const MARGIN_SOFTNESS: f64 = 0.4;
 /// Softness lost where cold, rigid shield lies bare.
 const SHIELD_STIFFNESS: f64 = 0.75;
 
+/// Widest quiet continental edge, relative to the mean one.
+const WIDEST_SHELF: f64 = 2.0;
+
 /// Upper bound on the blocks of one fragment.
-pub(super) const MAX_BLOCKS: usize = TectonicParams::MAX_CRATONS as usize;
+pub(super) const MAX_BLOCKS: usize = 96;
+const _: () = assert!(MAX_BLOCKS >= TectonicParams::MAX_CRATONS as usize);
 
 /// Geological province: the broad character of the crust at a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,6 +190,13 @@ fn bump(distance: f64, reach: f64) -> f64 {
     if s > 0.0 { s * s } else { 0.0 }
 }
 
+impl Warping {
+    /// Change of the crust (`km`) at `q`, a warped point in the assembled frame.
+    pub(super) fn change_km(&self, q: Vec3) -> f64 {
+        self.thickness_km * bump(angle(q, self.center), self.reach_rad)
+    }
+}
+
 /// Composes crust thickness from history, plate boundaries, and natural irregularity.
 #[derive(Debug, Clone)]
 pub(super) struct CrustColumn {
@@ -253,6 +264,11 @@ impl CrustColumn {
         }
     }
 
+    /// Distance (`rad`) from a coast beyond which crust has its full thickness everywhere.
+    pub(super) fn widest_margin_rad(&self) -> f64 {
+        WIDEST_SHELF * self.quiet_taper_rad
+    }
+
     /// Thickness irregularity (`km`) in whichever frame `p` is given.
     fn irregularity_km(&self, p: Vec3, min_wavelength_rad: f64) -> f64 {
         self.irregularity_km
@@ -281,8 +297,8 @@ impl CrustColumn {
         let irregularity_km = self.irregularity_km(q, min_wavelength_rad);
         let active = active_margin / (active_margin + 0.35);
         // Shelves widen and pinch out along the same coast.
-        let width =
-            (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, NO_BAND_LIMIT_RAD)).clamp(0.3, 2.0);
+        let width = (0.95 + 2.2 * self.shelf_variation.sample(q, 0, 2, NO_BAND_LIMIT_RAD))
+            .clamp(0.3, WIDEST_SHELF);
         let quiet = self.quiet_taper_rad * width;
         let taper = quiet + (km_to_rad(ACTIVE_TAPER_KM).min(quiet) - quiet) * active;
         let s = margin_rad / taper;
@@ -330,6 +346,7 @@ impl CrustColumn {
             thickness_km: PLATFORM_CRUST_KM,
             ..Interior::default()
         };
+        let mut painted_root_km = 0.0_f64;
         for &(a, b, index) in &self.joins[fragment] {
             let (Some(&rim_a), Some(&rim_b)) = (rims.get(a), rims.get(b)) else {
                 continue;
@@ -342,6 +359,11 @@ impl CrustColumn {
             if belt <= 0.0 {
                 continue;
             }
+            if host.standalone {
+                // Blocks of a painted continent meet in rows, where belts would pile up.
+                painted_root_km = painted_root_km.max(suture.root_km * belt);
+                continue;
+            }
             let worn = belt * (1.0 - suture.opening);
             let axis = between * bump(across, RIFT_REACH_RAD) * suture.opening;
             out.thickness_km += suture.root_km * worn + RIFT_SHOULDER_KM * belt * suture.opening
@@ -349,9 +371,10 @@ impl CrustColumn {
             out.ancient += worn * suture.root_km / 6.0;
             out.rift += axis;
         }
+        out.thickness_km += painted_root_km;
+        out.ancient += painted_root_km / 6.0;
         for &index in &self.warpings[fragment] {
-            let w = &layout.warpings[index];
-            let change = w.thickness_km * bump(angle(q, w.center), w.reach_rad);
+            let change = layout.warpings[index].change_km(q);
             out.thickness_km += change;
             out.sag += (-change).max(0.0);
             out.upland += change.max(0.0);

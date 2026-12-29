@@ -5,9 +5,9 @@ use super::sphere::{add_scaled, unit};
 use super::*;
 
 /// Band limit (`rad`) of a `1024 x 512` raster.
-const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
+pub(super) const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
 /// Crust thickness change (`km`) that the steepest natural slope stays below over 10 cm.
-const MAX_JUMP_KM: f64 = 0.001;
+pub(super) const MAX_JUMP_KM: f64 = 0.001;
 /// The same for height, including the sea floor's ridges and trenches (`m`).
 const MAX_JUMP_M: f64 = 0.2;
 
@@ -27,9 +27,42 @@ fn ocean_share(maps: &LayoutMaps) -> f64 {
     maps.base_elevation_m.area_weighted_fraction(|e| e < 0.0)
 }
 
+/// Generated layout whose globe is tilted, so that no edit gets away with ignoring that.
+pub(super) fn tilted_layout() -> PlateLayout {
+    PlateLayout::generate(&TectonicParams {
+        globe_tilt_deg: 50.0,
+        globe_tilt_lon_deg: 30.0,
+        ..Archetype::EarthLike.params()
+    })
+    .expect("layout")
+}
+
+/// The layout after `edits`, each of which must leave a valid one.
+pub(super) fn edited(layout: &PlateLayout, edits: &[PlateEdit]) -> PlateLayout {
+    layout.edited(edits).expect("valid edits")
+}
+
+pub(super) fn info(layout: &PlateLayout, id: u8) -> PlateInfo {
+    let infos = layout.plate_infos();
+    *infos.iter().find(|p| p.id == id).expect("plate exists")
+}
+
+pub(super) fn ocean_id(layout: &PlateLayout) -> u8 {
+    let ocean = layout.plates.iter().find(|p| !p.ocean_caps.is_empty());
+    ocean.expect("ocean plate").id
+}
+
+/// Thickness of the continents (`km`), before plate boundaries act on them.
+pub(super) fn crust_km(layout: &PlateLayout) -> Vec<f64> {
+    let (map, column) = (PlateMap::of(layout), CrustColumn::new(layout));
+    let at = |p| crust_column(layout, &map, &column, p, 0.0, 0.03).thickness_km;
+    let cells = SphereMesh::new(layout::LAYOUT_MESH_N).cells();
+    cells.par_iter().map(|&(p, _)| at(p)).collect()
+}
+
 /// Largest jump in `f` along great circles, found by bisecting every step towards its steeper half
 /// until it is about 10 cm long. A continuous field leaves next to nothing at that length.
-fn largest_jump(f: impl Fn(Vec3) -> f64 + Sync, circles: u64) -> f64 {
+pub(super) fn largest_jump(f: impl Fn(Vec3) -> f64 + Sync, circles: u64) -> f64 {
     const STEPS: u32 = 1500;
     const SHORTEST_RAD: f64 = 1.6e-8;
     (0..circles)
@@ -80,6 +113,37 @@ fn crust_has_no_seams() {
         assert!(jump < MAX_JUMP_KM, "{archetype:?}: {jump} km jump");
         let jump = largest_jump(|p| world.elevation_m(&world.sample(p, FINE)), 24);
         assert!(jump < MAX_JUMP_M, "{archetype:?}: {jump} m jump");
+    }
+}
+
+#[test]
+fn opening_rifts_have_no_seams() {
+    let layout = PlateLayout::generate(&Archetype::EarthLike.params()).expect("layout");
+    let find = |layout: &PlateLayout, id: u8| {
+        let infos = layout.plate_infos();
+        *infos.iter().find(|p| p.id == id).expect("plate")
+    };
+    let whole = find(&layout, 0);
+    let split = PlateEdit::SplitPlate {
+        plate: 0,
+        from_lat_deg: whole.lat_deg - 5.0,
+        from_lon_deg: whole.lon_deg,
+        to_lat_deg: whole.lat_deg + 5.0,
+        to_lon_deg: whole.lon_deg + 3.0,
+    };
+    let parted = layout.edited(&[split]).expect("split");
+    let new = parted.plates.last().expect("plates").id;
+    let half = find(&parted, new);
+    // Still whole, stretched, and about to let the sea in.
+    for shift_deg in [0.0, 0.5, 2.0, 5.0] {
+        let edit = PlateEdit::Move {
+            plate: new,
+            lat_deg: half.lat_deg + shift_deg,
+            lon_deg: half.lon_deg + shift_deg,
+        };
+        let world = TectonicWorld::from_layout(parted.edited(&[edit]).expect("move"));
+        let jump = largest_jump(|p| world.sample(p, FINE).thickness_km, 48);
+        assert!(jump < MAX_JUMP_KM, "{shift_deg} deg apart: {jump} km jump");
     }
 }
 
