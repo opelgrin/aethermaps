@@ -98,7 +98,7 @@ impl Default for Atmosphere25dConfig {
             belt_migration_factor: 0.30,
             itcz_trough_pa: -240.0,
             subtropical_high_pa: 680.0,
-            subpolar_low_pa: -1_250.0,
+            subpolar_low_pa: -900.0,
             polar_high_pa: 300.0,
             thermal_smooth_length_m: 1_350_000.0,
             thermal_pressure_pa_per_c: 215.0,
@@ -194,15 +194,18 @@ pub(crate) fn solve_atmosphere_stage(
     let w = geom.width();
     let h = geom.height();
 
-    // Precompute Helmholtz smoothing inputs (shared across all 12 months).
-    // Solves `(1 - L² ∇²) q = ΔT_raw` scaled by `1e-6 s⁻¹` so coefficients stay well-conditioned.
+    // Precompute two-pass Helmholtz smoothing inputs (shared across all 12 months).
+    // Applying `(1 - (L²/2) ∇²)` twice gives the same effective synoptic length scale `L` as a
+    // single `(1 - L² ∇²)` pass while producing a `C²` Matérn-1 kernel whose Laplacian `∇²P`
+    // (and thus Ekman wind convergence) stays continuous across sharp coastline thermal steps.
+    // Scaled by `1e-6 s⁻¹` so linear-system coefficients stay well-conditioned.
     let scale_inv_s = 1.0e-6_f64;
     let smooth_cells = Grid::new(w, h, CellKind::Active)?;
     let zero_vel = Grid::new(w, h, 0.0_f32)?;
     let smooth_k = Grid::new(
         w,
         h,
-        to_f32(cfg.thermal_smooth_length_m * cfg.thermal_smooth_length_m * scale_inv_s),
+        to_f32(0.5 * cfg.thermal_smooth_length_m * cfg.thermal_smooth_length_m * scale_inv_s),
     )?;
     let smooth_r = Grid::new(w, h, to_f32(scale_inv_s))?;
     let smooth_solver_cfg = PdeSolverConfig {
@@ -231,8 +234,8 @@ pub(crate) fn solve_atmosphere_stage(
         message: "Solving seasonal surface pressure & Ekman winds",
     });
 
-    // All 12 months share the identical symmetric Helmholtz operator `(1 - L² ∇²)`: assemble and
-    // factor once, then solve all 12 months in parallel.
+    // All 12 months share the identical symmetric Helmholtz operator `(1 - (L²/2) ∇²)`: assemble
+    // and factor once, then apply two passes per month in parallel.
     let prepared_helmholtz = PreparedSphericalPde::prepare(
         geom,
         AdvectionForm::Advective,
@@ -334,20 +337,10 @@ fn solve_atmosphere_month(
     let source_grid = Grid::from_vec(w, h, raw_source)?;
     let guess_grid = Grid::from_vec(w, h, raw_guess)?;
 
-    // 2. Smooth thermal forcing over synoptic length scale `L_smooth` on the sphere in full `f64`
-    //    so polar pressure gradients stay noise-free at fine resolutions (`720×360`+).
-    let (smooth_dt, stats) = ctx.prepared_helmholtz.solve_rhs_sequential_f64(
-        &source_grid,
-        Some(&guess_grid),
-        ctx.smooth_solver_cfg,
-    )?;
-    if !stats.converged {
-        return Err(EngineError::SolverNotConverged {
-            context: "atmosphere.thermal_smoothing",
-            iterations: stats.iterations,
-            relative_residual: stats.relative_residual,
-        });
-    }
+    // 2. Smooth thermal forcing over synoptic length scale `L_smooth` via two Helmholtz passes
+    //    on the sphere in full `f64` so polar gradients stay noise-free at fine resolutions
+    //    (`720×360`+) and `∇²P` stays continuous across coastlines.
+    let smooth_dt = smooth_thermal_anomaly_f64(ctx, &source_grid, &guess_grid)?;
 
     // 3. Combine zonal pressure belts with smoothed thermal anomaly, then balance the winds.
     let mut pressure_data = Vec::with_capacity(n);
@@ -379,6 +372,50 @@ fn solve_atmosphere_month(
         wind_u,
         wind_v,
     })
+}
+
+/// Applies the prepared `(1 - (L²/2) ∇²)` Helmholtz filter twice in `f64` to obtain a `C²`-smooth
+/// synoptic thermal anomaly without discontinuous coastline Laplacian spikes.
+fn smooth_thermal_anomaly_f64(
+    ctx: &AtmosphereMonthCtx<'_>,
+    source_grid: &Grid<f32>,
+    guess_grid: &Grid<f32>,
+) -> Result<Vec<f64>, EngineError> {
+    let (w, h) = (ctx.geom.width(), ctx.geom.height());
+    let (pass1_dt, stats1) = ctx.prepared_helmholtz.solve_rhs_sequential_f64(
+        source_grid,
+        Some(guess_grid),
+        ctx.smooth_solver_cfg,
+    )?;
+    if !stats1.converged {
+        return Err(EngineError::SolverNotConverged {
+            context: "atmosphere.thermal_smoothing_pass1",
+            iterations: stats1.iterations,
+            relative_residual: stats1.relative_residual,
+        });
+    }
+    let pass2_src = Grid::from_vec(
+        w,
+        h,
+        pass1_dt
+            .iter()
+            .map(|&v| to_f32(v * ctx.scale_inv_s))
+            .collect(),
+    )?;
+    let pass2_guess = Grid::from_vec(w, h, pass1_dt.iter().map(|&v| to_f32(v)).collect())?;
+    let (smooth_dt, stats2) = ctx.prepared_helmholtz.solve_rhs_sequential_f64(
+        &pass2_src,
+        Some(&pass2_guess),
+        ctx.smooth_solver_cfg,
+    )?;
+    if !stats2.converged {
+        return Err(EngineError::SolverNotConverged {
+            context: "atmosphere.thermal_smoothing",
+            iterations: stats2.iterations,
+            relative_residual: stats2.relative_residual,
+        });
+    }
+    Ok(smooth_dt)
 }
 
 /// Non-negative annual-mean warm bias `(T_land_ann - SST_ann).max(0.0)` (`°C`) per latitude row.

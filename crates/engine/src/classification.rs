@@ -620,9 +620,9 @@ pub struct KoppenAgreement {
 /// Ecological Mediterranean chaparral requires genuine warm-dry / cool-wet seasonality (even
 /// mild coastal regimes like San Francisco, Valparaíso, or Cape Town have `+6` to `+10 °C`;
 /// Seville exceeds `+15 °C`). Isothermal or bimodal equatorial highlands — where equinoxes are
-/// warm and wet while solstices are cool and dry — have near-zero or negative contrast and
-/// support montane forest rather than Mediterranean scrub.
-const MEDITERRANEAN_MIN_DRY_WARMTH_C: f32 = 2.0;
+/// warm and wet while solstices are cool and dry, with at most ~`2 °C` dry-month evaporative
+/// warming — support montane forest rather than Mediterranean scrub.
+const MEDITERRANEAN_MIN_DRY_WARMTH_C: f32 = 3.0;
 
 /// Per-half-year temperature and precipitation summary (`AMJJAS` or `ONDJFM`).
 #[derive(Debug, Clone, Copy)]

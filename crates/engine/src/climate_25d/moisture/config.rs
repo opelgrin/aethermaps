@@ -88,7 +88,7 @@ pub(super) const SST_ANOM_MAX_C: f64 = 6.0;
 pub(super) const BAROCLINIC_DTDY_REF_C_PER_M: f64 = 9.0e-6;
 /// Minimum/maximum pressure-anomaly condensation multiplier (`dimensionless`).
 pub(super) const MIN_PRESSURE_COND_FACTOR: f64 = 0.05;
-pub(super) const MAX_PRESSURE_COND_BOOST: f64 = 1.75;
+pub(super) const MAX_PRESSURE_COND_BOOST: f64 = 1.25;
 /// Reference column relative humidity (`q / q_sat`) where condensation efficiency equals `1.0`.
 pub(super) const RH_COND_REF_FRAC: f64 = 0.55;
 /// Power-law exponent for relative-humidity condensation efficiency.
@@ -99,7 +99,7 @@ pub(super) const RH_COND_MAX_FACTOR: f64 = 2.4;
 /// Minimum column saturation precipitable water floor (`mm`) in very cold polar air.
 pub(super) const MIN_Q_SAT_MM: f64 = 2.5;
 /// Warm equatorial land deep-convection condensation multiplier (`dimensionless`).
-pub(super) const EQ_CONV_LAND_BOOST: f64 = 1.25;
+pub(super) const EQ_CONV_LAND_BOOST: f64 = 0.90;
 /// Temperature ramp (`°C`) for equatorial land deep-convection onset (`smoothstep(min, full, T)`).
 pub(super) const EQ_CONV_TEMP_MIN_C: f64 = 18.0;
 pub(super) const EQ_CONV_TEMP_FULL_C: f64 = 26.0;
@@ -148,19 +148,19 @@ impl Default for Moisture25dConfig {
         Self {
             cold_high_aloft_damping: 0.80,
             warm_low_aloft_damping: 0.42,
-            winter_westerly_trough_pa: 600.0,
+            winter_westerly_trough_pa: 350.0,
             q_sat_mm_per_hpa: 1.45,
             ocean_evap_time_s: 5.80 * 86_400.0,
             cold_current_evap_sensitivity: 0.09,
             sea_ice_evap_suppression: 0.88,
             eddy_diff_base_m2ps: 4.0e5,
-            eddy_diff_storm_peak_m2ps: 1.30e7,
+            eddy_diff_storm_peak_m2ps: 1.10e7,
             barrier_scale_height_m: 1_500.0,
             base_condensation_time_s: 11.5 * 86_400.0,
             convergence_rainout_gain: 1.07,
             pressure_subsidence_per_hpa: 0.12,
             coarse_orog_scale_height_m: 2_000.0,
-            max_evap_recycle_fraction: 0.72,
+            max_evap_recycle_fraction: 0.76,
             orographic: OrographicDownscaleParams::default(),
         }
     }
