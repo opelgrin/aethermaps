@@ -35,8 +35,9 @@ type Side = usize;
 
 /// What a line does to one continent or patch of ocean floor.
 enum Division {
-    /// It lies on one side, but for scraps.
-    Whole(Side),
+    /// It lies on one side, but for scraps. `area` is all of it that was measured, as a share of the
+    /// sphere.
+    Whole { side: Side, area: f64 },
     /// The line cuts it.
     Cut([Piece; 2]),
 }
@@ -114,10 +115,16 @@ fn divide(
     if first >= MIN_PIECE_SHARE && second >= MIN_PIECE_SHARE {
         Division::Cut(pieces)
     } else if first + second > 0.0 {
-        Division::Whole(usize::from(second > first))
+        Division::Whole {
+            side: usize::from(second > first),
+            area: first + second,
+        }
     } else {
         // Too small for the mesh, or hidden below other plates.
-        Division::Whole(usize::from(dot(middle, normal) < 0.0))
+        Division::Whole {
+            side: usize::from(dot(middle, normal) < 0.0),
+            area: 0.0,
+        }
     }
 }
 
@@ -148,8 +155,9 @@ impl Sides {
 
     fn add_fragment(&mut self, index: usize, fragment: &Fragment, normal: Vec3, how: &Division) {
         let pieces = match how {
-            Division::Whole(side) => {
+            Division::Whole { side, area } => {
                 self.fragments[*side].push((Some(index), fragment.clone()));
+                self.area[*side] += area;
                 return;
             }
             Division::Cut(pieces) => pieces,
@@ -177,8 +185,9 @@ impl Sides {
 
     fn add_cap(&mut self, cap: &OceanCap, normal: Vec3, how: &Division) {
         let pieces = match how {
-            Division::Whole(side) => {
+            Division::Whole { side, area } => {
                 self.caps[*side].push(cap.clone());
+                self.area[*side] += area;
                 return;
             }
             Division::Cut(pieces) => pieces,
@@ -506,6 +515,37 @@ mod tests {
         );
         let mixed = info(&mixed, ocean);
         assert_eq!((mixed.continents, mixed.radius_km), (1, None));
+    }
+
+    #[test]
+    fn the_larger_side_stays_the_same_plate_even_if_no_continent_is_cut() {
+        let apart = layout();
+        let joined = edited(&apart, &[PlateEdit::JoinPlates { plate: 1, with: 0 }]);
+        let new = new_id(&joined);
+        // A short line half way between the continents, across the way from one to the other.
+        let [a, b] = [0, 1].map(|id| {
+            let at = info(&apart, id);
+            from_lat_lon_deg(at.lat_deg, at.lon_deg)
+        });
+        let (between, across) = (midpoint(a, b), unit(cross(a, b)));
+        let ends = [-0.1, 0.1].map(|d| lat_lon_deg(walk(between, across, d)));
+        for [from, to] in [ends, [ends[1], ends[0]]] {
+            let parted = edited(
+                &joined,
+                &[PlateEdit::SplitPlate {
+                    plate: 1,
+                    from_lat_deg: from.0,
+                    from_lon_deg: from.1,
+                    to_lat_deg: to.0,
+                    to_lon_deg: to.1,
+                }],
+            );
+            assert_eq!(parted.fragments.len(), joined.fragments.len(), "uncut");
+            let ids = plate_ids(&parted);
+            let cells = |id| -> usize { ids.iter().map(|&i| usize::from(i == id)).sum() };
+            let [kept, split_off] = [1, new].map(cells);
+            assert!(split_off > 0 && kept > split_off, "{kept} and {split_off}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { errorText } from "../bridge";
+import { toBridgeError } from "../bridge";
 import type {
   ContinentGeology,
   EngineBridge,
@@ -115,9 +115,11 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   /** Counts how often the task was started, so that a late preview cannot reach the next one. */
   const taskRef = useRef(0);
 
-  const dropStroke = useCallback(() => {
+  /** Forgets the stroke or line being drawn: its tool may be gone before the pointer is let go. */
+  const dropDrawing = useCallback(() => {
     strokeRef.current = null;
     setStroke(null);
+    setDrawnLine(null);
   }, []);
 
   const start = useCallback(() => {
@@ -129,10 +131,9 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setSelectedPlate(null);
     setBoundaryPick(null);
     setTool("select");
-    setDrawnLine(null);
-    dropStroke();
+    dropDrawing();
     setEditedWorldId(worldId);
-  }, [dropStroke, worldId]);
+  }, [dropDrawing, worldId]);
 
   const stop = useCallback(() => {
     setEditedWorldId(null);
@@ -143,6 +144,8 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     if (runningRef.current) return;
     runningRef.current = true;
     let shown: Wanted | null = null;
+    /** Changes already taken back, which requests from before that may still hold. */
+    const takenBack = new Set<PlateEdit>();
     while (wantedRef.current !== null && wantedRef.current !== shown) {
       const next: Wanted = wantedRef.current;
       shown = next;
@@ -158,16 +161,31 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         setPreview(result);
         setStartSeaLevelKm((level) => level ?? result.sea_level_crust_km);
       } catch (err) {
+        const latest = wantedRef.current;
+        if (latest === null || task !== taskRef.current) continue;
+        const { editIndex, message } = toBridgeError(err);
+        // Changes made since then may be fine, so only the engine can tell which one is at fault.
+        if (editIndex === undefined && latest !== next) continue;
+        const last = plates.edits.length - 1;
         // A stroke may well start on land and only then lead to open water.
-        if (wantedRef.current !== next || isDraft) continue;
-        onShowToast(errorText(err));
-        if (plates.edits.length === 0) {
+        if (isDraft && (editIndex ?? last) === last) continue;
+        const rejected = plates.edits[editIndex ?? last];
+        if (!rejected) {
+          if (latest !== next) continue;
+          onShowToast(message);
           stop();
-        } else {
-          setHistory(({ steps: all }) => ({ steps: all.slice(0, -1), undone: [] }));
-          // A line that missed is best drawn again at once.
-          if (plates.edits[plates.edits.length - 1]?.kind === "split_plate") setTool("split");
+          continue;
         }
+        if (takenBack.has(rejected) || !latest.edits.includes(rejected)) continue;
+        takenBack.add(rejected);
+        onShowToast(message);
+        setHistory(({ steps: all }) => ({
+          steps: all.filter((step) => step.edit !== rejected),
+          undone: [],
+        }));
+        // A line that missed is best drawn again at once, unless the user has moved on.
+        const isLatest = latest.edits[latest.edits.length - 1] === rejected;
+        if (isLatest && rejected.kind === "split_plate") setTool("split");
       }
     }
     runningRef.current = false;
@@ -365,16 +383,16 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   /** Takes up a tool, or puts it down if it is already in use. */
   const toggleTool = useCallback(
     (next: PlateTool) => {
-      dropStroke();
+      dropDrawing();
       setTool((current) => (current === next ? "select" : next));
     },
-    [dropStroke],
+    [dropDrawing],
   );
 
   /** Takes one step back from the current mode or selection; `false` when there is none. */
   const escape = useCallback((): boolean => {
     if (tool !== "select") {
-      dropStroke();
+      dropDrawing();
       setTool("select");
     } else if (selected || boundary) {
       selectPlate(null);
@@ -382,7 +400,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
       return false;
     }
     return true;
-  }, [boundary, dropStroke, selectPlate, selected, tool]);
+  }, [boundary, dropDrawing, selectPlate, selected, tool]);
 
   return {
     active,

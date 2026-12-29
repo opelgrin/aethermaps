@@ -116,9 +116,14 @@ impl Painter<'_> {
             let stations = [ends[0], ends[1]].map(|s| self.stroke.station(s));
             outline.pairs.push([cratons.len(), cratons.len() + 1]);
             cratons.extend(self.side_by_side(stations, tips, facing, rng));
+            // The large blocks still to come go first: a long stroke does without some rim blocks.
+            let room = MAX_BLOCKS.saturating_sub(2 * (last - i));
             for _ in 0..usize::from(i == 0) + rng.index(2) {
                 let along = ends[0] + (ends[1] - ends[0]) * rng.range(0.0, 1.0);
-                cratons.push(self.rim_block(self.stroke.station(along).point, rng));
+                let block = self.rim_block(self.stroke.station(along).point, rng);
+                if cratons.len() < room {
+                    cratons.push(block);
+                }
             }
             outline.sections.resize(cratons.len(), i);
         }
@@ -590,6 +595,18 @@ mod tests {
             for (a, b) in short.iter().zip(long) {
                 assert!(angle(*a, *b) < 1.0e-6);
             }
+        }
+    }
+
+    #[test]
+    fn the_longest_and_narrowest_stroke_fits_the_block_limit() {
+        let line = [0.0, 60.0, 120.0, 179.5].map(|lon| [0.0, lon]);
+        for seed in 0..12 {
+            let mut blank = PlateLayout::blank_ocean(seed);
+            // Without a drowned margin, sections are shortest and most numerous.
+            blank.params.shelf_width = 0.0;
+            let layout = edited(&blank, &[plains(&line, 500.0)]);
+            assert!(layout.cratons.len() <= MAX_BLOCKS);
         }
     }
 

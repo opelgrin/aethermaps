@@ -89,6 +89,9 @@ struct ErrorBody {
     error: String,
     /// Stable machine-readable code; clients branch on this, never on `error`.
     code: &'static str,
+    /// Position of the plate edit at fault in the list that was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_index: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -678,6 +681,7 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> ResponseBox {
 
 const fn engine_error_status(err: &EngineError) -> u16 {
     match err {
+        EngineError::RejectedEdit { source, .. } => engine_error_status(source),
         EngineError::SimulationRequired | EngineError::NoPlates => 409,
         EngineError::UnknownLayer { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
@@ -702,7 +706,16 @@ fn error_response(err: &HttpError) -> ResponseBox {
         HttpError::Internal(msg) => (500, CODE_INTERNAL, msg.clone()),
         HttpError::Engine(err) => (engine_error_status(err), err.code(), err.to_string()),
     };
-    json_response(status, &ErrorBody { error, code })
+    let edit_index = match err {
+        HttpError::Engine(err) => err.edit_index(),
+        _ => None,
+    };
+    let body = ErrorBody {
+        error,
+        code,
+        edit_index,
+    };
+    json_response(status, &body)
 }
 
 const CORS_HEADERS: [(&str, &str); 4] = [
@@ -880,6 +893,15 @@ mod tests {
 
         let (status, v) = body(&HttpError::Engine(EngineError::Cancelled));
         assert_eq!((status, v["code"].as_str()), (499, Some("cancelled")));
+
+        assert_eq!(v.get("edit_index"), None);
+
+        let (status, v) = body(&HttpError::Engine(EngineError::RejectedEdit {
+            index: 3,
+            source: Box::new(EngineError::InvalidPlates { detail: "d".into() }),
+        }));
+        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_plates")));
+        assert_eq!(v["edit_index"], 3);
 
         let (status, v) = body(&bad_request("bad query"));
         assert_eq!((status, v["code"].as_str()), (400, Some("bad_request")));

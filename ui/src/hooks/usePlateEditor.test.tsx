@@ -100,6 +100,34 @@ describe("usePlateEditor", () => {
     expect(editor.canRedo).toBe(false);
   });
 
+  it("takes back the change at fault and keeps the ones made after it", async () => {
+    const [first, bad, good] = [turn(1), turn(2), turn(3)];
+    await act(async () => editor.apply(first, "a"));
+    // Both are made while the preview of the first runs, so one request holds all three.
+    await act(async () => editor.apply(bad, "b"));
+    await act(async () => editor.apply(good, "c"));
+    await answer();
+    expect(lastRequest()?.edits).toEqual([first, bad, good]);
+    await act(async () => pending.shift()?.reject(new BridgeError("invalid_plates", "no", 1)));
+    expect(editor.request?.edits).toEqual([first, good]);
+    expect(lastRequest()?.edits).toEqual([first, good]);
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes back a rejected change while the next stroke is painted", async () => {
+    await act(async () => editor.toggleTool("continent"));
+    await act(async () => editor.apply(turn(1), "a"));
+    await act(async () => editor.paintLand(west, middle, "drawing"));
+    const reject = () =>
+      act(async () => pending.shift()?.reject(new BridgeError("invalid_plates", "no", 0)));
+    await reject();
+    // The request that was already on its way may still hold it.
+    if (lastRequest()?.edits.length === 2) await reject();
+    expect([editor.changeCount, editor.stroke === null]).toEqual([0, false]);
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(lastRequest()?.edits).toHaveLength(1);
+  });
+
   it("undoes and redoes its own changes", async () => {
     await act(async () => editor.apply(turn(1), "a"));
     await act(async () => editor.undo());
@@ -219,6 +247,17 @@ describe("usePlateEditor", () => {
     });
     await act(async () => pending.shift()?.reject(new BridgeError("invalid_plates", "missed")));
     expect([editor.tool, editor.changeCount]).toEqual(["split", 0]);
+  });
+
+  it.each([
+    ["Esc", () => void editor.escape()],
+    ["another tool", () => editor.toggleTool("select")],
+  ])("drops the split line when the tool is put down by %s in mid-drag", async (_name, putDown) => {
+    await act(async () => editor.toggleTool("split"));
+    await act(async () => editor.drawLine({ lat: 20, lon: 80 }, { lat: -20, lon: 100 }, "drawing"));
+    expect(editor.cutLine).not.toBeNull();
+    await act(async () => putDown());
+    expect([editor.cutLine, editor.tool, editor.changeCount]).toEqual([null, "select", 0]);
   });
 
   it("joins neighbours, and starts over from a plate that does not touch", async () => {

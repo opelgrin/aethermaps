@@ -777,24 +777,35 @@ export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
 export class BridgeError extends Error {
   /** Known codes are listed in `ERROR_CODES`; a newer backend may send others. */
   readonly code: string;
+  /** Position of the plate edit at fault in the list that was sent, where the engine names it. */
+  readonly editIndex: number | undefined;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, editIndex?: number) {
     super(message);
     this.name = "BridgeError";
     this.code = code;
+    this.editIndex = editIndex;
   }
 }
 
 /**
  * Normalizes anything thrown across the engine boundary into a `BridgeError`. Understands the
- * `{ code, message }` payload Tauri rejects with, legacy plain-string rejections, and `Error`s.
+ * `{ code, message, edit_index? }` payload Tauri rejects with, legacy plain-string rejections, and `Error`s.
  */
 export function toBridgeError(err: unknown): BridgeError {
   if (err instanceof BridgeError) return err;
   if (typeof err === "object" && err !== null) {
-    const { code, message } = err as { code?: unknown; message?: unknown };
+    const { code, message, edit_index } = err as {
+      code?: unknown;
+      message?: unknown;
+      edit_index?: unknown;
+    };
     if (typeof code === "string" && typeof message === "string") {
-      return new BridgeError(code, message);
+      return new BridgeError(
+        code,
+        message,
+        typeof edit_index === "number" ? edit_index : undefined,
+      );
     }
   }
   if (err instanceof Error) return new BridgeError(ERROR_CODES.unknown, err.message);

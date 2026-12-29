@@ -93,6 +93,11 @@ function isCancelledError(err: unknown): boolean {
 /** Default river-network extraction threshold (mirrors engine `DEFAULT_RIVER_MIN_DISCHARGE_M3PS`). */
 const DEFAULT_RIVER_MIN_DISCHARGE_M3PS = 600;
 
+/** Stamps that one pass through the brush queue sends to the engine, in order. */
+interface StampBatch {
+  waiting: BrushStroke[];
+}
+
 interface UseWorldSessionArgs {
   bridge: EngineBridge;
   runtimeMode: RuntimeMode;
@@ -169,7 +174,8 @@ export function useWorldSession({
   const simRunRef = useRef<Promise<void>>(Promise.resolve());
   const erodingRef = useRef(false);
   const brushQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const waitingStampsRef = useRef<{ session: number; stroke: BrushStroke }[]>([]);
+  /** Batch that new stamps join; `null` once it is drained or something else was queued behind it. */
+  const openBatchRef = useRef<StampBatch | null>(null);
   // Period whose wind field was last requested: a month, null for the annual mean, or undefined for
   // none (set before awaiting, so concurrent callers dedupe)
   const windRequestedMonthRef = useRef<number | null | undefined>(undefined);
@@ -661,21 +667,25 @@ export function useWorldSession({
         erosion_mode: activeTool === "erode" ? brushSettings.erosionMode : undefined,
       };
 
+      if (openBatchRef.current) {
+        openBatchRef.current.waiting = queueStamp(openBatchRef.current.waiting, stroke);
+        return;
+      }
       const session = worldSessionRef.current;
-      const alreadyQueued = waitingStampsRef.current.length > 0;
-      waitingStampsRef.current = queueStamp(waitingStampsRef.current, { session, stroke });
-      if (alreadyQueued) return;
-
+      const batch: StampBatch = { waiting: [stroke] };
+      openBatchRef.current = batch;
       brushQueueRef.current = brushQueueRef.current
         .then(async () => {
-          for (;;) {
-            const next = waitingStampsRef.current.shift();
-            if (!next) break;
-            if (next.session !== worldSessionRef.current) continue;
-            const patch = await bridge.applyBrush(next.stroke);
-            if (next.session === worldSessionRef.current) {
-              applyPatchResult(patch);
+          try {
+            while (session === worldSessionRef.current) {
+              const next = batch.waiting.shift();
+              if (!next) break;
+              const patch = await bridge.applyBrush(next);
+              if (session === worldSessionRef.current) applyPatchResult(patch);
             }
+          } finally {
+            // Also after an error, so that the next stamp starts a batch of its own.
+            if (openBatchRef.current === batch) openBatchRef.current = null;
           }
         })
         .catch(reportError);
@@ -686,6 +696,8 @@ export function useWorldSession({
   const enqueueHistoryOp = useCallback(
     (op: "undo" | "redo") => {
       const session = worldSessionRef.current;
+      // Stamps from now on belong after this step.
+      openBatchRef.current = null;
       brushQueueRef.current = brushQueueRef.current
         .then(async () => {
           if (session !== worldSessionRef.current) return;
@@ -704,13 +716,27 @@ export function useWorldSession({
     [applyPatchResult, bridge, reportError],
   );
 
+  /**
+   * Waits until every stamp and history step has reached the map. Resolves with whether the same
+   * world is still open and no engine run has started meanwhile.
+   */
+  const settleTerrain = useCallback(async (): Promise<boolean> => {
+    const session = worldSessionRef.current;
+    let queue: Promise<void>;
+    do {
+      queue = brushQueueRef.current;
+      await queue;
+    } while (queue !== brushQueueRef.current);
+    return session === worldSessionRef.current && !simRunningRef.current && !erodingRef.current;
+  }, []);
+
   const handleUndo = useCallback(() => enqueueHistoryOp("undo"), [enqueueHistoryOp]);
   const handleRedo = useCallback(() => enqueueHistoryOp("redo"), [enqueueHistoryOp]);
 
   const resetWorldSession = useCallback(
     async (newMeta: WorldMeta) => {
       const session = ++worldSessionRef.current;
-      waitingStampsRef.current = [];
+      openBatchRef.current = null;
       pendingParamsRef.current = null;
       if (paramsSyncTimerRef.current !== null) {
         window.clearTimeout(paramsSyncTimerRef.current);
@@ -1070,8 +1096,15 @@ export function useWorldSession({
         setPinnedPoint(null);
         setInspection(null);
         setActiveLayer("elevation");
-        await reloadElevation(session, true);
-        onShowToast("Built new terrain from the edited plates");
+        // From here on the edits are part of the world, whether or not the map can show it.
+        try {
+          await reloadElevation(session, true);
+          onShowToast("Built new terrain from the edited plates");
+        } catch (err) {
+          if (session === worldSessionRef.current) {
+            setErrorMessage(`The new terrain was built but could not be shown: ${errorText(err)}`);
+          }
+        }
         return true;
       } catch (err) {
         if (!isCancelledError(err) && session === worldSessionRef.current) {
@@ -1171,6 +1204,7 @@ export function useWorldSession({
     handleCreateWorld,
     handleCancelCreateWorld,
     handleRebuildPlates,
+    settleTerrain,
     handleImportHeightmap,
     handleSaveProject,
     handleOpenProject,

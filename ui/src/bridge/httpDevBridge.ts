@@ -43,6 +43,7 @@ import type {
 interface ErrorPayload {
   error?: string;
   code?: string;
+  edit_index?: number;
 }
 
 /** One NDJSON line of a streamed run; `Done` holds the fields of its final line. */
@@ -344,6 +345,7 @@ async function assertOk(resp: Response): Promise<void> {
   }
   let code: string = ERROR_CODES.unknown;
   let message = `${resp.status} ${resp.statusText}`;
+  let editIndex: number | undefined;
   try {
     const payload = (await resp.json()) as ErrorPayload;
     if (typeof payload.error === "string" && payload.error.length > 0) {
@@ -352,8 +354,9 @@ async function assertOk(resp: Response): Promise<void> {
     if (typeof payload.code === "string" && payload.code.length > 0) {
       code = payload.code;
     }
+    editIndex = payload.edit_index;
   } catch {
     // Response was not JSON; fall back to HTTP status text.
   }
-  throw new BridgeError(code, message);
+  throw new BridgeError(code, message, editIndex);
 }

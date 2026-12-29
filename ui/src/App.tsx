@@ -164,7 +164,7 @@ export function App() {
     widthKm: strokeWidthKm,
     setWidthKm: setStrokeWidthKm,
   } = plates;
-  const { rebuildingPlates, handleRebuildPlates } = session;
+  const { rebuildingPlates, handleRebuildPlates, settleTerrain } = session;
 
   const {
     handleOpenProject: openProjectInSession,
@@ -326,14 +326,17 @@ export function App() {
   }, [closeLayersPopover]);
   const canEditPlates = Boolean(session.meta?.has_plates);
   const plateEditorBusy = session.eroding || session.simRunning || creatingWorld;
-  const startEditingPlates = useCallback(() => {
+  const startEditingPlates = useCallback(async () => {
     setErosionPopoverOpen(false);
     closeLayersPopover();
     setTimelinePlaying(false);
     setActiveTool("inspect");
     setPlateDialog(null);
+    // The preview takes the place of the terrain on the map, so brush stamps have to land first.
+    if (!(await settleTerrain())) return;
+    setActiveTool("inspect");
     startPlateEditor();
-  }, [closeLayersPopover, setTimelinePlaying, startPlateEditor]);
+  }, [closeLayersPopover, setTimelinePlaying, settleTerrain, startPlateEditor]);
   const closeErosionPopover = useCallback(() => setErosionPopoverOpen(false), []);
   const handleToggleLayersPopover = useCallback(() => {
     setErosionPopoverOpen(false);
@@ -594,12 +597,19 @@ export function App() {
     [bridge, confirmDiscardIfDirty, hasPlateChanges],
   );
 
+  // The listener below must not start over when plate editing begins or ends: it would open the last
+  // file the OS asked for once more.
+  const plateEditsBlockRef = useRef(plateEditsBlock);
+  useEffect(() => {
+    plateEditsBlockRef.current = plateEditsBlock;
+  }, [plateEditsBlock]);
+
   // Handle `.aether` OS file-association opens (cold-launch CLI arg + warm macOS open-with).
   useEffect(
     () =>
       listenUntilCleanup((isActive) => {
         const openOsPath = (path: string) => {
-          if (!isActive() || plateEditsBlock()) return;
+          if (!isActive() || plateEditsBlockRef.current()) return;
           setWelcomeOpen(false);
           void openProjectPathInSession(path);
         };
@@ -608,7 +618,7 @@ export function App() {
         });
         return bridge.onOpenFileRequest?.(openOsPath);
       }),
-    [bridge, openProjectPathInSession, plateEditsBlock],
+    [bridge, openProjectPathInSession],
   );
 
   const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;

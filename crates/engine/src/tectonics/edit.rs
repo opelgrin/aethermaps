@@ -355,7 +355,8 @@ impl EditFrame {
 }
 
 impl PlateLayout {
-    /// The layout after `edits`, applied in order.
+    /// The layout after `edits`, applied in order. An edit that cannot be applied, or that leaves a
+    /// layout no world can be built from, is reported with its index.
     pub fn edited(&self, edits: &[PlateEdit]) -> Result<Self, EngineError> {
         self.edited_at(edits, None)
     }
@@ -380,11 +381,15 @@ impl PlateLayout {
         });
         let frame = EditFrame::new(self, sea_level_crust_km);
         let mut layout = self.clone();
-        for edit in edits {
-            edit.check()?;
-            layout.apply(&frame, edit)?;
+        for (index, edit) in edits.iter().enumerate() {
+            edit.check()
+                .and_then(|()| layout.apply(&frame, edit))
+                .and_then(|()| layout.validate())
+                .map_err(|err| EngineError::RejectedEdit {
+                    index,
+                    source: Box::new(err),
+                })?;
         }
-        layout.validate()?;
         Ok(layout)
     }
 
@@ -828,5 +833,22 @@ mod tests {
             changed * 500 < far,
             "{changed} of {far} distant cells flipped"
         );
+    }
+
+    #[test]
+    fn a_rejected_edit_is_named_by_its_place_in_the_list() {
+        let fine = |turn_deg| PlateEdit::Turn { plate: 0, turn_deg };
+        let missing = PlateEdit::RemoveOceanPlate { plate: 200 };
+        let too_wide = PlateEdit::AddOceanPlate {
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+            radius_km: 1.0e6,
+        };
+        for bad in [missing, too_wide] {
+            let error = tilted_layout()
+                .edited(&[fine(10.0), bad, fine(20.0)])
+                .expect_err("rejected");
+            assert_eq!(error.edit_index(), Some(1));
+        }
     }
 }

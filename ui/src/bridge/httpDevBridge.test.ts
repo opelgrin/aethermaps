@@ -360,6 +360,8 @@ describe("HttpDevBridge", () => {
     const err = toBridgeError({ code: "cancelled", message: "simulation cancelled" });
     expect(err).toBeInstanceOf(BridgeError);
     expect(err.code).toBe(ERROR_CODES.cancelled);
+    expect(err.editIndex).toBeUndefined();
+    expect(toBridgeError({ code: "invalid_plates", message: "m", edit_index: 2 }).editIndex).toBe(2);
     expect(toBridgeError("plain string").message).toBe("plain string");
     expect(toBridgeError("plain string").code).toBe(ERROR_CODES.unknown);
     expect(toBridgeError(new Error("e")).message).toBe("e");
