@@ -160,6 +160,8 @@ export function App() {
     redo: redoPlates,
     toggleTool: togglePlateTool,
     tool: plateTool,
+    widthKm: strokeWidthKm,
+    setWidthKm: setStrokeWidthKm,
   } = plates;
   const { rebuildingPlates, handleRebuildPlates } = session;
 
@@ -368,18 +370,22 @@ export function App() {
         editPlates:
           canEditPlates && !editingPlates && !plateEditorBusy ? startEditingPlates : undefined,
         addOceanPlate: plateToolKey("add"),
-        addContinent: plateToolKey("continent"),
+        paintContinent: plateToolKey("continent"),
         splitPlate: plateToolKey("split"),
         joinPlates: plateToolKey("join"),
         toggleLastBrush: onTerrain(() => {
           setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
         }),
-        adjustBrushRadius: onTerrain((scale: number) => {
+        adjustBrushRadius: (scale: number) => {
+          if (editingPlates) {
+            if (plateTool === "continent") setStrokeWidthKm(strokeWidthKm * scale);
+            return;
+          }
           setBrushSettings((prev) => ({
             ...prev,
             radiusKm: Math.max(40, Math.min(1800, Math.round((prev.radiusKm * scale) / 10) * 10)),
           }));
-        }),
+        },
         toggleZenMode: onTerrain(toggleZenMode),
         toggleErosionPopover: onTerrain(toggleErosionPopover),
         toggleLayersPopover: onTerrain(handleToggleLayersPopover),
@@ -473,7 +479,9 @@ export function App() {
     plateEditorBusy,
     plateTool,
     rebuildingPlates,
+    setStrokeWidthKm,
     startEditingPlates,
+    strokeWidthKm,
     togglePlateTool,
     erosionPopoverOpen,
     exportOpen,
@@ -816,7 +824,7 @@ export function App() {
                   selected={plates.selected}
                   tool={plateTool}
                   geology={plates.geology}
-                  ring={plates.ring}
+                  widthKm={strokeWidthKm}
                   isBlank={plates.isBlank}
                   oceanFraction={plates.preview?.ocean_fraction ?? null}
                   originalOceanFraction={plates.preview?.original_ocean_fraction ?? null}
@@ -824,6 +832,7 @@ export function App() {
                   changeCount={plateChangeCount}
                   onKeepOceanShare={plates.setKeepOceanShare}
                   onGeology={plates.setGeology}
+                  onWidth={setStrokeWidthKm}
                   onRemoveContinent={plates.removeContinent}
                   onEdit={plates.apply}
                   onCancel={cancelPlates}

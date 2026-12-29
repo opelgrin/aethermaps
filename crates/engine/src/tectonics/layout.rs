@@ -26,12 +26,16 @@ const MAX_CRUST_FRACTION: f64 = 0.80;
 /// Share of the crust budget covered by the blocks themselves before they are grown together.
 const CRATON_COVER: f64 = 0.80;
 
+/// Radius (`rad`) that the smallest blocks count with when blocks are weighed against each other.
+const LEAST_WEIGHT_RAD: f64 = 1.0e-3;
+
 /// Ancient, often elongated block of crust in the assembled, pre-drift frame.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Craton {
     /// End points of the block's long axis (unit vectors).
     pub spine: [[f64; 3]; 2],
-    /// Distance from the long axis to the rim (`rad`).
+    /// Distance from the long axis to the rim (`rad`). It is negative for painted blocks so small
+    /// that crust is only left where they weld with others.
     pub radius_rad: f64,
     /// Fragment the block belongs to after breakup.
     pub fragment: usize,
@@ -53,7 +57,8 @@ impl Craton {
     /// Area relative to other blocks.
     pub(super) fn size(&self) -> f64 {
         let [a, b] = self.spine;
-        std::f64::consts::PI * self.radius_rad.powi(2) + 2.0 * self.radius_rad * angle(a, b)
+        let radius = self.radius_rad.max(LEAST_WEIGHT_RAD);
+        std::f64::consts::PI * radius.powi(2) + 2.0 * radius * angle(a, b)
     }
 
     /// Closest approach (`rad`) of this block's rim to another's, negative where they overlap.
@@ -241,10 +246,27 @@ impl WorldPlates {
     }
 }
 
+/// Point in the crust of a fragment to hold it by, in the assembled frame and before outline
+/// irregularity: its middle or, if a painted continent bends around open sea there, the nearest
+/// block.
+pub(super) fn fragment_hold(cratons: &[Craton], fragment: usize) -> Vec3 {
+    let middle = fragment_center(cratons, fragment);
+    let own = || cratons.iter().filter(|c| c.fragment == fragment);
+    if own().any(|c| !c.standalone || rim_distance(c, middle) < -0.3 * c.radius_rad) {
+        return middle;
+    }
+    own()
+        .map(Craton::center)
+        .min_by(|&a, &b| angle(a, middle).total_cmp(&angle(b, middle)))
+        .unwrap_or(middle)
+}
+
 /// Middle of a fragment's blocks in the assembled frame, before outline irregularity.
 pub(super) fn fragment_center(cratons: &[Craton], fragment: usize) -> Vec3 {
     let own = cratons.iter().filter(|c| c.fragment == fragment);
-    unit(own.fold([0.0; 3], |acc, c| add_scaled(acc, c.center(), c.radius_rad)))
+    unit(own.fold([0.0; 3], |acc, c| {
+        add_scaled(acc, c.center(), c.radius_rad.max(LEAST_WEIGHT_RAD))
+    }))
 }
 
 impl PlateLayout {

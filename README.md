@@ -46,7 +46,7 @@ If no release is posted yet for your platform, see [Building from Source](#build
 
 - **Sculpt & generate worlds**
   - Start from a blank ocean, a plate-tectonic world (beta), a procedural FBM/ridged world generator (`1024×512`, `2048×1024`, or `4096×2048`), or import an 8/16-bit PNG heightmap with sea-level calibration.
-  - Edit the plates of a plate-tectonic world, or lay out your own on a blank ocean, on the map or the globe: steer them, add, move, or remove continents, split or join plates, add ocean plates, and rebuild the terrain from them (beta).
+  - Edit the plates of a plate-tectonic world, or lay out your own on a blank ocean, on the map or the globe: steer them, paint, move, or remove continents, split or join plates, add ocean plates, and rebuild the terrain from them (beta).
   - Shape terrain on the map or the globe with 6 brushes (`Raise`, `Lower`, `Set Altitude`, `Flatten`, `Smooth`, `Mountain Ridge`), land/ocean lock, seamless horizontal wrapping, and Undo/Redo.
 - **Simulate a living climate**
   - Adjust four bounded planetary knobs — global temperature offset, axial tilt, sea-level offset, and moisture factor — and re-simulate on a fast background worker thread with selectable simulation resolution.

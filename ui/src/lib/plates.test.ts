@@ -10,13 +10,15 @@ import {
   areNeighbours,
   arrowLengthDeg,
   arrowScale,
-  continentRing,
+  extendStroke,
   motionFromTip,
   nearestBoundary,
   plateAt,
   splitLine,
+  strokeWidthKm,
   withPendingEdit,
   withStep,
+  type LandStroke,
 } from "./plates";
 
 const PLATE: PlateInfo = {
@@ -158,15 +160,36 @@ describe("plate rendering", () => {
   });
 });
 
-describe("continentRing", () => {
-  it("measures from the center and stays within the sizes the engine accepts", () => {
-    const { min, max } = PLATE_EDIT_BOUNDS.continent_radius_km;
-    const from = { lat: 60, lon: 170 };
-    const radius = (edge: LatLon) => continentRing(from, edge).radiusKm;
-    expect(radius({ lat: 75, lon: 170 })).toBe(1650);
-    // Across the edge of the map, where 40 degrees of longitude are about 20 on the ground.
-    expect(radius({ lat: 60, lon: -150 })).toBe(2200);
-    expect(radius(from)).toBe(min);
-    expect(radius({ lat: -60, lon: -10 })).toBe(max);
+describe("land strokes", () => {
+  const { min, max } = PLATE_EDIT_BOUNDS.continent_width_km;
+  const paint = (widthKm: number, [first, ...rest]: LatLon[]) =>
+    rest.reduce<LandStroke>(extendStroke, { points: first ? [first] : [], widthKm });
+
+  it("keep only as many points as their width needs, up to the pointer", () => {
+    const course = Array.from({ length: 101 }, (_, i) => ({ lat: 0, lon: 170 + i * 0.2 }));
+    const { points } = paint(2000, course);
+    expect([points[0], points[points.length - 1]]).toEqual([course[0], course[100]]);
+    // 2,200 km in steps of a quarter of the half-width.
+    expect(points.length).toBeGreaterThan(7);
+    expect(points.length).toBeLessThan(12);
+    const settled = paint(2000, course.slice(0, 50)).points.slice(0, -1);
+    expect(points.slice(0, settled.length)).toEqual(settled);
+  });
+
+  it("stop where they get longer than the engine accepts", () => {
+    const around = Array.from({ length: 36 }, (_, i) => ({ lat: 0, lon: i * 10 }));
+    const { points } = paint(2000, around);
+    expect(points[points.length - 1]).toEqual({ lat: 0, lon: 170 });
+  });
+
+  it("stay clicks while the pointer rests", () => {
+    const at = { lat: 60, lon: 170 };
+    expect(paint(min, [at, at]).points).toEqual([at]);
+  });
+
+  it("have widths that the engine accepts", () => {
+    expect([1, 1234, 1e6].map(strokeWidthKm)).toEqual([min, 1250, max]);
+    // The keys change every width, also the smallest one in fine steps.
+    expect(strokeWidthKm(min * 1.09)).toBeGreaterThan(min);
   });
 });

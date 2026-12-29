@@ -6,7 +6,7 @@ import type { ContinentGeology, PlateEdit, PlateInfo } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import type { PlateTool } from "../../hooks/usePlateEditor";
 import { CONTINENT_GEOLOGIES } from "../../lib/engine.generated";
-import { compassPoint, newGesture, plateName, type ContinentRing } from "../../lib/plates";
+import { compassPoint, newGesture, plateName } from "../../lib/plates";
 import { formatDistanceKm, formatPlateSpeed } from "../../lib/units";
 import { StudioSlider } from "../ui/StudioSlider";
 import { PlateSwatch } from "./PlateSwatch";
@@ -14,9 +14,9 @@ import { PlateSwatch } from "./PlateSwatch";
 interface PlateOptionsBarProps {
   selected: PlateInfo | null;
   tool: PlateTool;
-  /** Kind of continent to add, and the outline being drawn for it. */
+  /** Kind of land to paint, and the width of the stroke. */
   geology: ContinentGeology;
-  ring: ContinentRing | null;
+  widthKm: number;
   /** Whether the world is a single plate of ocean floor, which cannot be removed. */
   isBlank: boolean;
   /** Share of the surface under water; `null` until the first preview arrives. */
@@ -27,6 +27,7 @@ interface PlateOptionsBarProps {
   changeCount: number;
   onKeepOceanShare: (keep: boolean) => void;
   onGeology: (geology: ContinentGeology) => void;
+  onWidth: (widthKm: number) => void;
   onRemoveContinent: () => void;
   onEdit: (edit: PlateEdit, gesture: string) => void;
   onCancel: () => void;
@@ -45,12 +46,12 @@ const TOOL_HINTS: Record<PlateTool, string> = {
   add: "Click open ocean to add a plate",
   split: "Drag a line across a plate to split it",
   join: "Click a plate, then the neighbour to join it with",
-  continent: "Click to place, or drag to set the size",
+  continent: "Click, or paint a shape",
   remove_continent: "Click the continent to remove",
 };
 
 /** Where to start in a world without plates or land. */
-const BLANK_HINT = "Split this ocean (S), or add plates (A) and continents (C)";
+const BLANK_HINT = "Split this ocean (S), add plates (A), or paint continents (C)";
 
 const TURN_STEP_DEG = 10;
 const ICON_BUTTON =
@@ -174,22 +175,24 @@ function PlateControls({
   );
 }
 
-/** Choice of land for the continent tool, and the size being drawn. */
+/** Kind of land and width of the stroke for the continent tool. */
 function ContinentControls({
   geology,
-  ring,
+  widthKm,
   onGeology,
+  onWidth,
 }: {
   geology: ContinentGeology;
-  ring: ContinentRing | null;
+  widthKm: number;
   onGeology: (geology: ContinentGeology) => void;
+  onWidth: (widthKm: number) => void;
 }) {
   const units = useUnitSystem();
   const kind = CONTINENT_GEOLOGIES.find((item) => item.id === geology);
   return (
     <>
       <label className="flex items-center gap-1.5 text-ink-muted">
-        New continent
+        Land
         <select
           data-testid="continent-geology-select"
           value={geology}
@@ -210,8 +213,18 @@ function ContinentControls({
         {kind?.description}
       </span>
       <div className="h-3.5 w-px bg-line" />
+      <StudioSlider
+        label="Width"
+        layout="inline"
+        value={widthKm}
+        {...PLATE_EDIT_BOUNDS.continent_width_km}
+        valueText={formatDistanceKm(widthKm, units)}
+        trackWidthClass="w-20"
+        valueWidthClass="w-14"
+        onChange={onWidth}
+      />
       <span data-testid="plate-tool-hint" className="text-ink-muted">
-        {ring ? `Reaches ${formatDistanceKm(ring.radiusKm, units)}` : TOOL_HINTS.continent}
+        {TOOL_HINTS.continent}
       </span>
     </>
   );
@@ -222,7 +235,7 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
   selected,
   tool,
   geology,
-  ring,
+  widthKm,
   isBlank,
   oceanFraction,
   originalOceanFraction,
@@ -230,6 +243,7 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
   changeCount,
   onKeepOceanShare,
   onGeology,
+  onWidth,
   onRemoveContinent,
   onEdit,
   onCancel,
@@ -251,7 +265,12 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
             onEdit={onEdit}
           />
         ) : tool === "continent" ? (
-          <ContinentControls geology={geology} ring={ring} onGeology={onGeology} />
+          <ContinentControls
+            geology={geology}
+            widthKm={widthKm}
+            onGeology={onGeology}
+            onWidth={onWidth}
+          />
         ) : (
           <span data-testid="plate-tool-hint" className="text-ink-muted">
             {tool === "join" && selected ? (

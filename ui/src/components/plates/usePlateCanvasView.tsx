@@ -2,7 +2,6 @@ import { useCallback, useMemo } from "react";
 
 import type { PlateInfo } from "../../bridge";
 import type { PlateEditor } from "../../hooks/usePlateEditor";
-import { DEFAULT_PLATE_EDIT } from "../../lib/engine.generated";
 import type { LatLon } from "../../lib/globe";
 import { buildBoundaryGeometry, buildPlateLut, plateClassIds } from "../../webgl/plateLayer";
 import type { OverlayOptions } from "../../webgl/types";
@@ -22,8 +21,8 @@ export interface PlateMap {
 
 /** Turns the state of the plate editor into props of the map. `locked` hides the handles. */
 export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateMap | null {
-  const { preview, plates, selected, boundary, tool, cutLine, ring } = editor;
-  const { apply, pickPlate, clickMap, drawLine, drawRing } = editor;
+  const { preview, plates, selected, boundary, tool, cutLine, stroke, widthKm } = editor;
+  const { apply, pickPlate, clickMap, drawLine, paintLand } = editor;
   const selectedId = selected?.id ?? null;
   const [low, high] = [boundary?.lower ?? null, boundary?.upper ?? null];
 
@@ -60,12 +59,11 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
     : tool === "split"
       ? drawLine
       : tool === "continent"
-        ? drawRing
+        ? paintLand
         : null;
   // Two plates are joined by clicking them, handles included.
   const pressThrough = onDraw !== null || tool === "remove_continent";
-  const pointerRadiusKm =
-    tool === "continent" && !locked ? DEFAULT_PLATE_EDIT.continent_radius_km : null;
+  const pointerRadiusKm = tool === "continent" && !locked ? widthKm / 2 : null;
 
   return useMemo(() => {
     if (!preview || !classIds) return null;
@@ -77,7 +75,7 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
         boundaries,
         legend,
         cutLine,
-        ring,
+        stroke,
         pressThrough,
         pointerRadiusKm,
         onDraw,
@@ -93,7 +91,7 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
     };
   }, [
     boundaries, classIds, cutLine, legend, locked, lut, onClickMap, onDraw, onMove, onSetMotion,
-    pickPlate, plates, pointerRadiusKm, pressThrough, preview, ring, selected,
+    pickPlate, plates, pointerRadiusKm, pressThrough, preview, selected, stroke,
   ]);
 }
 

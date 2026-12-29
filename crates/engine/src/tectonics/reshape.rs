@@ -312,6 +312,7 @@ pub(super) fn too_many_plates() -> EngineError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::OPEN_OCEAN_LEVEL_KM;
     use super::super::provinces::CrustColumn;
     use super::super::sphere::{from_lat_lon_deg, lat_lon_deg, norm, north_east, walk};
     use super::super::{Archetype, PlateEdit, PlateInfo, TectonicParams, crust_column};
@@ -474,7 +475,7 @@ mod tests {
         assert!(changed < expected.len() / 100, "{changed} cells changed");
 
         let gap = |l: &PlateLayout| {
-            let frame = EditFrame::new(l);
+            let frame = EditFrame::new(l, OPEN_OCEAN_LEVEL_KM);
             let [a, b] = [0, 1].map(|i| l.fragments[i].rotation.apply(frame.fragment_middle(l, i)));
             angle(a, b)
         };
@@ -579,7 +580,10 @@ mod tests {
                 with: 200,
             },
         ] {
-            assert!(layout.edited(&[edit]).is_err(), "accepted {edit:?}");
+            assert!(
+                layout.edited(std::slice::from_ref(&edit)).is_err(),
+                "accepted {edit:?}"
+            );
         }
     }
 

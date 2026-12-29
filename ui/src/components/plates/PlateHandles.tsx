@@ -8,15 +8,15 @@ import {
   newGesture,
   plateColor,
   plateName,
-  type ContinentRing,
+  type LandStroke,
   type SplitLine,
 } from "../../lib/plates";
 import { destination, KM_PER_DEG, type LatLon } from "../../lib/globe";
 import { degreesPerPixel, screenToLatLon2D, screenToLatLon3D } from "../../webgl/camera";
 import {
   pathOnScreen,
+  surfaceBand,
   surfacePath,
-  surfaceRing,
   toScreen,
   type MapView,
   type ScreenPoint,
@@ -27,8 +27,8 @@ export interface PlateHandlesProps {
   selected: PlateInfo | null;
   /** The line being drawn to split a plate. */
   cutLine: SplitLine | null;
-  /** The continent being placed. */
-  ring: ContinentRing | null;
+  /** The land being painted. */
+  stroke: LandStroke | null;
   /** Whether the current tool works on the map itself, so that handles let every press through. */
   pressThrough: boolean;
   onSelect: (id: number) => void;
@@ -72,15 +72,22 @@ function CutLine({ view, line }: { view: MapView; line: SplitLine }) {
   );
 }
 
-/** How far the land of a continent being placed will reach. */
-function PlacedRing({ view, ring }: { view: MapView; ring: ContinentRing }) {
-  const path = surfaceRing(view, ring.center, ring.radiusKm / KM_PER_DEG);
-  const middle = toScreen(view, ring.center);
+/** Softens the edge of a stroke (`px`): it says about where land goes, not where the coast is. */
+const STROKE_BLUR_PX = 3;
+
+/** The ground covered by the stroke being painted. */
+function PaintedStroke({ view, stroke }: { view: MapView; stroke: LandStroke }) {
+  const discs = surfaceBand(view, stroke.points, stroke.widthKm / 2 / KM_PER_DEG);
   return (
-    <g data-testid="continent-ring" data-radius-km={ring.radiusKm}>
-      <path d={path} fill="none" stroke="#0d0e0f" strokeOpacity={0.65} strokeWidth={4.5} />
-      <path d={path} fill="none" className="stroke-brass" strokeWidth={2} />
-      {middle && <circle cx={middle.x} cy={middle.y} r={2.5} className="fill-pin-ring" />}
+    <g
+      data-testid="land-stroke"
+      className="fill-pin-ring"
+      opacity={0.32}
+      style={{ filter: `blur(${STROKE_BLUR_PX}px)` }}
+    >
+      {discs.map((disc, i) => (
+        <path key={i} d={disc} />
+      ))}
     </g>
   );
 }
@@ -99,7 +106,7 @@ const cssColor = (id: number) => `rgb(${plateColor(id).join(" ")})`;
  * from the globe, so the flat map and the globe work alike.
  */
 export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps & MapView) {
-  const { plates, selected, cutLine, ring, pressThrough, onSelect, onMove, onSetMotion } = props;
+  const { plates, selected, cutLine, stroke, pressThrough, onSelect, onMove, onSetMotion } = props;
   const { viewMode, widthPx, heightPx } = props;
   const grab = pressThrough ? "" : "pointer-events-auto";
   const frameRef = useRef<number | null>(null);
@@ -178,6 +185,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
       data-testid="plate-handles"
       className="pointer-events-none absolute inset-0 h-full w-full overflow-hidden"
     >
+      {stroke && <PaintedStroke view={props} stroke={stroke} />}
       {ordered.map((info) => {
         const isSelected = info.id === selected?.id;
         const at = toScreen(props, { lat: info.lat_deg, lon: info.lon_deg });
@@ -283,7 +291,6 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
         );
       })}
       {cutLine && <CutLine view={props} line={cutLine} />}
-      {ring && <PlacedRing view={props} ring={ring} />}
     </svg>
   );
 });

@@ -60,9 +60,9 @@ export const PlateToolRail = memo(function PlateToolRail({
           testId="plate-tool-continent"
           active={tool === "continent"}
           disabled={disabled}
-          label="Add Continent"
+          label="Paint Continent"
           hotkey="C"
-          description="Pick a kind of land, then click where it goes or drag to set its size"
+          description="Paint where land goes, or click for a round continent. Paint on from its coast to extend it"
           onClick={() => onToggleTool("continent")}
         >
           <AddContinentIcon className="h-4 w-4" />

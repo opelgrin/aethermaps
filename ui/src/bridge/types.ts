@@ -514,15 +514,15 @@ export type PlateEdit =
     }
   | { kind: "join_plates"; plate: number; with: number }
   | {
-      kind: "add_continent";
-      lat_deg: number;
-      lon_deg: number;
-      radius_km: number;
+      kind: "paint_continent";
+      /** Course of the stroke as latitude and longitude; a single point for a click. */
+      points: readonly (readonly [number, number])[];
+      width_km: number;
       geology: ContinentGeology;
     }
   | { kind: "remove_continent"; plate: number; lat_deg: number; lon_deg: number };
 
-/** What the crust of an added continent is made of. */
+/** What the crust of a painted continent is made of. */
 export type ContinentGeology = (typeof CONTINENT_GEOLOGIES)[number]["id"];
 
 export interface PlateInfo extends PlateMotion {
@@ -578,7 +578,8 @@ export const PLATE_EDIT_BOUNDS = {
   speed_cm_yr: { ...PLATE_EDIT_LIMITS.speed_cm_yr, step: 0.1 },
   spin_deg_per_myr: { ...PLATE_EDIT_LIMITS.spin_deg_per_myr, step: 0.05 },
   radius_km: { ...PLATE_EDIT_LIMITS.radius_km, step: 100 },
-  continent_radius_km: { ...PLATE_EDIT_LIMITS.continent_radius_km, step: 50 },
+  continent_width_km: { ...PLATE_EDIT_LIMITS.continent_width_km, step: 50 },
+  continent_length_km: { ...PLATE_EDIT_LIMITS.continent_length_km, step: 100 },
 } as const;
 
 /** Progress of world creation; stage names come from the engine. */

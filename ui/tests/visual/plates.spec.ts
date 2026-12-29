@@ -219,19 +219,27 @@ test.describe("Edit plates", () => {
     const details = page.getByTestId("plate-details");
     const share = page.getByTestId("plate-ocean-share");
 
-    /** Presses at the center of the new continent and drags to its edge. */
-    const drag = async (from: readonly [number, number], name: string) => {
-      await page.mouse.move(...from);
+    type Spot = readonly [number, number];
+    /** Paints a stroke through `spots` and waits until the preview shows its land. */
+    const paint = async (spots: readonly Spot[], name: string) => {
+      const before = await share.textContent();
+      const [first, ...rest] = spots.map(([x, y]) => at(x, y));
+      if (!first) return;
+      await page.mouse.move(...first);
       await page.mouse.down();
-      await page.mouse.move(from[0] + 50, from[1] + 30, { steps: 8 });
-      await expect(page.getByTestId("continent-ring")).toBeVisible();
-      await expect(hint).toContainText("Reaches");
+      for (const spot of rest) await page.mouse.move(...spot, { steps: 8 });
+      await expect(page.getByTestId("land-stroke")).toBeVisible();
+      // The coast appears before the button is released.
+      await expect(share).not.toHaveText(before ?? "");
+      await page.waitForTimeout(400);
       await shot(page, name);
       await page.mouse.up();
+      await expect(page.getByTestId("land-stroke")).toHaveCount(0);
     };
 
+    await page.keyboard.press("c");
+    const bow: readonly Spot[] = [[0.4, 0.32], [0.5, 0.24], [0.62, 0.3]];
     for (const { id, description } of CONTINENT_GEOLOGIES) {
-      await page.keyboard.press("c");
       await kind.selectOption(id);
       await expect(page.getByTestId("continent-geology-text")).toHaveText(description);
       const before = await share.textContent();
@@ -240,54 +248,66 @@ test.describe("Edit plates", () => {
         await expect(page.getByTestId("brush-ring")).toBeVisible();
         await shot(page, "20_continent_pointer");
       }
-      await drag(at(0.5, 0.3), `21_continent_${id}_ring`);
-      await expect(hint).toHaveCount(0);
-      await expect(details).toContainText(/Carries (a|\d) continent/);
-      await expect(share).not.toHaveText(before ?? "");
+      await paint(bow, `21_continent_${id}_stroke`);
+      await expect(hint).toHaveText("Click, or paint a shape");
       await page.waitForTimeout(500);
       await shot(page, `22_continent_${id}`);
       if (id !== "inland_basin") await page.getByTestId("undo-btn").click();
       await expect(share).toHaveText(id === "inland_basin" ? /Ocean/ : (before ?? ""));
     }
 
-    // The same tool on the globe, with a plain click for the usual size.
+    // Another stroke makes the continent larger, with a width set by the keys.
+    const width = page.getByRole("slider", { name: "Width" });
+    await expect(width).toHaveAttribute("aria-valuenow", "2200");
+    await page.keyboard.press("]");
+    await expect(width).toHaveAttribute("aria-valuenow", "2750");
+    await kind.selectOption("plains");
+    await paint([[0.5, 0.26], [0.5, 0.5]], "22_continent_extended_stroke");
+    await page.waitForTimeout(500);
+    await shot(page, "22_continent_extended");
+
+    // The same tool on the globe, with a plain click for a round continent.
     await page.keyboard.press("g");
     await expect(canvas).toHaveAttribute("data-view-mode", "3d");
-    await page.keyboard.press("c");
     await kind.selectOption("highland");
     await page.mouse.move(...at(0.6, 0.55));
     await shot(page, "23_continent_globe_pointer");
+    const beforeClick = await share.textContent();
     await page.mouse.click(...at(0.6, 0.55));
-    await expect(hint).toHaveCount(0);
+    await expect(share).not.toHaveText(beforeClick ?? "");
     await page.waitForTimeout(500);
     await shot(page, "24_continent_globe");
-    await page.keyboard.press("c");
-    await drag(at(0.42, 0.62), "25_continent_globe_ring");
-    await expect(hint).toHaveCount(0);
+    await paint([[0.42, 0.62], [0.36, 0.45], [0.42, 0.3]], "25_continent_globe_stroke");
     await page.waitForTimeout(500);
     await shot(page, "26_continent_globe_two");
     await page.keyboard.press("g");
+    await page.keyboard.press("c");
+    await expect(page.getByRole("slider", { name: "Width" })).toHaveCount(0);
 
     // The terrain grows from what was placed.
     await page.getByTestId("build-terrain-btn").click();
     await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation", { timeout: 60_000 });
     await shot(page, "27_continents_built");
 
-    // Plate 2 now carries two continents, so the user says which one goes; its handle lies on one.
+    // Plate 6 now carries several continents, so the user says which one goes; its handle lies on one.
     await page.emulateMedia({ colorScheme: "light" });
     await page.keyboard.press("t");
     await expect(canvas).toHaveAttribute("data-rendered-layer", "plates");
-    await page.getByTestId("plate-handle-1").click();
-    await expect(details).toContainText("Carries 2 continents");
-    const land = await center(page, "plate-handle-1");
+    await page.getByTestId("plate-handle-5").click();
+    await expect(details).toContainText(/Carries \d continents/);
+    const several = await details.textContent();
+    const land = await center(page, "plate-handle-5");
     await page.getByTestId("remove-continent-btn").click();
     await expect(hint).toHaveText("Click the continent to remove");
     await page.mouse.click(land.x, land.y);
-    await expect(details).toContainText("Carries a continent");
+    await expect(details).not.toHaveText(several ?? "");
+    await expect(details).toContainText(/Carries (a|\d) continent/);
     await page.waitForTimeout(400);
-    await shot(page, "28_one_of_two_removed_light");
+    await shot(page, "28_one_of_several_removed_light");
 
     // A plate that loses its only continent stays as an ocean plate.
+    await page.getByTestId("plate-handle-1").click();
+    await expect(details).toContainText("Carries a continent");
     await page.getByTestId("remove-continent-btn").click();
     await expect(details).toContainText("Ocean floor only");
     await expect(page.getByTestId("remove-plate-btn")).toBeVisible();
@@ -352,20 +372,22 @@ test.describe("Edit plates", () => {
     await expect(page.getByRole("slider", { name: "Reach" })).toBeVisible();
     await page.waitForTimeout(500);
     await shot(page, "36_blank_plate");
+    await page.keyboard.press("c");
     for (const [x, y] of [
       [0.36, 0.45],
       [0.55, 0.6],
       [0.7, 0.35],
     ] as const) {
       const before = await share.textContent();
-      await page.keyboard.press("c");
       await page.mouse.move(...at(x, y));
       await page.mouse.down();
       await page.mouse.move(at(x, y)[0] + 70, at(x, y)[1] + 20, { steps: 8 });
       await page.mouse.up();
-      await expect(details).toContainText("Carries a continent");
       await expect(share).not.toHaveText(before ?? "");
     }
+    await page.keyboard.press("c");
+    await page.getByTestId("plate-handle-2").click();
+    await expect(details).toContainText("Carries a continent");
     await page.waitForTimeout(500);
     await shot(page, "37_blank_continents");
     await dragBy(page, "plate-motion-handle", -120, 40);

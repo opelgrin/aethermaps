@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { LatLon } from "../lib/globe";
 import { courseTo } from "../lib/globe";
-import { fromScreen, surfacePath, surfaceRing, toScreen, type MapView } from "./mapView";
+import { fromScreen, surfaceBand, surfacePath, surfaceRing, toScreen, type MapView } from "./mapView";
 import { DEFAULT_CAMERA_2D } from "./types";
 
 const FLAT: MapView = {
@@ -93,5 +93,38 @@ describe("surfaceRing", () => {
     const [front, edge] = [0, 66].map((lon) => linesOf(GLOBE, { lat: 0, lon }).flat().length);
     expect(edge).toBeGreaterThan(0);
     expect(edge).toBeLessThan(front ?? 0);
+  });
+});
+
+describe("surfaceBand", () => {
+  /** Corners of the discs of a band. */
+  const discsOf = (view: MapView, line: LatLon[], radiusDeg: number) =>
+    surfaceBand(view, line, radiusDeg).map((path) =>
+      [...path.matchAll(/[ML](\S+) ([^MLZ]+)/g)].map((m) => ({ x: Number(m[1]), y: Number(m[2]) })),
+    );
+
+  it("covers the ground between points that lie far apart", () => {
+    const discs = discsOf(GLOBE, [{ lat: 0, lon: -30 }, { lat: 0, lon: 30 }], 10);
+    expect(discs.length).toBeGreaterThan(15);
+    const xs = discs.flat().map((p) => p.x);
+    const [west, east] = [-40, 40].map((lon) => toScreen(GLOBE, { lat: 0, lon })?.x ?? NaN);
+    expect(Math.min(...xs)).toBeCloseTo(west ?? 0, 0);
+    expect(Math.max(...xs)).toBeCloseTo(east ?? 0, 0);
+  });
+
+  it("reaches the edge of the map around a pole", () => {
+    const [disc = []] = discsOf(FLAT, [{ lat: 85, lon: 40 }], 10);
+    const top = toScreen(FLAT, { lat: 90, lon: 0 })?.y ?? NaN;
+    expect(Math.min(...disc.map((p) => p.y))).toBeCloseTo(top, 0);
+  });
+
+  it("ends at the edge of the globe", () => {
+    const [disc = []] = discsOf(GLOBE, [{ lat: 0, lon: 75 }], 20);
+    expect(disc).toHaveLength(33);
+    const [middleX, middleY] = [GLOBE.widthPx / 2, GLOBE.heightPx / 2];
+    const reach = Math.max(...disc.map((p) => Math.hypot(p.x - middleX, p.y - middleY)));
+    const ground = (x: number) => fromScreen(GLOBE, { x, y: middleY });
+    expect(ground(middleX + reach - 6)).not.toBeNull();
+    expect(ground(middleX + reach + 6)).toBeNull();
   });
 });

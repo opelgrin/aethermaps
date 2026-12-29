@@ -299,6 +299,41 @@ impl SphereMesh {
     }
 }
 
+/// Cells of about `cell_rad` with their share of the sphere's area, wherever `is_near` says so. It is
+/// asked about points with the size (`rad`) of the ground they stand for.
+pub(super) fn cells_near(
+    cell_rad: f64,
+    is_near: impl Fn(Vec3, f64) -> bool + Sync,
+) -> Vec<(Vec3, f64)> {
+    /// Quads per cube face that are looked at first.
+    const COARSE_N: usize = 24;
+    /// Width of such a quad, and a bound on the distance from its center to its corners (`rad`).
+    const COARSE_RAD: f64 = std::f64::consts::FRAC_PI_2 / COARSE_N as f64;
+    let coarse = 2.0 / COARSE_N as f64;
+    let parts = (COARSE_RAD / cell_rad).ceil().max(1.0);
+    let fine = coarse / parts;
+    let steps = || std::iter::successors(Some(0.0), |i| Some(i + 1.0)).take_while(|&i| i < parts);
+    (0..6 * COARSE_N * COARSE_N)
+        .into_par_iter()
+        .flat_map_iter(|quad| {
+            let (face, cell) = (quad / (COARSE_N * COARSE_N), quad % (COARSE_N * COARSE_N));
+            let corner = [cell % COARSE_N, cell / COARSE_N].map(|i| i as f64 * coarse - 1.0);
+            let [u, v] = corner.map(|c| c + 0.5 * coarse);
+            let near = is_near(cube_point(face, u, v), COARSE_RAD);
+            let rows = near.then(|| steps().flat_map(move |j| steps().map(move |i| [i, j])));
+            rows.into_iter().flatten().map(move |at| {
+                let [u, v] = [0, 1].map(|k| corner[k] + at[k] * fine);
+                let [a, b, c, d] = [(u, v), (u + fine, v + fine), (u + fine, v), (u, v + fine)]
+                    .map(|(u, v)| cube_point(face, u, v));
+                // Half the product of the diagonals, over the area of the sphere.
+                let area = norm(cross(sub(b, a), sub(d, c))) / (8.0 * std::f64::consts::PI);
+                (cube_point(face, u + 0.5 * fine, v + 0.5 * fine), area)
+            })
+        })
+        .filter(|&(p, _)| is_near(p, 0.0))
+        .collect()
+}
+
 /// Value below which `quantile` of the total weight lies (expected `O(N)` 3-way weighted quickselect).
 pub(super) fn weighted_quantile(mut samples: Vec<(f64, f64)>, quantile: f64) -> f64 {
     if samples.is_empty() {

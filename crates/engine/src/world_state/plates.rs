@@ -101,7 +101,7 @@ pub(crate) fn preview_plates_wire(
     check_preview_size(req.width, req.height)?;
     req.request.check()?;
     let original = &snapshot.plates.layout;
-    let layout = original.edited(&req.request.edits)?;
+    let layout = original.edited_at(&req.request.edits, req.request.sea_level_crust_km)?;
     let plates = layout.plate_infos();
     let world = TectonicWorld::from_layout_at(layout, req.request.sea_level_crust_km);
     let maps = world.rasterize(req.width, req.height)?;
@@ -180,7 +180,10 @@ pub(crate) fn build_from_plates(
     observer: &mut dyn WorldBuildObserver,
 ) -> Result<RebuiltTerrain, EngineError> {
     req.check()?;
-    let layout = snapshot.plates.layout.edited(&req.edits)?;
+    let layout = snapshot
+        .plates
+        .layout
+        .edited_at(&req.edits, req.sea_level_crust_km)?;
     let (elevation, layout) =
         rebuild_tectonic_world(layout, req.sea_level_crust_km, snapshot.edit_size, observer)?;
     Ok(RebuiltTerrain {
@@ -388,10 +391,9 @@ mod tests {
         assert_eq!(before["ocean_fraction"], 1.0);
         assert!(before["original_ocean_fraction"].is_null());
         assert_eq!(before["plates"].as_array().expect("plates").len(), 1);
-        let after = info(vec![PlateEdit::AddContinent {
-            lat_deg: 10.0,
-            lon_deg: 20.0,
-            radius_km: 2_500.0,
+        let after = info(vec![PlateEdit::PaintContinent {
+            points: vec![[10.0, 20.0]],
+            width_km: 5_000.0,
             geology: ContinentGeology::Plains,
         }]);
         assert!(after["ocean_fraction"].as_f64().expect("share") < 0.99);

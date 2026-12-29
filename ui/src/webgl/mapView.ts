@@ -1,4 +1,4 @@
-import { destination, type GlobePath, type LatLon } from "../lib/globe";
+import { courseTo, destination, type GlobePath, type LatLon } from "../lib/globe";
 import {
   latLonToScreen2D,
   latLonToScreen3D,
@@ -90,15 +90,86 @@ export function surfacePath(view: MapView, path: GlobePath): string {
 
 const RING_POINTS = 96;
 
+/** Points at one distance from `center`, first and last the same. */
+function ringAround(center: LatLon, radiusDeg: number, count: number): GlobePath {
+  // The ring starts on the side of the nearer pole, the only place where the map can cut it open.
+  const start = center.lat >= 0 ? 0 : 180;
+  const points = Array.from({ length: count + 1 }, (_, i) =>
+    destination(center, start + (360 * i) / count, radiusDeg),
+  );
+  return { points, middle: count / 2 };
+}
+
 /**
  * SVG path data of all points at one distance from `center`: a circle on the ground, drawn as the
  * map or the globe shows it. On the map, a ring around a pole becomes a line across.
  */
 export function surfaceRing(view: MapView, center: LatLon, radiusDeg: number): string {
-  // The ring starts on the side of the nearer pole, the only place where the map can cut it open.
-  const start = center.lat >= 0 ? 0 : 180;
-  const points = Array.from({ length: RING_POINTS + 1 }, (_, i) =>
-    destination(center, start + (360 * i) / RING_POINTS, radiusDeg),
-  );
-  return surfacePath(view, { points, middle: RING_POINTS / 2 });
+  return surfacePath(view, ringAround(center, radiusDeg, RING_POINTS));
+}
+
+/** Points along the edge of a disc: fewer than a ring has, because many make up one stroke. */
+const DISC_POINTS = 32;
+/** Distance between the discs that make up a band, relative to its half-width. */
+const DISC_SPACING = 0.35;
+/** How far inside the visible edge of the globe the hidden part of a disc is drawn (`deg`). */
+const LIMB_INSET_DEG = 0.5;
+
+/** Moves points behind the globe to its edge, so that what they enclose ends there. */
+function onVisibleSide(view: MapView, points: readonly LatLon[]): LatLon[] {
+  const aspect = view.widthPx / view.heightPx;
+  const facing = screenToLatLon3D(0.5, 0.5, aspect, view.cam3d);
+  const reachDeg = Math.acos(1 / view.cam3d.distance) * (180 / Math.PI);
+  // Drawings float slightly above the ground, so they vanish a little before the ground does.
+  const visibleDeg = Math.acos(1.025 / view.cam3d.distance) * (180 / Math.PI);
+  const limbDeg = Math.min(reachDeg, visibleDeg) - LIMB_INSET_DEG;
+  return points.map((point) => {
+    const course = courseTo(facing, point);
+    return course.distanceDeg <= limbDeg ? point : destination(facing, course.bearingDeg, limbDeg);
+  });
+}
+
+/** SVG path data of the ground within `radiusDeg` of `center`, to be filled. */
+function surfaceDisc(view: MapView, center: LatLon, radiusDeg: number): string {
+  const ring = ringAround(center, radiusDeg, DISC_POINTS);
+  const aspect = view.widthPx / view.heightPx;
+  if (view.viewMode === "3d") {
+    const outline = onVisibleSide(view, ring.points).map(({ lat, lon }) => {
+      const { nx, ny } = latLonToScreen3D(lat, lon, aspect, view.cam3d);
+      return { x: nx * view.widthPx, y: ny * view.heightPx };
+    });
+    return `${visiblePath(outline)}Z`;
+  }
+  const outline = pathOnScreen(view, ring);
+  const [first, last] = [outline[0], outline[outline.length - 1]];
+  if (first && last && Math.abs(center.lat) + radiusDeg > 90) {
+    // Around a pole, the ground goes on to the edge of the map.
+    const poleLat = Math.sign(center.lat) * 90;
+    const y = latLonToScreen2D(poleLat, 0, aspect, view.cam2d).ny * view.heightPx;
+    outline.push({ x: last.x, y }, { x: first.x, y });
+  }
+  const worldPx = 360 * pxPerLonDeg2D(view);
+  return [-worldPx, 0, worldPx]
+    .map((shift) => outline.map((p) => p && { x: p.x + shift, y: p.y }))
+    .filter((copy) => copy.some((p) => p && p.x >= 0) && copy.some((p) => p && p.x <= view.widthPx))
+    .map((copy) => `${visiblePath(copy)}Z`)
+    .join("");
+}
+
+/**
+ * SVG path data of the ground within `radiusDeg` of a line, as discs that overlap. Each is a path of
+ * its own, because one path would leave out what discs that turn opposite ways share.
+ */
+export function surfaceBand(view: MapView, line: readonly LatLon[], radiusDeg: number): string[] {
+  const step = DISC_SPACING * radiusDeg;
+  const centers = line.flatMap((point, i) => {
+    const previous = line[i - 1];
+    if (!previous) return [point];
+    const { distanceDeg, bearingDeg } = courseTo(previous, point);
+    const count = Math.ceil(distanceDeg / step);
+    return Array.from({ length: count }, (_, k) =>
+      destination(previous, bearingDeg, (distanceDeg * (k + 1)) / count),
+    );
+  });
+  return centers.map((center) => surfaceDisc(view, center, radiusDeg));
 }

@@ -11,17 +11,18 @@ import type {
 } from "../bridge";
 import {
   areNeighbours,
-  continentRing,
+  extendStroke,
   nearestBoundary,
   newGesture,
   plateAt,
   plateName,
   splitLine,
+  strokeWidthKm,
   withPendingEdit,
   withStep,
   type BoundaryPiece,
-  type ContinentRing,
   type DrawPhase,
+  type LandStroke,
   type PlatePair,
   type PlateStep,
 } from "../lib/plates";
@@ -37,12 +38,27 @@ const PREVIEW_HEIGHT = 256;
 /** How far a selected boundary may shift in one change and still be found again (`deg`). */
 const BOUNDARY_SEARCH_DEG = 15;
 
+function paintEdit({ points, widthKm }: LandStroke, geology: ContinentGeology): PlateEdit {
+  return {
+    kind: "paint_continent",
+    points: points.map(({ lat, lon }) => [lat, lon] as const),
+    width_km: widthKm,
+    geology,
+  };
+}
+
 interface History {
   steps: readonly PlateStep[];
   undone: readonly PlateStep[];
 }
 
 const NO_HISTORY: History = { steps: [], undone: [] };
+
+/** What the preview should show. */
+interface Wanted extends PlateEditRequest {
+  /** Whether a stroke is still being painted, so that it does not count as a change yet. */
+  isDraft: boolean;
+}
 
 interface BoundaryPick {
   point: LatLon;
@@ -73,9 +89,11 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   const [tool, setTool] = useState<PlateTool>("select");
   /** Ends of the line being drawn with the split tool. */
   const [drawnLine, setDrawnLine] = useState<readonly [LatLon, LatLon] | null>(null);
-  /** The continent being drawn with the continent tool. */
-  const [ring, setRing] = useState<ContinentRing | null>(null);
+  /** The land being painted with the continent tool; the ref holds the latest, also between renders. */
+  const [stroke, setStroke] = useState<LandStroke | null>(null);
+  const strokeRef = useRef<LandStroke | null>(null);
   const [geology, setGeology] = useState<ContinentGeology>(CONTINENT_GEOLOGIES[0].id);
+  const [widthKm, setAnyWidthKm] = useState<number>(DEFAULT_PLATE_EDIT.continent_width_km);
 
   const request = useMemo<PlateEditRequest | null>(() => {
     if (!active) return null;
@@ -84,12 +102,23 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
       ? { edits }
       : { edits, sea_level_crust_km: startSeaLevelKm };
   }, [active, keepOceanShare, startSeaLevelKm, steps]);
+  /** The same, with the stroke being painted. */
+  const wanted = useMemo<Wanted | null>(() => {
+    if (!request) return null;
+    const edits = stroke ? [...request.edits, paintEdit(stroke, geology)] : request.edits;
+    return { ...request, edits, isDraft: stroke !== null };
+  }, [geology, request, stroke]);
 
   // One preview runs at a time; when it is done, the latest request follows and older ones are skipped.
-  const wantedRef = useRef<PlateEditRequest | null>(null);
+  const wantedRef = useRef<Wanted | null>(null);
   const runningRef = useRef(false);
   /** Counts how often the task was started, so that a late preview cannot reach the next one. */
   const taskRef = useRef(0);
+
+  const dropStroke = useCallback(() => {
+    strokeRef.current = null;
+    setStroke(null);
+  }, []);
 
   const start = useCallback(() => {
     taskRef.current += 1;
@@ -101,9 +130,9 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setBoundaryPick(null);
     setTool("select");
     setDrawnLine(null);
-    setRing(null);
+    dropStroke();
     setEditedWorldId(worldId);
-  }, [worldId]);
+  }, [dropStroke, worldId]);
 
   const stop = useCallback(() => {
     setEditedWorldId(null);
@@ -113,29 +142,31 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   const runPreviews = useCallback(async () => {
     if (runningRef.current) return;
     runningRef.current = true;
-    let shown: PlateEditRequest | null = null;
+    let shown: Wanted | null = null;
     while (wantedRef.current !== null && wantedRef.current !== shown) {
-      const wanted: PlateEditRequest = wantedRef.current;
-      shown = wanted;
+      const next: Wanted = wantedRef.current;
+      shown = next;
+      const { isDraft, ...plates } = next;
       const task = taskRef.current;
       try {
-        const next = await bridge.previewPlates({
-          ...wanted,
+        const result = await bridge.previewPlates({
+          ...plates,
           width: PREVIEW_WIDTH,
           height: PREVIEW_HEIGHT,
         });
         if (wantedRef.current === null || task !== taskRef.current) continue;
-        setPreview(next);
-        setStartSeaLevelKm((level) => level ?? next.sea_level_crust_km);
+        setPreview(result);
+        setStartSeaLevelKm((level) => level ?? result.sea_level_crust_km);
       } catch (err) {
-        if (wantedRef.current !== wanted) continue;
+        // A stroke may well start on land and only then lead to open water.
+        if (wantedRef.current !== next || isDraft) continue;
         onShowToast(errorText(err));
-        if (wanted.edits.length === 0) {
+        if (plates.edits.length === 0) {
           stop();
         } else {
           setHistory(({ steps: all }) => ({ steps: all.slice(0, -1), undone: [] }));
           // A line that missed is best drawn again at once.
-          if (wanted.edits[wanted.edits.length - 1]?.kind === "split_plate") setTool("split");
+          if (plates.edits[plates.edits.length - 1]?.kind === "split_plate") setTool("split");
         }
       }
     }
@@ -143,9 +174,9 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   }, [bridge, onShowToast, stop]);
 
   useEffect(() => {
-    wantedRef.current = request;
-    if (request) void runPreviews();
-  }, [request, runPreviews]);
+    wantedRef.current = wanted;
+    if (wanted) void runPreviews();
+  }, [runPreviews, wanted]);
   useEffect(
     () => () => {
       wantedRef.current = null;
@@ -244,31 +275,24 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     [drawnLine, preview],
   );
 
-  const addContinent = useCallback(
-    ({ center, radiusKm }: ContinentRing) => {
-      if (!preview) return;
-      const added: PlateEdit = {
-        kind: "add_continent",
-        lat_deg: center.lat,
-        lon_deg: center.lon,
-        radius_km: radiusKm,
-        geology,
-      };
-      apply(added, newGesture());
-      selectPlate(plateAt(preview, center).id);
-      setTool("select");
-    },
-    [apply, geology, preview, selectPlate],
-  );
+  const setWidthKm = useCallback((next: number) => setAnyWidthKm(strokeWidthKm(next)), []);
 
-  /** Follows the ring drawn with the continent tool, from its center outwards. */
-  const drawRing = useCallback(
-    (center: LatLon, edge: LatLon, phase: DrawPhase) => {
-      const drawn = continentRing(center, edge);
-      setRing(phase === "drawing" ? drawn : null);
-      if (phase === "done") addContinent(drawn);
+  /**
+   * Follows the stroke painted with the continent tool; it becomes a change once it is "done". The
+   * tool stays in hand, because further strokes extend the continent.
+   */
+  const paintLand = useCallback(
+    (from: LatLon, to: LatLon, phase: DrawPhase) => {
+      const begun = strokeRef.current ?? {
+        points: [{ lat: from.lat, lon: from.lon }],
+        widthKm,
+      };
+      const drawn = extendStroke(begun, to);
+      strokeRef.current = phase === "drawing" ? drawn : null;
+      setStroke(strokeRef.current);
+      if (phase === "done" && preview) apply(paintEdit(drawn, geology), newGesture());
     },
-    [addContinent],
+    [apply, geology, preview, widthKm],
   );
 
   /** Removes the continent of the selected plate, or asks which one if there are several. */
@@ -304,7 +328,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         return;
       }
       if (tool === "continent") {
-        addContinent({ center: point, radiusKm: DEFAULT_PLATE_EDIT.continent_radius_km });
+        paintLand(point, point, "done");
         return;
       }
       if (tool === "remove_continent" && selected) {
@@ -335,18 +359,22 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         pickPlate(under.id);
       }
     },
-    [addContinent, apply, onShowToast, pickPlate, preview, selectNewPlate, selected, tool],
+    [apply, onShowToast, paintLand, pickPlate, preview, selectNewPlate, selected, tool],
   );
 
   /** Takes up a tool, or puts it down if it is already in use. */
   const toggleTool = useCallback(
-    (next: PlateTool) => setTool((current) => (current === next ? "select" : next)),
-    [],
+    (next: PlateTool) => {
+      dropStroke();
+      setTool((current) => (current === next ? "select" : next));
+    },
+    [dropStroke],
   );
 
   /** Takes one step back from the current mode or selection; `false` when there is none. */
   const escape = useCallback((): boolean => {
     if (tool !== "select") {
+      dropStroke();
       setTool("select");
     } else if (selected || boundary) {
       selectPlate(null);
@@ -354,7 +382,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
       return false;
     }
     return true;
-  }, [boundary, selectPlate, selected, tool]);
+  }, [boundary, dropStroke, selectPlate, selected, tool]);
 
   return {
     active,
@@ -371,8 +399,10 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     drawLine,
     geology,
     setGeology,
-    ring,
-    drawRing,
+    widthKm,
+    setWidthKm,
+    stroke,
+    paintLand,
     /** Whether the world is a single plate of ocean floor, on which nothing was built yet. */
     isBlank: plates.length === 1 && plates[0]?.continents === 0,
     removeContinent,

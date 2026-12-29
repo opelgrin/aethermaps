@@ -36,8 +36,8 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "1 – 7", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge, Erode)", category: "Tools" },
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
   { keys: "T", label: "Edit plates (worlds built from plates and blank oceans)", category: "Tools" },
-  { keys: "A / C / S / J", label: "Add a plate or continent, split or join plates while editing plates", category: "Tools" },
-  { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
+  { keys: "A / C / S / J", label: "Add a plate, paint a continent, split or join plates while editing plates", category: "Tools" },
+  { keys: "[ / ]", label: "Decrease / Increase brush size", category: "Tools" },
   { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
   { keys: "L / I", label: "Toggle Layers popover / Inspector & Planet panel", category: "Navigation & Panels" },
@@ -120,7 +120,7 @@ export interface HotkeyHandlers {
   editPlates?: () => void;
   /** Only present while plates are being edited. */
   addOceanPlate?: () => void;
-  addContinent?: () => void;
+  paintContinent?: () => void;
   splitPlate?: () => void;
   joinPlates?: () => void;
   toggleLayersPopover: () => void;
@@ -274,8 +274,8 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
       handlers.addOceanPlate?.();
       return handlers.addOceanPlate !== undefined;
     case "c":
-      handlers.addContinent?.();
-      return handlers.addContinent !== undefined;
+      handlers.paintContinent?.();
+      return handlers.paintContinent !== undefined;
     case "s":
       handlers.splitPlate?.();
       return handlers.splitPlate !== undefined;

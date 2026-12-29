@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BridgeError } from "../bridge";
 import type { EngineBridge, PlateEdit, PlatePreview } from "../bridge";
 import { DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
+import type { LatLon } from "../lib/globe";
 import { usePlateEditor, type PlateEditor } from "./usePlateEditor";
 
 const PREVIEW: PlatePreview = {
@@ -107,29 +108,58 @@ describe("usePlateEditor", () => {
     expect(editor.request?.edits).toEqual([turn(1)]);
   });
 
-  it("places continents by a click or a drag and keeps the chosen kind", async () => {
+  const painted = (points: [number, number][], geology = "mixed") => ({
+    kind: "paint_continent",
+    points,
+    width_km: DEFAULT_PLATE_EDIT.continent_width_km,
+    geology,
+  });
+  const [west, middle, east] = [-20, 0, 20].map((lon) => ({ lat: 0, lon })) as [LatLon, LatLon, LatLon];
+
+  it("paints continents by a click or a stroke and keeps the tool in hand", async () => {
     await act(async () => editor.toggleTool("continent"));
     await act(async () => editor.setGeology("highland"));
     await act(async () => editor.clickMap({ lat: 0, lon: -90 }, 1));
-    expect([editor.tool, editor.selected?.id]).toEqual(["select", 4]);
-    const placed = {
-      kind: "add_continent",
-      geology: "highland",
-      lat_deg: 0,
-      lon_deg: -90,
-      radius_km: DEFAULT_PLATE_EDIT.continent_radius_km,
-    };
-    expect(editor.request?.edits).toEqual([placed]);
+    const click = painted([[0, -90]], "highland");
+    expect([editor.tool, editor.request?.edits]).toEqual(["continent", [click]]);
 
+    await act(async () => editor.paintLand(west, middle, "drawing"));
+    await act(async () => editor.paintLand(west, east, "drawing"));
+    await act(async () => editor.paintLand(west, east, "done"));
+    const line = painted([[0, -20], [0, 0], [0, 20]], "highland");
+    expect([editor.tool, editor.stroke, editor.request?.edits]).toEqual(["continent", null, [click, line]]);
+    await act(async () => editor.undo());
+    expect(editor.request?.edits).toEqual([click]);
+  });
+
+  it("previews a stroke while it is painted, without counting it as a change", async () => {
     await act(async () => editor.toggleTool("continent"));
-    const [center, edge] = [{ lat: 0, lon: 90 }, { lat: 10, lon: 90 }];
-    await act(async () => editor.drawRing(center, edge, "drawing"));
-    expect(editor.ring).toEqual({ center, radiusKm: 1100 });
-    await act(async () => editor.drawRing(center, edge, "cancelled"));
-    expect([editor.ring, editor.changeCount]).toEqual([null, 1]);
-    await act(async () => editor.drawRing(center, edge, "done"));
-    expect(editor.request?.edits[1]).toMatchObject({ radius_km: 1100, geology: "highland" });
-    expect(editor.selected?.id).toBe(0);
+    await act(async () => editor.paintLand(west, middle, "drawing"));
+    expect(lastRequest()).toMatchObject({ edits: [painted([[0, -20], [0, 0]])], sea_level_crust_km: 31 });
+    expect(lastRequest()).not.toHaveProperty("isDraft");
+    expect([editor.changeCount, editor.request?.edits]).toEqual([0, []]);
+
+    // A stroke that starts on land may still reach the sea.
+    await act(async () => pending.shift()?.reject(new BridgeError("invalid_plates", "land here already")));
+    expect(toast).not.toHaveBeenCalled();
+    expect(editor.stroke).not.toBeNull();
+    await act(async () => editor.paintLand(west, middle, "done"));
+    await act(async () => pending.shift()?.reject(new BridgeError("invalid_plates", "land here already")));
+    expect(toast).toHaveBeenCalledWith("land here already");
+    expect(editor.changeCount).toBe(0);
+  });
+
+  it("drops a stroke that is cancelled or whose tool is put down", async () => {
+    await act(async () => editor.toggleTool("continent"));
+    await act(async () => editor.paintLand(west, middle, "drawing"));
+    await act(async () => editor.paintLand(west, middle, "cancelled"));
+    expect([editor.stroke, editor.changeCount]).toEqual([null, 0]);
+    await act(async () => editor.paintLand(west, middle, "drawing"));
+    await act(async () => void editor.escape());
+    expect([editor.tool, editor.stroke, editor.changeCount]).toEqual(["select", null, 0]);
+    expect(lastRequest()?.edits).not.toEqual(editor.request?.edits);
+    await answer();
+    expect(lastRequest()?.edits).toEqual([]);
   });
 
   it("removes a plate's only continent at once and asks which of several", async () => {
@@ -223,7 +253,6 @@ describe("usePlateEditor", () => {
 
     await act(async () => editor.toggleTool("continent"));
     await act(async () => editor.clickMap({ lat: 0, lon: 90 }, 1));
-    expect(editor.selected?.id).toBe(0);
     await answer({ ...blank, plates: [{ ...first, continents: 1 }] });
     expect(editor.isBlank).toBe(false);
   });

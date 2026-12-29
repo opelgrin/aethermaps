@@ -2,6 +2,7 @@
 
 use crate::error::EngineError;
 
+use super::land_fit::LEAST_RADIUS_RAD;
 use super::layout::{Plate, PlateLayout};
 use super::params::TectonicParams;
 use super::plates::cm_per_yr_to_rad_per_myr;
@@ -137,7 +138,9 @@ impl PlateLayout {
             ensure(
                 craton.fragment < fragments.len()
                     && craton.spine.into_iter().all(is_unit)
-                    && is_arc(craton.radius_rad)
+                    && (is_arc(craton.radius_rad)
+                        || craton.standalone
+                            && (LEAST_RADIUS_RAD..0.0).contains(&craton.radius_rad))
                     && (0.0..=1.0).contains(&craton.shield)
                     && craton.age_ma.is_finite(),
                 "a crust block is out of range",

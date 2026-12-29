@@ -21,7 +21,9 @@ mod continents;
 mod crust;
 mod drift;
 mod edit;
+mod land_fit;
 mod layout;
+mod paint;
 mod params;
 mod plates;
 mod progress;
@@ -31,6 +33,7 @@ mod relief;
 mod reshape;
 mod seafloor;
 mod sphere;
+mod stroke;
 #[cfg(test)]
 mod tests;
 

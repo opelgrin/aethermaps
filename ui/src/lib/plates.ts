@@ -107,17 +107,39 @@ export function areNeighbours({ segmentClasses }: PlatePreview, [a, b]: PlatePai
   return false;
 }
 
-/** Outline of a continent being placed: about how far its land will reach. */
-export interface ContinentRing {
-  center: LatLon;
-  radiusKm: number;
+/** A stroke of land: about this much of it, about here. The engine shapes the coast. */
+export interface LandStroke {
+  /** Course of the stroke. The last point follows the pointer; the others stay where they are. */
+  points: readonly LatLon[];
+  widthKm: number;
 }
 
-/** Ring around `center` through `edge`, within the sizes the engine accepts. */
-export function continentRing(center: LatLon, edge: LatLon): ContinentRing {
-  const { min, max, step } = PLATE_EDIT_BOUNDS.continent_radius_km;
-  const radiusKm = Math.round((courseTo(center, edge).distanceDeg * KM_PER_DEG) / step) * step;
-  return { center, radiusKm: Math.min(max, Math.max(min, radiusKm)) };
+/** Spacing of the points of a stroke, relative to its half-width; the engine needs no more. */
+const STROKE_SPACING = 0.25;
+
+const distanceKm = (from: LatLon, to: LatLon) => courseTo(from, to).distanceDeg * KM_PER_DEG;
+
+/** `stroke` drawn on to `to`, or as it was if that makes it longer than the engine accepts. */
+export function extendStroke(stroke: LandStroke, to: LatLon): LandStroke {
+  const { points, widthKm } = stroke;
+  const [last, before] = [points[points.length - 1], points[points.length - 2]];
+  if (last && distanceKm(last, to) === 0) return stroke;
+  const settled =
+    last && before && distanceKm(before, last) < (STROKE_SPACING * widthKm) / 2
+      ? points.slice(0, -1)
+      : points;
+  const next = [...settled, { lat: to.lat, lon: to.lon }];
+  const lengthKm = next.reduce((sum, point, i) => {
+    const previous = next[i - 1];
+    return previous ? sum + distanceKm(previous, point) : 0;
+  }, 0);
+  return lengthKm > PLATE_EDIT_BOUNDS.continent_length_km.max ? stroke : { points: next, widthKm };
+}
+
+/** Nearest width of a stroke that the engine accepts. */
+export function strokeWidthKm(widthKm: number): number {
+  const { min, max, step } = PLATE_EDIT_BOUNDS.continent_width_km;
+  return Math.min(max, Math.max(min, Math.round(widthKm / step) * step));
 }
 
 export type DrawPhase = "drawing" | "done" | "cancelled";

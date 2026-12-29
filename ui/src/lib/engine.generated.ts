@@ -330,7 +330,7 @@ export const CONTINENT_GEOLOGIES = [
   {
     id: "old_mountains",
     name: "Old mountains",
-    description: "Two old blocks joined along a worn range.",
+    description: "Old crust with a worn range along its length.",
   },
   {
     id: "highland",
@@ -348,14 +348,16 @@ export const DEFAULT_PLATE_EDIT = {
   speed_cm_yr: 5,
   spin_deg_per_myr: 0,
   radius_km: 2500,
-  continent_radius_km: 1500,
+  continent_width_km: 2200,
+  continent_length_km: 0,
 } as const;
 
 export const PLATE_EDIT_LIMITS = {
   speed_cm_yr: { min: 0, max: 15 },
   spin_deg_per_myr: { min: -1, max: 1 },
   radius_km: { min: 300, max: 12000 },
-  continent_radius_km: { min: 500, max: 4000 },
+  continent_width_km: { min: 500, max: 6000 },
+  continent_length_km: { min: 0, max: 20000 },
 } as const;
 
 export const DEFAULT_EROSION_PARAMS = {

@@ -1,22 +1,13 @@
-//! Adds continents of a chosen geology to a layout and removes continents from it.
-//!
-//! An added continent never was part of the landmass the others broke from, so it has blocks of its
-//! own that neither trim nor weld with theirs. Its outline gets the same natural irregularity.
+//! What painted continents are made of (see [`super::paint`]), and removing any continent.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
-use crate::noise::splitmix64;
 
-use super::checks::MAX_FRAGMENTS;
 use super::edit::{EditFrame, rejected};
-use super::layout::{
-    Craton, Fragment, LAYOUT_MESH_N, OceanCap, PlateLayout, Suture, Warping, block,
-    drowned_margin_rad, fragment_center, join_neighbours, scatter_warpings,
-};
+use super::layout::{Fragment, LAYOUT_MESH_N, OceanCap, PlateLayout};
 use super::plates::PlateMap;
-use super::random::{Rng, streams};
-use super::sphere::{Rotation, SphereMesh, Vec3, add_scaled, cross, km_to_rad, unit, walk};
+use super::sphere::{SphereMesh, Vec3, add_scaled, km_to_rad, unit};
 
 /// How far outside its layout-scale outline a continent still counts as pointed at: coastline detail
 /// shifts coasts by about this much.
@@ -24,10 +15,7 @@ const POINTING_SLACK_RAD: f64 = km_to_rad(150.0);
 /// Reach of the ocean floor left behind by a plate's last continent, as edits allow it.
 const LEFT_FLOOR_RAD: [f64; 2] = [km_to_rad(300.0), km_to_rad(12_000.0)];
 
-/// Reach from which a mixed continent has mountain belts as strong as generated continents.
-const FULL_BELT_REACH_RAD: f64 = km_to_rad(1_800.0);
-
-/// What the crust of an added continent is made of.
+/// What the crust of a painted continent is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContinentGeology {
@@ -90,159 +78,14 @@ impl ContinentGeology {
             Self::Mixed => "A bit of everything, like generated continents.",
             Self::AncientShield => "Low, bare, worn-down old rock.",
             Self::Plains => "A flat interior covered in sediment.",
-            Self::OldMountains => "Two old blocks joined along a worn range.",
+            Self::OldMountains => "Old crust with a worn range along its length.",
             Self::Highland => "A broad raised interior.",
             Self::InlandBasin => "A wide, low interior that shallow sea may flood.",
         }
     }
 }
 
-/// Blocks of a continent of its own, around a point of the assembled frame.
-struct Blueprint {
-    cratons: Vec<Craton>,
-    sutures: Vec<Suture>,
-    warpings: Vec<Warping>,
-}
-
-impl Blueprint {
-    /// Lays out crust reaching about `reach_rad` from `center`. The outline does not depend on the
-    /// geology, so a user can compare kinds.
-    fn new(center: Vec3, reach_rad: f64, geology: ContinentGeology, rng: &mut Rng) -> Self {
-        let mut cratons = outline(center, reach_rad, rng);
-        for craton in &mut cratons {
-            craton.standalone = true;
-            craton.age_ma = rng.range(1_600.0, 3_400.0);
-            craton.shield = match geology {
-                ContinentGeology::Mixed => rng.range(-0.9, 1.3).clamp(0.0, 1.0),
-                ContinentGeology::AncientShield => 1.0,
-                _ => 0.0,
-            };
-        }
-        let warping = |reach: f64, thickness_km| Warping {
-            center,
-            fragment: 0,
-            reach_rad: reach * reach_rad,
-            thickness_km,
-        };
-        let (sutures, warpings) = match geology {
-            ContinentGeology::Mixed => {
-                let area = 0.5 * (1.0 - reach_rad.cos());
-                let site = |rng: &mut Rng| {
-                    let away = rng.tangent(center);
-                    // The root spreads the sites evenly over the area.
-                    walk(center, away, 0.8 * reach_rad * rng.range(0.0, 1.0).sqrt())
-                };
-                // Small blocks raise low belts; full-sized ones would bury a small continent.
-                let strength = (reach_rad / FULL_BELT_REACH_RAD).min(1.0);
-                let mut belts = join_neighbours(&cratons, rng);
-                for belt in &mut belts {
-                    belt.root_km *= strength;
-                }
-                (belts, scatter_warpings(0, area, site, rng))
-            }
-            ContinentGeology::OldMountains => {
-                let belt = Suture {
-                    cratons: [0, 1],
-                    age_ma: rng.range(250.0, 450.0),
-                    root_km: rng.range(8.0, 10.0),
-                    opening: 0.0,
-                };
-                (vec![belt], Vec::new())
-            }
-            ContinentGeology::Highland => (Vec::new(), vec![warping(1.0, 7.0)]),
-            ContinentGeology::InlandBasin => (Vec::new(), vec![warping(0.9, -3.2)]),
-            ContinentGeology::AncientShield | ContinentGeology::Plains => (Vec::new(), Vec::new()),
-        };
-        Self {
-            cratons,
-            sutures,
-            warpings,
-        }
-    }
-}
-
-/// Two large blocks side by side, with one or two small ones at their rims.
-fn outline(center: Vec3, reach_rad: f64, rng: &mut Rng) -> Vec<Craton> {
-    /// Share of the reach left to the large blocks, as the small ones add to the area.
-    const MAIN_SHARE: f64 = 0.94;
-    let main = MAIN_SHARE * reach_rad;
-    let along = rng.tangent(center);
-    let across = cross(center, along);
-    let split = rng.range(0.42, 0.58);
-    let mut cratons: Vec<Craton> = [(split, -1.0), (1.0 - split, 1.0)]
-        .into_iter()
-        .map(|(share, side)| {
-            let radius = share * main;
-            let half_length = main * rng.range(0.7, 1.0) - radius;
-            let middle = walk(center, across, side * (main - radius));
-            // Staggered blocks leave bays where they meet.
-            let shifted = unit(add_scaled(middle, along, main * rng.range(-0.22, 0.22)));
-            let dir = unit(cross(cross(shifted, along), shifted));
-            block(shifted, dir, half_length.max(0.05 * main), radius)
-        })
-        .collect();
-    for _ in 0..=rng.index(2) {
-        let away = rng.tangent(center);
-        let site = walk(center, away, reach_rad * rng.range(0.75, 0.95));
-        let radius = reach_rad * rng.range(0.18, 0.32);
-        let dir = rng.tangent(site);
-        cratons.push(block(site, dir, radius * rng.range(0.0, 1.0), radius));
-    }
-    cratons
-}
-
-/// Random draws that depend on where a continent is placed but not on its size or geology.
-fn placement_rng(layout_seed: u64, anchor: Vec3) -> Rng {
-    // Rounding keeps the same place on every platform; adding zero drops the sign of `-0.0`.
-    let place = anchor
-        .map(|c| ((c * 1.0e6).round() + 0.0).to_bits())
-        .into_iter()
-        .fold(0, |hash, bits| splitmix64(hash ^ bits));
-    Rng::new(layout_seed ^ place, streams::ADD_CONTINENT)
-}
-
 impl PlateLayout {
-    /// Adds a continent whose land reaches about `radius_rad` from `anchor` to the plate found there.
-    pub(super) fn add_continent(
-        &mut self,
-        frame: &EditFrame,
-        anchor: Vec3,
-        radius_rad: f64,
-        geology: ContinentGeology,
-    ) -> Result<(), EngineError> {
-        let index = self.fragments.len();
-        if index >= MAX_FRAGMENTS {
-            return Err(rejected("the world holds too many continents already"));
-        }
-        let plate = PlateMap::of(self).plate_at(anchor);
-        let mut rng = placement_rng(self.params.layout_seed, anchor);
-        let reach_rad = radius_rad + drowned_margin_rad(&self.params);
-        let mut added = Blueprint::new(rng.point(), reach_rad, geology, &mut rng);
-
-        for craton in &mut added.cratons {
-            craton.fragment = index;
-        }
-        let middle = frame.warp.uncoarse(fragment_center(&added.cratons, index));
-        self.fragments.push(Fragment {
-            rotation: Rotation::between(middle, anchor),
-            plate: Some(plate),
-            part: None,
-            removed: false,
-        });
-        let first = self.cratons.len();
-        self.cratons.append(&mut added.cratons);
-        self.sutures.extend(added.sutures.iter().map(|s| Suture {
-            cratons: s.cratons.map(|c| first + c),
-            ..*s
-        }));
-        self.warpings.extend(added.warpings.iter().map(|w| Warping {
-            fragment: index,
-            ..*w
-        }));
-        self.limit_motion(frame, plate);
-        Ok(())
-    }
-
     /// Removes the continent that plate `index` carries at `p`, or its only one wherever `p` is. Sea
     /// floor takes its place, and the plate stays.
     pub(super) fn remove_continent(
@@ -386,7 +229,7 @@ mod tests {
     use rayon::prelude::*;
 
     use super::super::provinces::CrustColumn;
-    use super::super::sphere::{angle, from_lat_lon_deg, lat_lon_deg};
+    use super::super::sphere::{angle, cross, from_lat_lon_deg, lat_lon_deg, walk};
     use super::super::{
         Archetype, LayoutMaps, PlateEdit, PlateInfo, Province, TectonicParams, TectonicWorld,
         crust_column,
@@ -426,10 +269,9 @@ mod tests {
     }
 
     fn add(at: &PlateInfo, radius_km: f64, geology: ContinentGeology) -> PlateEdit {
-        PlateEdit::AddContinent {
-            lat_deg: at.lat_deg,
-            lon_deg: at.lon_deg,
-            radius_km,
+        PlateEdit::PaintContinent {
+            points: vec![[at.lat_deg, at.lon_deg]],
+            width_km: 2.0 * radius_km,
             geology,
         }
     }
@@ -756,16 +598,13 @@ mod tests {
     }
 
     #[test]
-    fn the_outline_does_not_depend_on_the_geology() {
+    fn the_layout_of_blocks_does_not_depend_on_the_geology() {
         let before = layout();
         let at = ocean(&before);
         let blocks = ContinentGeology::ALL.map(|geology| {
             let layout = edited(&before, &[add(&at, RADIUS_KM, geology)]);
             let added = layout.cratons[before.cratons.len()..].to_vec();
-            added
-                .iter()
-                .map(|c| (c.spine, c.radius_rad))
-                .collect::<Vec<_>>()
+            added.iter().map(|c| c.spine).collect::<Vec<_>>()
         });
         assert!(blocks.iter().all(|b| *b == blocks[0]));
     }

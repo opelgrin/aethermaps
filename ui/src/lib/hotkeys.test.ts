@@ -47,7 +47,7 @@ describe("creative studio hotkey dispatcher", () => {
     for (const key of ["a", "c", "s", "j"]) expect(press(key, makeHandlers())).toBe(false);
     const tools = {
       addOceanPlate: vi.fn(),
-      addContinent: vi.fn(),
+      paintContinent: vi.fn(),
       splitPlate: vi.fn(),
       joinPlates: vi.fn(),
     };

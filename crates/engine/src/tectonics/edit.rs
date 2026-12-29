@@ -11,16 +11,20 @@ use crate::params::BoundedParam;
 use super::checks::MAX_PLATES;
 use super::continents::ContinentGeology;
 use super::crust::OutlineWarp;
-use super::layout::{Craton, OceanCap, Plate, PlateLayout, fragment_center};
+use super::layout::{Craton, OceanCap, Plate, PlateLayout, fragment_hold};
 use super::plates::{cm_per_yr_to_rad_per_myr, free_plate_id, velocity_cm_yr};
 use super::reshape::{SplitLine, too_many_plates};
 use super::sphere::{
     RADIUS_KM, Rotation, Vec3, add_scaled, cross, dot, from_lat_lon_deg, km_to_rad, lat_lon_deg,
     norm, north_east, unit,
 };
+use super::stroke::Stroke;
+use super::{OPEN_OCEAN_LEVEL_KM, TectonicWorld};
 
 /// Most edits accepted at once.
 const MAX_EDITS: usize = 2_048;
+/// Most points that describe one stroke; the editor sends far fewer.
+const MAX_STROKE_POINTS: usize = 1_024;
 /// Motion of an ocean plate that was just added, typical of today's ocean plates.
 const NEW_PLATE_MOTION: PlateMotion = PlateMotion {
     speed_cm_yr: 5.0,
@@ -40,7 +44,7 @@ pub struct PlateMotion {
 }
 
 /// One change to a layout. Plates are named by [`Plate::id`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlateEdit {
     /// Gives a plate a new motion.
@@ -110,14 +114,14 @@ pub enum PlateEdit {
         /// Plate that becomes part of it.
         with: u8,
     },
-    /// Adds a continent to the plate found at its center. It may touch or overlap others.
-    AddContinent {
-        /// Latitude of its center (`deg`).
-        lat_deg: f64,
-        /// Longitude of its center (`deg`).
-        lon_deg: f64,
-        /// How far its land reaches from the center on average (`km`).
-        radius_km: f64,
+    /// Paints land with one stroke. It extends the painted continent it touches first; otherwise it
+    /// becomes a continent of its own, on the plate of the land it touches or lies mostly on. The
+    /// stroke tells how much land there is and roughly where, and the coast is up to the engine.
+    PaintContinent {
+        /// Course of the stroke as `[latitude, longitude]` (`deg`); a single point for a click.
+        points: Vec<[f64; 2]>,
+        /// Width of the stroke (`km`).
+        width_km: f64,
         /// What its crust is made of.
         geology: ContinentGeology,
     },
@@ -172,8 +176,13 @@ const fn radius_bound(value: f32) -> BoundedParam {
     bound("radius_km", value, 300.0, 12_000.0)
 }
 
-const fn continent_radius_bound(value: f32) -> BoundedParam {
-    bound("continent_radius_km", value, 500.0, 4_000.0)
+const fn continent_width_bound(value: f32) -> BoundedParam {
+    bound("continent_width_km", value, 500.0, 6_000.0)
+}
+
+/// Longest stroke that paints a continent, half way around the globe.
+const fn continent_length_bound(value: f32) -> BoundedParam {
+    bound("continent_length_km", value, 0.0, 20_000.0)
 }
 
 const fn bound(name: &'static str, value: f32, min: f32, max: f32) -> BoundedParam {
@@ -188,16 +197,18 @@ const fn bound(name: &'static str, value: f32, min: f32, max: f32) -> BoundedPar
 impl PlateEdit {
     /// Adjustable values with their limits, set to those of a new ocean plate or continent.
     #[must_use]
-    pub const fn bounded_fields() -> [BoundedParam; 4] {
+    pub const fn bounded_fields() -> [BoundedParam; 5] {
         /// Reach suggested for a new ocean plate (`km`).
         const NEW_RADIUS_KM: f32 = 2_500.0;
-        /// Reach suggested for a new continent, about that of Australia (`km`).
-        const NEW_CONTINENT_RADIUS_KM: f32 = 1_500.0;
+        /// Width suggested for painting continents (`km`). A click then gives about half of
+        /// Australia.
+        const NEW_CONTINENT_WIDTH_KM: f32 = 2_200.0;
         [
             speed_bound(5.0),
             spin_bound(0.0),
             radius_bound(NEW_RADIUS_KM),
-            continent_radius_bound(NEW_CONTINENT_RADIUS_KM),
+            continent_width_bound(NEW_CONTINENT_WIDTH_KM),
+            continent_length_bound(0.0),
         ]
     }
 
@@ -222,14 +233,16 @@ impl PlateEdit {
             | Self::RemoveContinent {
                 lat_deg, lon_deg, ..
             } => finite(lat_deg + lon_deg),
-            Self::AddContinent {
-                lat_deg,
-                lon_deg,
-                radius_km,
+            Self::PaintContinent {
+                ref points,
+                width_km,
                 ..
             } => {
-                finite(lat_deg + lon_deg)?;
-                continent_radius_bound(crate::grid::to_f32(radius_km)).check()
+                if points.is_empty() || points.len() > MAX_STROKE_POINTS {
+                    return Err(rejected("a stroke has too few or too many points"));
+                }
+                finite(points.iter().flatten().sum())?;
+                continent_width_bound(crate::grid::to_f32(width_km)).check()
             }
             Self::Turn { turn_deg, .. } => finite(turn_deg),
             Self::AddOceanPlate {
@@ -257,13 +270,16 @@ impl PlateEdit {
 pub(super) struct EditFrame {
     globe: Rotation,
     pub(super) warp: OutlineWarp,
+    /// Crust thickness that floats at sea level (`km`).
+    pub(super) sea_level_crust_km: f64,
 }
 
 impl EditFrame {
-    pub(super) fn new(layout: &PlateLayout) -> Self {
+    pub(super) fn new(layout: &PlateLayout, sea_level_crust_km: f64) -> Self {
         Self {
             globe: layout.params.globe_rotation(),
             warp: OutlineWarp::of(&layout.params),
+            sea_level_crust_km,
         }
     }
 
@@ -289,10 +305,7 @@ impl EditFrame {
     /// Middle of a fragment in the assembled frame, on the finished outline.
     pub(super) fn fragment_middle(&self, layout: &PlateLayout, fragment: usize) -> Vec3 {
         layout.fragments[fragment].part.as_ref().map_or_else(
-            || {
-                self.warp
-                    .uncoarse(fragment_center(&layout.cratons, fragment))
-            },
+            || self.warp.uncoarse(fragment_hold(&layout.cratons, fragment)),
             |part| part.middle,
         )
     }
@@ -344,14 +357,32 @@ impl EditFrame {
 impl PlateLayout {
     /// The layout after `edits`, applied in order.
     pub fn edited(&self, edits: &[PlateEdit]) -> Result<Self, EngineError> {
+        self.edited_at(edits, None)
+    }
+
+    /// Like [`Self::edited`], for a caller that knows the sea level of this layout (`km` of crust).
+    /// Painted land is measured against it, and finding it takes time.
+    pub fn edited_at(
+        &self,
+        edits: &[PlateEdit],
+        sea_level_crust_km: Option<f64>,
+    ) -> Result<Self, EngineError> {
         if edits.len() > MAX_EDITS {
             return Err(rejected("too many edits at once"));
         }
-        let frame = EditFrame::new(self);
+        let paints = |edit: &PlateEdit| matches!(edit, PlateEdit::PaintContinent { .. });
+        let sea_level_crust_km = sea_level_crust_km.unwrap_or_else(|| {
+            if edits.iter().any(paints) {
+                TectonicWorld::from_layout(self.clone()).sea_level_crust_km()
+            } else {
+                OPEN_OCEAN_LEVEL_KM
+            }
+        });
+        let frame = EditFrame::new(self, sea_level_crust_km);
         let mut layout = self.clone();
         for edit in edits {
             edit.check()?;
-            layout.apply(&frame, *edit)?;
+            layout.apply(&frame, edit)?;
         }
         layout.validate()?;
         Ok(layout)
@@ -360,7 +391,7 @@ impl PlateLayout {
     /// Position and motion of every plate.
     #[must_use]
     pub fn plate_infos(&self) -> Vec<PlateInfo> {
-        let frame = EditFrame::new(self);
+        let frame = EditFrame::new(self, OPEN_OCEAN_LEVEL_KM);
         self.plates
             .iter()
             .enumerate()
@@ -396,8 +427,8 @@ impl PlateLayout {
         Ok(index)
     }
 
-    fn apply(&mut self, frame: &EditFrame, edit: PlateEdit) -> Result<(), EngineError> {
-        match edit {
+    fn apply(&mut self, frame: &EditFrame, edit: &PlateEdit) -> Result<(), EngineError> {
+        match *edit {
             PlateEdit::SetMotion { plate, motion } => {
                 let index = self.plate_index(plate)?;
                 let anchor = frame.anchor(self, index);
@@ -464,14 +495,19 @@ impl PlateLayout {
                 let [index, other] = [self.plate_index(plate)?, self.plate_index(with)?];
                 self.join_plates(frame, index, other)?;
             }
-            PlateEdit::AddContinent {
-                lat_deg,
-                lon_deg,
-                radius_km,
+            PlateEdit::PaintContinent {
+                ref points,
+                width_km,
                 geology,
             } => {
-                let anchor = frame.position(lat_deg, lon_deg);
-                self.add_continent(frame, anchor, km_to_rad(radius_km), geology)?;
+                let points: Vec<Vec3> = points
+                    .iter()
+                    .map(|&[lat_deg, lon_deg]| frame.position(lat_deg, lon_deg))
+                    .collect();
+                let stroke = Stroke::new(&points, km_to_rad(0.5 * width_km));
+                continent_length_bound(crate::grid::to_f32(stroke.length_rad() * RADIUS_KM))
+                    .check()?;
+                self.paint_continent(frame, &stroke, geology)?;
             }
             PlateEdit::RemoveContinent {
                 plate,

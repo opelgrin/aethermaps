@@ -108,11 +108,10 @@ pub(super) mod tests {
         }
     }
 
-    const fn add_land(lat_deg: f64, lon_deg: f64, radius_km: f64) -> PlateEdit {
-        PlateEdit::AddContinent {
-            lat_deg,
-            lon_deg,
-            radius_km,
+    fn add_land(lat_deg: f64, lon_deg: f64, radius_km: f64) -> PlateEdit {
+        PlateEdit::PaintContinent {
+            points: vec![[lat_deg, lon_deg]],
+            width_km: 2.0 * radius_km,
             geology: ContinentGeology::Mixed,
         }
     }
