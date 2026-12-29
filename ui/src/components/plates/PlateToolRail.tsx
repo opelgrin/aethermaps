@@ -1,9 +1,15 @@
 import { memo } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { CirclePlus, Hand, HelpCircle, LandPlot, Merge, Slice } from "lucide-react";
+import { Hand, HelpCircle } from "lucide-react";
 
 import type { PlateTool } from "../../hooks/usePlateEditor";
 import { RailButton } from "../ToolRail";
+import {
+  AddContinentIcon,
+  AddPlateIcon,
+  JoinPlatesIcon,
+  SplitPlateIcon,
+} from "../ui/PlateToolIcons";
 
 interface PlateToolRailProps {
   tool: PlateTool;
@@ -48,7 +54,7 @@ export const PlateToolRail = memo(function PlateToolRail({
           description="Click open ocean to split off a new plate there"
           onClick={() => onToggleTool("add")}
         >
-          <CirclePlus className="h-4 w-4" />
+          <AddPlateIcon className="h-4 w-4" />
         </RailButton>
         <RailButton
           testId="plate-tool-continent"
@@ -59,7 +65,7 @@ export const PlateToolRail = memo(function PlateToolRail({
           description="Pick a kind of land, then click where it goes or drag to set its size"
           onClick={() => onToggleTool("continent")}
         >
-          <LandPlot className="h-4 w-4" />
+          <AddContinentIcon className="h-4 w-4" />
         </RailButton>
         <RailButton
           testId="plate-tool-split"
@@ -70,7 +76,7 @@ export const PlateToolRail = memo(function PlateToolRail({
           description="Drag a line across a plate to break it in two, continent and all"
           onClick={() => onToggleTool("split")}
         >
-          <Slice className="h-4 w-4" />
+          <SplitPlateIcon className="h-4 w-4" />
         </RailButton>
         <RailButton
           testId="plate-tool-join"
@@ -81,7 +87,7 @@ export const PlateToolRail = memo(function PlateToolRail({
           description="Click two neighbouring plates to make them one"
           onClick={() => onToggleTool("join")}
         >
-          <Merge className="h-4 w-4" />
+          <JoinPlatesIcon className="h-4 w-4" />
         </RailButton>
         <div className="my-1 h-px w-5 bg-line" />
         <RailButton
