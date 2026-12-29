@@ -100,7 +100,7 @@ impl EditReplay {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{info, tilted_layout};
+    use super::super::tests::{info, tilted_layout, tilted_sea_level_km};
     use super::super::{ContinentGeology, PlateMotion};
     use super::*;
 
@@ -148,9 +148,11 @@ mod tests {
         ];
         for level_km in [None, Some(20.0)] {
             let mut replay = EditReplay::default();
+            // Without a given level, the replay has to find that of the layout itself.
+            let expected_level_km = level_km.unwrap_or_else(tilted_sea_level_km);
             for edits in &lists {
                 let replayed = replay.replay(&base, edits, level_km);
-                assert_eq!(replayed, base.edited_at(edits, level_km));
+                assert_eq!(replayed, base.edited_at(edits, Some(expected_level_km)));
                 assert!(replayed.is_ok());
             }
         }

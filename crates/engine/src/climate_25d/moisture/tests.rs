@@ -1,6 +1,6 @@
 //! Unit and physical-invariant tests for Stage 1.4 moisture transport and orography.
 
-use crate::climate::{NoopObserver, OrographicDownscaleParams, SimConfig};
+use crate::climate::{NoopObserver, OrographicDownscaleParams, SimClimate, SimConfig};
 use crate::climate_25d::simulate_climate;
 use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
@@ -11,6 +11,14 @@ use super::forcing::{
     split_recycling_rates,
 };
 use super::orography::{OrographicFields, downscale_orographic_precip_month_mm};
+
+/// Annual rain (`mm/yr`) as the editor shows it.
+fn annual_precip_on_edit_grid_mm(sim: &SimClimate, effective_elev_m: &Grid<f32>) -> Grid<f32> {
+    crate::compute_edit_products(sim, effective_elev_m, &PlanetParams::default())
+        .unwrap()
+        .hydrology
+        .annual_precip_mm
+}
 
 #[test]
 fn cordillera_exhibits_clear_orographic_rain_shadow_and_global_precip_in_bounds() {
@@ -40,7 +48,7 @@ fn cordillera_exhibits_clear_orographic_rain_shadow_and_global_precip_in_bounds(
     // Downscale onto edit grid and verify crisp mid-latitude westerly rain shadow across
     // the N-S cordillera spine (west flank wet >> east flank lee shadow at ~42°N).
     let edit_elev = world.effective_grid(0.0);
-    let annual_edit = sim.moisture.downscale_annual_precip_mm(&edit_elev).unwrap();
+    let annual_edit = annual_precip_on_edit_grid_mm(&sim, &edit_elev);
     assert!(
         annual_edit
             .as_slice()
@@ -222,10 +230,7 @@ fn gentle_coastal_slopes_do_not_inflate_edit_grid_precipitation() {
     .unwrap();
     let eff = world.effective_grid(0.0);
     let p_syn = sim.moisture.annual_precip_synoptic_mm();
-    let p_edit = sim
-        .moisture
-        .downscale_annual_precip_mm(&eff)
-        .unwrap()
+    let p_edit = annual_precip_on_edit_grid_mm(&sim, &eff)
         .downsample_area_weighted(90, 45)
         .unwrap();
 

@@ -57,3 +57,8 @@ similar_names = "allow"
 many_single_char_names = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+# The tests simulate whole planets, which takes minutes in unoptimised code. Debug assertions and
+# overflow checks stay on, and `cargo build` and `tauri dev` are unaffected.
+[profile.test.package.aether-engine]
+opt-level = 3

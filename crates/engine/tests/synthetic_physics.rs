@@ -9,11 +9,13 @@
 //! or adding a new physical mechanism, extend an existing world or add a new minimal procedural
 //! world following the guidelines in `docs/TESTING.md`.
 
+use std::sync::OnceLock;
+
 use aether_engine::{
-    Biome, Climate25dConfig, Grid, KoppenClass, LakeKind, NoopObserver, PlanetParams, SimConfig,
-    WorldElevation, WorldSimOptions, WorldSimulation, compute_edit_products, lat_deg_for_row,
-    lon_deg_for_col, resolve_climate_with_lakes, simulate_climate, simulate_climate_with_config,
-    simulate_world,
+    Biome, Climate25dConfig, Grid, KoppenClass, LakeKind, NoopObserver, PlanetParams, SimClimate,
+    SimConfig, WorldElevation, WorldSimOptions, WorldSimulation, compute_edit_products,
+    lat_deg_for_row, lon_deg_for_col, resolve_climate_with_lakes, simulate_climate,
+    simulate_climate_with_config, simulate_world,
 };
 
 fn build_aqua_planet(w: usize, h: usize) -> WorldElevation {
@@ -48,6 +50,20 @@ fn build_flat_slab_continent(w: usize, h: usize) -> WorldElevation {
 /// Flat equatorial slab continent (`30°S..30°N`).
 fn build_equatorial_slab_continent(w: usize, h: usize) -> WorldElevation {
     build_slab_continent(w, h, -30.0..=30.0)
+}
+
+/// Default-parameter climates of the equatorial slab on the default `180x90` and quality `360x180`
+/// sim grids, simulated once for all tests: together they cost more than most of this suite.
+fn equatorial_slab_climates() -> &'static [SimClimate; 2] {
+    static CLIMATES: OnceLock<[SimClimate; 2]> = OnceLock::new();
+    CLIMATES.get_or_init(|| {
+        let world = build_equatorial_slab_continent(360, 180);
+        [(180, 90), (360, 180)].map(|(w, h)| {
+            let config = SimConfig::new(w, h);
+            simulate_climate(&world, &PlanetParams::default(), &config, &mut NoopObserver)
+                .expect("equatorial slab simulates")
+        })
+    })
 }
 
 /// Flat `200 m` continent (`15°N..60°N`, `-50°..+50°` lon) bisected by a `3200 m` N–S Gaussian ridge.
@@ -284,34 +300,6 @@ fn flat_slab_continent_exhibits_coastal_interior_and_monsoon_regimes() {
     );
 }
 
-#[test]
-fn single_ridge_continent_produces_crisp_westerly_rain_shadow() {
-    let world = build_single_ridge_continent(256, 128);
-    let sim = simulate_climate(
-        &world,
-        &PlanetParams::default(),
-        &SimConfig::new(90, 45),
-        &mut NoopObserver,
-    )
-    .unwrap();
-    let eff = world.effective_grid(0.0);
-    let ann_edit = sim.moisture.downscale_annual_precip_mm(&eff).unwrap();
-    assert!(
-        ann_edit
-            .as_slice()
-            .iter()
-            .all(|&p| p.is_finite() && p >= 0.0)
-    );
-
-    // At 45°N under westerlies, the western windward flank must be substantially wetter than the eastern lee.
-    let windward = f64::from(ann_edit.sample_bilinear(45.0, -4.0));
-    let leeward = f64::from(ann_edit.sample_bilinear(45.0, 6.0));
-    assert!(
-        windward > leeward * 1.4,
-        "expected crisp rain shadow across single N-S ridge at 45°N: windward={windward:.0}, leeward={leeward:.0}"
-    );
-}
-
 /// Downscaling only moves rain within a mountain region: windward gains are paid for in the lee, at
 /// any sim resolution, and the rain shadow survives.
 #[test]
@@ -327,7 +315,11 @@ fn single_ridge_redistributes_rain_without_adding_any() {
         )
         .unwrap();
         let synoptic = sim.moisture.annual_precip_synoptic_mm();
-        let edit = sim.moisture.downscale_annual_precip_mm(&eff).unwrap();
+        let edit = compute_edit_products(&sim, &eff, &PlanetParams::default())
+            .unwrap()
+            .hydrology
+            .annual_precip_mm;
+        assert!(edit.as_slice().iter().all(|&p| p.is_finite() && p >= 0.0));
 
         // Mean land rain (mm/yr) between two longitudes in the westerlies, before and after
         // downscaling.
@@ -724,14 +716,8 @@ struct EquatorialWinds {
     sfc_ocean: f64,
 }
 
-fn simulate_equatorial_winds(
-    world: &WorldElevation,
-    params: &PlanetParams,
-    sim_cfg: &SimConfig,
-) -> EquatorialWinds {
-    let sim =
-        simulate_climate(world, params, sim_cfg, &mut NoopObserver).expect("valid sim inputs");
-    assert!(sim.is_valid(), "invalid climate for {params:?}");
+fn equatorial_winds(sim: &SimClimate) -> EquatorialWinds {
+    assert!(sim.is_valid(), "invalid climate for {:?}", sim.meta);
     let surface = |want_ocean| {
         equatorial_band_wind_mps(
             &sim.atmosphere.wind_u_monthly_mps,
@@ -754,16 +740,15 @@ fn simulate_equatorial_winds(
 
 #[test]
 fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_wind() {
-    let world = build_equatorial_slab_continent(360, 180);
-
     // Holds across both default (180x90) and quality (360x180) simulation grids.
     let mut sfc_land_by_res = Vec::new();
-    for (w, h) in [(180, 90), (360, 180)] {
+    for sim in equatorial_slab_climates() {
+        let (w, h) = (sim.meta.sim_width, sim.meta.sim_height);
         let EquatorialWinds {
             sfc_land,
             trop_land,
             sfc_ocean,
-        } = simulate_equatorial_winds(&world, &PlanetParams::default(), &SimConfig::new(w, h));
+        } = equatorial_winds(sim);
         assert!(
             sfc_land <= trop_land + 0.05,
             "{w}x{h}: surface equatorial land wind ({sfc_land:.2} m/s) exceeds transport wind ({trop_land:.2} m/s)"
@@ -805,11 +790,13 @@ fn flat_equatorial_continent_surface_wind_is_calm_and_no_faster_than_transport_w
             ..PlanetParams::default()
         },
     ] {
+        let config = SimConfig::new(90, 45);
+        let sim = simulate_climate(&small_world, &params, &config, &mut NoopObserver).unwrap();
         let EquatorialWinds {
             sfc_land,
             trop_land,
             ..
-        } = simulate_equatorial_winds(&small_world, &params, &SimConfig::new(90, 45));
+        } = equatorial_winds(&sim);
         assert!(
             sfc_land <= trop_land + 0.25 && sfc_land < 6.5,
             "extreme params {params:?}: sfc_land={sfc_land:.2} m/s, trop_land={trop_land:.2} m/s"
@@ -841,30 +828,27 @@ fn tropical_convective_drag_spares_midlatitude_summers_and_high_plateaus() {
     let mut no_conv_cfg = default_cfg;
     no_conv_cfg.atmosphere.convective_drag_inv_s = 0.0;
 
-    let land_band_speed_jul = |sim: &aether_engine::SimClimate,
-                               lat_lo: f64,
-                               lat_hi: f64,
-                               min_elev: f32,
-                               max_elev: f32| {
-        let u = &sim.atmosphere.wind_u_monthly_mps[6];
-        let v = &sim.atmosphere.wind_v_monthly_mps[6];
-        let (mut sum, mut count) = (0.0_f64, 0.0_f64);
-        for y in 0..u.height() {
-            let lat = u.lat_deg(y);
-            if !(lat_lo..=lat_hi).contains(&lat) {
-                continue;
-            }
-            for x in 0..u.width() {
-                let elev = *sim.sim_elevation_m.get(x, y);
-                if *sim.ocean_mask.get(x, y) == 0 && elev >= min_elev && elev <= max_elev {
-                    sum += f64::from(*u.get(x, y)).hypot(f64::from(*v.get(x, y)));
-                    count += 1.0;
+    let land_band_speed_jul =
+        |sim: &SimClimate, lat_lo: f64, lat_hi: f64, min_elev: f32, max_elev: f32| {
+            let u = &sim.atmosphere.wind_u_monthly_mps[6];
+            let v = &sim.atmosphere.wind_v_monthly_mps[6];
+            let (mut sum, mut count) = (0.0_f64, 0.0_f64);
+            for y in 0..u.height() {
+                let lat = u.lat_deg(y);
+                if !(lat_lo..=lat_hi).contains(&lat) {
+                    continue;
+                }
+                for x in 0..u.width() {
+                    let elev = *sim.sim_elevation_m.get(x, y);
+                    if *sim.ocean_mask.get(x, y) == 0 && elev >= min_elev && elev <= max_elev {
+                        sum += f64::from(*u.get(x, y)).hypot(f64::from(*v.get(x, y)));
+                        count += 1.0;
+                    }
                 }
             }
-        }
-        assert!(count > 0.0, "empty test band [{lat_lo}, {lat_hi}]");
-        sum / count
-    };
+            assert!(count > 0.0, "empty test band [{lat_lo}, {lat_hi}]");
+            sum / count
+        };
 
     // Mid-latitude summer winds (35°..65°N) and 4000 m plateaus must be untouched at both 23.44° and 35° tilt.
     for tilt in [23.44_f32, 35.0_f32] {
@@ -945,7 +929,7 @@ fn polar_cap_continent_retains_lasting_cold_high_without_deep_summer_cyclone() {
 
 /// Area-weighted `(annual_mean_c, annual_swing_c)` of sea-level temperature over land within
 /// `|lat| <= max_abs_lat_deg`.
-fn equatorial_land_temp_stats(sim: &aether_engine::SimClimate, max_abs_lat_deg: f64) -> (f64, f64) {
+fn equatorial_land_temp_stats(sim: &SimClimate, max_abs_lat_deg: f64) -> (f64, f64) {
     let months = &sim.temperature.sealevel_temp_monthly_c;
     let g0 = &months[0];
     let (mut mean_sum, mut swing_sum, mut w_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -979,7 +963,6 @@ fn equatorial_land_temp_stats(sim: &aether_engine::SimClimate, max_abs_lat_deg: 
 
 #[test]
 fn equatorial_land_temp_swing_shrinks_across_tilts_and_resolutions() {
-    let world = build_equatorial_slab_continent(360, 180);
     let default_cfg = Climate25dConfig::default();
     let mut dry_cfg = default_cfg;
     dry_cfg.temperature.surface_heat_sensitivity_w_m2_k = 0.0;
@@ -1030,22 +1013,9 @@ fn equatorial_land_temp_swing_shrinks_across_tilts_and_resolutions() {
     }
 
     // Resolution consistency between 180x90 (default) and 360x180 (quality).
-    let sim_180 = simulate_climate(
-        &world,
-        &PlanetParams::default(),
-        &SimConfig::new(180, 90),
-        &mut NoopObserver,
-    )
-    .unwrap();
-    let sim_360 = simulate_climate(
-        &world,
-        &PlanetParams::default(),
-        &SimConfig::new(360, 180),
-        &mut NoopObserver,
-    )
-    .unwrap();
-    let (mean_180, swing_180) = equatorial_land_temp_stats(&sim_180, 4.0);
-    let (mean_360, swing_360) = equatorial_land_temp_stats(&sim_360, 4.0);
+    let [sim_180, sim_360] = equatorial_slab_climates();
+    let (mean_180, swing_180) = equatorial_land_temp_stats(sim_180, 4.0);
+    let (mean_360, swing_360) = equatorial_land_temp_stats(sim_360, 4.0);
     assert!(
         (mean_180 - mean_360).abs() < 0.5 && (swing_180 - swing_360).abs() < 0.5,
         "equatorial temperature drifted across resolutions: 180x90=({mean_180:.2}, {swing_180:.2}), 360x180=({mean_360:.2}, {swing_360:.2})"

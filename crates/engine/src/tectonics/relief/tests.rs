@@ -1,6 +1,7 @@
 //! Invariants of finished terrain: gravity limits height, and every resolution shows one world.
 
 use super::super::blank::tests::world_from_scratch;
+use super::super::tests::default_world;
 use super::super::{Archetype, PlateEdit, PlateLayout, TectonicParams};
 use super::*;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
@@ -26,7 +27,7 @@ fn ocean_share(map: &Grid<f32>) -> f64 {
 fn spread_range(height_m: f64) -> (f64, usize) {
     const H: usize = 128;
     const RANGE_CELLS: usize = 4;
-    let world = TectonicWorld::generate(&Archetype::Dispersed.params()).expect("valid parameters");
+    let world = default_world(Archetype::Dispersed);
     let idle = CrustSample {
         growing_km: 0.0,
         ..world.sample([1.0, 0.0, 0.0], 0.1)
@@ -116,7 +117,7 @@ fn only_small_hollows_silt_up() {
 fn rivers_drain_to_the_shores_of_the_finished_map() {
     const H: usize = 128;
     let gaps_m = Archetype::ALL.map(|archetype| {
-        let world = TectonicWorld::generate(&archetype.params()).expect("valid parameters");
+        let world = default_world(archetype);
         let samples = world.sample_grid(2 * H, H);
         let base = world.elevation_grid(&samples, 2 * H, H).expect("valid");
         let surface = world
@@ -181,7 +182,7 @@ fn finer_terrain_averages_to_the_coarse_map_and_adds_detail() {
 #[test]
 fn detail_returns_only_where_the_history_left_relief() {
     const H: usize = 128;
-    let world = TectonicWorld::generate(&Archetype::EarthLike.params()).expect("valid parameters");
+    let world = default_world(Archetype::EarthLike);
     let crust = |h: usize| {
         let samples = world.sample_grid(2 * h, h);
         world.elevation_grid(&samples, 2 * h, h).expect("valid")
@@ -292,7 +293,7 @@ impl WorldBuildObserver for Watcher {
 
 #[test]
 fn builds_report_steady_progress_and_stop_when_cancelled() {
-    let world = TectonicWorld::generate(&Archetype::Oceanic.params()).expect("valid parameters");
+    let world = default_world(Archetype::Oceanic);
     let build = |limit| {
         let mut watcher = Watcher {
             limit,
