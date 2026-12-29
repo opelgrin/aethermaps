@@ -126,6 +126,8 @@ export const ToolRail = memo(function ToolRail({
           </RailButton>
         )}
 
+        {onEditPlates && <div className="my-1 h-px w-5 bg-line" />}
+
         <RailButton
           testId="toggle-layers-btn"
           active={layersPopoverOpen}
