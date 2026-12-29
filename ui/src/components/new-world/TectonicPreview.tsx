@@ -13,7 +13,7 @@ type View = "land" | ClassView;
 
 const VIEWS: readonly { id: View; label: string }[] = [
   { id: "land", label: "Land & sea" },
-  { id: "provinces", label: "Provinces" },
+  { id: "provinces", label: "Geology" },
   { id: "plates", label: "Plates" },
 ];
 
