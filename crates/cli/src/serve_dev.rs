@@ -13,10 +13,11 @@ use std::thread;
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
-    ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId, LayoutPreviewRequest,
-    NewWorldSpec, NoopObserver, PlanetParams, PlateEditRequest, PlatePreviewRequest, SimConfig,
-    SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark, WorldSession, WorldState,
-    generate_layout_preview_wire, generate_terrain_preview_wire, sanitize_filename,
+    ErrorPayload, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
+    LayoutPreviewRequest, NewWorldSpec, NoopObserver, PlanetParams, PlateEditRequest,
+    PlatePreviewRequest, SimConfig, SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark,
+    WorldSession, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
+    sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -94,6 +95,16 @@ struct ErrorBody {
     edit_index: Option<usize>,
 }
 
+impl From<ErrorPayload> for ErrorBody {
+    fn from(payload: ErrorPayload) -> Self {
+        Self {
+            error: payload.message,
+            code: payload.code,
+            edit_index: payload.edit_index,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ParamsRequest {
     params: PlanetParams,
@@ -123,10 +134,7 @@ enum StreamLine<P, R> {
         #[serde(flatten)]
         result: BTreeMap<&'static str, R>,
     },
-    Error {
-        code: &'static str,
-        error: String,
-    },
+    Error(ErrorBody),
 }
 
 /// Handler failure mapped onto an HTTP status + JSON `{error, code}` body.
@@ -449,10 +457,7 @@ fn stream_run<P: Serialize, R: Serialize>(
         Ok(result) => StreamLine::<P, R>::Complete {
             result: BTreeMap::from([(result_name, result)]),
         },
-        Err(err) => StreamLine::Error {
-            code: err.code(),
-            error: err.to_string(),
-        },
+        Err(err) => StreamLine::Error(ErrorPayload::from(err).into()),
     };
     let _ = write_stream_line(&mut writer, &last);
     let _ = write_stream_end(&mut writer);
@@ -700,22 +705,13 @@ const fn engine_error_status(err: &EngineError) -> u16 {
 }
 
 fn error_response(err: &HttpError) -> ResponseBox {
-    let (status, code, error) = match err {
-        HttpError::BadRequest(msg) => (400, CODE_BAD_REQUEST, msg.clone()),
-        HttpError::NotFound(msg) => (404, CODE_NOT_FOUND, msg.clone()),
-        HttpError::Internal(msg) => (500, CODE_INTERNAL, msg.clone()),
-        HttpError::Engine(err) => (engine_error_status(err), err.code(), err.to_string()),
+    let (status, payload) = match err {
+        HttpError::BadRequest(msg) => (400, ErrorPayload::new(CODE_BAD_REQUEST, msg)),
+        HttpError::NotFound(msg) => (404, ErrorPayload::new(CODE_NOT_FOUND, msg)),
+        HttpError::Internal(msg) => (500, ErrorPayload::new(CODE_INTERNAL, msg)),
+        HttpError::Engine(err) => (engine_error_status(err), err.into()),
     };
-    let edit_index = match err {
-        HttpError::Engine(err) => err.edit_index(),
-        _ => None,
-    };
-    let body = ErrorBody {
-        error,
-        code,
-        edit_index,
-    };
-    json_response(status, &body)
+    json_response(status, &ErrorBody::from(payload))
 }
 
 const CORS_HEADERS: [(&str, &str); 4] = [
@@ -916,13 +912,13 @@ mod tests {
     #[test]
     fn stream_error_line_carries_code() {
         let mut wire = FlushRecorder::default();
-        let err = EngineError::Cancelled;
+        let err = EngineError::RejectedEdit {
+            index: 2,
+            source: Box::new(EngineError::Cancelled),
+        };
         write_stream_line(
             &mut wire,
-            &StreamLine::<(), ()>::Error {
-                code: err.code(),
-                error: err.to_string(),
-            },
+            &StreamLine::<(), ()>::Error(ErrorPayload::from(err).into()),
         )
         .expect("write");
         let raw = chunk_body(&wire.flushed[0]);
@@ -930,5 +926,6 @@ mod tests {
         assert_eq!(line["type"], "error");
         assert_eq!(line["code"], "cancelled");
         assert_eq!(line["error"], "simulation cancelled");
+        assert_eq!(line["edit_index"], 2);
     }
 }
