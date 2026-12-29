@@ -6,11 +6,14 @@ import { useUnitSystem } from "../../hooks/useUnitSystem";
 import type { PlateTool } from "../../hooks/usePlateEditor";
 import { CONTINENT_GEOLOGIES } from "../../lib/engine.generated";
 import { formatDistanceKm } from "../../lib/units";
+import { PutDownToolButton } from "../ui/PutDownToolButton";
 import { StudioSlider } from "../ui/StudioSlider";
 import { PlateSwatch } from "./PlateSwatch";
 
 interface PlateOptionsBarProps {
   selected: PlateInfo | null;
+  /** Whether a boundary is selected instead of a plate. */
+  hasBoundary: boolean;
   tool: PlateTool;
   /** Kind of land to paint, and the width of the stroke. */
   geology: ContinentGeology;
@@ -26,6 +29,7 @@ interface PlateOptionsBarProps {
   onKeepOceanShare: (keep: boolean) => void;
   onGeology: (geology: ContinentGeology) => void;
   onWidth: (widthKm: number) => void;
+  onPutDownTool: () => void;
   onCancel: () => void;
   onBuild: () => void;
 }
@@ -81,7 +85,7 @@ function ContinentControls({
         value={widthKm}
         {...PLATE_EDIT_BOUNDS.continent_width_km}
         valueText={formatDistanceKm(widthKm, units)}
-        trackWidthClass="w-14 xl:w-20"
+        trackWidthClass="w-10 @3xl:w-20"
         valueWidthClass="w-14"
         onChange={onWidth}
       />
@@ -95,6 +99,7 @@ function ContinentControls({
  */
 export const PlateOptionsBar = memo(function PlateOptionsBar({
   selected,
+  hasBoundary,
   tool,
   geology,
   widthKm,
@@ -106,6 +111,7 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
   onKeepOceanShare,
   onGeology,
   onWidth,
+  onPutDownTool,
   onCancel,
   onBuild,
 }: PlateOptionsBarProps) {
@@ -115,8 +121,8 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
       data-testid="plate-options-bar"
       className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-xs whitespace-nowrap shadow-atlas backdrop-blur-md"
     >
-      <div className="flex items-center gap-2.5 empty:hidden">
-        {tool === "select" && selected ? null : tool === "continent" ? (
+      <div className="flex items-center gap-2 empty:hidden @3xl:gap-2.5">
+        {tool === "select" && (selected || hasBoundary) ? null : tool === "continent" ? (
           <ContinentControls
             geology={geology}
             widthKm={widthKm}
@@ -136,9 +142,10 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
             )}
           </span>
         )}
+        {tool !== "select" && <PutDownToolButton onClick={onPutDownTool} />}
       </div>
       {/* Drops to a second row in narrow windows, so that the way out is always in sight. */}
-      <div className="flex items-center gap-2.5">
+      <div className="flex items-center gap-2 @3xl:gap-2.5">
         <span data-testid="plate-ocean-share" className="font-mono text-[11px] text-ink">
           {oceanFraction === null ? "…" : `Ocean ${percent(oceanFraction)}`}
         </span>

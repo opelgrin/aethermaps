@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Plates in Project Files:** `.aether` files now keep the plates a world was built from. Projects saved by earlier versions still open, but their plates cannot be edited.
 
 ### Changed
+- **Consistent Tool Controls:** The brush bar now shows the full width of a brush, like the continent brush, instead of its radius; brushes themselves work as before. Pressing the key of a brush again, or clicking its button again, puts it down. In tight windows the bar gets more compact or wraps instead of hiding controls.
 - **Volcanic Islands:** Each volcano of an island arc now depends only on its own stretch of boundary, so that editing one plate leaves the islands of all others alone. The same seed gives slightly different islands than in v0.5.0.
 
 ### Fixed

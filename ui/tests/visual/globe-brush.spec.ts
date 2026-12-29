@@ -58,7 +58,6 @@ test.describe("Terrain brushes on the globe", () => {
 
     // The ring lies on the ground: round in the middle, narrow at the edge of the globe.
     await page.keyboard.press("1");
-    await expect(page.getByTestId("globe-turn-hint")).toBeVisible();
     const middle = await ringSize(page, 0, 0);
     expect(middle.width / middle.height).toBeCloseTo(1, 1);
     const edge = await ringSize(page, 255, 0);

@@ -67,12 +67,24 @@ async function expectOneRow(page: Page) {
   expect(bar?.height).toBeLessThan(45);
 }
 
+/** Resizes the window, and waits until the map and its handles are in their new place. */
+async function resizeWindow(page: Page, size: { width: number; height: number }) {
+  await page.setViewportSize(size);
+  await page.waitForFunction((width) => window.innerWidth === width, size.width);
+  await page.evaluate(
+    () =>
+      new Promise<void>((done) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => done()));
+      }),
+  );
+}
+
 /** Runs `check` in the smallest window the app allows. */
 async function inSmallWindow(page: Page, check: () => Promise<void>) {
   const size = page.viewportSize();
-  await page.setViewportSize({ width: 1024, height: 680 });
+  await resizeWindow(page, { width: 1024, height: 680 });
   await check();
-  if (size) await page.setViewportSize(size);
+  if (size) await resizeWindow(page, size);
 }
 
 test.describe("Edit plates", () => {
@@ -311,8 +323,9 @@ test.describe("Edit plates", () => {
     await page.waitForTimeout(500);
     await shot(page, "26_continent_globe_two");
     await page.keyboard.press("g");
-    await page.keyboard.press("c");
+    await page.getByTestId("put-down-tool-btn").click();
     await expect(page.getByRole("slider", { name: "Width" })).toHaveCount(0);
+    await expect(page.getByTestId("build-terrain-btn")).toBeEnabled();
 
     // The terrain grows from what was placed.
     await page.getByTestId("build-terrain-btn").click();
@@ -472,6 +485,7 @@ test.describe("Edit plates", () => {
       await page.mouse.click(box.x + box.width * x, box.y + box.height * 0.8);
     }
     await expect(details).toBeVisible();
+    await expect(page.getByTestId("plate-tool-hint")).toHaveCount(0);
     await shot(page, "08_boundary_light");
     await page.keyboard.press("g");
     await expect(details).toBeVisible();

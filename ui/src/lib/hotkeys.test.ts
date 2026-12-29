@@ -57,6 +57,19 @@ describe("creative studio hotkey dispatcher", () => {
     for (const tool of Object.values(tools)) expect(tool).toHaveBeenCalledTimes(1);
   });
 
+  it("takes a tool up once while its key is held, but keeps resizing", () => {
+    const h = makeHandlers();
+    const hold = (key: string) => {
+      for (const repeat of [false, true, true]) {
+        expect(dispatchHotkey(new KeyboardEvent("keydown", { key, repeat }), h)).toBe(true);
+      }
+    };
+    hold("1");
+    expect(h.selectTool).toHaveBeenCalledTimes(1);
+    hold("]");
+    expect(h.adjustBrushRadius).toHaveBeenCalledTimes(3);
+  });
+
   it("routes tool selection, brush resizing, Zen mode, and 2D/3D toggle", () => {
     const h = makeHandlers();
 

@@ -40,6 +40,7 @@ import { UnitSystemContext, useUnitSystemState } from "./hooks/useUnitSystem";
 import { useUnsavedChangesWarning } from "./hooks/useUnsavedChangesWarning";
 import { useWorldSession } from "./hooks/useWorldSession";
 import {
+  BRUSH_RADIUS_KM,
   DEFAULT_BRUSH_SETTINGS,
   dispatchHotkey,
   forwardMenuEditToTextField,
@@ -239,10 +240,14 @@ export function App() {
     [plateEditsBlock, saveProjectInSession],
   );
 
+  /** Takes up a tool, or puts it down if it is already in hand. */
   const selectTool = useCallback((tool: ActiveTool) => {
-    setActiveTool(tool);
+    setActiveTool((current) => (current === tool ? "inspect" : tool));
     if (tool !== "inspect") setLastBrush(tool);
   }, []);
+
+  const putDownBrush = useCallback(() => setActiveTool("inspect"), []);
+  const putDownPlateTool = useCallback(() => togglePlateTool("select"), [togglePlateTool]);
 
   const handleSelectMonthStopped = useCallback(
     (month: number | null) => {
@@ -383,7 +388,10 @@ export function App() {
           }
           setBrushSettings((prev) => ({
             ...prev,
-            radiusKm: Math.max(40, Math.min(1800, Math.round((prev.radiusKm * scale) / 10) * 10)),
+            radiusKm: Math.max(
+              BRUSH_RADIUS_KM.min,
+              Math.min(BRUSH_RADIUS_KM.max, Math.round((prev.radiusKm * scale) / 10) * 10),
+            ),
           }));
         },
         toggleZenMode: onTerrain(toggleZenMode),
@@ -798,7 +806,7 @@ export function App() {
               left: `${layout.hudInsetLeftPx + (erosionPopoverOpen ? 296 : 0)}px`,
               right: `${topInsetRightPx}px`,
             }}
-            className={`pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
+            className={`@container pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
               layout.resizing ? "" : "transition-[left,right] duration-150"
             }`}
           >
@@ -807,8 +815,7 @@ export function App() {
                 brushKind={activeTool}
                 settings={brushSettings}
                 onChange={setBrushSettings}
-                viewMode={viewMode}
-                onExitBrush={() => setActiveTool("inspect")}
+                onExitBrush={putDownBrush}
               />
             )}
             {editingPlates &&
@@ -825,6 +832,7 @@ export function App() {
                   tool={plateTool}
                   geology={plates.geology}
                   widthKm={strokeWidthKm}
+                  hasBoundary={plates.boundary !== null}
                   isBlank={plates.isBlank}
                   oceanFraction={plates.preview?.ocean_fraction ?? null}
                   originalOceanFraction={plates.preview?.original_ocean_fraction ?? null}
@@ -833,6 +841,7 @@ export function App() {
                   onKeepOceanShare={plates.setKeepOceanShare}
                   onGeology={plates.setGeology}
                   onWidth={setStrokeWidthKm}
+                  onPutDownTool={putDownPlateTool}
                   onCancel={cancelPlates}
                   onBuild={requestBuildPlates}
                 />

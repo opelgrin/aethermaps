@@ -14,6 +14,9 @@ export interface BrushSettings {
   erosionMode: ErosionBrushMode;
 }
 
+/** Limits of the brush radius (`km`). The user sees and sets its width. */
+export const BRUSH_RADIUS_KM = { min: 40, max: 1800 } as const;
+
 export const DEFAULT_BRUSH_SETTINGS: BrushSettings = {
   radiusKm: 350,
   strength: 0.45,
@@ -37,7 +40,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
   { keys: "T", label: "Edit plates (worlds built from plates and blank oceans)", category: "Tools" },
   { keys: "A / C / S / J", label: "Add a plate, paint a continent, split or join plates while editing plates", category: "Tools" },
-  { keys: "[ / ]", label: "Decrease / Increase brush size", category: "Tools" },
+  { keys: "[ / ]", label: "Decrease / Increase brush width", category: "Tools" },
   { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
   { keys: "L / I", label: "Toggle Layers popover / Inspector & Planet panel", category: "Navigation & Panels" },
@@ -64,7 +67,7 @@ export const BRUSH_TOOL_ORDER: readonly {
     label: "Raise Terrain",
     shortLabel: "Raise",
     hotkey: "1",
-    description: "Elevate land or seabed smoothly inside brush radius",
+    description: "Elevate land or seabed smoothly inside the brush",
   },
   {
     kind: "lower",
@@ -232,6 +235,9 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     handlers.toggleShortcutsHelp();
     return true;
   }
+
+  // These take something up or put it down again, which must not flicker while a key is held.
+  if (event.repeat && /^[1-7abcegijlstv]$/.test(lower)) return true;
 
   switch (lower) {
     case "v":
