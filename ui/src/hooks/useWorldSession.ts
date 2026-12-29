@@ -1218,3 +1218,5 @@ export function useWorldSession({
     updateSimGrid,
   };
 }
+
+export type WorldSession = ReturnType<typeof useWorldSession>;
