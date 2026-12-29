@@ -17,11 +17,12 @@ interface PlateOptionsBarProps {
   /** Kind of continent to add, and the outline being drawn for it. */
   geology: ContinentGeology;
   ring: ContinentRing | null;
-  /** Whether the selected plate may lose a continent: a world keeps at least one. */
-  canRemoveContinent: boolean;
+  /** Whether the world is a single plate of ocean floor, which cannot be removed. */
+  isBlank: boolean;
   /** Share of the surface under water; `null` until the first preview arrives. */
   oceanFraction: number | null;
-  originalOceanFraction: number;
+  /** Share the world started with; `null` if it had no land, so that there is none to keep. */
+  originalOceanFraction: number | null;
   keepOceanShare: boolean;
   changeCount: number;
   onKeepOceanShare: (keep: boolean) => void;
@@ -48,18 +49,21 @@ const TOOL_HINTS: Record<PlateTool, string> = {
   remove_continent: "Click the continent to remove",
 };
 
+/** Where to start in a world without plates or land. */
+const BLANK_HINT = "Split this ocean (S), or add plates (A) and continents (C)";
+
 const TURN_STEP_DEG = 10;
 const ICON_BUTTON =
   "rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink";
 
 function PlateControls({
   plate,
-  canRemoveContinent,
+  isBlank,
   onRemoveContinent,
   onEdit,
 }: {
   plate: PlateInfo;
-  canRemoveContinent: boolean;
+  isBlank: boolean;
   onRemoveContinent: () => void;
   onEdit: (edit: PlateEdit, gesture: string) => void;
 }) {
@@ -125,15 +129,10 @@ function PlateControls({
           <button
             type="button"
             data-testid="remove-continent-btn"
-            disabled={!canRemoveContinent}
-            title={
-              canRemoveContinent
-                ? `Remove ${continents > 1 ? "one of these continents" : "this continent"}; ocean floor takes its place`
-                : "A world needs at least one continent"
-            }
+            title={`Remove ${continents > 1 ? "one of these continents" : "this continent"}; ocean floor takes its place`}
             aria-label="Remove continent"
             onClick={onRemoveContinent}
-            className={`${ICON_BUTTON} ml-1 disabled:cursor-not-allowed disabled:opacity-40`}
+            className={`${ICON_BUTTON} ml-1`}
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -157,10 +156,15 @@ function PlateControls({
           <button
             type="button"
             data-testid="remove-plate-btn"
-            title={`Remove ${plateName(id)}; its neighbours take over the ocean floor`}
+            disabled={isBlank}
+            title={
+              isBlank
+                ? "A world needs at least one plate"
+                : `Remove ${plateName(id)}; its neighbours take over the ocean floor`
+            }
             aria-label={`Remove ${plateName(id)}`}
             onClick={() => onEdit({ kind: "remove_ocean_plate", plate: id }, newGesture())}
-            className={ICON_BUTTON}
+            className={`${ICON_BUTTON} disabled:cursor-not-allowed disabled:opacity-40`}
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -219,7 +223,7 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
   tool,
   geology,
   ring,
-  canRemoveContinent,
+  isBlank,
   oceanFraction,
   originalOceanFraction,
   keepOceanShare,
@@ -242,7 +246,7 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
           <PlateControls
             key={selected.id}
             plate={selected}
-            canRemoveContinent={canRemoveContinent}
+            isBlank={isBlank}
             onRemoveContinent={onRemoveContinent}
             onEdit={onEdit}
           />
@@ -254,6 +258,8 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
               <>
                 Click a neighbour to join it with <PlateSwatch id={selected.id} />
               </>
+            ) : tool === "select" && isBlank ? (
+              BLANK_HINT
             ) : (
               TOOL_HINTS[tool]
             )}
@@ -265,19 +271,21 @@ export const PlateOptionsBar = memo(function PlateOptionsBar({
         <span data-testid="plate-ocean-share" className="font-mono text-[11px] text-ink">
           {oceanFraction === null ? "…" : `Ocean ${percent(oceanFraction)}`}
         </span>
-        <label
-          title="Raise or lower the sea so that the ocean always covers the share the world started with"
-          className="flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted hover:text-ink"
-        >
-          <input
-            type="checkbox"
-            data-testid="keep-ocean-toggle"
-            checked={keepOceanShare}
-            onChange={(e) => onKeepOceanShare(e.target.checked)}
-            className="accent-verdigris"
-          />
-          Keep {percent(originalOceanFraction)}
-        </label>
+        {originalOceanFraction !== null && (
+          <label
+            title="Raise or lower the sea so that the ocean always covers the share the world started with"
+            className="flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted hover:text-ink"
+          >
+            <input
+              type="checkbox"
+              data-testid="keep-ocean-toggle"
+              checked={keepOceanShare}
+              onChange={(e) => onKeepOceanShare(e.target.checked)}
+              className="accent-verdigris"
+            />
+            Keep {percent(originalOceanFraction)}
+          </label>
+        )}
         <div className="h-3.5 w-px bg-line" />
         <button
           type="button"

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { LatLon } from "../lib/globe";
 import { courseTo } from "../lib/globe";
-import { fromScreen, surfaceRing, toScreen, type MapView } from "./mapView";
+import { fromScreen, surfacePath, surfaceRing, toScreen, type MapView } from "./mapView";
 import { DEFAULT_CAMERA_2D } from "./types";
 
 const FLAT: MapView = {
@@ -38,6 +38,17 @@ describe("fromScreen", () => {
 
   it("finds no ground beside the globe", () => {
     expect(fromScreen(GLOBE, { x: 5, y: 5 })).toBeNull();
+  });
+});
+
+describe("surfacePath", () => {
+  it("comes back in on the other side of the map", () => {
+    const points = [150, 170, -170, -150].map((lon) => ({ lat: 0, lon }));
+    const xs = [...surfacePath(FLAT, { points, middle: 1 }).matchAll(/[ML](\S+)/g)].map((m) => Number(m[1]));
+    for (const point of points) {
+      const at = toScreen(FLAT, point)?.x ?? NaN;
+      expect(Math.min(...xs.map((x) => Math.abs(x - at)))).toBeLessThan(0.1);
+    }
   });
 });
 

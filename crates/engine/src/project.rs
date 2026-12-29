@@ -5,7 +5,7 @@
 //!   [`PlanetParams`], and saved [`ViewportBookmark`]s.
 //! - `elevation.f32.zst`: Zstandard-compressed row-major little-endian `f32` sculpted elevation
 //!   heightfield (`m`, `y = 0` North `+90°`, `x = 0` West `-180°`).
-//! - `plates.json`, only for worlds built from plates: their [`PlateLayout`] and whether the terrain
+//! - `plates.json`, only for worlds with plates: their [`PlateLayout`] and whether the terrain
 //!   was changed since it was built from them. Versions that do not know this entry skip it.
 //!
 //! Climate and hydrology outputs are intentionally excluded so project files stay compact

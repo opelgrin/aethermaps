@@ -148,8 +148,8 @@ pub struct PlateInfo {
     pub motion: PlateMotion,
     /// Number of continents, or parts of them, that the plate carries.
     pub continents: usize,
-    /// Reach of an ocean plate (`km`). `None` if the plate carries a continent or was joined from
-    /// several, as neither has a single reach to change.
+    /// Reach of an ocean plate (`km`). `None` if the plate carries a continent, was joined from
+    /// several, or fills whatever others leave, as none of these has a single reach to change.
     pub radius_km: Option<f64>,
 }
 
@@ -435,12 +435,15 @@ impl PlateLayout {
             PlateEdit::ResizeOceanPlate { plate, radius_km } => {
                 let index = self.ocean_plate_index(plate)?;
                 if !self.is_single_patch(index) {
-                    return Err(rejected("this plate was joined from several"));
+                    return Err(rejected("this plate has no single reach to change"));
                 }
                 self.plates[index].ocean_caps[0].radius_rad = km_to_rad(radius_km);
             }
             PlateEdit::RemoveOceanPlate { plate } => {
                 let index = self.ocean_plate_index(plate)?;
+                if self.plates.len() == 1 {
+                    return Err(rejected("a world needs at least one plate"));
+                }
                 self.remove_plate(index);
             }
             PlateEdit::SplitPlate {
@@ -501,6 +504,7 @@ impl PlateLayout {
                 cuts: Vec::new(),
             }],
         });
+        self.uncover_handles(frame);
         Ok(())
     }
 
@@ -514,9 +518,10 @@ impl PlateLayout {
         }
     }
 
-    /// Whether plate `index` is one patch of ocean floor and nothing else.
+    /// Whether plate `index` is one patch of ocean floor with an edge of its own and nothing else.
     fn is_single_patch(&self, index: usize) -> bool {
-        self.plates[index].ocean_caps.len() == 1 && !self.carries_continent(index)
+        matches!(&self.plates[index].ocean_caps[..], [cap] if !cap.reaches_around_globe())
+            && !self.carries_continent(index)
     }
 
     /// Size of a fragment relative to others.

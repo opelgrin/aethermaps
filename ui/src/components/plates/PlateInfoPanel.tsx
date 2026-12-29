@@ -116,6 +116,8 @@ function PlateDetails({ plate }: { plate: PlateInfo }) {
 interface PlateInfoPanelProps {
   selected: PlateInfo | null;
   boundary: BoundaryPiece | null;
+  /** Whether the world is a single plate of ocean floor. */
+  isBlank: boolean;
   /** Joins the plates of the selected boundary; `null` while that is not possible. */
   onJoin: JoinPlates | null;
 }
@@ -124,6 +126,7 @@ interface PlateInfoPanelProps {
 export const PlateInfoPanel = memo(function PlateInfoPanel({
   selected,
   boundary,
+  isBlank,
   onJoin,
 }: PlateInfoPanelProps) {
   return (
@@ -141,8 +144,9 @@ export const PlateInfoPanel = memo(function PlateInfoPanel({
         <div className="flex flex-col gap-2">
           <div className="text-[13px] font-semibold text-ink">Edit plates</div>
           <p className="leading-relaxed text-ink-muted">
-            Arrows show where each plate is heading. Where plates meet, mountains, trenches, and
-            islands form. Click a line to see which.
+            {isBlank
+              ? "One plate of ocean floor covers this world, and it does not move. Split it or add more plates, give them land, and choose where they are heading. Mountains, trenches, and islands form where plates meet."
+              : "Arrows show where each plate is heading. Where plates meet, mountains, trenches, and islands form. Click a line to see which."}
           </p>
           <p className="leading-relaxed text-ink-muted">
             The map shows bare continents. Mountains and rivers appear once you build the terrain.

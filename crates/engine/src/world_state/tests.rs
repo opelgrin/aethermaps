@@ -510,6 +510,7 @@ fn brush_undo_redo_and_new_world_work_end_to_end() {
             terrain: NewWorldTerrain::BlankOcean {
                 name: "Blank Sea".to_string(),
                 depth_m: Some(-3_000.0),
+                seed: 5,
             },
             width: 32,
             height: 16,

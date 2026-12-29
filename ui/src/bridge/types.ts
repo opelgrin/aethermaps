@@ -279,7 +279,7 @@ export interface WorldMeta {
   has_simulation: boolean;
   simulation_stale: boolean;
   terrain_revision: number;
-  /** Whether the world was built from plates, which can then be edited. */
+  /** Whether the world has plates to edit: it was built from them, or began as a blank ocean. */
   has_plates: boolean;
   min_elevation_m: number;
   max_elevation_m: number;
@@ -564,7 +564,8 @@ export interface PlatePreview {
   plates: readonly PlateInfo[];
   sea_level_crust_km: number;
   ocean_fraction: number;
-  original_ocean_fraction: number;
+  /** Share the world started with; `null` if it had no continents. */
+  original_ocean_fraction: number | null;
   /** Whether rebuilding would discard changes made to the terrain by other means. */
   sculpted: boolean;
 }
@@ -598,6 +599,8 @@ export type NewWorldTerrain =
       mode: "blank_ocean";
       name: string;
       depth_m?: number;
+      /** Shapes the outlines of plates and continents that are added later. */
+      seed?: number;
     }
   | {
       mode: "procedural";

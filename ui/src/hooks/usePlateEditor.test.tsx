@@ -133,14 +133,12 @@ describe("usePlateEditor", () => {
   });
 
   it("removes a plate's only continent at once and asks which of several", async () => {
-    expect(editor.canRemoveContinent).toBe(false);
     const withLand = (continents: number): PlatePreview => ({
       ...PREVIEW,
       plates: PREVIEW.plates.map((plate) => (plate.id === 0 ? { ...plate, continents } : plate)),
     });
     await act(async () => editor.apply(turn(1), "a"));
     await answer(withLand(2));
-    expect(editor.canRemoveContinent).toBe(true);
     await act(async () => editor.pickPlate(0));
     await act(async () => editor.removeContinent());
     expect([editor.tool, editor.changeCount]).toEqual(["remove_continent", 1]);
@@ -206,6 +204,28 @@ describe("usePlateEditor", () => {
     await act(async () => editor.pickPlate(0));
     expect(editor.request?.edits).toEqual([{ kind: "join_plates", plate: 4, with: 0 }]);
     expect([editor.tool, editor.selected?.id]).toEqual(["select", 4]);
+  });
+
+  it("starts from a blank ocean and tells when something was built on it", async () => {
+    const first = { ...PREVIEW.plates[1], id: 0, radius_km: null } as PlatePreview["plates"][number];
+    const blank: PlatePreview = {
+      ...PREVIEW,
+      elevation: new Uint8Array(new Float32Array([-5000, -5000]).buffer),
+      plate: new Uint8Array([0, 0]),
+      plates: [first],
+      ocean_fraction: 1,
+      original_ocean_fraction: null,
+    };
+    expect(editor.isBlank).toBe(false);
+    await act(async () => editor.setKeepOceanShare(true));
+    await answer(blank);
+    expect(editor.isBlank).toBe(true);
+
+    await act(async () => editor.toggleTool("continent"));
+    await act(async () => editor.clickMap({ lat: 0, lon: 90 }, 1));
+    expect(editor.selected?.id).toBe(0);
+    await answer({ ...blank, plates: [{ ...first, continents: 1 }] });
+    expect(editor.isBlank).toBe(false);
   });
 
   it("ends when another world is opened, and a late preview does not bring it back", async () => {

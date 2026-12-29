@@ -112,7 +112,7 @@ pub enum EngineError {
     #[error("invalid plates: {detail}")]
     InvalidPlates { detail: String },
 
-    /// The open world was not built from plates.
+    /// The open world has no plates.
     #[error("this world has no plates to edit")]
     NoPlates,
 

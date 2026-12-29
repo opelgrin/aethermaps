@@ -78,7 +78,8 @@ pub struct WorldState {
     cache: Option<SimulationCache>,
     history: TileUndoStack,
     bookmarks: Vec<ViewportBookmark>,
-    /// Plates the terrain was built from; `None` for worlds made in other ways.
+    /// Plates the terrain was built from, or the single one of a blank ocean; `None` for worlds made
+    /// in other ways.
     plates: Option<WorldPlates>,
     /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
     /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a

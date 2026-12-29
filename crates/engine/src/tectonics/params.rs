@@ -60,11 +60,6 @@ impl TectonicParams {
     const MIN_OCEAN_FRACTION: f32 = 0.40;
     const MAX_OCEAN_FRACTION: f32 = 0.92;
 
-    /// Nearest supported [`Self::ocean_fraction`].
-    pub(super) const fn clamp_ocean_fraction(share: f32) -> f32 {
-        share.clamp(Self::MIN_OCEAN_FRACTION, Self::MAX_OCEAN_FRACTION)
-    }
-
     /// Rotation from the frame plates are generated in to the finished globe.
     pub(super) fn globe_rotation(&self) -> Rotation {
         let axis = f64::from(self.globe_tilt_lon_deg + 90.0).to_radians();

@@ -3,6 +3,7 @@
 use crate::error::EngineError;
 
 use super::layout::{Plate, PlateLayout};
+use super::params::TectonicParams;
 use super::plates::cm_per_yr_to_rad_per_myr;
 use super::provinces::MAX_BLOCKS;
 use super::sphere::{Vec3, norm};
@@ -44,10 +45,24 @@ fn are_cuts(cuts: &[Vec3]) -> bool {
 impl PlateLayout {
     /// Checks that a world can be built from this layout.
     pub fn validate(&self) -> Result<(), EngineError> {
-        self.params.validate()?;
+        self.check_params()?;
         self.check_plates()?;
         self.check_crust()?;
         self.check_features()
+    }
+
+    /// Edited plates can leave more or less ocean than the generator offers.
+    fn check_params(&self) -> Result<(), EngineError> {
+        let share = self.params.ocean_fraction;
+        ensure(
+            (0.0..=1.0).contains(&share),
+            "the ocean share is out of range",
+        )?;
+        TectonicParams {
+            ocean_fraction: TectonicParams::default().ocean_fraction,
+            ..self.params
+        }
+        .validate()
     }
 
     fn check_plates(&self) -> Result<(), EngineError> {
@@ -87,10 +102,7 @@ impl PlateLayout {
 
     fn check_crust(&self) -> Result<(), EngineError> {
         let fragments = &self.fragments;
-        ensure(
-            fragments.len() <= MAX_FRAGMENTS && fragments.iter().any(|f| f.plate.is_some()),
-            "too few or too many continents",
-        )?;
+        ensure(fragments.len() <= MAX_FRAGMENTS, "too many continents")?;
         for (i, fragment) in fragments.iter().enumerate() {
             ensure(
                 fragment.part.as_ref().is_none_or(|part| {

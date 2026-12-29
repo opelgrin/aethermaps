@@ -76,8 +76,8 @@ struct PreviewInfo {
     sea_level_crust_km: f64,
     /// Share of the surface under water, before the world's sea-level offset.
     ocean_fraction: f64,
-    /// Share the world was generated with.
-    original_ocean_fraction: f32,
+    /// Share the world started with. `None` if it had no continents, and so no share worth keeping.
+    original_ocean_fraction: Option<f32>,
     /// Whether rebuilding would discard changes made to the terrain by other means.
     sculpted: bool,
 }
@@ -100,7 +100,8 @@ pub(crate) fn preview_plates_wire(
 ) -> Result<Vec<u8>, EngineError> {
     check_preview_size(req.width, req.height)?;
     req.request.check()?;
-    let layout = snapshot.plates.layout.edited(&req.request.edits)?;
+    let original = &snapshot.plates.layout;
+    let layout = original.edited(&req.request.edits)?;
     let plates = layout.plate_infos();
     let world = TectonicWorld::from_layout_at(layout, req.request.sea_level_crust_km);
     let maps = world.rasterize(req.width, req.height)?;
@@ -108,7 +109,9 @@ pub(crate) fn preview_plates_wire(
         plates,
         sea_level_crust_km: world.sea_level_crust_km(),
         ocean_fraction: maps.base_elevation_m.area_weighted_fraction(|e| e < 0.0),
-        original_ocean_fraction: snapshot.plates.layout.params.ocean_fraction,
+        original_ocean_fraction: original
+            .has_continents()
+            .then_some(original.params.ocean_fraction),
         sculpted: snapshot.plates.sculpted,
     };
     let info = serde_json::to_vec(&info).map_err(|err| EngineError::InvalidPlates {
@@ -188,7 +191,7 @@ pub(crate) fn build_from_plates(
 }
 
 impl WorldState {
-    /// Copies what editing plates needs; fails for worlds that were not built from plates.
+    /// Copies what editing plates needs; fails for worlds without plates.
     pub(crate) fn plates_snapshot(&self) -> Result<PlatesSnapshot, EngineError> {
         Ok(PlatesSnapshot {
             plates: self.plates.clone().ok_or(EngineError::NoPlates)?,
@@ -232,7 +235,7 @@ mod tests {
     use crate::climate::{NoopObserver, SimConfig};
     use crate::grid::f32_to_le_bytes;
     use crate::sculpt::BrushStroke;
-    use crate::tectonics::{BoundarySetting, TectonicParams};
+    use crate::tectonics::{BoundarySetting, ContinentGeology, TectonicParams};
     use crate::world_state::LayerId;
 
     /// Small world whose terrain stands in for one built from Earth-like plates.
@@ -274,6 +277,25 @@ mod tests {
                 .expect("valid edits"),
             terrain_revision: snapshot.terrain_revision,
         }
+    }
+
+    /// What a preview says about the world besides its rasters.
+    fn preview_info(
+        snapshot: &PlatesSnapshot,
+        edits: Vec<PlateEdit>,
+        sea_level_crust_km: Option<f64>,
+    ) -> serde_json::Value {
+        let request = PlatePreviewRequest {
+            request: PlateEditRequest {
+                edits,
+                sea_level_crust_km,
+            },
+            width: 256,
+            height: 128,
+        };
+        let frame = preview_plates_wire(snapshot, &request).expect("preview");
+        let start = frame.windows(10).rposition(|w| w == b"{\"plates\":");
+        serde_json::from_slice(&frame[start.expect("info")..]).expect("JSON")
     }
 
     fn state_of(world: &mut WorldState) -> (Option<WorldPlates>, Vec<u8>) {
@@ -342,11 +364,41 @@ mod tests {
         assert!(other.load_project_bytes(&bytes).expect("load").has_plates);
         assert_eq!(state_of(&mut other), state_of(&mut world));
 
+        let noise = serde_json::from_value(serde_json::json!({
+            "mode": "procedural", "name": "Noise", "seed": 5, "width": 64, "height": 32
+        }));
+        let meta = world.create_world(&noise.expect("spec")).expect("create");
+        assert!(!meta.has_plates, "a new world must not keep old plates");
+    }
+
+    #[test]
+    fn a_blank_ocean_can_be_given_plates() {
+        let mut world = world_with_plates();
         let blank = serde_json::from_value(serde_json::json!({
-            "mode": "blank_ocean", "name": "Blank", "width": 64, "height": 32
+            "mode": "blank_ocean", "name": "Blank", "seed": 9, "width": 64, "height": 32
         }));
         let meta = world.create_world(&blank.expect("spec")).expect("create");
-        assert!(!meta.has_plates, "a new world must not keep old plates");
+        assert!(meta.has_plates && meta.land_fraction < 1.0e-6);
+        let snapshot = world.plates_snapshot().expect("plates");
+        assert!(!snapshot.plates.sculpted);
+        assert_eq!(*snapshot.plates.layout, PlateLayout::blank_ocean(9));
+
+        let info = |edits: Vec<PlateEdit>| preview_info(&snapshot, edits, None);
+        let before = info(Vec::new());
+        assert_eq!(before["ocean_fraction"], 1.0);
+        assert!(before["original_ocean_fraction"].is_null());
+        assert_eq!(before["plates"].as_array().expect("plates").len(), 1);
+        let after = info(vec![PlateEdit::AddContinent {
+            lat_deg: 10.0,
+            lon_deg: 20.0,
+            radius_km: 2_500.0,
+            geology: ContinentGeology::Plains,
+        }]);
+        assert!(after["ocean_fraction"].as_f64().expect("share") < 0.99);
+
+        // Painting comes first for some users: a rebuild then has something to warn about.
+        world.apply_brush_wire_bytes(stroke()).expect("stroke");
+        assert!(world.plates_snapshot().expect("plates").plates.sculpted);
     }
 
     #[test]
@@ -396,18 +448,7 @@ mod tests {
         let world = world_with_plates();
         let snapshot = world.plates_snapshot().expect("plates");
         let info = |sea_level_crust_km: Option<f64>| -> (f64, f64) {
-            let request = PlatePreviewRequest {
-                request: PlateEditRequest {
-                    edits: Vec::new(),
-                    sea_level_crust_km,
-                },
-                width: 256,
-                height: 128,
-            };
-            let frame = preview_plates_wire(&snapshot, &request).expect("preview");
-            let start = frame.windows(10).rposition(|w| w == b"{\"plates\":");
-            let info: serde_json::Value =
-                serde_json::from_slice(&frame[start.expect("info")..]).expect("JSON");
+            let info = preview_info(&snapshot, Vec::new(), sea_level_crust_km);
             let number = |key: &str| info[key].as_f64().expect("number");
             (number("sea_level_crust_km"), number("ocean_fraction"))
         };

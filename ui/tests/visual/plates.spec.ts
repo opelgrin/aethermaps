@@ -301,6 +301,101 @@ test.describe("Edit plates", () => {
     await expect(details).toContainText("Carries a continent");
   });
 
+  test("builds a world from scratch on a blank ocean", async ({ page }) => {
+    test.setTimeout(180_000);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto("/?glReadback=1");
+    await page.getByTestId("welcome-blank-ocean").click();
+    await expect(page.getByTestId("new-world-modal")).toBeVisible();
+    await shot(page, "31_blank_dialog");
+    await page.getByTestId("create-world-submit-btn").click();
+    await expect(page.getByTestId("new-world-modal")).toHaveCount(0);
+    const canvas = page.getByTestId("map-webgl-canvas");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
+
+    await page.keyboard.press("t");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "plates");
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("the map is not on screen");
+    const at = (x: number, y: number) => [box.x + box.width * x, box.y + box.height * y] as const;
+    const plates = page.locator("[data-testid^='plate-handle-']");
+    const share = page.getByTestId("plate-ocean-share");
+    const details = page.getByTestId("plate-details");
+    await expect(plates).toHaveCount(1);
+    await expect(share).toHaveText("Ocean 100%");
+    await expect(page.getByTestId("plate-tool-hint")).toContainText("Split this ocean");
+    await expect(page.getByTestId("keep-ocean-toggle")).toHaveCount(0);
+    await shot(page, "32_blank_start");
+
+    // The only plate stays and has no reach to change.
+    await page.getByTestId("plate-handle-0").click();
+    await expect(page.getByTestId("remove-plate-btn")).toBeDisabled();
+    await expect(page.getByRole("slider", { name: "Reach" })).toHaveCount(0);
+    await shot(page, "33_blank_selected");
+
+    // Split the ocean in two.
+    await page.keyboard.press("s");
+    await page.mouse.move(...at(0.45, 0.35));
+    await page.mouse.down();
+    await page.mouse.move(...at(0.47, 0.7), { steps: 8 });
+    await expect(page.getByTestId("plate-cut-line")).toBeVisible();
+    await shot(page, "34_blank_split_line");
+    await page.mouse.up();
+    await expect(plates).toHaveCount(2);
+    await page.waitForTimeout(500);
+    await shot(page, "35_blank_split");
+
+    // A plate of its own reach, and land on all three.
+    await page.keyboard.press("a");
+    await page.mouse.click(...at(0.7, 0.35));
+    await expect(plates).toHaveCount(3);
+    await expect(page.getByRole("slider", { name: "Reach" })).toBeVisible();
+    await page.waitForTimeout(500);
+    await shot(page, "36_blank_plate");
+    for (const [x, y] of [
+      [0.36, 0.45],
+      [0.55, 0.6],
+      [0.7, 0.35],
+    ] as const) {
+      const before = await share.textContent();
+      await page.keyboard.press("c");
+      await page.mouse.move(...at(x, y));
+      await page.mouse.down();
+      await page.mouse.move(at(x, y)[0] + 70, at(x, y)[1] + 20, { steps: 8 });
+      await page.mouse.up();
+      await expect(details).toContainText("Carries a continent");
+      await expect(share).not.toHaveText(before ?? "");
+    }
+    await page.waitForTimeout(500);
+    await shot(page, "37_blank_continents");
+    await dragBy(page, "plate-motion-handle", -120, 40);
+    await page.waitForTimeout(500);
+    await shot(page, "38_blank_motion");
+    await page.keyboard.press("g");
+    await expect(canvas).toHaveAttribute("data-view-mode", "3d");
+    await page.waitForTimeout(500);
+    await shot(page, "39_blank_globe");
+    await page.keyboard.press("g");
+
+    // Building makes land and stays one undo step; the sea is where it was when editing again.
+    const shown = await share.textContent();
+    await page.getByTestId("build-terrain-btn").click();
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation", { timeout: 60_000 });
+    await shot(page, "40_blank_built");
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.keyboard.press("t");
+    await expect(share).toHaveText(shown ?? "");
+    await expect(page.getByTestId("keep-ocean-toggle")).toBeVisible();
+    await shot(page, "41_blank_reopened_light");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("undo-btn").click();
+    await expect(page.getByTestId("undo-btn")).toBeDisabled();
+    await page.keyboard.press("t");
+    await expect(plates).toHaveCount(1);
+    await expect(share).toHaveText("Ocean 100%");
+    await shot(page, "42_blank_again_light");
+  });
+
   test("explains boundaries and asks before it gives up work", async ({ page }) => {
     await createPlateWorld(page);
     await page.emulateMedia({ colorScheme: "light" });

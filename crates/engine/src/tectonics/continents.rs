@@ -264,9 +264,6 @@ impl PlateLayout {
         let Some((_, removed)) = nearest.filter(|n| is_last || n.0 < POINTING_SLACK_RAD) else {
             return Err(rejected("this plate has no continent here"));
         };
-        if fragments().all(|(i, f)| i == removed || f.plate.is_none()) {
-            return Err(rejected("a world needs at least one continent"));
-        }
         if is_last && self.plates[index].ocean_caps.is_empty() {
             let floor = self.floor_of(frame, &map, index);
             self.plates[index].ocean_caps.push(floor);
@@ -628,25 +625,15 @@ mod tests {
     }
 
     #[test]
-    fn all_continents_but_one_can_be_removed() {
+    fn all_continents_can_be_removed() {
         let mut layout = layout();
         let sea = TectonicWorld::from_layout(layout.clone()).sea_level_crust_km();
         let plates = layout.plates.len();
         loop {
-            let carried = layout
-                .fragments
-                .iter()
-                .filter(|f| f.plate.is_some())
-                .count();
             let infos = layout.plate_infos();
-            let at = *infos.iter().find(|p| p.continents > 0).expect("continent");
-            if carried == 1 {
-                let error = layout
-                    .edited(&[remove(&at)])
-                    .expect_err("the last one stays");
-                assert!(error.to_string().contains("at least one continent"));
+            let Some(&at) = infos.iter().find(|p| p.continents > 0) else {
                 break;
-            }
+            };
             let after = edited(&layout, &[remove(&at)]);
             assert_eq!(after.plates.len(), plates, "its plate stays");
             assert_eq!(info(&after, at.id).continents, at.continents - 1);
@@ -664,6 +651,11 @@ mod tests {
             assert!(lost > 0.003, "{lost} of the surface turned into sea");
             layout = after;
         }
+        assert!(!layout.has_continents());
+        let empty = TectonicWorld::from_layout(layout);
+        let maps = empty.rasterize(256, 128).expect("maps");
+        let land = maps.base_elevation_m.area_weighted_fraction(|e| e >= 0.0);
+        assert!(land < 0.02, "{land} of the surface is still land");
     }
 
     #[test]

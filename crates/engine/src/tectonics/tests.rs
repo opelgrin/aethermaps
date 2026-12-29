@@ -5,9 +5,9 @@ use super::sphere::{add_scaled, unit};
 use super::*;
 
 /// Band limit (`rad`) of a `1024 x 512` raster.
-const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
+pub(super) const FINE: f64 = 2.0 * std::f64::consts::PI / 512.0;
 /// Crust thickness change (`km`) that the steepest natural slope stays below over 10 cm.
-const MAX_JUMP_KM: f64 = 0.001;
+pub(super) const MAX_JUMP_KM: f64 = 0.001;
 /// The same for height, including the sea floor's ridges and trenches (`m`).
 const MAX_JUMP_M: f64 = 0.2;
 
@@ -29,7 +29,7 @@ fn ocean_share(maps: &LayoutMaps) -> f64 {
 
 /// Largest jump in `f` along great circles, found by bisecting every step towards its steeper half
 /// until it is about 10 cm long. A continuous field leaves next to nothing at that length.
-fn largest_jump(f: impl Fn(Vec3) -> f64 + Sync, circles: u64) -> f64 {
+pub(super) fn largest_jump(f: impl Fn(Vec3) -> f64 + Sync, circles: u64) -> f64 {
     const STEPS: u32 = 1500;
     const SHORTEST_RAD: f64 = 1.6e-8;
     (0..circles)

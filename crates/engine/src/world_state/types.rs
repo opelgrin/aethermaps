@@ -161,7 +161,7 @@ pub struct WorldMeta {
     pub redo_depth: usize,
     /// Saved camera bookmarks and regional export crops.
     pub bookmarks: Vec<ViewportBookmark>,
-    /// Whether the world was built from plates that can still be edited.
+    /// Whether the world has plates to edit: it was built from them, or began as a blank ocean.
     pub has_plates: bool,
 }
 
@@ -193,13 +193,16 @@ pub struct NewWorldSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum NewWorldTerrain {
-    /// Uniform ocean basin ready to sculpt from scratch.
+    /// Uniform ocean basin on a single plate, ready to sculpt or to build plates on from scratch.
     BlankOcean {
         /// Human-readable world name.
         name: String,
         /// Initial seabed depth (`m`, defaults to `-2500.0`).
         #[serde(default)]
         depth_m: Option<f32>,
+        /// Seed for the irregular outlines of plates and continents added later (defaults to `0`).
+        #[serde(default)]
+        seed: u64,
     },
     /// Deterministic FBM + ridged multifractal procedural planet.
     Procedural {
@@ -337,7 +340,7 @@ pub fn generate_layout_preview_wire(req: &LayoutPreviewRequest) -> Result<Vec<u8
     Ok(frame)
 }
 
-/// Builds the terrain, along with the plates it came from if it came from plates.
+/// Builds the terrain, along with its plates if it has any.
 pub(super) fn build_terrain(
     terrain: &NewWorldTerrain,
     width: usize,
@@ -348,7 +351,7 @@ pub(super) fn build_terrain(
         observer.on_progress(WorldBuildProgress::new(WorldBuildStage::Terrain, 0.0, ""));
     }
     let elevation = match terrain {
-        NewWorldTerrain::BlankOcean { depth_m, .. } => {
+        NewWorldTerrain::BlankOcean { depth_m, seed, .. } => {
             let depth = depth_m.unwrap_or(-2_500.0);
             if !depth.is_finite() || !(-9_500.0..0.0).contains(&depth) {
                 return Err(EngineError::InvalidParameter {
@@ -359,7 +362,8 @@ pub(super) fn build_terrain(
                 });
             }
             let grid = Grid::new(width, height, depth)?;
-            WorldElevation::new(grid)
+            let plates = PlateLayout::blank_ocean(*seed);
+            return Ok((WorldElevation::new(grid)?, Some(plates)));
         }
         NewWorldTerrain::Procedural { seed, custom, .. } => {
             generate_procedural_world(width, height, *seed, &custom.unwrap_or_default())

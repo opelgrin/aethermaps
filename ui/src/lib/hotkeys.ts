@@ -35,7 +35,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "B", label: "Toggle last sculpting brush", category: "Tools" },
   { keys: "1 – 7", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge, Erode)", category: "Tools" },
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
-  { keys: "T", label: "Edit plates (worlds built from plates)", category: "Tools" },
+  { keys: "T", label: "Edit plates (worlds built from plates and blank oceans)", category: "Tools" },
   { keys: "A / C / S / J", label: "Add a plate or continent, split or join plates while editing plates", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
   { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },

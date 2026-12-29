@@ -63,6 +63,15 @@ struct PartAcross {
     other_cuts: Vec<Vec3>,
 }
 
+/// The continent closest to a point.
+#[derive(Debug, Clone, Copy)]
+struct NearestCrust {
+    /// Distance to its outline (`rad`), negative inside.
+    distance_rad: f64,
+    plate: usize,
+    middle: Vec3,
+}
+
 /// Signed distance (`rad`) of `q` from a cut, positive on the side its `normal` points to.
 fn room_to_cut(normal: Vec3, q: Vec3) -> f64 {
     dot(normal, q).clamp(-1.0, 1.0).asin()
@@ -235,17 +244,24 @@ impl PlateMap {
         .fold(f64::INFINITY, f64::min)
     }
 
-    /// Nearest continent as `(signed distance in rad, fragment)`; negative distances are inside.
-    fn nearest_crust(&self, p: Vec3) -> (f64, usize) {
-        let mut best = (f64::INFINITY, 0);
+    /// Nearest continent; `None` in a world without any.
+    fn nearest_crust(&self, p: Vec3) -> Option<NearestCrust> {
+        let mut best = None;
+        let mut nearest_rad = f64::INFINITY;
         for (i, f) in self.fragments.iter().enumerate() {
-            if f.plate.is_none() || self.fragment_gap(i, p) >= best.0 {
+            let Some(plate) = f.plate else { continue };
+            if self.fragment_gap(i, p) >= nearest_rad {
                 continue;
             }
             let q = self.crust.warp.coarse(f.rotation.apply_inverse(p));
             let distance = self.fragment_distance(i, q);
-            if distance < best.0 {
-                best = (distance, i);
+            if distance < nearest_rad {
+                nearest_rad = distance;
+                best = Some(NearestCrust {
+                    distance_rad: distance,
+                    plate,
+                    middle: f.middle,
+                });
             }
         }
         best
@@ -253,21 +269,40 @@ impl PlateMap {
 
     /// Plate at `p`.
     pub(super) fn plate_at(&self, p: Vec3) -> usize {
-        let (crust_distance, nearest) = self.nearest_crust(p);
-        let continent = &self.fragments[nearest];
-        let own_plate = continent.plate.unwrap_or(0);
         let q = self.crust.warp.coarse(p);
         let ocean = ocean_caps(&self.plates)
             .map(|(plate, cap)| (cap.distance(q), plate))
             .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(continent) = self.nearest_crust(p) else {
+            return ocean.map_or(0, |(_, plate)| plate);
+        };
         let trench_rad = || {
-            let velocity = velocity_cm_yr(self.plates[own_plate].angular_velocity, p);
+            let velocity = velocity_cm_yr(self.plates[continent.plate].angular_velocity, p);
             trench_offset_rad(continent.middle, velocity, p)
         };
         match ocean {
-            Some((d, plate)) if d.max(trench_rad()) < crust_distance => plate,
-            _ => own_plate,
+            Some((d, plate)) if d.max(trench_rad()) < continent.distance_rad => plate,
+            _ => continent.plate,
         }
+    }
+
+    /// Distance (`rad`) from `p` to whatever limits the ocean floor there: coasts, and the edges of
+    /// patches that do not reach around the globe.
+    pub(super) fn open_water_rad(&self, p: Vec3) -> f64 {
+        let q = self.crust.warp.coarse(p);
+        let coast_rad = self
+            .nearest_crust(p)
+            .map_or(f64::INFINITY, |crust| crust.distance_rad);
+        ocean_caps(&self.plates)
+            .map(|(_, cap)| {
+                if cap.reaches_around_globe() {
+                    let cuts = cap.cuts.iter().map(|&normal| room_to_cut(normal, q).abs());
+                    cuts.fold(f64::INFINITY, f64::min)
+                } else {
+                    cap.distance(q)
+                }
+            })
+            .fold(coast_rad, f64::min)
     }
 }
 
@@ -310,9 +345,23 @@ fn build_fragment_bins(crust: &AssembledCrust, placed: &[PlacedFragment]) -> Vec
 }
 
 impl OceanCap {
+    /// Reach of a patch that has no edge of its own but for its cuts (`rad`).
+    pub(super) const AROUND_GLOBE_RAD: f64 = std::f64::consts::PI;
+
+    /// Whether the patch covers the globe but for its cuts. Such a patch lies beneath all others and
+    /// fills what they leave.
+    pub(super) fn reaches_around_globe(&self) -> bool {
+        self.radius_rad >= Self::AROUND_GLOBE_RAD
+    }
+
     /// Distance (`rad`, negative inside) from the edge of the patch to the warped point `q`.
     pub(super) fn distance(&self, q: Vec3) -> f64 {
-        let distance = angle(q, self.center) - self.radius_rad;
+        let distance = if self.reaches_around_globe() {
+            // Inside everywhere, but less so than any other patch.
+            -f64::MIN_POSITIVE
+        } else {
+            angle(q, self.center) - self.radius_rad
+        };
         trimmed_distance(distance, self.cuts.iter().copied(), q)
     }
 }
@@ -395,7 +444,10 @@ pub(super) fn lay_out_plates(
     let mut map = PlateMap::new(crust.clone(), &fragments, plates);
     let to_crust: Vec<f64> = mesh
         .par_iter()
-        .map(|&(p, _)| map.nearest_crust(p).0)
+        .map(|&(p, _)| {
+            let nearest = map.nearest_crust(p);
+            nearest.map_or(f64::INFINITY, |crust| crust.distance_rad)
+        })
         .collect();
     for _ in 0..params.ocean_plate_count {
         let Some((center, open_water)) = widest_ocean(mesh, &to_crust, &map.plates, &mut rng)

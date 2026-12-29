@@ -817,9 +817,9 @@ export function App() {
                   tool={plateTool}
                   geology={plates.geology}
                   ring={plates.ring}
-                  canRemoveContinent={plates.canRemoveContinent}
+                  isBlank={plates.isBlank}
                   oceanFraction={plates.preview?.ocean_fraction ?? null}
-                  originalOceanFraction={plates.preview?.original_ocean_fraction ?? 0}
+                  originalOceanFraction={plates.preview?.original_ocean_fraction ?? null}
                   keepOceanShare={plates.keepOceanShare}
                   changeCount={plateChangeCount}
                   onKeepOceanShare={plates.setKeepOceanShare}
@@ -837,6 +837,7 @@ export function App() {
             <PlateInfoPanel
               selected={plates.selected}
               boundary={plates.boundary}
+              isBlank={plates.isBlank}
               onJoin={rebuildingPlates ? null : plates.joinPlates}
             />
           )}

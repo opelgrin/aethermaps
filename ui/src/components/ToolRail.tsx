@@ -29,7 +29,7 @@ interface ToolRailProps {
   rightPanelOpen: boolean;
   onSelectTool: (tool: ActiveTool) => void;
   onToggleErosionPopover: () => void;
-  /** Starts editing plates; absent for worlds that were not built from plates. */
+  /** Starts editing plates; absent for worlds without plates. */
   onEditPlates?: () => void;
   editPlatesDisabled: boolean;
   onToggleLayersPopover: () => void;
@@ -118,7 +118,7 @@ export const ToolRail = memo(function ToolRail({
             disabled={editPlatesDisabled}
             label="Edit Plates"
             hotkey="T"
-            description="Move continents and plates, then build new terrain from them"
+            description="Add, move, and split plates and continents, then build new terrain from them"
             onClick={onEditPlates}
           >
             <PlatesIcon className="h-4 w-4" />

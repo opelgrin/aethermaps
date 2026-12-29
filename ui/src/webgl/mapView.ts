@@ -71,9 +71,20 @@ export function pathOnScreen(view: MapView, { points, middle }: GlobePath): (Scr
 }
 
 /** SVG path data of the visible stretches of a path. */
-export function visiblePath(path: readonly (ScreenPoint | null)[]): string {
+function visiblePath(path: readonly (ScreenPoint | null)[]): string {
   return path
     .map((p, i) => (p ? `${path[i - 1] ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}` : ""))
+    .join("");
+}
+
+/** SVG path data of a path on the ground, as the map or the globe shows it. */
+export function surfacePath(view: MapView, path: GlobePath): string {
+  const onScreen = pathOnScreen(view, path);
+  if (view.viewMode === "3d") return visiblePath(onScreen);
+  // The map repeats sideways, and so does everything on it.
+  const worldPx = 360 * pxPerLonDeg2D(view);
+  return [-worldPx, 0, worldPx]
+    .map((shift) => visiblePath(onScreen.map((p) => p && { x: p.x + shift, y: p.y })))
     .join("");
 }
 
@@ -89,11 +100,5 @@ export function surfaceRing(view: MapView, center: LatLon, radiusDeg: number): s
   const points = Array.from({ length: RING_POINTS + 1 }, (_, i) =>
     destination(center, start + (360 * i) / RING_POINTS, radiusDeg),
   );
-  const ring = pathOnScreen(view, { points, middle: RING_POINTS / 2 });
-  if (view.viewMode === "3d") return visiblePath(ring);
-  // The map repeats sideways, and so does the ring.
-  const worldPx = 360 * pxPerLonDeg2D(view);
-  return [-worldPx, 0, worldPx]
-    .map((shift) => visiblePath(ring.map((p) => p && { x: p.x + shift, y: p.y })))
-    .join("");
+  return surfacePath(view, { points, middle: RING_POINTS / 2 });
 }

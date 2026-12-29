@@ -15,9 +15,9 @@ import { destination, KM_PER_DEG, type LatLon } from "../../lib/globe";
 import { degreesPerPixel, screenToLatLon2D, screenToLatLon3D } from "../../webgl/camera";
 import {
   pathOnScreen,
+  surfacePath,
   surfaceRing,
   toScreen,
-  visiblePath,
   type MapView,
   type ScreenPoint,
 } from "../../webgl/mapView";
@@ -60,8 +60,8 @@ function arrowPath(view: MapView, info: PlateInfo, lengthDeg: number): ScreenPoi
 
 /** The line being drawn, and the course on which the cut carries on through the plate. */
 function CutLine({ view, line }: { view: MapView; line: SplitLine }) {
-  const cut = visiblePath(pathOnScreen(view, line.cut));
-  const drawn = visiblePath(pathOnScreen(view, line.drawn));
+  const cut = surfacePath(view, line.cut);
+  const drawn = surfacePath(view, line.drawn);
   return (
     <g data-testid="plate-cut-line" data-plate={line.plate} fill="none" strokeLinecap="round">
       <path d={cut} stroke="#000" strokeOpacity={0.55} strokeWidth={4.5} strokeDasharray="7 8" />

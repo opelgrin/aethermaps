@@ -373,7 +373,8 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setGeology,
     ring,
     drawRing,
-    canRemoveContinent: plates.reduce((sum, plate) => sum + plate.continents, 0) > 1,
+    /** Whether the world is a single plate of ocean floor, on which nothing was built yet. */
+    isBlank: plates.length === 1 && plates[0]?.continents === 0,
     removeContinent,
     joinPlates,
     pickPlate,

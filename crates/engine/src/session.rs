@@ -352,6 +352,7 @@ mod tests {
             let terrain = NewWorldTerrain::BlankOcean {
                 name: "Next".to_string(),
                 depth_m: None,
+                seed: 0,
             };
             let spec = build_spec(terrain, 32);
             let mut built = false;

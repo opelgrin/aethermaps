@@ -14,6 +14,7 @@
 //! outlines and crust thickness rather than to the resulting height. Mountain growth, erosion, and
 //! flooding then run on grids (`relief`).
 
+mod blank;
 mod boundaries;
 mod checks;
 mod continents;
@@ -54,8 +55,8 @@ pub use sphere::{Rotation, lat_lon_deg};
 use boundaries::{Ground, Influence, InfluenceField, trace_boundaries};
 use plates::PlateMap;
 use progress::Progress;
-use provinces::{Column, CrustColumn, MAX_BLOCKS};
-use seafloor::Seafloor;
+use provinces::{Column, CrustColumn, MAX_BLOCKS, OCEANIC_CRUST_KM};
+use seafloor::{OLD_FLOOR_DEPTH_M, Seafloor};
 use sphere::{SphereMesh, Vec3, weighted_quantile};
 
 /// Quads per cube face when solving for sea level (about 60 km).
@@ -68,6 +69,10 @@ const GROUND_SAMPLE_WAVELENGTH_RAD: f64 = 0.03;
 const LAND_M_PER_KM: f64 = 151.5;
 /// Depth change per kilometre of crust under water (`m/km`): `(3300 - 2800) / (3300 - 1030)`.
 const SEABED_M_PER_KM: f64 = 220.3;
+
+/// Crust thickness (`km`) that floats at sea level where there is no land to solve it from: old, cold
+/// sea floor then lies as deep as on Earth. Generated worlds have about the same level.
+const OPEN_OCEAN_LEVEL_KM: f64 = OCEANIC_CRUST_KM + OLD_FLOOR_DEPTH_M / SEABED_M_PER_KM;
 
 /// Generates plates and finished terrain, with progress reports and cancellation.
 ///
@@ -159,7 +164,8 @@ impl TectonicWorld {
     }
 
     /// Like [`Self::from_layout`], with the sea at `sea_level_crust_km` instead of where it covers
-    /// the share of the surface the layout asks for.
+    /// the share of the surface the layout asks for. A world without land has no such level, and its
+    /// sea stands at [`OPEN_OCEAN_LEVEL_KM`].
     #[must_use]
     pub fn from_layout_at(layout: PlateLayout, sea_level_crust_km: Option<f64>) -> Self {
         let params = layout.params;
@@ -191,13 +197,17 @@ impl TectonicWorld {
             seafloor,
             sea_level_crust_km: 0.0,
         };
-        world.sea_level_crust_km = sea_level_crust_km
-            .unwrap_or_else(|| world.solve_sea_level(f64::from(params.ocean_fraction)));
+        world.sea_level_crust_km = sea_level_crust_km.unwrap_or_else(|| {
+            if world.layout.ocean_share_sets_sea_level() {
+                world.solve_sea_level(f64::from(params.ocean_fraction))
+            } else {
+                OPEN_OCEAN_LEVEL_KM
+            }
+        });
         world
     }
 
-    /// Makes the layout ask for the ocean share it has at the current sea level, within the
-    /// supported range.
+    /// Makes the layout ask for the ocean share it has at the current sea level.
     fn adopt_ocean_share(&mut self) {
         let share: f64 = self
             .crust_levels_km()
@@ -205,7 +215,7 @@ impl TectonicWorld {
             .filter(|&&(level_km, _)| level_km < self.sea_level_crust_km)
             .map(|&(_, w)| w)
             .sum();
-        self.layout.params.ocean_fraction = TectonicParams::clamp_ocean_fraction(to_f32(share));
+        self.layout.params.ocean_fraction = to_f32(share).min(1.0);
     }
 
     /// The layout this world was built from.

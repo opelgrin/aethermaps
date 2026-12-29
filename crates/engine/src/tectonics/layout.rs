@@ -222,7 +222,7 @@ pub struct PlateLayout {
     pub hotspots: Vec<Hotspot>,
 }
 
-/// Plates the terrain of an open world was built from.
+/// Plates of an open world: what its terrain was built from, or the single plate of a blank ocean.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldPlates {
     /// The plates and their history.
@@ -251,6 +251,18 @@ impl PlateLayout {
     /// Whether plate `index` carries a continent.
     pub(super) fn carries_continent(&self, index: usize) -> bool {
         self.fragments.iter().any(|f| f.plate == Some(index))
+    }
+
+    /// Whether any plate carries a continent.
+    #[must_use]
+    pub fn has_continents(&self) -> bool {
+        self.fragments.iter().any(|f| f.plate.is_some())
+    }
+
+    /// Whether the ocean share tells where the sea stands. It takes land for that: otherwise, any
+    /// level above the sea floor gives the same share.
+    pub(super) fn ocean_share_sets_sea_level(&self) -> bool {
+        self.has_continents() && self.params.ocean_fraction < 1.0
     }
 
     /// Generates the layout described by `params`.
