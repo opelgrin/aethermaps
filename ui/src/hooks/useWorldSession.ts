@@ -15,6 +15,7 @@ import type {
   LayerRaster,
   NewWorldSpec,
   PlanetParams,
+  PlateEditRequest,
   RiverNetwork,
   RuntimeMode,
   SimProgress,
@@ -126,6 +127,9 @@ export function useWorldSession({
     readRecentProjects(),
   );
   const [creatingWorld, setCreatingWorld] = useState(false);
+  const [rebuildingPlates, setRebuildingPlates] = useState(false);
+  /** Counts the worlds opened so far, so that work on one can end when another replaces it. */
+  const [worldCount, setWorldCount] = useState(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
@@ -715,6 +719,7 @@ export function useWorldSession({
       windRequestedMonthRef.current = undefined;
       oceanLoadedSessionRef.current = -1;
 
+      setWorldCount((count) => count + 1);
       applyMeta(newMeta);
       setParams(newMeta.params);
       setParamsDirty(false);
@@ -743,8 +748,8 @@ export function useWorldSession({
   );
 
   const confirmDiscardIfDirty = useCallback(
-    async (actionDescription: string): Promise<boolean> => {
-      if (!projectDirtyRef.current) return true;
+    async (actionDescription: string, hasOtherChanges = false): Promise<boolean> => {
+      if (!projectDirtyRef.current && !hasOtherChanges) return true;
       const worldName = metaRef.current?.name ?? "the current world";
       const message = `You have unsaved changes to "${worldName}". Discard them and ${actionDescription}?`;
       if (bridge.confirmDiscardChanges) {
@@ -1039,6 +1044,47 @@ export function useWorldSession({
     [applyMeta, bridge, flushPendingParams, onShowToast, reloadElevation, reportError],
   );
 
+  /** Rebuilds the terrain from edited plates; resolves with whether the world changed. */
+  const handleRebuildPlates = useCallback(
+    async (request: PlateEditRequest): Promise<boolean> => {
+      if (erodingRef.current || simRunningRef.current || !metaRef.current) return false;
+      const session = worldSessionRef.current;
+      setRebuildingPlates(true);
+      setWorldBuildProgress(null);
+      setErrorMessage(null);
+      try {
+        await flushPendingParams();
+        const newMeta = await bridge.rebuildPlates(request, setWorldBuildProgress);
+        if (session !== worldSessionRef.current) return false;
+
+        applyMeta(newMeta);
+        setTerrainDirty(true);
+        setProjectDirty(true);
+        // The engine drops the climate of the old continents.
+        setSelectedMonth(null);
+        setSimSummary(null);
+        setLakeMask(null);
+        setRivers(null);
+        setWindField(null);
+        setOceanCurrentField(null);
+        setPinnedPoint(null);
+        setInspection(null);
+        setActiveLayer("elevation");
+        await reloadElevation(session, true);
+        onShowToast("Built new terrain from the edited plates");
+        return true;
+      } catch (err) {
+        if (!isCancelledError(err) && session === worldSessionRef.current) {
+          reportError(err);
+        }
+        return false;
+      } finally {
+        setRebuildingPlates(false);
+      }
+    },
+    [applyMeta, bridge, flushPendingParams, onShowToast, reloadElevation, reportError],
+  );
+
   const handleRunExport = useCallback(
     async (req: ExportRequest) => {
       await flushPendingParams();
@@ -1087,6 +1133,8 @@ export function useWorldSession({
     projectDirty,
     recentProjects,
     creatingWorld,
+    rebuildingPlates,
+    worldCount,
     worldBuildProgress,
     canUndo,
     canRedo,
@@ -1122,6 +1170,7 @@ export function useWorldSession({
     handleRedo,
     handleCreateWorld,
     handleCancelCreateWorld,
+    handleRebuildPlates,
     handleImportHeightmap,
     handleSaveProject,
     handleOpenProject,

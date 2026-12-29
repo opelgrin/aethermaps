@@ -59,6 +59,147 @@ impl BoundaryKind {
     }
 }
 
+/// What a boundary builds, for explaining it to the user. Like [`BoundaryKind`] this only labels
+/// the outcome; the terrain follows the underlying amounts without switching between settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BoundarySetting {
+    /// Sea floor spreads apart.
+    MidOceanRidge = 0,
+    /// Plates part where both carry continental crust.
+    ContinentalRift = 1,
+    /// Two continents press together.
+    Collision = 2,
+    /// Sea floor sinks below a continent that pushes against it.
+    CoastalRange = 3,
+    /// Sea floor sinks below a continent that draws back.
+    StretchedCoast = 4,
+    /// Sea floor sinks below other sea floor.
+    IslandArc = 5,
+    /// The lower plate carries a continent, which cannot sink.
+    Blocked = 6,
+    /// Plates slide past each other.
+    SlidingFault = 7,
+    /// Plates barely move against each other.
+    Quiet = 8,
+}
+
+impl BoundarySetting {
+    /// All settings in discriminant order.
+    pub const ALL: [Self; 9] = [
+        Self::MidOceanRidge,
+        Self::ContinentalRift,
+        Self::Collision,
+        Self::CoastalRange,
+        Self::StretchedCoast,
+        Self::IslandArc,
+        Self::Blocked,
+        Self::SlidingFault,
+        Self::Quiet,
+    ];
+
+    fn new(segment: &BoundarySegment, site: &Site<'_>) -> Self {
+        /// Share of continental crust, or of full squeezing, that decides the label.
+        const HALF: f64 = 0.5;
+        let continental = [site.under, site.over].map(|share| share >= HALF);
+        match (segment.kind(), continental) {
+            (BoundaryKind::Spreading, [true, true]) => Self::ContinentalRift,
+            (BoundaryKind::Spreading, _) => Self::MidOceanRidge,
+            (BoundaryKind::Sliding, _) if segment.shear_cm_yr > QUIET_CM_YR => Self::SlidingFault,
+            (BoundaryKind::Sliding, _) => Self::Quiet,
+            (BoundaryKind::Closing, [true, true]) => Self::Collision,
+            (BoundaryKind::Closing, [true, false]) => Self::Blocked,
+            (BoundaryKind::Closing, [false, false]) => Self::IslandArc,
+            (BoundaryKind::Closing, [false, true]) if site.trench.squeeze >= HALF => {
+                Self::CoastalRange
+            }
+            (BoundaryKind::Closing, [false, true]) => Self::StretchedCoast,
+        }
+    }
+
+    /// Kind of motion found at such a boundary.
+    #[must_use]
+    pub const fn kind(self) -> BoundaryKind {
+        match self {
+            Self::MidOceanRidge | Self::ContinentalRift => BoundaryKind::Spreading,
+            Self::Collision
+            | Self::CoastalRange
+            | Self::StretchedCoast
+            | Self::IslandArc
+            | Self::Blocked => BoundaryKind::Closing,
+            Self::SlidingFault | Self::Quiet => BoundaryKind::Sliding,
+        }
+    }
+
+    /// Whether one plate sinks beneath the other.
+    #[must_use]
+    pub const fn sinks(self) -> bool {
+        matches!(
+            self,
+            Self::CoastalRange | Self::StretchedCoast | Self::IslandArc
+        )
+    }
+
+    /// Human-readable name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::MidOceanRidge => "Mid-ocean ridge",
+            Self::ContinentalRift => "Continental rift",
+            Self::Collision => "Continental collision",
+            Self::CoastalRange => "Coastal range",
+            Self::StretchedCoast => "Stretched coast",
+            Self::IslandArc => "Island arc",
+            Self::Blocked => "Blocked boundary",
+            Self::SlidingFault => "Sliding fault",
+            Self::Quiet => "Quiet boundary",
+        }
+    }
+
+    /// One plain sentence on what the boundary does to the terrain.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::MidOceanRidge => {
+                "New ocean floor forms here, leaving a broad ridge deep under water."
+            }
+            Self::ContinentalRift => {
+                "The plates part inside a continent. The land stays as it is until you move the continents apart."
+            }
+            Self::Collision => {
+                "Two continents press together, raising high mountains with a plateau behind them."
+            }
+            Self::CoastalRange => {
+                "The ocean floor sinks beneath a continent that pushes against it, raising a high range along the coast."
+            }
+            Self::StretchedCoast => {
+                "The ocean floor sinks here, but the continent above draws back, so its coast grows only low volcanic hills."
+            }
+            Self::IslandArc => {
+                "Ocean floor sinks beneath other ocean floor, leaving a trench and a chain of volcanic islands."
+            }
+            Self::Blocked => {
+                "The plate that should sink carries a continent, which is too light to go down, so little rises here."
+            }
+            Self::SlidingFault => {
+                "The plates slide past each other, leaving faults and broken ridges but no large mountains."
+            }
+            Self::Quiet => "The plates barely move against each other, so little happens here.",
+        }
+    }
+}
+
+/// What one boundary segment builds and which of its plates lies on top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryRole {
+    /// What the boundary builds.
+    pub setting: BoundarySetting,
+    /// Index of the plate that sinks where the plates close.
+    pub lower: usize,
+    /// Index of the plate that rides over it.
+    pub upper: usize,
+}
+
 /// Short piece of plate boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundarySegment {
@@ -258,6 +399,8 @@ pub(super) struct InfluenceField {
     bins: Vec<Vec<u32>>,
     /// Whether any bump can reach a point within `FINE_WARP_BOUND_RAD` of each lookup bin.
     has_near: Vec<bool>,
+    /// What each boundary segment builds, in the order of the segments.
+    pub(super) roles: Vec<BoundaryRole>,
 }
 
 /// Geometry of one boundary effect across strike.
@@ -332,6 +475,8 @@ fn collision_belt(pressing: f64, closing: f64, softness: f64) -> [(Profile, f64)
 /// melting starts farther inland and shortening reaches deep into the continent (western North
 /// America). Old floor sinks steeply below a narrow arc.
 struct Subduction {
+    /// Plate that sinks and plate that rides over it.
+    plates: [usize; 2],
     /// Unit normal pointing onto the overriding plate.
     normal: Vec3,
     /// Distance from the trench to the volcanoes (`km`).
@@ -355,11 +500,13 @@ impl Subduction {
         } else {
             s.normal.map(|c| -c)
         };
-        let overriding = &plates[s.plates[usize::from(second)]];
+        let [lower, upper] = [!second, second].map(|side| s.plates[usize::from(side)]);
+        let overriding = &plates[upper];
         let advance = -dot(velocity_cm_yr(overriding.angular_velocity, middle), normal);
         let sinking_age = seafloor.age_myr(walk(middle, normal, km_to_rad(-100.0)));
         let flat = 1.0 - smoothstep(15.0, 90.0, sinking_age);
         Self {
+            plates: [lower, upper],
             normal,
             arc_km: STEEP_ARC_KM + FLAT_KM * flat,
             reach_km: STEEP_REACH_KM + FLAT_KM * flat,
@@ -428,6 +575,7 @@ impl InfluenceField {
             bumps,
             bins,
             has_near,
+            roles: sites.iter().map(Site::role).collect(),
         }
     }
 
@@ -535,12 +683,11 @@ fn second_overrides(sides: [usize; 2], plates: &[Plate], seed: u64) -> bool {
         [true, false] => true,
         [false, true] => false,
         _ => {
-            let (lo, hi) = (sides[0].min(sides[1]), sides[0].max(sides[1]));
+            let [first, second] = sides.map(|p| u64::from(plates[p].id));
+            let (lo, hi) = (first.min(second), first.max(second));
             let high_overrides =
-                Rng::new(seed, streams::SUBDUCTION_PAIR_BASE + (lo * 64 + hi) as u64)
-                    .range(0.0, 1.0)
-                    < 0.5;
-            high_overrides == (sides[1] == hi)
+                Rng::new(seed, streams::SUBDUCTION_PAIR_BASE + lo * 64 + hi).range(0.0, 1.0) < 0.5;
+            high_overrides == (second == hi)
         }
     }
 }
@@ -577,6 +724,15 @@ impl<'a> Site<'a> {
             maturity: arc_maturity(middle, maturity_noise),
             under,
             over,
+        }
+    }
+
+    fn role(&self) -> BoundaryRole {
+        let [lower, upper] = self.trench.plates;
+        BoundaryRole {
+            setting: BoundarySetting::new(self.segment, self),
+            lower,
+            upper,
         }
     }
 
@@ -677,6 +833,7 @@ fn hotspot_chain(hotspot: &Hotspot, map: &PlateMap, rng: &mut Rng) -> Vec<Bump> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::layout::OceanCap;
     use super::*;
 
     /// Amounts of `[arc, foreland]` crust and the arc's distance from a trench beside a continent
@@ -686,12 +843,18 @@ mod tests {
         // The trench runs north-south at 0° E, with the continent to its east.
         let plates = [
             Plate {
+                id: 0,
                 angular_velocity: rate(-advance_cm_yr),
                 ocean_cap: None,
             },
             Plate {
+                id: 1,
                 angular_velocity: rate(6.0 - advance_cm_yr),
-                ocean_cap: Some(([1.0, 0.0, 0.0], 0.5)),
+                ocean_cap: Some(OceanCap {
+                    center: [1.0, 0.0, 0.0],
+                    radius_rad: 0.5,
+                    handle: [1.0, 0.0, 0.0],
+                }),
             },
         ];
         let segment = BoundarySegment {

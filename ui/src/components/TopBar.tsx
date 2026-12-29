@@ -35,6 +35,8 @@ interface TopBarProps {
   simGrid: { width: number; height: number };
   simRunning: boolean;
   eroding: boolean;
+  /** While plates are being edited, the climate of the old terrain is not worth simulating. */
+  editingPlates: boolean;
   simStale: boolean;
   isZen: boolean;
   appMenuOpen: boolean;
@@ -116,6 +118,7 @@ export const TopBar = memo(function TopBar({
   simGrid,
   simRunning,
   eroding,
+  editingPlates,
   simStale,
   isZen,
   appMenuOpen,
@@ -505,7 +508,7 @@ export const TopBar = memo(function TopBar({
             type="button"
             data-testid="simulate-button"
             title={`Run climate & hydrology simulation (${shortcutLabel("world.simulate")})`}
-            disabled={simRunning || eroding || !meta}
+            disabled={simRunning || eroding || editingPlates || !meta}
             onClick={onSimulate}
             className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -529,9 +532,10 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           data-testid="zen-mode-btn"
+          disabled={editingPlates}
           title="Toggle Zen Focus Mode (Tab)"
           onClick={onToggleZen}
-          className={`inline-flex items-center gap-1 rounded-sm border px-2 py-1 text-xs font-medium transition ${
+          className={`inline-flex items-center gap-1 rounded-sm border px-2 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
             isZen
               ? "border-brass-line bg-brass-soft text-brass"
               : "border-line-strong bg-panel-raised text-ink-muted hover:bg-hover hover:text-ink"

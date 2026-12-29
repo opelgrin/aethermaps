@@ -246,6 +246,82 @@ export const BOUNDARY_NAMES: readonly string[] = [
   "Sliding or slow",
 ];
 
+/** What happens along a plate boundary, in engine id order; `kind` is an id of `BOUNDARY_NAMES`. */
+export const BOUNDARY_SETTINGS: readonly {
+  readonly name: string;
+  readonly kind: number;
+  /** Whether one plate sinks beneath the other. */
+  readonly sinks: boolean;
+  readonly description: string;
+}[] = [
+  {
+    name: "Mid-ocean ridge",
+    kind: 1,
+    sinks: false,
+    description: "New ocean floor forms here, leaving a broad ridge deep under water.",
+  },
+  {
+    name: "Continental rift",
+    kind: 1,
+    sinks: false,
+    description: "The plates part inside a continent. The land stays as it is until you move the continents apart.",
+  },
+  {
+    name: "Continental collision",
+    kind: 2,
+    sinks: false,
+    description: "Two continents press together, raising high mountains with a plateau behind them.",
+  },
+  {
+    name: "Coastal range",
+    kind: 2,
+    sinks: true,
+    description: "The ocean floor sinks beneath a continent that pushes against it, raising a high range along the coast.",
+  },
+  {
+    name: "Stretched coast",
+    kind: 2,
+    sinks: true,
+    description: "The ocean floor sinks here, but the continent above draws back, so its coast grows only low volcanic hills.",
+  },
+  {
+    name: "Island arc",
+    kind: 2,
+    sinks: true,
+    description: "Ocean floor sinks beneath other ocean floor, leaving a trench and a chain of volcanic islands.",
+  },
+  {
+    name: "Blocked boundary",
+    kind: 2,
+    sinks: false,
+    description: "The plate that should sink carries a continent, which is too light to go down, so little rises here.",
+  },
+  {
+    name: "Sliding fault",
+    kind: 3,
+    sinks: false,
+    description: "The plates slide past each other, leaving faults and broken ridges but no large mountains.",
+  },
+  {
+    name: "Quiet boundary",
+    kind: 3,
+    sinks: false,
+    description: "The plates barely move against each other, so little happens here.",
+  },
+];
+
+export const DEFAULT_PLATE_EDIT = {
+  speed_cm_yr: 5,
+  spin_deg_per_myr: 0,
+  radius_km: 2500,
+} as const;
+
+export const PLATE_EDIT_LIMITS = {
+  speed_cm_yr: { min: 0, max: 15 },
+  spin_deg_per_myr: { min: -1, max: 1 },
+  radius_km: { min: 300, max: 12000 },
+} as const;
+
 export const DEFAULT_EROSION_PARAMS = {
   iterations: 16,
   hydraulic_strength: 0.55,

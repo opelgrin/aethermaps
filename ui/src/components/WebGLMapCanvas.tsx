@@ -16,6 +16,7 @@ import {
   clampDistance3D,
   clampLatDeg,
   clampZoom2D,
+  degreesPerPixel,
   distanceFromZoom2D,
   latLonToScreen2D,
   latLonToScreen3D,
@@ -27,6 +28,7 @@ import {
 } from "../webgl/camera";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
+import type { LayerShaderParams } from "../webgl/luts";
 import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
 import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
 import { clampTextureDims } from "../webgl/textureScale";
@@ -39,6 +41,7 @@ import type {
   ViewMode,
 } from "../webgl/types";
 import { MapHudOverlay } from "./MapHudOverlay";
+import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
 
 export interface HoverSample {
   lat: number;
@@ -77,6 +80,17 @@ export interface WebGLMapCanvasHandle {
   jumpToBookmark: (bm: ViewportBookmark) => void;
 }
 
+/** Plates shown for editing in place of a data layer; the raster props then hold their preview. */
+export interface PlateCanvasView extends PlateHandlesProps {
+  /** Colours of the plate raster. */
+  lut: LayerShaderParams;
+  /** Boundary lines from `buildBoundaryGeometry`. */
+  boundaries: Float32Array | null;
+  legend: React.ReactNode;
+  /** `reachDeg` is how far from a boundary a click still means that boundary. */
+  onClickMap: (point: { lat: number; lon: number }, reachDeg: number) => void;
+}
+
 interface WebGLMapCanvasProps {
   ref?: React.Ref<WebGLMapCanvasHandle>;
   viewMode: ViewMode;
@@ -111,6 +125,8 @@ interface WebGLMapCanvasProps {
   onCloseLayerPopover?: () => void;
   /** Optional bottom-center slot (e.g. TimelineBar) laid out cleanly between Legend and Zoom HUD. */
   bottomCenterSlot?: React.ReactNode;
+  /** Set while plates are being edited. */
+  plateView?: PlateCanvasView | null;
   onHover: (sample: HoverSample | null) => void;
   onSelectPoint: (lat: number, lon: number) => void;
   onBrushStamp?: (stamp: BrushStampEvent) => void;
@@ -133,6 +149,8 @@ interface DragState {
 const KM_PER_DEG_LAT = 111.195;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
+/** Distance from a plate boundary at which a click still selects it. */
+const BOUNDARY_REACH_PX = 9;
 
 export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   ref,
@@ -166,6 +184,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   onToggleLayerPopover,
   onCloseLayerPopover,
   bottomCenterSlot,
+  plateView = null,
   onHover,
   onSelectPoint,
   onBrushStamp,
@@ -194,7 +213,9 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const isBrushMode = viewMode === "2d" && activeTool !== "inspect" && !spacePanActive;
   const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
-  const lutPreview = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+  const layerLut = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
+  const lutPreview = plateView?.lut ?? layerLut;
+  const dtype = plateView ? "u8" : spec.dtype;
   const legendLabels = useMemo(
     () => getLayerLegendLabels(layer, month !== null, unitSystem),
     [layer, month, unitSystem],
@@ -214,20 +235,20 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
   const dataView = useMemo(() => {
     if (!dataBuffer || dataWidth <= 0 || dataHeight <= 0) return null;
-    if (spec.dtype === "u8") {
+    if (dtype === "u8") {
       return dataBuffer.byteLength === dataWidth * dataHeight ? dataBuffer : null;
     }
     return dataBuffer.byteLength === dataWidth * dataHeight * 4
       ? rasterAsFloat32(dataBuffer)
       : null;
-  }, [dataBuffer, dataWidth, dataHeight, spec.dtype]);
+  }, [dataBuffer, dataWidth, dataHeight, dtype]);
 
   const classKey = useMemo(
     () =>
-      (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
+      !plateView && (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
         ? { layer, presentIds: presentClassIds(dataView) }
         : null,
-    [layer, dataView],
+    [plateView, layer, dataView],
   );
 
   const { active, zoom: markZoom, startDrag, endDrag } = useMapInteraction();
@@ -237,8 +258,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     : { width: 0, height: 0, supersampling: 1 };
   const redrawRef = useRef<() => void>(() => {});
 
+  // Plate edges follow the smooth boundary lines, whatever the preference for data layers.
+  const classification = plateView ? "cartographic" : rendering.classification;
   const interactive =
-    rendering.adaptive && renderingActive && rendering.classification === "cartographic";
+    rendering.adaptive && renderingActive && classification === "cartographic";
   // Camera events and brush patches share one frame, using the latest committed view.
   const scheduleRedraw = useCallback(() => {
     if (frameRef.current !== null) return;
@@ -569,6 +592,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     );
   }, [oceanCurrentField, contextVersion]);
 
+  const plateBoundaries = plateView?.boundaries ?? null;
+  useEffect(() => {
+    rendererRef.current?.setPlateBoundaries(plateBoundaries);
+  }, [plateBoundaries, contextVersion]);
+
   // Camera changes and queued brush patches share the same backing size and theme.
   const redraw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -580,12 +608,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     renderer.render(viewMode, pixelWidth, pixelHeight, cam2d, cam3d, overlays, theme, {
       supersampling,
-      classification: rendering.classification,
+      classification,
       interactive,
     });
   }, [
     viewMode, theme, pixelWidth, pixelHeight, supersampling,
-    rendering.classification, interactive, cam2d, cam3d, overlays,
+    classification, interactive, cam2d, cam3d, overlays,
   ]);
 
   useEffect(() => {
@@ -600,6 +628,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     rivers,
     windField,
     oceanCurrentField,
+    plateBoundaries,
+    lutPreview,
     layer,
     month,
     contextVersion,
@@ -801,7 +831,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
     if (wasInspectClick) {
       const sample = sampleAtClientPos(event.clientX, event.clientY);
-      if (sample) {
+      if (sample && plateView) {
+        const degPerPx = degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d);
+        plateView.onClickMap({ lat: sample.lat, lon: sample.lon }, BOUNDARY_REACH_PX * degPerPx);
+      } else if (sample) {
         onSelectPoint(sample.lat, sample.lon);
       }
     }
@@ -840,7 +873,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         ref={canvasRef}
         data-testid="map-webgl-canvas"
         data-view-mode={viewMode}
-        data-rendered-layer={dataBuffer ? layer : ""}
+        data-rendered-layer={dataBuffer ? (plateView ? "plates" : layer) : ""}
         data-camera-lon={cam2d.centerLon.toFixed(1)}
         data-camera-zoom={cam2d.zoom.toFixed(2)}
         className={`block h-full w-full ${cursorClass}`}
@@ -906,7 +939,23 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         </div>
       )}
 
+      {plateView && (
+        <PlateHandles
+          plates={plateView.plates}
+          selected={plateView.selected}
+          onSelect={plateView.onSelect}
+          onMove={plateView.onMove}
+          onSetMotion={plateView.onSetMotion}
+          viewMode={viewMode}
+          widthPx={viewport.width}
+          heightPx={viewport.height}
+          cam2d={cam2d}
+          cam3d={cam3d}
+        />
+      )}
+
       <MapHudOverlay
+        legend={plateView?.legend}
         layerLabel={spec.label}
         viewMode={viewMode}
         zoom2d={cam2d.zoom}

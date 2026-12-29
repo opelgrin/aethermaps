@@ -1,0 +1,201 @@
+import { memo } from "react";
+import { RotateCcw, RotateCw, Trash2 } from "lucide-react";
+
+import { PLATE_EDIT_BOUNDS } from "../../bridge";
+import type { PlateEdit, PlateInfo } from "../../bridge";
+import { useUnitSystem } from "../../hooks/useUnitSystem";
+import { compassPoint, newGesture, plateName } from "../../lib/plates";
+import { formatDistanceKm, formatPlateSpeed } from "../../lib/units";
+import { StudioSlider } from "../ui/StudioSlider";
+import { PlateSwatch } from "./PlateSwatch";
+
+interface PlateOptionsBarProps {
+  selected: PlateInfo | null;
+  adding: boolean;
+  /** Share of the surface under water; `null` until the first preview arrives. */
+  oceanFraction: number | null;
+  originalOceanFraction: number;
+  keepOceanShare: boolean;
+  changeCount: number;
+  onKeepOceanShare: (keep: boolean) => void;
+  onEdit: (edit: PlateEdit, gesture: string) => void;
+  onCancel: () => void;
+  onBuild: () => void;
+}
+
+/** Signed spin; a value that rounds to zero has no sign. */
+function formatSpin(degPerMyr: number): string {
+  const size = Math.abs(degPerMyr).toFixed(2);
+  if (Number(size) === 0) return size;
+  return `${degPerMyr > 0 ? "+" : "−"}${size}`;
+}
+
+const TURN_STEP_DEG = 10;
+const ICON_BUTTON =
+  "rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink";
+
+function PlateControls({
+  plate,
+  onEdit,
+}: {
+  plate: PlateInfo;
+  onEdit: (edit: PlateEdit, gesture: string) => void;
+}) {
+  const units = useUnitSystem();
+  const { id, speed_cm_yr, bearing_deg, spin_deg_per_myr, radius_km } = plate;
+  const setMotion = (change: Partial<PlateInfo>, control: string) =>
+    onEdit(
+      { kind: "set_motion", plate: id, speed_cm_yr, bearing_deg, spin_deg_per_myr, ...change },
+      `${control}-${id}`,
+    );
+  const turn = (turn_deg: number) => onEdit({ kind: "turn", plate: id, turn_deg }, newGesture());
+
+  return (
+    <>
+      <span data-testid="selected-plate" className="font-medium text-ink">
+        <PlateSwatch id={id} />
+      </span>
+      <div className="h-3.5 w-px bg-line" />
+      <StudioSlider
+        label="Speed"
+        layout="inline"
+        value={speed_cm_yr}
+        {...PLATE_EDIT_BOUNDS.speed_cm_yr}
+        valueText={`${formatPlateSpeed(speed_cm_yr, units)} ${compassPoint(bearing_deg)}`}
+        trackWidthClass="w-20"
+        valueWidthClass="w-20"
+        onChange={(value) => setMotion({ speed_cm_yr: value }, "speed")}
+      />
+      <StudioSlider
+        label="Spin"
+        layout="inline"
+        value={spin_deg_per_myr}
+        {...PLATE_EDIT_BOUNDS.spin_deg_per_myr}
+        valueText={`${formatSpin(spin_deg_per_myr)}°/Myr`}
+        trackWidthClass="w-14"
+        valueWidthClass="w-20"
+        onChange={(value) => setMotion({ spin_deg_per_myr: value }, "spin")}
+      />
+      {radius_km === null ? (
+        <div className="flex items-center gap-0.5">
+          <span className="mr-0.5 text-[11px] text-ink-muted">Turn</span>
+          <button
+            type="button"
+            data-testid="turn-left-btn"
+            title={`Turn this continent ${TURN_STEP_DEG}° counterclockwise`}
+            aria-label="Turn continent counterclockwise"
+            onClick={() => turn(-TURN_STEP_DEG)}
+            className={ICON_BUTTON}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            data-testid="turn-right-btn"
+            title={`Turn this continent ${TURN_STEP_DEG}° clockwise`}
+            aria-label="Turn continent clockwise"
+            onClick={() => turn(TURN_STEP_DEG)}
+            className={ICON_BUTTON}
+          >
+            <RotateCw className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : (
+        <>
+          <StudioSlider
+            label="Reach"
+            layout="inline"
+            value={radius_km}
+            {...PLATE_EDIT_BOUNDS.radius_km}
+            valueText={formatDistanceKm(radius_km, units)}
+            trackWidthClass="w-16"
+            valueWidthClass="w-14"
+            onChange={(value) =>
+              onEdit({ kind: "resize_ocean_plate", plate: id, radius_km: value }, `reach-${id}`)
+            }
+          />
+          <button
+            type="button"
+            data-testid="remove-plate-btn"
+            title={`Remove ${plateName(id)}; its neighbours take over the ocean floor`}
+            aria-label={`Remove ${plateName(id)}`}
+            onClick={() => onEdit({ kind: "remove_ocean_plate", plate: id }, newGesture())}
+            className={ICON_BUTTON}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </>
+      )}
+    </>
+  );
+}
+
+/** Controls of the "Edit plates" task: the selected plate, the ocean, and how to finish. */
+export const PlateOptionsBar = memo(function PlateOptionsBar({
+  selected,
+  adding,
+  oceanFraction,
+  originalOceanFraction,
+  keepOceanShare,
+  changeCount,
+  onKeepOceanShare,
+  onEdit,
+  onCancel,
+  onBuild,
+}: PlateOptionsBarProps) {
+  const percent = (share: number) => `${Math.round(share * 100)}%`;
+  return (
+    <div
+      data-testid="plate-options-bar"
+      className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-xs whitespace-nowrap shadow-atlas backdrop-blur-md"
+    >
+      <div className="flex items-center gap-2.5">
+        {selected ? (
+          <PlateControls key={selected.id} plate={selected} onEdit={onEdit} />
+        ) : (
+          <span className="text-ink-muted">
+            {adding ? "Click open ocean to add a plate" : "Click a plate or a boundary"}
+          </span>
+        )}
+      </div>
+      {/* Drops to a second row in narrow windows, so that the way out is always in sight. */}
+      <div className="flex items-center gap-2.5">
+        <span data-testid="plate-ocean-share" className="font-mono text-[11px] text-ink">
+          {oceanFraction === null ? "…" : `Ocean ${percent(oceanFraction)}`}
+        </span>
+        <label
+          title="Raise or lower the sea so that the ocean always covers the share the world started with"
+          className="flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted hover:text-ink"
+        >
+          <input
+            type="checkbox"
+            data-testid="keep-ocean-toggle"
+            checked={keepOceanShare}
+            onChange={(e) => onKeepOceanShare(e.target.checked)}
+            className="accent-verdigris"
+          />
+          Keep {percent(originalOceanFraction)}
+        </label>
+        <div className="h-3.5 w-px bg-line" />
+        <button
+          type="button"
+          data-testid="cancel-plates-btn"
+          onClick={onCancel}
+          className="rounded-sm px-2 py-1 font-medium text-ink-muted transition hover:bg-hover hover:text-ink"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          data-testid="build-terrain-btn"
+          disabled={changeCount === 0}
+          title={changeCount === 0 ? "Change a plate first" : "Replace the terrain with one built from these plates"}
+          onClick={onBuild}
+          className="rounded-sm bg-ink px-2.5 py-1 font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Build terrain
+        </button>
+      </div>
+    </div>
+  );
+});

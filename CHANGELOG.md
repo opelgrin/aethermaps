@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Plate Editor (Beta):** Worlds built from plates have a new **Edit Plates** tool (`T`) that works on the 2D map and the 3D globe. Drag arrows to change where plates head and how fast, move and turn continents, and add, move, resize, or remove ocean plates, with a live preview. Click a boundary to read what happens there. **Build terrain** then makes new mountains, coasts, and islands from the edited plates, in a single step you can undo.
+- **Plates in Project Files:** `.aether` files now keep the plates a world was built from. Projects saved by earlier versions still open, but their plates cannot be edited.
+
 ### Changed
 - **Volcanic Islands:** Each volcano of an island arc now depends only on its own stretch of boundary, so that editing one plate leaves the islands of all others alone. The same seed gives slightly different islands than in v0.5.0.
 

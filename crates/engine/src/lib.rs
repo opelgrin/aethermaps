@@ -75,8 +75,9 @@ pub use lakes::SimLakes;
 pub use noise::SphericalNoise;
 pub use params::{BoundedParam, PlanetParams};
 pub use project::{
-    AETHER_PROJECT_SCHEMA_VERSION, CropPixels, GeoCropBounds, ProjectManifest, ViewportBookmark,
-    decode_project_archive, encode_project_archive, load_project_file, save_project_file,
+    AETHER_PROJECT_SCHEMA_VERSION, CropPixels, GeoCropBounds, ProjectArchive, ProjectManifest,
+    ViewportBookmark, decode_project_archive, encode_project_archive, load_project_file,
+    save_project_file,
 };
 pub use sculpt::{
     BrushFalloff, BrushKind, BrushLock, BrushStroke, DirtyPatch, DirtyRect, MAX_UNDO_STEPS,
@@ -95,8 +96,9 @@ pub use world_build::{
 };
 pub use world_state::{
     CellClimateReport, ErosionRunResult, LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest,
-    NewWorldSpec, NewWorldTerrain, SimProgressEvent, SimSummary, TerrainPreviewRequest, WorldMeta,
-    WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
+    NewWorldSpec, NewWorldTerrain, PlateEditRequest, PlatePreviewRequest, SimProgressEvent,
+    SimSummary, TerrainPreviewRequest, WorldMeta, WorldState, generate_layout_preview_wire,
+    generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

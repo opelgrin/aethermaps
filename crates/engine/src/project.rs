@@ -5,6 +5,8 @@
 //!   [`PlanetParams`], and saved [`ViewportBookmark`]s.
 //! - `elevation.f32.zst`: Zstandard-compressed row-major little-endian `f32` sculpted elevation
 //!   heightfield (`m`, `y = 0` North `+90°`, `x = 0` West `-180°`).
+//! - `plates.json`, only for worlds built from plates: their [`PlateLayout`] and whether the terrain
+//!   was changed since it was built from them. Versions that do not know this entry skip it.
 //!
 //! Climate and hydrology outputs are intentionally excluded so project files stay compact
 //! (`~0.5–4 MB`) and deterministically recompute on load.
@@ -12,7 +14,9 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -22,15 +26,17 @@ use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::params::PlanetParams;
+use crate::tectonics::{PlateLayout, WorldPlates};
 
 /// Current `.aether` project manifest schema version.
 pub const AETHER_PROJECT_SCHEMA_VERSION: u32 = 1;
 
 const MANIFEST_ENTRY: &str = "manifest.json";
 const ELEVATION_ENTRY: &str = "elevation.f32.zst";
+const PLATES_ENTRY: &str = "plates.json";
 const ZSTD_LEVEL: i32 = 3;
-/// Maximum allowed `manifest.json` decompressed size (`4 MiB`) to prevent ZIP bombs.
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum allowed decompressed size of each JSON entry (`4 MiB`) to prevent ZIP bombs.
+const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum supported edit-grid width in `.aether` archives (`8192×4096`).
 const MAX_PROJECT_EDIT_WIDTH: usize = 8_192;
 /// Maximum supported edit-grid height in `.aether` archives.
@@ -269,12 +275,31 @@ pub struct ProjectManifest {
     pub bookmarks: Vec<ViewportBookmark>,
 }
 
+/// Everything stored in a `.aether` archive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectArchive {
+    /// Settings and metadata.
+    pub manifest: ProjectManifest,
+    /// Terrain.
+    pub elevation: WorldElevation,
+    /// Plates the terrain was built from, if any.
+    pub plates: Option<WorldPlates>,
+}
+
+/// Contents of `plates.json`; `L` is an owned or borrowed [`PlateLayout`].
+#[derive(Serialize, Deserialize)]
+struct PlatesEntry<L> {
+    layout: L,
+    sculpted: bool,
+}
+
 /// Streams `manifest` and `elevation` into any `Write + Seek` ZIP target without buffering
 /// duplicate full-grid copies in RAM.
 fn write_project_archive_to<W: Write + Seek>(
     target: W,
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
+    plates: Option<&WorldPlates>,
 ) -> Result<W, EngineError> {
     manifest.params.validate()?;
     SimConfig::new(manifest.sim_width, manifest.sim_height).validate()?;
@@ -293,24 +318,15 @@ fn write_project_archive_to<W: Write + Seek>(
         });
     }
 
-    let manifest_json =
-        serde_json::to_vec_pretty(manifest).map_err(|err| EngineError::InvalidProject {
-            detail: format!("failed to serialize project manifest: {err}"),
-        })?;
-
     let mut writer = ZipWriter::new(target);
-
-    let json_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    writer
-        .start_file(MANIFEST_ENTRY, json_opts)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zip start manifest failed: {err}"),
-        })?;
-    writer
-        .write_all(&manifest_json)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zip write manifest failed: {err}"),
-        })?;
+    write_json_entry(&mut writer, MANIFEST_ENTRY, manifest)?;
+    if let Some(plates) = plates {
+        let entry = PlatesEntry {
+            layout: plates.layout.as_ref(),
+            sculpted: plates.sculpted,
+        };
+        write_json_entry(&mut writer, PLATES_ENTRY, &entry)?;
+    }
 
     // Stream zstd-compressed little-endian f32 elevation chunks directly into the Stored ZIP entry.
     let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -351,9 +367,7 @@ fn write_project_archive_to<W: Write + Seek>(
 
 /// Decodes and validates a `.aether` ZIP archive from any `Read + Seek` source with strict
 /// decompression bounds to prevent ZIP / zstd bombs.
-fn read_project_archive_from<R: Read + Seek>(
-    source: R,
-) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+fn read_project_archive_from<R: Read + Seek>(source: R) -> Result<ProjectArchive, EngineError> {
     let mut archive = ZipArchive::new(source).map_err(|err| EngineError::InvalidProject {
         detail: format!("not a valid .aether zip archive: {err}"),
     })?;
@@ -376,35 +390,80 @@ fn read_project_archive_from<R: Read + Seek>(
     let data = read_zstd_elevation_payload(&mut archive, expected_cells, expected_bytes)?;
     let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
     let elevation = WorldElevation::new(grid)?;
-    Ok((manifest, elevation))
+    let plates = read_plates(&mut archive)?;
+    Ok(ProjectArchive {
+        manifest,
+        elevation,
+        plates,
+    })
+}
+
+/// Reads the plates of a world built from them; `None` for other worlds and older files.
+fn read_plates<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<Option<WorldPlates>, EngineError> {
+    if archive.index_for_name(PLATES_ENTRY).is_none() {
+        return Ok(None);
+    }
+    let entry: PlatesEntry<PlateLayout> = read_json_entry(archive, PLATES_ENTRY)?;
+    entry
+        .layout
+        .validate()
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("invalid `{PLATES_ENTRY}`: {err}"),
+        })?;
+    Ok(Some(WorldPlates {
+        layout: Arc::new(entry.layout),
+        sculpted: entry.sculpted,
+    }))
+}
+
+fn write_json_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    value: &impl Serialize,
+) -> Result<(), EngineError> {
+    let failed = |what: &str, err: &dyn std::fmt::Display| EngineError::InvalidProject {
+        detail: format!("failed to {what} `{name}`: {err}"),
+    };
+    let json = serde_json::to_vec_pretty(value).map_err(|err| failed("serialize", &err))?;
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    writer
+        .start_file(name, options)
+        .map_err(|err| failed("start", &err))?;
+    writer.write_all(&json).map_err(|err| failed("write", &err))
+}
+
+fn read_json_entry<T: DeserializeOwned, R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<T, EngineError> {
+    let entry = archive
+        .by_name(name)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("missing `{name}` in .aether archive: {err}"),
+        })?;
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("failed reading `{name}`: {err}"),
+        })?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return Err(EngineError::InvalidProject {
+            detail: format!("`{name}` exceeds {MAX_JSON_BYTES} byte safety limit"),
+        });
+    }
+    serde_json::from_slice(&bytes).map_err(|err| EngineError::InvalidProject {
+        detail: format!("invalid `{name}` JSON: {err}"),
+    })
 }
 
 fn read_and_validate_manifest<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
 ) -> Result<ProjectManifest, EngineError> {
-    let entry = archive
-        .by_name(MANIFEST_ENTRY)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("missing `{MANIFEST_ENTRY}` in .aether archive: {err}"),
-        })?;
-    let mut manifest_bytes = Vec::new();
-    entry
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut manifest_bytes)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("failed reading `{MANIFEST_ENTRY}`: {err}"),
-        })?;
-    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(EngineError::InvalidProject {
-            detail: format!("`{MANIFEST_ENTRY}` exceeds {MAX_MANIFEST_BYTES} byte safety limit"),
-        });
-    }
-
-    let manifest: ProjectManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|err| EngineError::InvalidProject {
-            detail: format!("invalid `{MANIFEST_ENTRY}` JSON: {err}"),
-        })?;
-
+    let manifest: ProjectManifest = read_json_entry(archive, MANIFEST_ENTRY)?;
     if manifest.schema_version != AETHER_PROJECT_SCHEMA_VERSION {
         return Err(EngineError::InvalidProject {
             detail: format!(
@@ -501,19 +560,18 @@ fn read_zstd_elevation_payload<R: Read + Seek>(
     Ok(data)
 }
 
-/// Serializes `manifest` and `elevation` into a `.aether` ZIP archive in memory.
+/// Serializes a world into a `.aether` ZIP archive in memory.
 pub fn encode_project_archive(
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
+    plates: Option<&WorldPlates>,
 ) -> Result<Vec<u8>, EngineError> {
-    let cursor = write_project_archive_to(Cursor::new(Vec::new()), manifest, elevation)?;
+    let cursor = write_project_archive_to(Cursor::new(Vec::new()), manifest, elevation, plates)?;
     Ok(cursor.into_inner())
 }
 
-/// Decodes and validates a `.aether` ZIP archive into its [`ProjectManifest`] and [`WorldElevation`].
-pub fn decode_project_archive(
-    bytes: &[u8],
-) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+/// Decodes and validates a `.aether` ZIP archive into its [`ProjectArchive`].
+pub fn decode_project_archive(bytes: &[u8]) -> Result<ProjectArchive, EngineError> {
     read_project_archive_from(Cursor::new(bytes))
 }
 
@@ -522,6 +580,7 @@ pub fn save_project_file(
     path: &Path,
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
+    plates: Option<&WorldPlates>,
 ) -> Result<usize, EngineError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -533,7 +592,7 @@ pub fn save_project_file(
     let file = File::create(path).map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to create `{}`: {err}", path.display()),
     })?;
-    let mut writer = write_project_archive_to(BufWriter::new(file), manifest, elevation)?;
+    let mut writer = write_project_archive_to(BufWriter::new(file), manifest, elevation, plates)?;
     writer.flush().map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to flush `{}`: {err}", path.display()),
     })?;
@@ -542,7 +601,7 @@ pub fn save_project_file(
 }
 
 /// Streams and decodes a `.aether` archive directly from `path`.
-pub fn load_project_file(path: &Path) -> Result<(ProjectManifest, WorldElevation), EngineError> {
+pub fn load_project_file(path: &Path) -> Result<ProjectArchive, EngineError> {
     let file = File::open(path).map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to open `{}`: {err}", path.display()),
     })?;
@@ -553,6 +612,7 @@ pub fn load_project_file(path: &Path) -> Result<(ProjectManifest, WorldElevation
 mod tests {
     use super::*;
     use crate::climate::{CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION};
+    use crate::tectonics::TectonicParams;
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
     #[test]
@@ -589,17 +649,52 @@ mod tests {
             }],
         };
 
-        let bytes = encode_project_archive(&manifest, &elev).expect("encode .aether");
+        let bytes = encode_project_archive(&manifest, &elev, None).expect("encode .aether");
         // Zstd should compress smoothly varying f32 terrain noticeably smaller than raw 32 KB.
         assert!(bytes.len() < 128 * 64 * 4);
 
-        let (decoded_manifest, decoded_elev) =
-            decode_project_archive(&bytes).expect("decode .aether");
-        assert_eq!(decoded_manifest, manifest);
+        let decoded = decode_project_archive(&bytes).expect("decode .aether");
+        assert_eq!(decoded.manifest, manifest);
         assert_eq!(
-            decoded_elev.sculpted_grid().as_slice(),
+            decoded.elevation.sculpted_grid().as_slice(),
             elev.sculpted_grid().as_slice()
         );
+        assert_eq!(decoded.plates, None, "this world has no plates");
+    }
+
+    fn small_world() -> (ProjectManifest, WorldElevation) {
+        let state = crate::WorldState::new_procedural("Plates", 32, 16, 1).expect("world");
+        let elevation = generate_synthetic_world(SyntheticWorldKind::Cordillera, 32, 16, 1);
+        (
+            state.project_manifest(),
+            elevation.expect("synthetic world"),
+        )
+    }
+
+    #[test]
+    fn plates_survive_saving_exactly() {
+        let (manifest, elevation) = small_world();
+        let layout = PlateLayout::generate(&TectonicParams::default()).expect("layout");
+        for sculpted in [false, true] {
+            let plates = WorldPlates {
+                layout: Arc::new(layout.clone()),
+                sculpted,
+            };
+            let bytes = encode_project_archive(&manifest, &elevation, Some(&plates));
+            let decoded = decode_project_archive(&bytes.expect("encode")).expect("decode");
+            assert_eq!(decoded.plates, Some(plates));
+        }
+    }
+
+    #[test]
+    fn unusable_plates_are_reported_as_a_broken_project() {
+        let (manifest, elevation) = small_world();
+        let mut layout = PlateLayout::generate(&TectonicParams::default()).expect("layout");
+        layout.fragments[0].plate = Some(99);
+        let plates = WorldPlates::fresh(layout);
+        let bytes = encode_project_archive(&manifest, &elevation, Some(&plates)).expect("encode");
+        let err = decode_project_archive(&bytes).expect_err("must reject the layout");
+        assert!(matches!(err, EngineError::InvalidProject { .. }), "{err}");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 import {
   OCEAN_FILL_RGB,
   OCEAN_TINT_STOPS,
+  PLATE_SEA_BLEND,
+  PLATE_SEA_RGB,
   SEA_ICE_THRESHOLD_C,
   SST_ICE_RGB,
   type Rgb,
@@ -46,6 +48,8 @@ function buildRampGlsl(fnName: string, paramName: string, stops: readonly Stop[]
 const BATHYMETRY_TINT_GLSL = buildRampGlsl("bathymetryTint", "elevM", OCEAN_TINT_STOPS);
 const SEA_ICE_THRESHOLD_GLSL = glslFloat(SEA_ICE_THRESHOLD_C);
 const SST_ICE_RGB_GLSL = glslRgb(SST_ICE_RGB);
+const PLATE_SEA_RGB_GLSL = glslRgb(PLATE_SEA_RGB);
+const PLATE_SEA_BLEND_GLSL = glslFloat(PLATE_SEA_BLEND);
 
 const SHARED_SURFACE_GLSL = /* glsl */ `
 precision highp float;
@@ -331,14 +335,16 @@ vec3 layerColor(vec2 uv, float elevM, vec2 footprint) {
   if (u_layerMode == 0) {
     color = sampleElevationLut(elevM);
   } else if (u_layerMode == 2) {
-    if (!isLand) return bathymetryTint(elevM);
+    if (!isLand && u_maskOcean == 1) return bathymetryTint(elevM);
 #ifdef CARTOGRAPHIC
     vec2 span = footprint * vec2(u_dataSize);
-    return cartographicColor(uv, elevM, max(span.x, span.y));
+    color = cartographicColor(uv, elevM, max(span.x, span.y));
 #else
     uint classId = landClass(uv);
-    return classId == 0u ? bathymetryTint(elevM) : classColor(classId);
+    color = classId == 0u ? bathymetryTint(elevM) : classColor(classId);
 #endif
+    // Classes that go on under water (plates) are darkened there, so that land stays readable.
+    if (!isLand) color = mix(color, ${PLATE_SEA_RGB_GLSL}, ${PLATE_SEA_BLEND_GLSL});
   } else {
     float val = filteredFloat(u_dataFloatTex, uv, rasterLod(footprint, u_dataSize));
     if (u_maskOcean == 1 && !isLand) {

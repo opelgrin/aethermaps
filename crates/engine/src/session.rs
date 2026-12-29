@@ -13,8 +13,9 @@ use crate::error::EngineError;
 use crate::params::PlanetParams;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 use crate::world_state::{
-    ErosionRunResult, NewWorldSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
-    build_world, execute_global_erosion, execute_simulation,
+    ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, SimProgressEvent,
+    SimSummary, WorldMeta, WorldState, build_from_plates, build_world, execute_global_erosion,
+    execute_simulation, preview_plates_wire,
 };
 
 /// Authoritative world plus the generation counters used for cooperative cancellation.
@@ -99,6 +100,39 @@ impl WorldSession {
             }
             self.bump_generation();
             Ok(w.commit_world(built))
+        })
+    }
+
+    /// Shows what edits to the open world's plates lead to, without changing it.
+    ///
+    /// See [`preview_plates_wire`] for the layout of the returned frame.
+    pub fn preview_plates(&self, req: &PlatePreviewRequest) -> Result<Vec<u8>, EngineError> {
+        let snapshot = self.with_world(|w| w.plates_snapshot())?;
+        preview_plates_wire(&snapshot, req)
+    }
+
+    /// Edits the plates of the open world and rebuilds its terrain from them in one undo step.
+    ///
+    /// Like [`Self::create_world`], this supersedes earlier builds and can be stopped with
+    /// [`Self::cancel_world_build`]; the open world stays as it is until the terrain is ready.
+    pub fn rebuild_plates(
+        &self,
+        req: &PlateEditRequest,
+        on_progress: impl FnMut(WorldBuildProgress),
+    ) -> Result<WorldMeta, EngineError> {
+        let mut observer = SessionObserver {
+            latest: &self.build_generation,
+            generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
+            on_progress,
+        };
+        let snapshot = self.with_world(|w| w.plates_snapshot())?;
+        let built = build_from_plates(&snapshot, req, &mut observer)?;
+        self.with_world(|w| {
+            if observer.is_superseded() {
+                return Err(EngineError::Cancelled);
+            }
+            self.bump_generation();
+            w.commit_plates(built)
         })
     }
 

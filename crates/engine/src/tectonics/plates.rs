@@ -6,12 +6,11 @@ use crate::math::smoothstep;
 
 use super::crust::AssembledCrust;
 use super::drift::MovedFragment;
-use super::layout::{Fragment, Plate};
+use super::layout::{Fragment, OceanCap, Plate, fragment_center};
 use super::params::TectonicParams;
 use super::random::{Rng, streams};
 use super::sphere::{
-    RADIUS_KM, Rotation, SphereMesh, Vec3, add_scaled, angle, cross, cube_cell, dot, km_to_rad,
-    tangent_towards, unit,
+    RADIUS_KM, Rotation, SphereMesh, Vec3, angle, cross, cube_cell, dot, km_to_rad, tangent_towards,
 };
 
 /// Closest an ocean plate comes to a continent: where the trench sits off a coast that is pushed
@@ -60,8 +59,7 @@ impl PlateMap {
             .enumerate()
             .map(|(i, f)| {
                 let own = || crust.cratons.iter().filter(|c| c.fragment == i);
-                let center =
-                    unit(own().fold([0.0; 3], |acc, c| add_scaled(acc, c.center(), c.radius_rad)));
+                let center = fragment_center(&crust.cratons, i);
                 let reach = own()
                     .flat_map(|c| c.spine.map(|end| angle(center, end) + c.radius_rad))
                     .fold(0.0, f64::max);
@@ -175,8 +173,8 @@ fn build_fragment_bins(crust: &AssembledCrust, placed: &[PlacedFragment]) -> Vec
 /// `(plate, center, radius in rad)` of every plate that carries no continent.
 fn ocean_caps(plates: &[Plate]) -> impl Iterator<Item = (usize, Vec3, f64)> + '_ {
     plates.iter().enumerate().filter_map(|(i, plate)| {
-        let (center, radius) = plate.ocean_cap?;
-        Some((i, center, radius))
+        let cap = plate.ocean_cap?;
+        Some((i, cap.center, cap.radius_rad))
     })
 }
 
@@ -203,8 +201,15 @@ pub(super) fn trench_squeeze(advance_cm_yr: f64) -> f64 {
 }
 
 /// Converts a plate speed (`cm/yr`) to an angular rate (`rad/Myr`).
-const fn cm_per_yr_to_rad_per_myr(speed: f64) -> f64 {
+pub(super) const fn cm_per_yr_to_rad_per_myr(speed: f64) -> f64 {
     speed * 10.0 / RADIUS_KM
+}
+
+/// Smallest identifier that no plate uses.
+pub(super) fn free_plate_id(plates: &[Plate]) -> u8 {
+    (0..u8::MAX)
+        .find(|&id| plates.iter().all(|p| p.id != id))
+        .unwrap_or(u8::MAX)
 }
 
 /// Creates one plate per continent and fills the widest oceans with plates of their own.
@@ -226,13 +231,14 @@ pub(super) fn lay_out_plates(
             plate: (i < continents).then_some(i),
         })
         .collect();
-    let plates: Vec<Plate> = moved[..continents]
-        .iter()
-        .map(|m| {
+    let plates: Vec<Plate> = (0_u8..)
+        .zip(&moved[..continents])
+        .map(|(id, m)| {
             let speed = rng.range(1.5, 3.5) * if m.colliding { 1.5 } else { 1.0 };
             let spin = cm_per_yr_to_rad_per_myr(rng.range(-1.0, 1.0));
             let rate = cm_per_yr_to_rad_per_myr(speed * vigour);
             Plate {
+                id,
                 angular_velocity: [0, 1, 2].map(|c| m.axis[c] * rate + m.center[c] * spin),
                 ocean_cap: None,
             }
@@ -255,9 +261,15 @@ pub(super) fn lay_out_plates(
         let heading = Rotation::about(center, rng.range(-1.0, 1.0));
         let dir = heading.apply(tangent_towards(center, pull));
         let rate = cm_per_yr_to_rad_per_myr(rng.range(4.0, 8.0) * vigour);
+        let id = free_plate_id(&map.plates);
         map.plates.push(Plate {
+            id,
             angular_velocity: cross(center, dir).map(|c| c * rate),
-            ocean_cap: Some((center, radius)),
+            ocean_cap: Some(OceanCap {
+                center,
+                radius_rad: radius,
+                handle: crust.warp.uncoarse(center),
+            }),
         });
     }
     (map.plates, fragments)

@@ -291,6 +291,8 @@ pub const BOUNDARY_COLORS: [[u8; 3]; 3] = [
 pub const PLATE_SEA_RGB: [u8; 3] = [14, 24, 44];
 /// Share of [`PLATE_SEA_RGB`] in plates under water.
 pub const PLATE_SEA_BLEND: f32 = 0.55;
+/// Share of white in the plate selected for editing.
+pub const PLATE_SELECTED_BLEND: f32 = 0.35;
 /// Share of black along the coasts of a plate layout.
 pub const LAYOUT_COAST_BLEND: f32 = 0.6;
 

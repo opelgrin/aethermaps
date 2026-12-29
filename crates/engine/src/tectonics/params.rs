@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::EngineError;
 use crate::params::BoundedParam;
 
+use super::sphere::Rotation;
+
 /// Everything that determines a tectonic layout.
 ///
 /// An archetype is only a set of these values ([`Archetype::params`]); the generator never
@@ -55,6 +57,22 @@ impl Default for TectonicParams {
 impl TectonicParams {
     /// Largest supported [`Self::craton_count`].
     pub(super) const MAX_CRATONS: u32 = 28;
+    const MIN_OCEAN_FRACTION: f32 = 0.40;
+    const MAX_OCEAN_FRACTION: f32 = 0.92;
+
+    /// Nearest supported [`Self::ocean_fraction`].
+    pub(super) const fn clamp_ocean_fraction(share: f32) -> f32 {
+        share.clamp(Self::MIN_OCEAN_FRACTION, Self::MAX_OCEAN_FRACTION)
+    }
+
+    /// Rotation from the frame plates are generated in to the finished globe.
+    pub(super) fn globe_rotation(&self) -> Rotation {
+        let axis = f64::from(self.globe_tilt_lon_deg + 90.0).to_radians();
+        Rotation::about(
+            [axis.cos(), axis.sin(), 0.0],
+            f64::from(self.globe_tilt_deg).to_radians(),
+        )
+    }
 
     /// Every bounded control with its supported range, in declaration order.
     #[must_use]
@@ -86,7 +104,12 @@ impl TectonicParams {
         };
         let count = |name, value: u32, min, max| param(name, value as f32, min, max);
         [
-            param("ocean_fraction", ocean_fraction, 0.40, 0.92),
+            param(
+                "ocean_fraction",
+                ocean_fraction,
+                Self::MIN_OCEAN_FRACTION,
+                Self::MAX_OCEAN_FRACTION,
+            ),
             count("continent_count", continent_count, 1.0, 8.0),
             count("craton_count", craton_count, 8.0, Self::MAX_CRATONS as f32),
             count("microcontinent_count", microcontinent_count, 0.0, 12.0),

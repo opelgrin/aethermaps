@@ -7,6 +7,7 @@
 use crate::noise::SphericalNoise;
 
 use super::layout::Craton;
+use super::params::TectonicParams;
 use super::random::{Fractal, NO_BAND_LIMIT_RAD, salts};
 use super::sphere::{Vec3, add_scaled, angle, dot, km_to_rad, sub, unit};
 
@@ -55,6 +56,15 @@ impl OutlineWarp {
             fine: fractal(detail_seed.wrapping_add(salts::OUTLINE_FINE), fine_gain),
             fine_amplitude_rad: DETAIL_AMPLITUDE_RAD / fine_gain.powi(MACRO_OCTAVES.cast_signed()),
         }
+    }
+
+    /// The irregularity of the world that `params` describe.
+    pub(super) fn of(params: &TectonicParams) -> Self {
+        Self::new(
+            params.layout_seed,
+            params.detail_seed,
+            f64::from(params.coastline_detail),
+        )
     }
 
     /// Displacement from layout-scale irregularity only.

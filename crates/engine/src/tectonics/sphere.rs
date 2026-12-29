@@ -66,6 +66,20 @@ pub fn lat_lon_deg([x, y, z]: [f64; 3]) -> (f64, f64) {
     (z.atan2(x.hypot(y)).to_degrees(), y.atan2(x).to_degrees())
 }
 
+/// Unit vector at a latitude and longitude (`deg`).
+pub(super) fn from_lat_lon_deg(lat_deg: f64, lon_deg: f64) -> Vec3 {
+    let (sin_lat, cos_lat) = lat_deg.to_radians().sin_cos();
+    let (sin_lon, cos_lon) = lon_deg.to_radians().sin_cos();
+    [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
+}
+
+/// Unit tangents at `p` pointing north and east. At a pole they follow the 0° meridian.
+pub(super) fn north_east(p: Vec3) -> [Vec3; 2] {
+    let lon = p[1].atan2(p[0]);
+    let east = [-lon.sin(), lon.cos(), 0.0];
+    [cross(p, east), east]
+}
+
 /// Great-circle angle (`rad`) between two unit vectors, accurate at every separation.
 #[inline]
 pub(super) fn angle(a: Vec3, b: Vec3) -> f64 {
@@ -102,6 +116,29 @@ impl Rotation {
             [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
             [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
         ])
+    }
+
+    /// Shortest rotation that carries unit vector `from` onto `to`.
+    pub(super) fn between(from: Vec3, to: Vec3) -> Self {
+        // Every direction is equally short to the opposite point, so any tangent will do there.
+        let dir = if norm(cross(from, to)) > 1.0e-9 {
+            tangent_towards(from, to)
+        } else {
+            north_east(from)[0]
+        };
+        Self::about(cross(from, dir), angle(from, to))
+    }
+
+    /// Whether this is a proper rotation up to rounding.
+    pub(super) fn is_valid(&self) -> bool {
+        /// Rounding error allowed after thousands of compositions.
+        const TOLERANCE: f64 = 1.0e-6;
+        let [x, y, z] = self.0;
+        let near = |a: f64, b: f64| (a - b).abs() < TOLERANCE;
+        near(norm(x), 1.0)
+            && near(norm(y), 1.0)
+            && near(dot(x, y), 0.0)
+            && norm(sub(cross(x, y), z)) < TOLERANCE
     }
 
     /// Rotates `v` forwards.

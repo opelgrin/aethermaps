@@ -35,6 +35,8 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "B", label: "Toggle last sculpting brush", category: "Tools" },
   { keys: "1 – 7", label: "Select brush (Raise, Lower, Altitude, Flatten, Smooth, Ridge, Erode)", category: "Tools" },
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
+  { keys: "T", label: "Edit plates (worlds built from plates)", category: "Tools" },
+  { keys: "A", label: "Add an ocean plate while editing plates", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
   { keys: "Space + Drag", label: "Temporary pan while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
@@ -114,6 +116,10 @@ export interface HotkeyHandlers {
   adjustBrushRadius: (deltaScale: number) => void;
   toggleZenMode: () => void;
   toggleErosionPopover?: () => void;
+  /** Starts the plate editor; absent where it cannot start. */
+  editPlates?: () => void;
+  /** Only present while plates are being edited. */
+  addOceanPlate?: () => void;
   toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
@@ -258,6 +264,12 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
         return true;
       }
       return false;
+    case "t":
+      handlers.editPlates?.();
+      return handlers.editPlates !== undefined;
+    case "a":
+      handlers.addOceanPlate?.();
+      return handlers.addOceanPlate !== undefined;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;

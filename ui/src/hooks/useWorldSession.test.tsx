@@ -46,6 +46,7 @@ const META: WorldMeta = {
   has_simulation: false,
   simulation_stale: true,
   terrain_revision: 1,
+  has_plates: false,
   min_elevation_m: -3000,
   max_elevation_m: 4500,
   land_fraction: 0.28,
@@ -65,6 +66,7 @@ function createBridge() {
       Promise.resolve({ min_discharge_m3ps: 0, max_discharge_m3ps: 0, polylines: [] }),
     ),
     createWorld: vi.fn(() => Promise.resolve({ ...META, name: "Replacement" })),
+    rebuildPlates: vi.fn(() => deferred<WorldMeta>().promise),
     cancelCreateWorld: vi.fn(() => Promise.resolve()),
     confirmDiscardChanges: vi.fn(() => Promise.resolve(true)),
     setPlanetParams: vi.fn<EngineBridge["setPlanetParams"]>(() => Promise.resolve(META)),
@@ -236,5 +238,33 @@ describe("useWorldSession engine runs with a pending parameter edit", () => {
     expect(session.meta?.name).toBe("Cordillera");
     expect(session.simRunning).toBe(true);
     expect(session.errorMessage).toBeNull();
+  });
+
+  it("shows terrain rebuilt from plates, and keeps the old one when that is cancelled", async () => {
+    const run = async (settle: (build: Deferred<WorldMeta>) => void) => {
+      const build = deferred<WorldMeta>();
+      bridge.rebuildPlates.mockReturnValueOnce(build.promise);
+      let changed: boolean | null = null;
+      await act(async () => {
+        void session.handleRebuildPlates({ edits: [] }).then((result) => {
+          changed = result;
+        });
+      });
+      expect(session.rebuildingPlates).toBe(true);
+      await act(async () => settle(build));
+      expect(session.rebuildingPlates).toBe(false);
+      expect(session.errorMessage).toBeNull();
+      return changed;
+    };
+
+    const loads = bridge.fetchLayerBinary.mock.calls.length;
+    const cancelled = new BridgeError("cancelled", "cancelled");
+    expect(await run((build) => build.reject(cancelled))).toBe(false);
+    expect(session.projectDirty).toBe(false);
+    expect(bridge.fetchLayerBinary).toHaveBeenCalledTimes(loads);
+
+    expect(await run((build) => build.resolve({ ...META, undo_depth: 1 }))).toBe(true);
+    expect(session.projectDirty && session.canUndo).toBe(true);
+    expect(bridge.fetchLayerBinary).toHaveBeenCalledTimes(loads + 1);
   });
 });

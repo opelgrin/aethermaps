@@ -1,4 +1,4 @@
-import type { Camera2D, Camera3D } from "./types";
+import type { Camera2D, Camera3D, ViewMode } from "./types";
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -165,6 +165,21 @@ function orbitBasis3D(cam: Camera3D): OrbitBasis3D {
     right[0] * forward[1] - right[1] * forward[0],
   ];
   return { eye, right, up, forward };
+}
+
+/** Length on the globe covered by one CSS pixel in the middle of the view (`deg`). */
+export function degreesPerPixel(
+  viewMode: ViewMode,
+  widthPx: number,
+  heightPx: number,
+  cam2d: Camera2D,
+  cam3d: Camera3D,
+): number {
+  if (viewMode === "2d") {
+    return (2 * worldHalfSpan2D(widthPx / heightPx, cam2d.zoom).halfLatDeg) / heightPx;
+  }
+  const spanRad = 2 * Math.tan(FOV_Y_RAD * 0.5) * (cam3d.distance - 1);
+  return (spanRad * RAD_TO_DEG) / heightPx;
 }
 
 /**

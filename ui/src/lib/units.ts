@@ -218,6 +218,12 @@ export function formatDistanceKm(km: number, system: UnitSystem): string {
   return `${Math.round(val)}${distanceUnit(system)}`;
 }
 
+/** Speed of a tectonic plate. */
+export function formatPlateSpeed(cmPerYr: number, system: UnitSystem): string {
+  const val = system === "imperial" ? cmPerYr * 10 * IN_PER_MM : cmPerYr;
+  return `${formatNumber(val, 1, false, false)} ${system === "imperial" ? "in/yr" : "cm/yr"}`;
+}
+
 export function formatWindSpeed(mps: number, system: UnitSystem): string {
   const val = system === "imperial" ? mpsToMph(mps) : mps;
   return `${formatNumber(val, 1, false, false)} ${speedUnit(system)}`;

@@ -40,6 +40,17 @@ describe("creative studio hotkey dispatcher", () => {
     expect(h.stepMonth).toHaveBeenCalledWith(-1);
   });
 
+  it("offers plate editing only where it is available", () => {
+    const press = (key: string, h: HotkeyHandlers) =>
+      dispatchHotkey(new KeyboardEvent("keydown", { key }), h);
+    expect(press("t", makeHandlers())).toBe(false);
+    expect(press("a", makeHandlers())).toBe(false);
+    const h = { ...makeHandlers(), editPlates: vi.fn(), addOceanPlate: vi.fn() };
+    expect(press("t", h) && press("a", h)).toBe(true);
+    expect(h.editPlates).toHaveBeenCalledTimes(1);
+    expect(h.addOceanPlate).toHaveBeenCalledTimes(1);
+  });
+
   it("routes tool selection, brush resizing, Zen mode, and 2D/3D toggle", () => {
     const h = makeHandlers();
 

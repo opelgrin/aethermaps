@@ -14,9 +14,9 @@ use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
     ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId, LayoutPreviewRequest,
-    NewWorldSpec, NoopObserver, PlanetParams, SimConfig, SyntheticWorldKind, TerrainPreviewRequest,
-    ViewportBookmark, WorldSession, WorldState, generate_layout_preview_wire,
-    generate_terrain_preview_wire, sanitize_filename,
+    NewWorldSpec, NoopObserver, PlanetParams, PlateEditRequest, PlatePreviewRequest, SimConfig,
+    SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark, WorldSession, WorldState,
+    generate_layout_preview_wire, generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -260,6 +260,10 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         handle_create_world(request, session);
         return;
     }
+    if method == Method::Post && path == "/api/world/plates/rebuild" {
+        handle_rebuild_plates(request, session);
+        return;
+    }
 
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
@@ -336,6 +340,10 @@ fn route(
         (Method::Post, "/api/world/preview-layout") => {
             let req: LayoutPreviewRequest = read_json_body(request)?;
             Ok(binary_octet_response(generate_layout_preview_wire(&req)?))
+        }
+        (Method::Post, "/api/world/plates/preview") => {
+            let req: PlatePreviewRequest = read_json_body(request)?;
+            Ok(binary_octet_response(session.preview_plates(&req)?))
         }
         (Method::Post, "/api/world/new/cancel") => {
             session.cancel_world_build();
@@ -464,6 +472,16 @@ fn handle_create_world(mut request: Request, session: &WorldSession) {
     match read_json_body::<NewWorldSpec>(&mut request) {
         Ok(spec) => stream_run(request, "meta", |on_progress| {
             session.create_world(&spec, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
+/// Rebuilds the terrain from edited plates, streaming progress like [`handle_create_world`].
+fn handle_rebuild_plates(mut request: Request, session: &WorldSession) {
+    match read_json_body::<PlateEditRequest>(&mut request) {
+        Ok(edits) => stream_run(request, "meta", |on_progress| {
+            session.rebuild_plates(&edits, on_progress)
         }),
         Err(err) => respond(request, error_response(&err)),
     }
@@ -660,7 +678,7 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> ResponseBox {
 
 const fn engine_error_status(err: &EngineError) -> u16 {
     match err {
-        EngineError::SimulationRequired => 409,
+        EngineError::SimulationRequired | EngineError::NoPlates => 409,
         EngineError::UnknownLayer { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,
@@ -671,6 +689,7 @@ const fn engine_error_status(err: &EngineError) -> u16 {
         | EngineError::GridDimensionMismatch { .. }
         | EngineError::InvalidImage { .. }
         | EngineError::InvalidProject { .. }
+        | EngineError::InvalidPlates { .. }
         | EngineError::ExportFailed { .. } => 400,
         EngineError::SolverNotConverged { .. } | EngineError::SessionPoisoned => 500,
     }

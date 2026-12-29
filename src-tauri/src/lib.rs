@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErosionRunResult,
     ErrorPayload, ExportReport, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
-    LayoutPreviewRequest, NewWorldSpec, PlanetParams, RiverNetwork, SimConfig, SimSummary,
-    TerrainPreviewRequest, ViewportBookmark, WorldMeta, WorldSession, WorldState,
-    generate_layout_preview_wire, generate_terrain_preview_wire, has_extension,
+    LayoutPreviewRequest, NewWorldSpec, PlanetParams, PlateEditRequest, PlatePreviewRequest,
+    RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest, ViewportBookmark, WorldMeta,
+    WorldSession, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
+    has_extension,
 };
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -275,7 +276,30 @@ async fn create_world(
     .await
 }
 
-/// Stops the world being created, if any; the open project stays as it is.
+#[tauri::command]
+async fn preview_plates(
+    state: SessionState<'_>,
+    req: PlatePreviewRequest,
+) -> CommandResult<Response> {
+    let bytes = run_session_task(&state, move |session| session.preview_plates(&req)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn rebuild_plates(
+    app: AppHandle,
+    state: SessionState<'_>,
+    req: PlateEditRequest,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.rebuild_plates(&req, |progress| {
+            let _ = app.emit(WORLD_BUILD_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+/// Stops the world being created or rebuilt, if any; the open project stays as it is.
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
@@ -599,6 +623,8 @@ pub fn run() {
             preview_layout,
             create_world,
             cancel_create_world,
+            preview_plates,
+            rebuild_plates,
             import_heightmap,
             rename_world,
             set_bookmarks,

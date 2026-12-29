@@ -108,6 +108,14 @@ pub enum EngineError {
     #[error("invalid project archive: {detail}")]
     InvalidProject { detail: String },
 
+    /// Plate layout or plate edit that no world can be built from.
+    #[error("invalid plates: {detail}")]
+    InvalidPlates { detail: String },
+
+    /// The open world was not built from plates.
+    #[error("this world has no plates to edit")]
+    NoPlates,
+
     /// Export operation failed (invalid option, crop bounds, or I/O error).
     #[error("export failed: {detail}")]
     ExportFailed { detail: String },
@@ -137,6 +145,8 @@ impl EngineError {
             Self::UnknownLayer { .. } => "unknown_layer",
             Self::InvalidImage { .. } => "invalid_image",
             Self::InvalidProject { .. } => "invalid_project",
+            Self::InvalidPlates { .. } => "invalid_plates",
+            Self::NoPlates => "no_plates",
             Self::ExportFailed { .. } => "export_failed",
             Self::NotImplemented { .. } => "not_implemented",
         }
@@ -209,6 +219,11 @@ mod tests {
                 EngineError::InvalidProject { detail: "d".into() },
                 "invalid_project",
             ),
+            (
+                EngineError::InvalidPlates { detail: "d".into() },
+                "invalid_plates",
+            ),
+            (EngineError::NoPlates, "no_plates"),
             (
                 EngineError::ExportFailed { detail: "d".into() },
                 "export_failed",

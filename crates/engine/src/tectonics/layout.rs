@@ -1,5 +1,7 @@
 //! Generates the compact, serializable description of a world's plates and crust history.
 
+use std::sync::Arc;
+
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +15,8 @@ use super::params::TectonicParams;
 use super::plates;
 use super::random::{Rng, streams};
 use super::sphere::{
-    Rotation, SphereMesh, Vec3, angle, cross, midpoint, tangent_towards, walk, weighted_quantile,
+    Rotation, SphereMesh, Vec3, add_scaled, angle, cross, midpoint, tangent_towards, unit, walk,
+    weighted_quantile,
 };
 
 /// Quads per cube face when integrating over the sphere during layout (about 2° cells).
@@ -108,10 +111,24 @@ pub struct Warping {
 /// Rigid plate and its present motion.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Plate {
+    /// Identifier that stays the same when other plates are added or removed.
+    pub id: u8,
     /// Rotation vector (`rad/Myr`).
     pub angular_velocity: [f64; 3],
-    /// Center and radius (`rad`) of a plate that carries no continent.
-    pub ocean_cap: Option<([f64; 3], f64)>,
+    /// Extent of a plate that carries no continent.
+    pub ocean_cap: Option<OceanCap>,
+}
+
+/// Extent of an ocean plate; coasts and other plates cut it short.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OceanCap {
+    /// Center (unit vector) before outline irregularity.
+    pub center: [f64; 3],
+    /// Reach from the center (`rad`).
+    pub radius_rad: f64,
+    /// Where the center lies on the finished outline (unit vector): the point the plate is held by
+    /// when a user moves it. Several points can share one center, so it cannot be worked out again.
+    pub handle: [f64; 3],
 }
 
 /// Mantle hotspot, fixed while plates move over it.
@@ -147,13 +164,38 @@ pub struct PlateLayout {
     pub hotspots: Vec<Hotspot>,
 }
 
+/// Plates the terrain of an open world was built from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldPlates {
+    /// The plates and their history.
+    pub layout: Arc<PlateLayout>,
+    /// Whether the terrain was changed by other means since it was built from them.
+    pub sculpted: bool,
+}
+
+impl WorldPlates {
+    /// Plates of terrain that was just built from `layout`.
+    pub(crate) fn fresh(layout: PlateLayout) -> Self {
+        Self {
+            layout: Arc::new(layout),
+            sculpted: false,
+        }
+    }
+}
+
+/// Middle of a fragment's blocks in the assembled frame, before outline irregularity.
+pub(super) fn fragment_center(cratons: &[Craton], fragment: usize) -> Vec3 {
+    let own = cratons.iter().filter(|c| c.fragment == fragment);
+    unit(own.fold([0.0; 3], |acc, c| add_scaled(acc, c.center(), c.radius_rad)))
+}
+
 impl PlateLayout {
     /// Generates the layout described by `params`.
     pub fn generate(params: &TectonicParams) -> Result<Self, EngineError> {
         params.validate()?;
         let seed = params.layout_seed;
         let mesh = SphereMesh::new(LAYOUT_MESH_N).cells();
-        let warp = OutlineWarp::new(seed, params.detail_seed, f64::from(params.coastline_detail));
+        let warp = OutlineWarp::of(params);
 
         let crust_fraction = crust_fraction(params);
         let mut cratons = place_cratons(

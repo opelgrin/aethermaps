@@ -3,6 +3,7 @@ import {
   decodeDirtyPatchWire,
   decodeLayerWire,
   decodeLayoutPreviewWire,
+  decodePlatePreviewWire,
   ERROR_CODES,
 } from "./types";
 import type {
@@ -23,6 +24,9 @@ import type {
   LayoutPreviewRequest,
   NewWorldSpec,
   PlanetParams,
+  PlateEditRequest,
+  PlatePreview,
+  PlatePreviewRequest,
   ProgressCb,
   RiverNetwork,
   SaveProjectOutcome,
@@ -160,6 +164,23 @@ export class HttpDevBridge implements EngineBridge {
     const { meta } = await this.postStream<WorldBuildProgress, { meta: WorldMeta }>(
       "/api/world/new",
       spec,
+      onProgress,
+    );
+    return meta;
+  }
+
+  async previewPlates(req: PlatePreviewRequest): Promise<PlatePreview> {
+    const resp = await this.postJsonRaw("/api/world/plates/preview", req);
+    return decodePlatePreviewWire(await resp.arrayBuffer());
+  }
+
+  async rebuildPlates(
+    req: PlateEditRequest,
+    onProgress: WorldBuildProgressCb,
+  ): Promise<WorldMeta> {
+    const { meta } = await this.postStream<WorldBuildProgress, { meta: WorldMeta }>(
+      "/api/world/plates/rebuild",
+      req,
       onProgress,
     );
     return meta;
