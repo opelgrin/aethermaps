@@ -8,12 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Plate Editor (Beta):** Worlds built from plates have a new **Edit Plates** tool (`T`) that works on the 2D map and the 3D globe. Drag arrows to change where plates head and how fast, move and turn continents, and add, move, resize, or remove ocean plates, with a live preview. Split a plate by drawing a line across it (`S`), continent and all, and pull the halves apart to open a new sea between matching coasts, or join neighbours into one plate (`J`). Click a boundary to read what happens there. **Build terrain** then makes new mountains, coasts, and islands from the edited plates, in a single step you can undo.
+- **Brushes on the Globe:** All terrain brushes now also work on the 3D globe, so you can sculpt across the poles and the date line. Turn the globe with right-drag, by holding `Space`, or by dragging beside it. The brush outline now shows its true reach on the ground, also near the poles of the 2D map.
 - **Plates in Project Files:** `.aether` files now keep the plates a world was built from. Projects saved by earlier versions still open, but their plates cannot be edited.
 
 ### Changed
 - **Volcanic Islands:** Each volcano of an island arc now depends only on its own stretch of boundary, so that editing one plate leaves the islands of all others alone. The same seed gives slightly different islands than in v0.5.0.
 
 ### Fixed
+- **Gaps in Quick Strokes:** Fast brush strokes no longer break up into dots. A stroke now has the same strength however fast it is drawn.
 - **Keyboard Shortcuts on Linux & Windows:** Menus, tooltips, and the shortcuts window now show `Ctrl` shortcuts instead of macOS `⌘` symbols, including `Ctrl+Y` for redo on Windows.
 
 ## [0.5.0] - 2026-12-26

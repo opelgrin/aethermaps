@@ -237,7 +237,7 @@ export interface EngineBridge {
   - Crisp coastline contour (`elevation == 0`), bathymetry tinting, optional elevation isolines.
   - Vector/GPU overlays: river network polylines (width scaled by `log(discharge)`), lake fill, animated or static wind vectors/streamlines, ocean current streamlines.
   - Live brush cursor overlay with radius & strength preview.
-- **3D Globe Toggle:** Spherical mesh in WebGL2 reusing the **exact same GPU textures** (orbit camera to inspect poles, ocean connectivity, and global circulation without equirectangular distortion). Terrain brushes work on the 2D map only; plate editing works on both.
+- **3D Globe Toggle:** Spherical mesh in WebGL2 reusing the **exact same GPU textures** (orbit camera to inspect poles, ocean connectivity, and global circulation without equirectangular distortion). Terrain brushes and plate editing work on both: strokes, plate edits, and the brush outline are positions and distances on the globe, never map or screen coordinates.
 
 ### Terrain Sculpting & Project Format
 - **Starting states:** Plate Tectonics (default: plates, crust history, uplift, and river erosion, with a live layout preview), Procedural Generator (FBM + ridged multifractal mountain chains, deterministic seed), 8/16-bit PNG Heightmap Import (with interactive sea-level slider + optional auto-bathymetry), or Blank Ocean. Tectonic terrain solves its long uplift history on a fixed `20 km` grid (`2048×1024`) and refines to `4096×2048` before averaging down for smaller edit sizes, so edit resolution controls editing speed and memory rather than initial build time.

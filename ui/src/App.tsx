@@ -239,10 +239,7 @@ export function App() {
 
   const selectTool = useCallback((tool: ActiveTool) => {
     setActiveTool(tool);
-    if (tool !== "inspect") {
-      setLastBrush(tool);
-      setViewMode("2d");
-    }
+    if (tool !== "inspect") setLastBrush(tool);
   }, []);
 
   const handleSelectMonthStopped = useCallback(
@@ -374,13 +371,7 @@ export function App() {
         splitPlate: plateToolKey("split"),
         joinPlates: plateToolKey("join"),
         toggleLastBrush: onTerrain(() => {
-          setActiveTool((prev) => {
-            if (prev === "inspect") {
-              setViewMode("2d");
-              return lastBrush;
-            }
-            return "inspect";
-          });
+          setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
         }),
         adjustBrushRadius: onTerrain((scale: number) => {
           setBrushSettings((prev) => ({
@@ -604,7 +595,7 @@ export function App() {
   );
 
   const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;
-  const showBrushBar = activeTool !== "inspect" && viewMode === "2d";
+  const showBrushBar = activeTool !== "inspect";
 
   const timelineElement = useMemo(
     () =>
@@ -807,6 +798,7 @@ export function App() {
                 brushKind={activeTool}
                 settings={brushSettings}
                 onChange={setBrushSettings}
+                viewMode={viewMode}
                 onExitBrush={() => setActiveTool("inspect")}
               />
             )}

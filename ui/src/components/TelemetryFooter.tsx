@@ -109,7 +109,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
             Drag pan/orbit · Click plate or boundary · A add · S split · J join · G map/globe · Esc back
           </span>
         ) : showBrushBar ? (
-          <span className="truncate">Space+drag pan · [ ] radius · V inspect · Tab zen</span>
+          <span className="truncate">Space+drag or right-drag pan/orbit · [ ] radius · V inspect · Tab zen</span>
         ) : (
           <span className="truncate">
             Drag pan/orbit · Click inspect · 1–7 brushes · E erosion · Tab zen · ? hotkeys

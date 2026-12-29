@@ -6,11 +6,13 @@ import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { BrushFalloff, BrushSettings } from "../lib/hotkeys";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import { formatDistanceKm, formatElevation } from "../lib/units";
+import type { ViewMode } from "../webgl/types";
 import { StudioSlider } from "./ui/StudioSlider";
 
 interface BrushOptionsBarProps {
   brushKind: BrushKind;
   settings: BrushSettings;
+  viewMode: ViewMode;
   onChange: (next: BrushSettings) => void;
   onExitBrush: () => void;
 }
@@ -40,6 +42,7 @@ const EROSION_MODE_OPTIONS: readonly {
 export const BrushOptionsBar = memo(function BrushOptionsBar({
   brushKind,
   settings,
+  viewMode,
   onChange,
   onExitBrush,
 }: BrushOptionsBarProps) {
@@ -158,6 +161,12 @@ export const BrushOptionsBar = memo(function BrushOptionsBar({
           </button>
         ))}
       </div>
+
+      {viewMode === "3d" && (
+        <span data-testid="globe-turn-hint" className="text-[11px] text-ink-subtle">
+          Right-drag or Space to turn
+        </span>
+      )}
 
       <button
         type="button"

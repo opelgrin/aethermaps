@@ -28,6 +28,7 @@ import type { ImportProjectOptions, NewProjectOptions } from "../components/NewW
 import type { BrushStampEvent, WebGLMapCanvasHandle } from "../components/WebGLMapCanvas";
 import type { RecentProjectEntry } from "../components/WelcomeModal";
 import type { ActiveTool, BrushSettings } from "../lib/hotkeys";
+import { queueStamp } from "../lib/stampQueue";
 import { DEFAULT_OVERLAY_OPTIONS } from "../webgl/types";
 import type { OverlayOptions, VectorFieldData } from "../webgl/types";
 
@@ -168,7 +169,7 @@ export function useWorldSession({
   const simRunRef = useRef<Promise<void>>(Promise.resolve());
   const erodingRef = useRef(false);
   const brushQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingBrushRef = useRef<{ session: number; stroke: BrushStroke } | null>(null);
+  const waitingStampsRef = useRef<{ session: number; stroke: BrushStroke }[]>([]);
   // Period whose wind field was last requested: a month, null for the annual mean, or undefined for
   // none (set before awaiting, so concurrent callers dedupe)
   const windRequestedMonthRef = useRef<number | null | undefined>(undefined);
@@ -661,16 +662,15 @@ export function useWorldSession({
       };
 
       const session = worldSessionRef.current;
-      const alreadyQueued = pendingBrushRef.current !== null;
-      // Latest-wins coalescing while an IPC stamp is in flight (zero lag backlog)
-      pendingBrushRef.current = { session, stroke };
+      const alreadyQueued = waitingStampsRef.current.length > 0;
+      waitingStampsRef.current = queueStamp(waitingStampsRef.current, { session, stroke });
       if (alreadyQueued) return;
 
       brushQueueRef.current = brushQueueRef.current
         .then(async () => {
-          while (pendingBrushRef.current !== null) {
-            const next = pendingBrushRef.current;
-            pendingBrushRef.current = null;
+          for (;;) {
+            const next = waitingStampsRef.current.shift();
+            if (!next) break;
             if (next.session !== worldSessionRef.current) continue;
             const patch = await bridge.applyBrush(next.stroke);
             if (next.session === worldSessionRef.current) {
@@ -710,7 +710,7 @@ export function useWorldSession({
   const resetWorldSession = useCallback(
     async (newMeta: WorldMeta) => {
       const session = ++worldSessionRef.current;
-      pendingBrushRef.current = null;
+      waitingStampsRef.current = [];
       pendingParamsRef.current = null;
       if (paramsSyncTimerRef.current !== null) {
         window.clearTimeout(paramsSyncTimerRef.current);

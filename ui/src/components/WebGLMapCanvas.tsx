@@ -26,7 +26,7 @@ import {
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
-import type { LatLon } from "../lib/globe";
+import { courseTo, type LatLon } from "../lib/globe";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import type { LayerShaderParams } from "../webgl/luts";
@@ -41,6 +41,7 @@ import type {
   VectorFieldData,
   ViewMode,
 } from "../webgl/types";
+import { BrushRing, type BrushRingHandle } from "./BrushRing";
 import { MapHudOverlay } from "./MapHudOverlay";
 import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
 
@@ -140,8 +141,8 @@ interface DragState {
   line: readonly [LatLon, LatLon] | null;
   strokeId: number;
   flattenAnchorM: number | null;
-  lastStampX: number;
-  lastStampY: number;
+  /** Where the brush last changed the ground. */
+  lastStamp: LatLon | null;
   startX: number;
   startY: number;
   lastX: number;
@@ -151,6 +152,9 @@ interface DragState {
 
 /** A press that moves less than this is a click (`px`). */
 const CLICK_SLOP_PX = 5;
+/** Distance between the stamps of a stroke, as a share of the brush radius. */
+const STAMP_STEP = 0.22;
+const MIN_STAMP_STEP_PX = 4;
 const KM_PER_DEG_LAT = 111.195;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -196,7 +200,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 }: WebGLMapCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const reticleRef = useRef<HTMLDivElement | null>(null);
+  const brushRingRef = useRef<BrushRingHandle | null>(null);
   const rendererRef = useRef<MapRenderer | null>(null);
   const canvasRectRef = useRef<DOMRect | null>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -215,7 +219,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const [contextVersion, setContextVersion] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
-  const isBrushMode = viewMode === "2d" && activeTool !== "inspect" && !spacePanActive;
+  const isBrushMode = activeTool !== "inspect" && !spacePanActive;
   const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
   const layerLut = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
@@ -693,22 +697,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     [cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
   );
 
-  // Brush reticle screen radius derived from physical km radius at current zoom
-  let brushRadiusPx = 0;
-  if (isBrushMode && viewport.width > 0 && viewport.height > 0) {
-    const aspect = viewport.width / viewport.height;
-    const { halfLatDeg } = worldHalfSpan2D(aspect, cam2d.zoom);
-    const radiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
-    brushRadiusPx = Math.max(8, Math.min(260, (radiusDeg / halfLatDeg) * (viewport.height * 0.5)));
-  }
-
-  // Hide brush reticle DOM element cleanly when leaving brush mode
-  useEffect(() => {
-    const el = reticleRef.current;
-    if (el && (!isBrushMode || brushRadiusPx <= 0)) {
-      el.style.display = "none";
-    }
-  }, [isBrushMode, brushRadiusPx]);
+  const brushRadiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -719,21 +708,21 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     if (event.button !== 0 && !isAuxPan) return;
 
     event.currentTarget.setPointerCapture(event.pointerId);
-    const shouldBrush = event.button === 0 && isBrushMode;
-    const strokeId = shouldBrush ? nextStrokeIdRef.current++ : 0;
-    const sample = shouldBrush ? sampleAtClientPos(event.clientX, event.clientY) : null;
-    const flattenAnchorM = sample?.elevationM ?? null;
+    // A drag that starts beside the globe turns it, whatever the tool.
+    const brushStart =
+      event.button === 0 && isBrushMode ? sampleAtClientPos(event.clientX, event.clientY) : null;
+    const strokeId = brushStart ? nextStrokeIdRef.current++ : 0;
+    const flattenAnchorM = brushStart?.elevationM ?? null;
     const drawsLine = event.button === 0 && !spacePanActive && Boolean(plateView?.onDrawLine);
     const lineStart = drawsLine ? sampleAtClientPos(event.clientX, event.clientY) : null;
 
     dragRef.current = {
       pointerId: event.pointerId,
-      mode: shouldBrush ? "brush" : lineStart ? "line" : "pan",
+      mode: brushStart ? "brush" : lineStart ? "line" : "pan",
       line: lineStart && [lineStart, lineStart],
       strokeId,
       flattenAnchorM,
-      lastStampX: event.clientX,
-      lastStampY: event.clientY,
+      lastStamp: brushStart,
       startX: event.clientX,
       startY: event.clientY,
       lastX: event.clientX,
@@ -742,13 +731,13 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     };
 
     if (lineStart) return;
-    if (!shouldBrush) {
+    if (!brushStart) {
       setIsPanning(true);
-    } else if (sample && onBrushStamp) {
+    } else if (onBrushStamp) {
       startDrag();
       onBrushStamp({
-        lat: sample.lat,
-        lon: sample.lon,
+        lat: brushStart.lat,
+        lon: brushStart.lon,
         strokeId,
         flattenAnchorM,
       });
@@ -759,14 +748,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     const canvas = canvasRef.current;
     if (canvas) {
       const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
-      // Imperative DOM reticle positioning: zero React state updates on 120 Hz pointermove
-      const reticle = reticleRef.current;
-      if (reticle && isBrushMode && brushRadiusPx > 0) {
-        const localX = event.clientX - rect.left;
-        const localY = event.clientY - rect.top;
-        reticle.style.display = "block";
-        reticle.style.transform = `translate3d(${localX - brushRadiusPx}px, ${localY - brushRadiusPx}px, 0)`;
-      }
+      const pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      const isOnGround = brushRingRef.current?.follow(pointer) ?? true;
+      // The ring stands in for the cursor, but only where there is ground to draw it on.
+      const besideGround = dragRef.current?.mode === "brush" ? "crosshair" : "grab";
+      event.currentTarget.style.cursor =
+        isOnGround || dragRef.current?.mode === "pan" ? "" : besideGround;
 
       const drag = dragRef.current;
       if (drag && drag.pointerId === event.pointerId) {
@@ -778,23 +765,27 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         if (drag.movedPx > 0) startDrag();
 
         if (drag.mode === "brush" && onBrushStamp) {
-          const distSinceStamp = Math.hypot(
-            event.clientX - drag.lastStampX,
-            event.clientY - drag.lastStampY,
+          // Distance on the ground keeps a stroke even, also near the poles and the globe's edge.
+          const minStepDeg = Math.max(
+            STAMP_STEP * brushRadiusDeg,
+            MIN_STAMP_STEP_PX *
+              degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d),
           );
-          const minStepPx = Math.max(4, brushRadiusPx * 0.22);
-          if (distSinceStamp >= minStepPx) {
-            const sample = sampleAtClientPos(event.clientX, event.clientY);
-            if (sample) {
-              drag.lastStampX = event.clientX;
-              drag.lastStampY = event.clientY;
-              onBrushStamp({
-                lat: sample.lat,
-                lon: sample.lon,
-                strokeId: drag.strokeId,
-                flattenAnchorM: drag.flattenAnchorM,
-              });
-            }
+          // A fast drag skips ground between two pointer events, so look at what lies between.
+          const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / MIN_STAMP_STEP_PX));
+          for (let i = 1; i <= steps; i++) {
+            const back = 1 - i / steps;
+            const sample = sampleAtClientPos(event.clientX - dx * back, event.clientY - dy * back);
+            if (!sample) continue;
+            const { lastStamp } = drag;
+            if (lastStamp && courseTo(lastStamp, sample).distanceDeg < minStepDeg) continue;
+            drag.lastStamp = sample;
+            onBrushStamp({
+              lat: sample.lat,
+              lon: sample.lon,
+              strokeId: drag.strokeId,
+              flattenAnchorM: drag.flattenAnchorM,
+            });
           }
         } else if (drag.mode === "line" && drag.line && drag.movedPx >= CLICK_SLOP_PX) {
           // Beyond the edge of the globe the line stays where it left it.
@@ -906,9 +897,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         onPointerCancel={handlePointerUp}
         onLostPointerCapture={handlePointerUp}
         onPointerLeave={() => {
-          if (reticleRef.current) {
-            reticleRef.current.style.display = "none";
-          }
+          brushRingRef.current?.follow(null);
           onHover(null);
         }}
       />
@@ -934,19 +923,17 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         </div>
       )}
 
-      {/* Physically Scaled Sculpting Brush Cursor Reticle (positioned imperatively via transform) */}
-      <div
-        ref={reticleRef}
-        data-testid="brush-reticle"
-        className="pointer-events-none absolute top-0 left-0 rounded-full border border-brass bg-brass/10 shadow-[0_0_0_1px_rgba(13,14,15,0.65)] will-change-transform"
-        style={{
-          display: "none",
-          width: `${brushRadiusPx * 2}px`,
-          height: `${brushRadiusPx * 2}px`,
-        }}
-      >
-        <div className="absolute top-1/2 left-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-pin-ring" />
-      </div>
+      {isBrushMode && (
+        <BrushRing
+          ref={brushRingRef}
+          radiusDeg={brushRadiusDeg}
+          viewMode={viewMode}
+          widthPx={viewport.width}
+          heightPx={viewport.height}
+          cam2d={cam2d}
+          cam3d={cam3d}
+        />
+      )}
 
       {markerScreen?.visible && (
         <div

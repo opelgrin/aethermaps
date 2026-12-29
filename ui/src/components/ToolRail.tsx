@@ -72,7 +72,7 @@ export const ToolRail = memo(function ToolRail({
       >
         <RailButton
           testId="tool-btn-inspect"
-          active={activeTool === "inspect" || is3D}
+          active={activeTool === "inspect"}
           label="Inspect & Pan"
           hotkey="V"
           description={is3D ? "Orbit 3D globe & click to inspect" : "Drag to pan, click to inspect"}
@@ -87,11 +87,10 @@ export const ToolRail = memo(function ToolRail({
           <RailButton
             key={brush.kind}
             testId={`tool-btn-${brush.kind}`}
-            active={!is3D && activeTool === brush.kind}
-            disabled={is3D}
+            active={activeTool === brush.kind}
             label={brush.label}
             hotkey={brush.hotkey}
-            description={is3D ? "Switch to 2D Map to sculpt terrain" : brush.description}
+            description={brush.description}
             onClick={() => onSelectTool(brush.kind)}
           >
             {BRUSH_ICONS[brush.kind]}

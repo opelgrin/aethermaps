@@ -38,7 +38,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "T", label: "Edit plates (worlds built from plates)", category: "Tools" },
   { keys: "A / S / J", label: "Add, split, or join plates while editing plates", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush radius", category: "Tools" },
-  { keys: "Space + Drag", label: "Temporary pan while brushing", category: "Tools" },
+  { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
   { keys: "L / I", label: "Toggle Layers popover / Inspector & Planet panel", category: "Navigation & Panels" },
   { keys: "G", label: "Toggle 2D Map / 3D Globe", category: "Navigation & Panels" },
