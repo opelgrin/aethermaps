@@ -16,6 +16,7 @@
 
 mod boundaries;
 mod checks;
+mod continents;
 mod crust;
 mod drift;
 mod edit;
@@ -40,6 +41,7 @@ use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::world_build::{WorldBuildObserver, WorldBuildStage};
 
 pub use boundaries::{BoundaryKind, BoundaryRole, BoundarySegment, BoundarySetting};
+pub use continents::ContinentGeology;
 pub use edit::{PlateEdit, PlateInfo, PlateMotion};
 pub use layout::{
     ContinentPart, Craton, Fragment, Hotspot, OceanCap, Plate, PlateLayout, Suture, Warping,

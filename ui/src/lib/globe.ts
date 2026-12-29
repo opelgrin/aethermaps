@@ -1,6 +1,8 @@
 import { wrapLonDeg } from "../webgl/camera";
 
 const DEG_TO_RAD = Math.PI / 180;
+/** Length of a degree along a great circle. */
+export const KM_PER_DEG = 111.195;
 
 export interface LatLon {
   lat: number;

@@ -368,6 +368,7 @@ export function App() {
         editPlates:
           canEditPlates && !editingPlates && !plateEditorBusy ? startEditingPlates : undefined,
         addOceanPlate: plateToolKey("add"),
+        addContinent: plateToolKey("continent"),
         splitPlate: plateToolKey("split"),
         joinPlates: plateToolKey("join"),
         toggleLastBrush: onTerrain(() => {
@@ -814,11 +815,16 @@ export function App() {
                 <PlateOptionsBar
                   selected={plates.selected}
                   tool={plateTool}
+                  geology={plates.geology}
+                  ring={plates.ring}
+                  canRemoveContinent={plates.canRemoveContinent}
                   oceanFraction={plates.preview?.ocean_fraction ?? null}
                   originalOceanFraction={plates.preview?.original_ocean_fraction ?? 0}
                   keepOceanShare={plates.keepOceanShare}
                   changeCount={plateChangeCount}
                   onKeepOceanShare={plates.setKeepOceanShare}
+                  onGeology={plates.setGeology}
+                  onRemoveContinent={plates.removeContinent}
                   onEdit={plates.apply}
                   onCancel={cancelPlates}
                   onBuild={requestBuildPlates}

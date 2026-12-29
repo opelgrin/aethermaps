@@ -39,6 +39,10 @@ pub struct Craton {
     pub shield: f64,
     /// Crystallization age (`Ma`).
     pub age_ma: f64,
+    /// Set if the block belongs to a continent a user added, which never was part of the assembled
+    /// crust: its rim lies where it says, and it neither trims other continents nor is trimmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone: bool,
 }
 
 impl Craton {
@@ -63,13 +67,14 @@ impl Craton {
 }
 
 /// Block centered on `center` whose long axis points along unit tangent `dir`.
-fn block(center: Vec3, dir: Vec3, half_length_rad: f64, radius_rad: f64) -> Craton {
+pub(super) fn block(center: Vec3, dir: Vec3, half_length_rad: f64, radius_rad: f64) -> Craton {
     Craton {
         spine: [half_length_rad, -half_length_rad].map(|d| walk(center, dir, d)),
         radius_rad,
         fragment: 0,
         shield: 0.0,
         age_ma: 0.0,
+        standalone: false,
     }
 }
 
@@ -83,6 +88,10 @@ pub struct Fragment {
     /// Set if the fragment is only a part of what broke off, because a user split it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<ContinentPart>,
+    /// Set if a user removed the fragment. It carries no crust any more, but its blocks still
+    /// explain the coasts of its former neighbours and of other parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 impl Fragment {
@@ -200,7 +209,8 @@ pub struct PlateLayout {
     pub cratons: Vec<Craton>,
     /// Growth of every block's rim that meets the crust budget (`rad`).
     pub rim_offset_rad: f64,
-    /// Pieces the crust split into: continents first, then slivers, then parts a user split off.
+    /// Pieces the crust split into: continents first, then slivers, then what a user split
+    /// off or added.
     pub fragments: Vec<Fragment>,
     /// Joins inside fragments.
     pub sutures: Vec<Suture>,
@@ -305,12 +315,16 @@ impl PlateLayout {
 /// `n` round continents sharing a land fraction `a` have a margin of width `w` covering
 /// `sqrt(n a) w` of the sphere, so many small continents need more crust for the same land.
 fn crust_fraction(params: &TectonicParams) -> f64 {
-    /// Drowned part of the margin, times how much longer real coasts are than circles.
-    const DROWNED_MARGIN: f64 = 0.9;
     let land = 1.0 - f64::from(params.ocean_fraction);
     let pieces = f64::from(params.continent_count) + 0.5 * f64::from(params.microcontinent_count);
-    let margin_rad = DROWNED_MARGIN * quiet_margin_rad(f64::from(params.shelf_width));
-    (land + (pieces * land).sqrt() * margin_rad).min(MAX_CRUST_FRACTION)
+    (land + (pieces * land).sqrt() * drowned_margin_rad(params)).min(MAX_CRUST_FRACTION)
+}
+
+/// Mean width (`rad`) of continental crust below the sea around a coast.
+pub(super) fn drowned_margin_rad(params: &TectonicParams) -> f64 {
+    /// Drowned part of the margin, times how much longer real coasts are than circles.
+    const DROWNED_MARGIN: f64 = 0.9;
+    DROWNED_MARGIN * quiet_margin_rad(f64::from(params.shelf_width))
 }
 
 /// Grows a loose cluster of touching blocks whose total area matches the crust budget.
@@ -471,8 +485,8 @@ fn fragment_shapes(
         .collect()
 }
 
-/// Describes every join inside a fragment, picking the youngest-looking few as active rifts.
-fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Vec<Suture> {
+/// Describes the worn belt at every join inside a fragment.
+pub(super) fn join_neighbours(cratons: &[Craton], rng: &mut Rng) -> Vec<Suture> {
     let mut sutures = Vec::new();
     for (a, ca) in cratons.iter().enumerate() {
         for (b, cb) in cratons.iter().enumerate().skip(a + 1) {
@@ -490,6 +504,12 @@ fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Ve
             });
         }
     }
+    sutures
+}
+
+/// Describes every join inside a fragment, picking the youngest-looking few as active rifts.
+fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Vec<Suture> {
+    let mut sutures = join_neighbours(cratons, rng);
     // Rifts tear through the longest joins, between the largest blocks.
     let mut ranked: Vec<(f64, usize)> = sutures
         .iter()
@@ -509,27 +529,41 @@ fn join_blocks(cratons: &[Craton], params: &TectonicParams, rng: &mut Rng) -> Ve
 
 /// Scatters sedimentary basins and broad highlands over the continents.
 fn warp_interiors(shapes: &[FragmentShape], rng: &mut Rng) -> Vec<Warping> {
+    let mut warpings = Vec::new();
+    for (fragment, shape) in shapes.iter().enumerate() {
+        // A continent too small for the mesh has no samples and an area of zero.
+        let site = |rng: &mut Rng| shape.samples[rng.index(shape.samples.len())].0;
+        warpings.extend(scatter_warpings(fragment, shape.area, site, rng));
+    }
+    warpings
+}
+
+/// Basins and highlands for a fragment covering `area` of the sphere, each at a random `site`.
+pub(super) fn scatter_warpings(
+    fragment: usize,
+    area: f64,
+    site: impl Fn(&mut Rng) -> Vec3,
+    rng: &mut Rng,
+) -> Vec<Warping> {
     /// Crust area per basin or highland (`km²`).
     const AREA_PER_WARPING_KM2: f64 = 7.0e6;
     const EARTH_AREA_KM2: f64 = 5.1e8;
     let mut warpings = Vec::new();
-    for (fragment, shape) in shapes.iter().enumerate() {
-        let expected = shape.area * EARTH_AREA_KM2 / AREA_PER_WARPING_KM2;
-        let mut remaining = expected + rng.range(-0.5, 0.5);
-        while remaining > 0.5 && !shape.samples.is_empty() {
-            let is_basin = rng.range(0.0, 1.0) < 0.55;
-            warpings.push(Warping {
-                center: shape.samples[rng.index(shape.samples.len())].0,
-                fragment,
-                reach_rad: rng.range(0.10, 0.22),
-                thickness_km: if is_basin {
-                    rng.range(-4.5, -2.0)
-                } else {
-                    rng.range(4.0, 9.0)
-                },
-            });
-            remaining -= 1.0;
-        }
+    let expected = area * EARTH_AREA_KM2 / AREA_PER_WARPING_KM2;
+    let mut remaining = expected + rng.range(-0.5, 0.5);
+    while remaining > 0.5 {
+        let is_basin = rng.range(0.0, 1.0) < 0.55;
+        warpings.push(Warping {
+            center: site(rng),
+            fragment,
+            reach_rad: rng.range(0.10, 0.22),
+            thickness_km: if is_basin {
+                rng.range(-4.5, -2.0)
+            } else {
+                rng.range(4.0, 9.0)
+            },
+        });
+        remaining -= 1.0;
     }
     warpings
 }

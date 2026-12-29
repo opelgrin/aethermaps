@@ -8,13 +8,14 @@ import {
   newGesture,
   plateColor,
   plateName,
-  type DrawPhase,
+  type ContinentRing,
   type SplitLine,
 } from "../../lib/plates";
-import { destination, type LatLon } from "../../lib/globe";
+import { destination, KM_PER_DEG, type LatLon } from "../../lib/globe";
 import { degreesPerPixel, screenToLatLon2D, screenToLatLon3D } from "../../webgl/camera";
 import {
   pathOnScreen,
+  surfaceRing,
   toScreen,
   visiblePath,
   type MapView,
@@ -26,11 +27,10 @@ export interface PlateHandlesProps {
   selected: PlateInfo | null;
   /** The line being drawn to split a plate. */
   cutLine: SplitLine | null;
-  /**
-   * Set while the user can draw a line, which then takes the place of panning. The handles let
-   * every press through to the map meanwhile.
-   */
-  onDrawLine: ((from: LatLon, to: LatLon, phase: DrawPhase) => void) | null;
+  /** The continent being placed. */
+  ring: ContinentRing | null;
+  /** Whether the current tool works on the map itself, so that handles let every press through. */
+  pressThrough: boolean;
   onSelect: (id: number) => void;
   onMove: (id: number, to: LatLon, gesture: string) => void;
   onSetMotion: (
@@ -72,6 +72,19 @@ function CutLine({ view, line }: { view: MapView; line: SplitLine }) {
   );
 }
 
+/** How far the land of a continent being placed will reach. */
+function PlacedRing({ view, ring }: { view: MapView; ring: ContinentRing }) {
+  const path = surfaceRing(view, ring.center, ring.radiusKm / KM_PER_DEG);
+  const middle = toScreen(view, ring.center);
+  return (
+    <g data-testid="continent-ring" data-radius-km={ring.radiusKm}>
+      <path d={path} fill="none" stroke="#0d0e0f" strokeOpacity={0.65} strokeWidth={4.5} />
+      <path d={path} fill="none" className="stroke-brass" strokeWidth={2} />
+      {middle && <circle cx={middle.x} cy={middle.y} r={2.5} className="fill-pin-ring" />}
+    </g>
+  );
+}
+
 function headPoints(tip: ScreenPoint, before: ScreenPoint, size: number): string {
   const angle = Math.atan2(tip.y - before.y, tip.x - before.x);
   const corner = (turn: number, length: number) =>
@@ -86,9 +99,9 @@ const cssColor = (id: number) => `rgb(${plateColor(id).join(" ")})`;
  * from the globe, so the flat map and the globe work alike.
  */
 export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps & MapView) {
-  const { plates, selected, cutLine, onDrawLine, onSelect, onMove, onSetMotion } = props;
+  const { plates, selected, cutLine, ring, pressThrough, onSelect, onMove, onSetMotion } = props;
   const { viewMode, widthPx, heightPx } = props;
-  const grab = onDrawLine ? "" : "pointer-events-auto";
+  const grab = pressThrough ? "" : "pointer-events-auto";
   const frameRef = useRef<number | null>(null);
   const dragRef = useRef<{ kind: "move" | "tip"; gesture: string; dx: number; dy: number } | null>(
     null,
@@ -270,6 +283,7 @@ export const PlateHandles = memo(function PlateHandles(props: PlateHandlesProps 
         );
       })}
       {cutLine && <CutLine view={props} line={cutLine} />}
+      {ring && <PlacedRing view={props} ring={ring} />}
     </svg>
   );
 });

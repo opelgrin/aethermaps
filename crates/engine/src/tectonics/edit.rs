@@ -9,6 +9,7 @@ use crate::error::EngineError;
 use crate::params::BoundedParam;
 
 use super::checks::MAX_PLATES;
+use super::continents::ContinentGeology;
 use super::crust::OutlineWarp;
 use super::layout::{Craton, OceanCap, Plate, PlateLayout, fragment_center};
 use super::plates::{cm_per_yr_to_rad_per_myr, free_plate_id, velocity_cm_yr};
@@ -109,6 +110,27 @@ pub enum PlateEdit {
         /// Plate that becomes part of it.
         with: u8,
     },
+    /// Adds a continent to the plate found at its center. It may touch or overlap others.
+    AddContinent {
+        /// Latitude of its center (`deg`).
+        lat_deg: f64,
+        /// Longitude of its center (`deg`).
+        lon_deg: f64,
+        /// How far its land reaches from the center on average (`km`).
+        radius_km: f64,
+        /// What its crust is made of.
+        geology: ContinentGeology,
+    },
+    /// Removes a continent, or a part of a split one, from the plate that carries it. Sea floor
+    /// takes its place, and the plate stays. The point only matters if the plate carries several.
+    RemoveContinent {
+        /// Plate that carries it.
+        plate: u8,
+        /// Latitude of a point on it (`deg`).
+        lat_deg: f64,
+        /// Longitude of that point (`deg`).
+        lon_deg: f64,
+    },
 }
 
 /// Position and motion of a plate as the editor shows them.
@@ -150,6 +172,10 @@ const fn radius_bound(value: f32) -> BoundedParam {
     bound("radius_km", value, 300.0, 12_000.0)
 }
 
+const fn continent_radius_bound(value: f32) -> BoundedParam {
+    bound("continent_radius_km", value, 500.0, 4_000.0)
+}
+
 const fn bound(name: &'static str, value: f32, min: f32, max: f32) -> BoundedParam {
     BoundedParam {
         name,
@@ -160,15 +186,18 @@ const fn bound(name: &'static str, value: f32, min: f32, max: f32) -> BoundedPar
 }
 
 impl PlateEdit {
-    /// Adjustable values with their limits, set to those of a new ocean plate.
+    /// Adjustable values with their limits, set to those of a new ocean plate or continent.
     #[must_use]
-    pub const fn bounded_fields() -> [BoundedParam; 3] {
+    pub const fn bounded_fields() -> [BoundedParam; 4] {
         /// Reach suggested for a new ocean plate (`km`).
         const NEW_RADIUS_KM: f32 = 2_500.0;
+        /// Reach suggested for a new continent, about that of Australia (`km`).
+        const NEW_CONTINENT_RADIUS_KM: f32 = 1_500.0;
         [
             speed_bound(5.0),
             spin_bound(0.0),
             radius_bound(NEW_RADIUS_KM),
+            continent_radius_bound(NEW_CONTINENT_RADIUS_KM),
         ]
     }
 
@@ -189,7 +218,19 @@ impl PlateEdit {
             }
             Self::Move {
                 lat_deg, lon_deg, ..
+            }
+            | Self::RemoveContinent {
+                lat_deg, lon_deg, ..
             } => finite(lat_deg + lon_deg),
+            Self::AddContinent {
+                lat_deg,
+                lon_deg,
+                radius_km,
+                ..
+            } => {
+                finite(lat_deg + lon_deg)?;
+                continent_radius_bound(crate::grid::to_f32(radius_km)).check()
+            }
             Self::Turn { turn_deg, .. } => finite(turn_deg),
             Self::AddOceanPlate {
                 lat_deg,
@@ -227,7 +268,7 @@ impl EditFrame {
     }
 
     /// Point the user holds plate `index` by, in the layout's frame.
-    fn anchor(&self, layout: &PlateLayout, index: usize) -> Vec3 {
+    pub(super) fn anchor(&self, layout: &PlateLayout, index: usize) -> Vec3 {
         let carried = (0..layout.fragments.len()).filter(|&i| {
             // Hold the largest continent: a point between several could lie on another plate.
             layout.fragments[i].plate == Some(index)
@@ -388,20 +429,8 @@ impl PlateLayout {
                 lon_deg,
                 radius_km,
             } => {
-                if self.plates.len() >= MAX_PLATES {
-                    return Err(too_many_plates());
-                }
                 let anchor = frame.position(lat_deg, lon_deg);
-                self.plates.push(Plate {
-                    id: free_plate_id(&self.plates),
-                    angular_velocity: frame.angular_velocity(anchor, NEW_PLATE_MOTION),
-                    ocean_caps: vec![OceanCap {
-                        center: frame.warp.coarse(anchor),
-                        radius_rad: km_to_rad(radius_km),
-                        handle: anchor,
-                        cuts: Vec::new(),
-                    }],
-                });
+                self.add_ocean_plate(frame, anchor, km_to_rad(radius_km))?;
             }
             PlateEdit::ResizeOceanPlate { plate, radius_km } => {
                 let index = self.ocean_plate_index(plate)?;
@@ -432,7 +461,46 @@ impl PlateLayout {
                 let [index, other] = [self.plate_index(plate)?, self.plate_index(with)?];
                 self.join_plates(frame, index, other)?;
             }
+            PlateEdit::AddContinent {
+                lat_deg,
+                lon_deg,
+                radius_km,
+                geology,
+            } => {
+                let anchor = frame.position(lat_deg, lon_deg);
+                self.add_continent(frame, anchor, km_to_rad(radius_km), geology)?;
+            }
+            PlateEdit::RemoveContinent {
+                plate,
+                lat_deg,
+                lon_deg,
+            } => {
+                let index = self.plate_index(plate)?;
+                self.remove_continent(frame, index, frame.position(lat_deg, lon_deg))?;
+            }
         }
+        Ok(())
+    }
+
+    fn add_ocean_plate(
+        &mut self,
+        frame: &EditFrame,
+        anchor: Vec3,
+        radius_rad: f64,
+    ) -> Result<(), EngineError> {
+        if self.plates.len() >= MAX_PLATES {
+            return Err(too_many_plates());
+        }
+        self.plates.push(Plate {
+            id: free_plate_id(&self.plates),
+            angular_velocity: frame.angular_velocity(anchor, NEW_PLATE_MOTION),
+            ocean_caps: vec![OceanCap {
+                center: frame.warp.coarse(anchor),
+                radius_rad,
+                handle: anchor,
+                cuts: Vec::new(),
+            }],
+        });
         Ok(())
     }
 

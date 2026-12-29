@@ -18,6 +18,7 @@ pub(super) mod streams {
     pub(crate) const JOIN_BLOCKS: u64 = 6;
     pub(crate) const WARP_INTERIORS: u64 = 7;
     pub(crate) const PLACE_HOTSPOTS: u64 = 8;
+    pub(crate) const ADD_CONTINENT: u64 = 9;
     /// Base stream for hotspot chains (offset by hotspot index).
     pub(crate) const HOTSPOT_BASE: u64 = 100;
     /// Base stream for per-plate-pair subduction polarity (offset by `lo * 64 + hi`).

@@ -7,7 +7,7 @@ import {
 } from "../bridge";
 import { globePositionFromLatLon, wrapLonDeg } from "../webgl/camera";
 import { BOUNDARY_SETTINGS } from "./engine.generated";
-import { courseTo, destination, type GlobePath, type LatLon } from "./globe";
+import { courseTo, destination, KM_PER_DEG, type GlobePath, type LatLon } from "./globe";
 import { PLATE_COLORS, type Rgb } from "./palette.generated";
 
 const DEG_TO_RAD = Math.PI / 180;
@@ -105,6 +105,19 @@ export function areNeighbours({ segmentClasses }: PlatePreview, [a, b]: PlatePai
     if ((lower === a && upper === b) || (lower === b && upper === a)) return true;
   }
   return false;
+}
+
+/** Outline of a continent being placed: about how far its land will reach. */
+export interface ContinentRing {
+  center: LatLon;
+  radiusKm: number;
+}
+
+/** Ring around `center` through `edge`, within the sizes the engine accepts. */
+export function continentRing(center: LatLon, edge: LatLon): ContinentRing {
+  const { min, max, step } = PLATE_EDIT_BOUNDS.continent_radius_km;
+  const radiusKm = Math.round((courseTo(center, edge).distanceDeg * KM_PER_DEG) / step) * step;
+  return { center, radiusKm: Math.min(max, Math.max(min, radiusKm)) };
 }
 
 export type DrawPhase = "drawing" | "done" | "cancelled";

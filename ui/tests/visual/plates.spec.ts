@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 
-import { DEFAULT_TECTONIC_PARAMS } from "../../src/lib/engine.generated";
+import { CONTINENT_GEOLOGIES, DEFAULT_TECTONIC_PARAMS } from "../../src/lib/engine.generated";
 
 const SCREENSHOT_DIR = path.resolve(
   import.meta.dirname,
@@ -200,6 +200,105 @@ test.describe("Edit plates", () => {
     await page.getByTestId("build-terrain-btn").click();
     await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation", { timeout: 60_000 });
     await shot(page, "16_split_terrain");
+  });
+
+  test("adds every kind of continent in 2D and 3D and removes them again", async ({ page }) => {
+    test.setTimeout(180_000);
+    await createPlateWorld(page);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto("/?skipWelcome=1&glReadback=1");
+    const canvas = page.getByTestId("map-webgl-canvas");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
+    await page.keyboard.press("t");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "plates");
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("the map is not on screen");
+    const at = (x: number, y: number) => [box.x + box.width * x, box.y + box.height * y] as const;
+    const hint = page.getByTestId("plate-tool-hint");
+    const kind = page.getByTestId("continent-geology-select");
+    const details = page.getByTestId("plate-details");
+    const share = page.getByTestId("plate-ocean-share");
+
+    /** Presses at the center of the new continent and drags to its edge. */
+    const drag = async (from: readonly [number, number], name: string) => {
+      await page.mouse.move(...from);
+      await page.mouse.down();
+      await page.mouse.move(from[0] + 50, from[1] + 30, { steps: 8 });
+      await expect(page.getByTestId("continent-ring")).toBeVisible();
+      await expect(hint).toContainText("Reaches");
+      await shot(page, name);
+      await page.mouse.up();
+    };
+
+    for (const { id, description } of CONTINENT_GEOLOGIES) {
+      await page.keyboard.press("c");
+      await kind.selectOption(id);
+      await expect(page.getByTestId("continent-geology-text")).toHaveText(description);
+      const before = await share.textContent();
+      if (id === "mixed") {
+        await page.mouse.move(...at(0.5, 0.3));
+        await expect(page.getByTestId("brush-ring")).toBeVisible();
+        await shot(page, "20_continent_pointer");
+      }
+      await drag(at(0.5, 0.3), `21_continent_${id}_ring`);
+      await expect(hint).toHaveCount(0);
+      await expect(details).toContainText(/Carries (a|\d) continent/);
+      await expect(share).not.toHaveText(before ?? "");
+      await page.waitForTimeout(500);
+      await shot(page, `22_continent_${id}`);
+      if (id !== "inland_basin") await page.getByTestId("undo-btn").click();
+      await expect(share).toHaveText(id === "inland_basin" ? /Ocean/ : (before ?? ""));
+    }
+
+    // The same tool on the globe, with a plain click for the usual size.
+    await page.keyboard.press("g");
+    await expect(canvas).toHaveAttribute("data-view-mode", "3d");
+    await page.keyboard.press("c");
+    await kind.selectOption("highland");
+    await page.mouse.move(...at(0.6, 0.55));
+    await shot(page, "23_continent_globe_pointer");
+    await page.mouse.click(...at(0.6, 0.55));
+    await expect(hint).toHaveCount(0);
+    await page.waitForTimeout(500);
+    await shot(page, "24_continent_globe");
+    await page.keyboard.press("c");
+    await drag(at(0.42, 0.62), "25_continent_globe_ring");
+    await expect(hint).toHaveCount(0);
+    await page.waitForTimeout(500);
+    await shot(page, "26_continent_globe_two");
+    await page.keyboard.press("g");
+
+    // The terrain grows from what was placed.
+    await page.getByTestId("build-terrain-btn").click();
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation", { timeout: 60_000 });
+    await shot(page, "27_continents_built");
+
+    // Plate 2 now carries two continents, so the user says which one goes; its handle lies on one.
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.keyboard.press("t");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "plates");
+    await page.getByTestId("plate-handle-1").click();
+    await expect(details).toContainText("Carries 2 continents");
+    const land = await center(page, "plate-handle-1");
+    await page.getByTestId("remove-continent-btn").click();
+    await expect(hint).toHaveText("Click the continent to remove");
+    await page.mouse.click(land.x, land.y);
+    await expect(details).toContainText("Carries a continent");
+    await page.waitForTimeout(400);
+    await shot(page, "28_one_of_two_removed_light");
+
+    // A plate that loses its only continent stays as an ocean plate.
+    await page.getByTestId("remove-continent-btn").click();
+    await expect(details).toContainText("Ocean floor only");
+    await expect(page.getByTestId("remove-plate-btn")).toBeVisible();
+    await page.waitForTimeout(400);
+    await shot(page, "29_continent_removed_light");
+    await page.keyboard.press("c");
+    await page.mouse.move(...at(0.3, 0.6));
+    await shot(page, "30_continent_pointer_light");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("undo-btn").click();
+    await expect(details).toContainText("Carries a continent");
   });
 
   test("explains boundaries and asks before it gives up work", async ({ page }) => {

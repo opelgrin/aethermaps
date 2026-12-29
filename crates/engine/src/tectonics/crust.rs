@@ -180,6 +180,8 @@ impl CratonGeom {
 pub(super) struct AssembledCrust {
     pub(super) cratons: Vec<Craton>,
     geoms: Vec<CratonGeom>,
+    /// Whether each fragment stands alone (see [`Craton::standalone`]).
+    standalone: Vec<bool>,
     /// Growth of every block's rim (`rad`).
     pub(super) rim_offset_rad: f64,
     pub(super) warp: OutlineWarp,
@@ -188,9 +190,15 @@ pub(super) struct AssembledCrust {
 impl AssembledCrust {
     pub(super) fn new(cratons: Vec<Craton>, rim_offset_rad: f64, warp: OutlineWarp) -> Self {
         let geoms = cratons.iter().map(CratonGeom::from_craton).collect();
+        let fragments = cratons.iter().map(|c| c.fragment + 1).max().unwrap_or(0);
+        let mut standalone = vec![false; fragments];
+        for craton in &cratons {
+            standalone[craton.fragment] |= craton.standalone;
+        }
         Self {
             cratons,
             geoms,
+            standalone,
             rim_offset_rad,
             warp,
         }
@@ -200,20 +208,30 @@ impl AssembledCrust {
     /// point `q`.
     ///
     /// The edge is either the outer rim of the assembled crust or a rift halfway between this
-    /// fragment's blocks and a neighbour's, whichever is closer.
+    /// fragment's blocks and a neighbour's, whichever is closer. A continent that stands alone only
+    /// has its own rim.
     pub(super) fn margin(&self, fragment: usize, q: Vec3) -> f64 {
         let (mut own, mut other) = (Union::default(), Union::default());
         for c in &self.geoms {
             if let Some(d) = c.rim_distance_within_cutoff(q) {
                 if c.fragment == fragment {
                     own.add(d);
-                } else {
+                } else if !self.standalone[c.fragment] {
                     other.add(d);
                 }
             }
         }
-        let (own, other) = (own.distance(), other.distance());
-        (self.rim_offset_rad - own).min(0.5 * (other - own))
+        self.edge(fragment, own.distance(), other.distance())
+    }
+
+    /// Distance (`rad`, positive inside) to the edge, given the distances to the blocks of `fragment`
+    /// and to those of all others.
+    fn edge(&self, fragment: usize, own: f64, other: f64) -> f64 {
+        if self.standalone.get(fragment).is_some_and(|&alone| alone) {
+            -own
+        } else {
+            (self.rim_offset_rad - own).min(0.5 * (other - own))
+        }
     }
 
     /// Same as [`Self::margin`], while also writing exact rim distances of `fragment`'s own blocks
@@ -236,12 +254,13 @@ impl AssembledCrust {
                 if d <= UNION_CUTOFF_RAD {
                     own.add(d);
                 }
-            } else if let Some(d) = c.rim_distance_within_cutoff(q) {
+            } else if !self.standalone[c.fragment]
+                && let Some(d) = c.rim_distance_within_cutoff(q)
+            {
                 other.add(d);
             }
         }
-        let (own, other) = (own.distance(), other.distance());
-        (self.rim_offset_rad - own).min(0.5 * (other - own))
+        self.edge(fragment, own.distance(), other.distance())
     }
 }
 

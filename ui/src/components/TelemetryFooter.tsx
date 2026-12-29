@@ -106,7 +106,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
       <div className="hidden min-w-0 items-center gap-3 pl-3 text-[11px] text-ink-subtle md:flex">
         {editingPlates ? (
           <span className="truncate">
-            Drag pan/orbit · Click plate or boundary · A add · S split · J join · G map/globe · Esc back
+            Drag pan/orbit · Click plate or boundary · A add plate · C add continent · S split · J join · G map/globe · Esc back
           </span>
         ) : showBrushBar ? (
           <span className="truncate">Space+drag or right-drag pan/orbit · [ ] radius · V inspect · Tab zen</span>

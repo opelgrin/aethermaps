@@ -112,6 +112,10 @@ impl PlateLayout {
                     && fragment.plate.is_none_or(|p| p < self.plates.len()),
                 "a continent has no valid position",
             )?;
+            ensure(
+                !(fragment.removed && fragment.plate.is_some()),
+                "a removed continent still lies on a plate",
+            )?;
         }
         ensure(
             self.rim_offset_rad.abs() <= std::f64::consts::PI,

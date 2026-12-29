@@ -1,6 +1,6 @@
 import { memo } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { CirclePlus, Hand, HelpCircle, Merge, Slice } from "lucide-react";
+import { CirclePlus, Hand, HelpCircle, LandPlot, Merge, Slice } from "lucide-react";
 
 import type { PlateTool } from "../../hooks/usePlateEditor";
 import { RailButton } from "../ToolRail";
@@ -49,6 +49,17 @@ export const PlateToolRail = memo(function PlateToolRail({
           onClick={() => onToggleTool("add")}
         >
           <CirclePlus className="h-4 w-4" />
+        </RailButton>
+        <RailButton
+          testId="plate-tool-continent"
+          active={tool === "continent"}
+          disabled={disabled}
+          label="Add Continent"
+          hotkey="C"
+          description="Pick a kind of land, then click where it goes or drag to set its size"
+          onClick={() => onToggleTool("continent")}
+        >
+          <LandPlot className="h-4 w-4" />
         </RailButton>
         <RailButton
           testId="plate-tool-split"

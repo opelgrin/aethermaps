@@ -1,4 +1,5 @@
 import {
+  CONTINENT_GEOLOGIES,
   CUSTOM_TERRAIN_LIMITS,
   DEFAULT_CUSTOM_TERRAIN_PARAMS as ENGINE_TERRAIN_DEFAULTS,
   DEFAULT_EROSION_PARAMS as ENGINE_EROSION_DEFAULTS,
@@ -511,7 +512,18 @@ export type PlateEdit =
       to_lat_deg: number;
       to_lon_deg: number;
     }
-  | { kind: "join_plates"; plate: number; with: number };
+  | { kind: "join_plates"; plate: number; with: number }
+  | {
+      kind: "add_continent";
+      lat_deg: number;
+      lon_deg: number;
+      radius_km: number;
+      geology: ContinentGeology;
+    }
+  | { kind: "remove_continent"; plate: number; lat_deg: number; lon_deg: number };
+
+/** What the crust of an added continent is made of. */
+export type ContinentGeology = (typeof CONTINENT_GEOLOGIES)[number]["id"];
 
 export interface PlateInfo extends PlateMotion {
   id: number;
@@ -565,6 +577,7 @@ export const PLATE_EDIT_BOUNDS = {
   speed_cm_yr: { ...PLATE_EDIT_LIMITS.speed_cm_yr, step: 0.1 },
   spin_deg_per_myr: { ...PLATE_EDIT_LIMITS.spin_deg_per_myr, step: 0.05 },
   radius_km: { ...PLATE_EDIT_LIMITS.radius_km, step: 100 },
+  continent_radius_km: { ...PLATE_EDIT_LIMITS.continent_radius_km, step: 50 },
 } as const;
 
 /** Progress of world creation; stage names come from the engine. */

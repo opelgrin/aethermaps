@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
 
+import { PLATE_EDIT_BOUNDS } from "../bridge";
 import type { PlateEdit, PlateInfo, PlatePreview } from "../bridge";
 import { buildBoundaryGeometry, buildPlateLut, plateClassIds } from "../webgl/plateLayer";
 import { OVERLAY_VERTEX_STRIDE } from "../webgl/streamlines";
-import { courseTo, destination } from "./globe";
+import { courseTo, destination, type LatLon } from "./globe";
 import { PLATE_COLORS } from "./palette.generated";
 import {
   areNeighbours,
   arrowLengthDeg,
   arrowScale,
+  continentRing,
   motionFromTip,
   nearestBoundary,
   plateAt,
@@ -153,5 +155,18 @@ describe("plate rendering", () => {
     expect(vertices.every(Number.isFinite)).toBe(true);
     const wide = buildBoundaryGeometry(PREVIEW, [0, 1]);
     expect(Math.abs(wide[3] ?? 0)).toBeGreaterThan(Math.abs(vertices[3] ?? 0));
+  });
+});
+
+describe("continentRing", () => {
+  it("measures from the center and stays within the sizes the engine accepts", () => {
+    const { min, max } = PLATE_EDIT_BOUNDS.continent_radius_km;
+    const from = { lat: 60, lon: 170 };
+    const radius = (edge: LatLon) => continentRing(from, edge).radiusKm;
+    expect(radius({ lat: 75, lon: 170 })).toBe(1650);
+    // Across the edge of the map, where 40 degrees of longitude are about 20 on the ground.
+    expect(radius({ lat: 60, lon: -150 })).toBe(2200);
+    expect(radius(from)).toBe(min);
+    expect(radius({ lat: -60, lon: -10 })).toBe(max);
   });
 });

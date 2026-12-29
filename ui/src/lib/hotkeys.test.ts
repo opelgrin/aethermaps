@@ -44,10 +44,15 @@ describe("creative studio hotkey dispatcher", () => {
     const press = (key: string, h: HotkeyHandlers) =>
       dispatchHotkey(new KeyboardEvent("keydown", { key }), h);
     expect(press("t", makeHandlers())).toBe(false);
-    for (const key of ["a", "s", "j"]) expect(press(key, makeHandlers())).toBe(false);
-    const tools = { addOceanPlate: vi.fn(), splitPlate: vi.fn(), joinPlates: vi.fn() };
+    for (const key of ["a", "c", "s", "j"]) expect(press(key, makeHandlers())).toBe(false);
+    const tools = {
+      addOceanPlate: vi.fn(),
+      addContinent: vi.fn(),
+      splitPlate: vi.fn(),
+      joinPlates: vi.fn(),
+    };
     const h = { ...makeHandlers(), editPlates: vi.fn(), ...tools };
-    for (const key of ["t", "a", "s", "j"]) expect(press(key, h)).toBe(true);
+    for (const key of ["t", "a", "c", "s", "j"]) expect(press(key, h)).toBe(true);
     expect(h.editPlates).toHaveBeenCalledTimes(1);
     for (const tool of Object.values(tools)) expect(tool).toHaveBeenCalledTimes(1);
   });

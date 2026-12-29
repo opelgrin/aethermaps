@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { errorText } from "../bridge";
 import type {
+  ContinentGeology,
   EngineBridge,
   PlateEdit,
   PlateEditRequest,
@@ -10,6 +11,7 @@ import type {
 } from "../bridge";
 import {
   areNeighbours,
+  continentRing,
   nearestBoundary,
   newGesture,
   plateAt,
@@ -18,15 +20,16 @@ import {
   withPendingEdit,
   withStep,
   type BoundaryPiece,
+  type ContinentRing,
   type DrawPhase,
   type PlatePair,
   type PlateStep,
 } from "../lib/plates";
 import type { LatLon } from "../lib/globe";
-import { DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
+import { CONTINENT_GEOLOGIES, DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
 
 /** What a click or drag on the map does. */
-export type PlateTool = "select" | "add" | "split" | "join";
+export type PlateTool = "select" | "add" | "continent" | "split" | "join" | "remove_continent";
 
 /** Grid of the live preview: the largest the engine offers, still about ten a second. */
 const PREVIEW_WIDTH = 512;
@@ -70,6 +73,9 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
   const [tool, setTool] = useState<PlateTool>("select");
   /** Ends of the line being drawn with the split tool. */
   const [drawnLine, setDrawnLine] = useState<readonly [LatLon, LatLon] | null>(null);
+  /** The continent being drawn with the continent tool. */
+  const [ring, setRing] = useState<ContinentRing | null>(null);
+  const [geology, setGeology] = useState<ContinentGeology>(CONTINENT_GEOLOGIES[0].id);
 
   const request = useMemo<PlateEditRequest | null>(() => {
     if (!active) return null;
@@ -95,6 +101,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     setBoundaryPick(null);
     setTool("select");
     setDrawnLine(null);
+    setRing(null);
     setEditedWorldId(worldId);
   }, [worldId]);
 
@@ -237,6 +244,44 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     [drawnLine, preview],
   );
 
+  const addContinent = useCallback(
+    ({ center, radiusKm }: ContinentRing) => {
+      if (!preview) return;
+      const added: PlateEdit = {
+        kind: "add_continent",
+        lat_deg: center.lat,
+        lon_deg: center.lon,
+        radius_km: radiusKm,
+        geology,
+      };
+      apply(added, newGesture());
+      selectPlate(plateAt(preview, center).id);
+      setTool("select");
+    },
+    [apply, geology, preview, selectPlate],
+  );
+
+  /** Follows the ring drawn with the continent tool, from its center outwards. */
+  const drawRing = useCallback(
+    (center: LatLon, edge: LatLon, phase: DrawPhase) => {
+      const drawn = continentRing(center, edge);
+      setRing(phase === "drawing" ? drawn : null);
+      if (phase === "done") addContinent(drawn);
+    },
+    [addContinent],
+  );
+
+  /** Removes the continent of the selected plate, or asks which one if there are several. */
+  const removeContinent = useCallback(() => {
+    if (!selected || selected.continents === 0) return;
+    if (selected.continents > 1) {
+      setTool("remove_continent");
+      return;
+    }
+    const { id: plate, lat_deg, lon_deg } = selected;
+    apply({ kind: "remove_continent", plate, lat_deg, lon_deg }, newGesture());
+  }, [apply, selected]);
+
   /** Handles a click on the map: `reachDeg` is how near a boundary it must be to mean that one. */
   const clickMap = useCallback(
     (point: LatLon, reachDeg: number) => {
@@ -258,6 +303,25 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         selectNewPlate();
         return;
       }
+      if (tool === "continent") {
+        addContinent({ center: point, radiusKm: DEFAULT_PLATE_EDIT.continent_radius_km });
+        return;
+      }
+      if (tool === "remove_continent" && selected) {
+        if (!under.isLand || under.id !== selected.id) {
+          onShowToast(`Click one of the continents of ${plateName(selected.id)}.`);
+          return;
+        }
+        const removed: PlateEdit = {
+          kind: "remove_continent",
+          plate: selected.id,
+          lat_deg: point.lat,
+          lon_deg: point.lon,
+        };
+        apply(removed, newGesture());
+        setTool("select");
+        return;
+      }
       if (tool === "split") {
         onShowToast("Drag a line across the plate you want to split.");
         return;
@@ -271,7 +335,7 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
         pickPlate(under.id);
       }
     },
-    [apply, onShowToast, pickPlate, preview, selectNewPlate, tool],
+    [addContinent, apply, onShowToast, pickPlate, preview, selectNewPlate, selected, tool],
   );
 
   /** Takes up a tool, or puts it down if it is already in use. */
@@ -305,6 +369,12 @@ export function usePlateEditor({ bridge, worldId, onShowToast }: UsePlateEditorA
     toggleTool,
     cutLine,
     drawLine,
+    geology,
+    setGeology,
+    ring,
+    drawRing,
+    canRemoveContinent: plates.reduce((sum, plate) => sum + plate.continents, 0) > 1,
+    removeContinent,
     joinPlates,
     pickPlate,
     keepOceanShare,

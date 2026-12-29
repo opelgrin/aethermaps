@@ -92,6 +92,7 @@ fn cuts_of(fragments: &[Fragment], index: usize) -> Vec<Cut> {
     let whole = fragments[index].whole(index);
     let parts = fragments
         .iter()
+        .filter(|f| !f.removed)
         .filter_map(|f| Some((f.rotation, f.part.as_ref()?)))
         .filter(|(_, part)| part.whole == whole);
     let own = fragments[index].part.iter().flat_map(|part| &part.cuts);
@@ -158,7 +159,12 @@ impl PlateMap {
                         .rotation
                         .apply(f.part.as_ref().map_or(center, |part| part.middle)),
                     cap_center: f.rotation.apply(center),
-                    cap_radius_rad: reach + crust.rim_offset_rad + COARSE_WARP_BOUND_RAD,
+                    cap_radius_rad: if f.removed {
+                        // Nothing lies within reach of a removed continent.
+                        f64::NEG_INFINITY
+                    } else {
+                        reach + crust.rim_offset_rad.max(0.0) + COARSE_WARP_BOUND_RAD
+                    },
                 }
             })
             .collect();
@@ -217,6 +223,10 @@ impl PlateMap {
             });
             let opening = opening.fold(f64::INFINITY, f64::min);
             let room = room_to_cut(cut.normal, refined);
+            if opening.is_infinite() {
+                // The other side is gone, and open sea lies there.
+                return room;
+            }
             let retreating = room + (reach_rad - CUT_RETREAT * opening).max(0.0);
             // Crust past the cut only bridges the opening; it must not cover the land across it.
             let opening = opening.max(1.0e-9);
@@ -365,6 +375,7 @@ pub(super) fn lay_out_plates(
             rotation: m.rotation,
             plate: (i < continents).then_some(i),
             part: None,
+            removed: false,
         })
         .collect();
     let plates: Vec<Plate> = (0_u8..)

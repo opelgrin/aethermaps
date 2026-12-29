@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 
 use aether_engine::tectonics::{
-    Archetype, BoundaryKind, BoundarySetting, PlateEdit, Province, TectonicParams,
+    Archetype, BoundaryKind, BoundarySetting, ContinentGeology, PlateEdit, Province, TectonicParams,
 };
 use aether_engine::{
     Biome, BoundedParam, CustomTerrainParams, ErosionPreset, GlobalErosionConfig, KoppenClass,
@@ -243,6 +243,7 @@ fn push_tectonics(out: &mut String) {
         BoundaryKind::ALL.map(BoundaryKind::display_name),
     );
     push_boundary_settings(out);
+    push_continent_geologies(out);
     push_bounded_params(
         out,
         "DEFAULT_PLATE_EDIT",
@@ -270,6 +271,24 @@ fn push_boundary_settings(out: &mut String) {
         );
     }
     out.push_str("];\n");
+}
+
+/// Appends the kinds of continent the plate editor offers.
+fn push_continent_geologies(out: &mut String) {
+    out.push_str(
+        "\n/** Kinds of continent that can be added, in the order they are offered; the first is the default. */\n\
+         export const CONTINENT_GEOLOGIES = [\n",
+    );
+    for geology in ContinentGeology::ALL {
+        let _ = writeln!(
+            out,
+            "  {{\n    id: \"{}\",\n    name: \"{}\",\n    description: \"{}\",\n  }},",
+            geology.slug(),
+            geology.display_name(),
+            geology.description(),
+        );
+    }
+    out.push_str("] as const;\n");
 }
 
 fn push_names(

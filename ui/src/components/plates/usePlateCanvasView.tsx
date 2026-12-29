@@ -2,6 +2,7 @@ import { useCallback, useMemo } from "react";
 
 import type { PlateInfo } from "../../bridge";
 import type { PlateEditor } from "../../hooks/usePlateEditor";
+import { DEFAULT_PLATE_EDIT } from "../../lib/engine.generated";
 import type { LatLon } from "../../lib/globe";
 import { buildBoundaryGeometry, buildPlateLut, plateClassIds } from "../../webgl/plateLayer";
 import type { OverlayOptions } from "../../webgl/types";
@@ -21,8 +22,8 @@ export interface PlateMap {
 
 /** Turns the state of the plate editor into props of the map. `locked` hides the handles. */
 export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateMap | null {
-  const { preview, plates, selected, boundary, tool, cutLine } = editor;
-  const { apply, pickPlate, clickMap, drawLine } = editor;
+  const { preview, plates, selected, boundary, tool, cutLine, ring } = editor;
+  const { apply, pickPlate, clickMap, drawLine, drawRing } = editor;
   const selectedId = selected?.id ?? null;
   const [low, high] = [boundary?.lower ?? null, boundary?.upper ?? null];
 
@@ -54,6 +55,18 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
     [clickMap, locked],
   );
 
+  const onDraw = locked
+    ? null
+    : tool === "split"
+      ? drawLine
+      : tool === "continent"
+        ? drawRing
+        : null;
+  // Two plates are joined by clicking them, handles included.
+  const pressThrough = onDraw !== null || tool === "remove_continent";
+  const pointerRadiusKm =
+    tool === "continent" && !locked ? DEFAULT_PLATE_EDIT.continent_radius_km : null;
+
   return useMemo(() => {
     if (!preview || !classIds) return null;
     return {
@@ -64,7 +77,10 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
         boundaries,
         legend,
         cutLine,
-        onDrawLine: tool === "split" && !locked ? drawLine : null,
+        ring,
+        pressThrough,
+        pointerRadiusKm,
+        onDraw,
         onSelect: pickPlate,
         onMove,
         onSetMotion,
@@ -76,8 +92,8 @@ export function usePlateCanvasView(editor: PlateEditor, locked: boolean): PlateM
       classIds,
     };
   }, [
-    boundaries, classIds, cutLine, drawLine, legend, locked, lut, onClickMap, onMove, onSetMotion,
-    pickPlate, plates, preview, selected, tool,
+    boundaries, classIds, cutLine, legend, locked, lut, onClickMap, onDraw, onMove, onSetMotion,
+    pickPlate, plates, pointerRadiusKm, pressThrough, preview, ring, selected,
   ]);
 }
 

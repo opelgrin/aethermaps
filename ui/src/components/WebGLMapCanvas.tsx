@@ -26,7 +26,8 @@ import {
   wrapLonDeg,
   zoomFromDistance3D,
 } from "../webgl/camera";
-import { courseTo, type LatLon } from "../lib/globe";
+import { courseTo, KM_PER_DEG, type LatLon } from "../lib/globe";
+import type { DrawPhase } from "../lib/plates";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import type { LayerShaderParams } from "../webgl/luts";
@@ -89,6 +90,10 @@ export interface PlateCanvasView extends PlateHandlesProps {
   /** Boundary lines from `buildBoundaryGeometry`. */
   boundaries: Float32Array | null;
   legend: React.ReactNode;
+  /** Set while the user can draw on the map, which then takes the place of panning. */
+  onDraw: ((from: LatLon, to: LatLon, phase: DrawPhase) => void) | null;
+  /** Size of the ring around the pointer that shows what a click would place; `null` for none. */
+  pointerRadiusKm: number | null;
   /** `reachDeg` is how far from a boundary a click still means that boundary. */
   onClickMap: (point: { lat: number; lon: number }, reachDeg: number) => void;
 }
@@ -155,7 +160,6 @@ const CLICK_SLOP_PX = 5;
 /** Distance between the stamps of a stroke, as a share of the brush radius. */
 const STAMP_STEP = 0.22;
 const MIN_STAMP_STEP_PX = 4;
-const KM_PER_DEG_LAT = 111.195;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 /** Distance from a plate boundary at which a click still selects it. */
@@ -220,6 +224,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const [isPanning, setIsPanning] = useState(false);
 
   const isBrushMode = activeTool !== "inspect" && !spacePanActive;
+  const placedRadiusKm = spacePanActive ? null : (plateView?.pointerRadiusKm ?? null);
+  const showsRing = isBrushMode || placedRadiusKm !== null;
   const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
   const layerLut = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
@@ -697,7 +703,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     [cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
   );
 
-  const brushRadiusDeg = brushRadiusKm / KM_PER_DEG_LAT;
+  const brushRadiusDeg = brushRadiusKm / KM_PER_DEG;
+  const ringRadiusDeg = placedRadiusKm === null ? brushRadiusDeg : placedRadiusKm / KM_PER_DEG;
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -713,7 +720,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       event.button === 0 && isBrushMode ? sampleAtClientPos(event.clientX, event.clientY) : null;
     const strokeId = brushStart ? nextStrokeIdRef.current++ : 0;
     const flattenAnchorM = brushStart?.elevationM ?? null;
-    const drawsLine = event.button === 0 && !spacePanActive && Boolean(plateView?.onDrawLine);
+    const drawsLine = event.button === 0 && !spacePanActive && Boolean(plateView?.onDraw);
     const lineStart = drawsLine ? sampleAtClientPos(event.clientX, event.clientY) : null;
 
     dragRef.current = {
@@ -749,9 +756,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     if (canvas) {
       const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
       const pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      const isOnGround = brushRingRef.current?.follow(pointer) ?? true;
+      // What is being drawn shows its own outline.
+      const drawing = dragRef.current?.mode === "line";
+      const isOnGround = brushRingRef.current?.follow(drawing ? null : pointer) ?? true;
       // The ring stands in for the cursor, but only where there is ground to draw it on.
-      const besideGround = dragRef.current?.mode === "brush" ? "crosshair" : "grab";
+      const besideGround = drawing || dragRef.current?.mode === "brush" ? "crosshair" : "grab";
       event.currentTarget.style.cursor =
         isOnGround || dragRef.current?.mode === "pan" ? "" : besideGround;
 
@@ -792,7 +801,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           const end = sampleAtClientPos(event.clientX, event.clientY);
           if (end) {
             drag.line = [drag.line[0], end];
-            plateView?.onDrawLine?.(...drag.line, "drawing");
+            plateView?.onDraw?.(...drag.line, "drawing");
           }
         } else if (drag.mode === "pan" && rect.width > 0 && rect.height > 0) {
           const aspect = rect.width / rect.height;
@@ -840,7 +849,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     setIsPanning(false);
 
     if (drag.line && !wasInspectClick) {
-      plateView?.onDrawLine?.(...drag.line, event.type === "pointerup" ? "done" : "cancelled");
+      plateView?.onDraw?.(...drag.line, event.type === "pointerup" ? "done" : "cancelled");
     }
     if (wasInspectClick) {
       const sample = sampleAtClientPos(event.clientX, event.clientY);
@@ -868,7 +877,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     ? "cursor-grabbing"
     : spacePanActive
       ? "cursor-grab"
-      : isBrushMode
+      : showsRing
         ? "cursor-none"
         : "cursor-crosshair";
 
@@ -923,10 +932,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         </div>
       )}
 
-      {isBrushMode && (
+      {showsRing && (
         <BrushRing
           ref={brushRingRef}
-          radiusDeg={brushRadiusDeg}
+          radiusDeg={ringRadiusDeg}
           viewMode={viewMode}
           widthPx={viewport.width}
           heightPx={viewport.height}
@@ -953,7 +962,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           plates={plateView.plates}
           selected={plateView.selected}
           cutLine={plateView.cutLine}
-          onDrawLine={plateView.onDrawLine}
+          ring={plateView.ring}
+          pressThrough={plateView.pressThrough}
           onSelect={plateView.onSelect}
           onMove={plateView.onMove}
           onSetMotion={plateView.onSetMotion}

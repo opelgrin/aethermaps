@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BridgeError } from "../bridge";
 import type { EngineBridge, PlateEdit, PlatePreview } from "../bridge";
+import { DEFAULT_PLATE_EDIT } from "../lib/engine.generated";
 import { usePlateEditor, type PlateEditor } from "./usePlateEditor";
 
 const PREVIEW: PlatePreview = {
@@ -104,6 +105,56 @@ describe("usePlateEditor", () => {
     expect([editor.changeCount, editor.canUndo, editor.canRedo]).toEqual([0, false, true]);
     await act(async () => editor.redo());
     expect(editor.request?.edits).toEqual([turn(1)]);
+  });
+
+  it("places continents by a click or a drag and keeps the chosen kind", async () => {
+    await act(async () => editor.toggleTool("continent"));
+    await act(async () => editor.setGeology("highland"));
+    await act(async () => editor.clickMap({ lat: 0, lon: -90 }, 1));
+    expect([editor.tool, editor.selected?.id]).toEqual(["select", 4]);
+    const placed = {
+      kind: "add_continent",
+      geology: "highland",
+      lat_deg: 0,
+      lon_deg: -90,
+      radius_km: DEFAULT_PLATE_EDIT.continent_radius_km,
+    };
+    expect(editor.request?.edits).toEqual([placed]);
+
+    await act(async () => editor.toggleTool("continent"));
+    const [center, edge] = [{ lat: 0, lon: 90 }, { lat: 10, lon: 90 }];
+    await act(async () => editor.drawRing(center, edge, "drawing"));
+    expect(editor.ring).toEqual({ center, radiusKm: 1100 });
+    await act(async () => editor.drawRing(center, edge, "cancelled"));
+    expect([editor.ring, editor.changeCount]).toEqual([null, 1]);
+    await act(async () => editor.drawRing(center, edge, "done"));
+    expect(editor.request?.edits[1]).toMatchObject({ radius_km: 1100, geology: "highland" });
+    expect(editor.selected?.id).toBe(0);
+  });
+
+  it("removes a plate's only continent at once and asks which of several", async () => {
+    expect(editor.canRemoveContinent).toBe(false);
+    const withLand = (continents: number): PlatePreview => ({
+      ...PREVIEW,
+      plates: PREVIEW.plates.map((plate) => (plate.id === 0 ? { ...plate, continents } : plate)),
+    });
+    await act(async () => editor.apply(turn(1), "a"));
+    await answer(withLand(2));
+    expect(editor.canRemoveContinent).toBe(true);
+    await act(async () => editor.pickPlate(0));
+    await act(async () => editor.removeContinent());
+    expect([editor.tool, editor.changeCount]).toEqual(["remove_continent", 1]);
+    await act(async () => editor.clickMap({ lat: 0, lon: -90 }, 1));
+    expect([editor.tool, editor.changeCount]).toEqual(["remove_continent", 1]);
+    expect(toast).toHaveBeenCalledWith("Click one of the continents of Plate 1.");
+    await act(async () => editor.clickMap({ lat: 5, lon: 80 }, 1));
+    const removed = { kind: "remove_continent", plate: 0 };
+    expect(editor.request?.edits[1]).toEqual({ ...removed, lat_deg: 5, lon_deg: 80 });
+    expect(editor.tool).toBe("select");
+
+    await answer(withLand(1));
+    await act(async () => editor.removeContinent());
+    expect(editor.request?.edits[2]).toEqual({ ...removed, lat_deg: 0, lon_deg: 0 });
   });
 
   it("adds ocean plates on water only, under the lowest free number", async () => {

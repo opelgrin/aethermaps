@@ -310,16 +310,52 @@ export const BOUNDARY_SETTINGS: readonly {
   },
 ];
 
+/** Kinds of continent that can be added, in the order they are offered; the first is the default. */
+export const CONTINENT_GEOLOGIES = [
+  {
+    id: "mixed",
+    name: "Mixed",
+    description: "A bit of everything, like generated continents.",
+  },
+  {
+    id: "ancient_shield",
+    name: "Ancient shield",
+    description: "Low, bare, worn-down old rock.",
+  },
+  {
+    id: "plains",
+    name: "Plains",
+    description: "A flat interior covered in sediment.",
+  },
+  {
+    id: "old_mountains",
+    name: "Old mountains",
+    description: "Two old blocks joined along a worn range.",
+  },
+  {
+    id: "highland",
+    name: "Highland",
+    description: "A broad raised interior.",
+  },
+  {
+    id: "inland_basin",
+    name: "Inland basin",
+    description: "A wide, low interior that shallow sea may flood.",
+  },
+] as const;
+
 export const DEFAULT_PLATE_EDIT = {
   speed_cm_yr: 5,
   spin_deg_per_myr: 0,
   radius_km: 2500,
+  continent_radius_km: 1500,
 } as const;
 
 export const PLATE_EDIT_LIMITS = {
   speed_cm_yr: { min: 0, max: 15 },
   spin_deg_per_myr: { min: -1, max: 1 },
   radius_km: { min: 300, max: 12000 },
+  continent_radius_km: { min: 500, max: 4000 },
 } as const;
 
 export const DEFAULT_EROSION_PARAMS = {
