@@ -289,6 +289,7 @@ impl Source {
             elevation_m: &self.run.edit,
             hydrology: &self.run.hydro,
             biome: &self.run.edit_classes.biome,
+            koppen: &self.run.edit_classes.koppen,
         }
     }
 

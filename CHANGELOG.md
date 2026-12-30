@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Views:** Map bookmarks are now called views.
+- **Rivers in Frozen Land:** Rivers now start where the land thaws. They are no longer shown where even the warmest month is below freezing, on maps and in exports.
 
 ### Fixed
 - **Rain at Coasts behind Mountains:** Rain shadows now continue over the sea instead of ending abruptly at the coast.

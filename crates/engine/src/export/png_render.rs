@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 
+use crate::classification::KoppenClass;
 use crate::climate::check_month;
 use crate::error::EngineError;
 use crate::grid::Grid;
@@ -222,7 +223,9 @@ pub(super) fn render_single_png(
                     && let Some(p) = products
                 {
                     let q = *p.hydrology.discharge_m3ps.get(x, y);
-                    if q >= DEFAULT_RIVER_MIN_DISCHARGE_M3PS {
+                    let frozen =
+                        KoppenClass::is_frozen_all_year(*p.classification.koppen.get(x, y));
+                    if q >= DEFAULT_RIVER_MIN_DISCHARGE_M3PS && !frozen {
                         let frac = ((q.ln() - min_q_ln) / q_ln_span).clamp(0.25, 1.0);
                         rgb = blend_rgb(rgb, [56, 189, 248], 0.45 + 0.5 * frac);
                     }

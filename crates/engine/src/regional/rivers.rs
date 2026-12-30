@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 
+use crate::classification::KoppenClass;
 use crate::grid::to_f32;
 
 use super::discharge::Flow;
+use super::snapshot::RegionSnapshot;
 use super::terrain::Surface;
 use super::water::Cover;
 
@@ -35,6 +37,7 @@ pub struct RiverLine {
 /// Rivers of a finished surface within the frame, whose cells start after `border` and number
 /// `(w, h)`.
 pub(super) struct RiverMap<'a> {
+    pub(super) world: &'a RegionSnapshot,
     pub(super) surface: &'a Surface,
     pub(super) flow: &'a Flow,
     pub(super) border: (usize, usize),
@@ -42,7 +45,8 @@ pub(super) struct RiverMap<'a> {
 }
 
 impl RiverMap<'_> {
-    /// All rivers. Where two meet, the larger one goes on and the other ends on its line.
+    /// All rivers. Where two meet, the larger one goes on and the other ends on its line. Rivers start
+    /// where the land thaws, with the water of the frozen land above.
     pub(super) fn lines(&self) -> Vec<RiverLine> {
         let faintest = faintest_river_m3ps(self.surface.grid.cell_m);
         let rivers: Vec<usize> = self
@@ -52,7 +56,9 @@ impl RiverMap<'_> {
             .iter()
             .rev()
             .map(|&cell| cell as usize)
-            .filter(|&cell| self.discharge(cell) >= faintest && self.is_river(cell))
+            .filter(|&cell| {
+                self.discharge(cell) >= faintest && self.is_river(cell) && !self.is_frozen(cell)
+            })
             .collect();
         // The largest river that flows into each cell.
         let mut feeder: HashMap<usize, usize> = HashMap::new();
@@ -141,6 +147,15 @@ impl RiverMap<'_> {
         near(cell % w, self.border.0, self.size.0)
             && near(cell / w, self.border.1, self.size.1)
             && self.surface.waters.cover[cell].has_rivers()
+    }
+
+    /// Whether a cell stays frozen all year.
+    fn is_frozen(&self, cell: usize) -> bool {
+        let elev_m = to_f32(self.surface.height_m[cell]);
+        let climate = self
+            .world
+            .climate_at(&self.surface.sites[cell], elev_m, false);
+        KoppenClass::is_frozen_all_year(climate.koppen)
     }
 
     /// Lake whose outlet is `cell`.

@@ -111,7 +111,7 @@ Bookmarks of the world map are called **Views**, to keep them apart from regions
 
 - **Layers:** elevation, biomes, Köppen classes, temperature, rain, and river discharge. Temperature and rain have months. Layers of the whole world are left out: soil moisture, runoff, sea temperature, winds, and ocean currents.
 - **Same colours as the world**, so that the two can be compared. Relief shading is stronger, because a small region may have a single biome.
-- **Rivers are drawn as lines**, as wide as they are on the ground and never thinner than a hair. Zooming in reveals smaller ones.
+- **Rivers are drawn as lines**, as wide as they are on the ground and never thinner than a hair. Zooming in reveals smaller ones. As on the world map, land that stays frozen all year has none.
 - **2D only,** with a scale bar and a north arrow. The edges of the frame are the edges of the map.
 - **The inspector** shows the climate of a single cell. Terrain tools, simulation, and undo are hidden.
 - **Leaving and returning** keeps the region. The panel of the tool offers to open it again.

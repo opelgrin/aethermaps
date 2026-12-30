@@ -4,7 +4,7 @@ use std::path::Path;
 
 use aether_engine::palette::{MARSH_RGB, PAN_RGB};
 use aether_engine::regional::{Cover, Region, faintest_river_m3ps};
-use aether_engine::{Grid, HydrologyMaps};
+use aether_engine::{Grid, HydrologyMaps, KoppenClass};
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
 
@@ -34,6 +34,7 @@ pub(crate) struct WorldMaps<'a> {
     pub(crate) elevation_m: &'a Grid<f32>,
     pub(crate) hydrology: &'a HydrologyMaps,
     pub(crate) biome: &'a Grid<u8>,
+    pub(crate) koppen: &'a Grid<u8>,
 }
 
 /// Draws a region beside its part of the world, in the same projection.
@@ -132,7 +133,10 @@ fn render_region(region: &Region, layer: Layer, block: usize) -> Result<RgbaImag
     let faintest = faintest_river_m3ps(step_m) as f32;
     for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
         let strongest = cells(x, y)
-            .filter(|&(x, y)| region.cover_at(x, y).has_rivers())
+            .filter(|&(x, y)| {
+                region.cover_at(x, y).has_rivers()
+                    && !KoppenClass::is_frozen_all_year(*region.koppen.get(x, y))
+            })
             .map(|(x, y)| *region.discharge_m3ps.get(x, y))
             .fold(0.0, f32::max);
         if strongest >= faintest {
@@ -189,7 +193,8 @@ fn render_world_part(
             _ => opaque(ENDORHEIC_LAKE_COLOR),
         };
         let discharge = *world.hydrology.discharge_m3ps.get(sx, sy);
-        if lake == 0 && discharge >= FAINTEST_WORLD_RIVER_M3PS {
+        let frozen = KoppenClass::is_frozen_all_year(*world.koppen.get(sx, sy));
+        if lake == 0 && discharge >= FAINTEST_WORLD_RIVER_M3PS && !frozen {
             let strength = (discharge / FAINTEST_WORLD_RIVER_M3PS)
                 .log10()
                 .clamp(0.0, 3.0);

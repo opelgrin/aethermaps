@@ -497,15 +497,7 @@ fn run_erode_preview(out_dir: &Path, edit_width: usize, edit_height: usize) -> R
                 }
             );
             let out_png = out_dir.join(format!("{slug}_{preset_slug}.png"));
-            render_erosion_comparison_png(
-                &title,
-                &subtitle,
-                &before_run.edit,
-                &before_run.hydro,
-                &after_run.edit,
-                &after_run.hydro,
-                &out_png,
-            )?;
+            render_erosion_comparison_png(&title, &subtitle, &before_run, &after_run, &out_png)?;
             println!(
                 "wrote {} ({:.0} ms erosion, mean |dh|={:.1} m, cut={:.0} m, dep={:.0} m)",
                 out_png.display(),

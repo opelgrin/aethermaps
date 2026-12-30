@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::classification::KoppenClass;
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, BilinearX, Grid};
 use crate::hydrology::LakeKind;
@@ -339,13 +340,16 @@ pub(super) fn build_water_mask_cropped(
     out
 }
 
+/// Intensity by discharge, `0` where no river is shown.
 pub(super) fn build_river_mask_cropped(
     discharge: &Grid<f32>,
+    koppen: &Grid<u8>,
     crop: CropPixels,
     min_discharge_m3ps: f32,
 ) -> Vec<u8> {
     let gw = discharge.width();
     let q_slice = discharge.as_slice();
+    let koppen_slice = koppen.as_slice();
     let min_ln = min_discharge_m3ps.ln();
     let mut out = vec![0_u8; crop.width * crop.height];
     out.par_chunks_exact_mut(crop.width)
@@ -355,7 +359,8 @@ pub(super) fn build_river_mask_cropped(
             for (dx, dst) in dst_row.iter_mut().enumerate() {
                 let x = (crop.x0 + dx) % gw;
                 let q = q_slice[row_off + x];
-                *dst = if q < min_discharge_m3ps {
+                let frozen = KoppenClass::is_frozen_all_year(koppen_slice[row_off + x]);
+                *dst = if frozen || q < min_discharge_m3ps {
                     0
                 } else {
                     let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);

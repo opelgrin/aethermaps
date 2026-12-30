@@ -314,6 +314,7 @@ pub(super) fn write_categorical_masks(
             "river_network_mask.png",
             Cow::Owned(build_river_mask_cropped(
                 &products.hydrology.discharge_m3ps,
+                &products.classification.koppen,
                 crop,
                 DEFAULT_RIVER_MIN_DISCHARGE_M3PS,
             )),
@@ -465,9 +466,10 @@ fn write_bundle_rivers_json(
     has_crop: bool,
     writer: &mut BundleWriter<'_>,
 ) -> Result<(), EngineError> {
-    let raw_network = products
-        .hydrology
-        .extract_river_polylines(DEFAULT_RIVER_MIN_DISCHARGE_M3PS);
+    let raw_network = products.hydrology.extract_river_polylines(
+        &products.classification.koppen,
+        DEFAULT_RIVER_MIN_DISCHARGE_M3PS,
+    );
     let network = if has_crop {
         clip_river_network_to_crop(&raw_network, bounds)
     } else {

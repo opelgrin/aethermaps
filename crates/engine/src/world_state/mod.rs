@@ -583,10 +583,10 @@ impl WorldState {
                 max: f32::MAX,
             });
         }
-        Ok(cache
-            .edit_products
+        let products = &cache.edit_products;
+        Ok(products
             .hydrology
-            .extract_river_polylines(threshold))
+            .extract_river_polylines(&products.classification.koppen, threshold))
     }
 
     /// Queries elevation, biome, Köppen class, hydrology, and 12-month climograph data at

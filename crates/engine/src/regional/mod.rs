@@ -60,7 +60,7 @@ pub struct Region {
     pub annual_temp_c: Grid<f32>,
     /// Annual rain and snow (`mm`).
     pub annual_precip_mm: Grid<f32>,
-    /// Rivers as lines.
+    /// Rivers as lines. Land that stays frozen all year has none.
     pub rivers: Vec<RiverLine>,
     monthly: climate::MonthlyClimate,
 }
@@ -94,6 +94,7 @@ pub fn generate_region(
         })
         .collect();
     let rivers = rivers::RiverMap {
+        world,
         surface: &surface,
         flow: &flow,
         border: (west, north),

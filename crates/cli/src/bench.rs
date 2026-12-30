@@ -380,7 +380,9 @@ fn bench_route_hydro(
         .insert("route_hydrology".into(), elapsed_ms(t1));
 
     let t2 = Instant::now();
-    let rivers = products.hydrology.extract_river_polylines(600.0);
+    let rivers = products
+        .hydrology
+        .extract_river_polylines(&products.classification.koppen, 600.0);
     out.metrics_ms
         .insert("extract_rivers".into(), elapsed_ms(t2));
     std::hint::black_box((products, rivers));

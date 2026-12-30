@@ -457,6 +457,7 @@ fn route_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classification::KoppenClass;
     use crate::climate::{NoopObserver, SimConfig};
     use crate::climate_25d::simulate_climate;
     use crate::compute_edit_products;
@@ -515,13 +516,10 @@ mod tests {
         let dry_sim = simulate_climate(&world, &dry_params, &sim_cfg, &mut NoopObserver).unwrap();
         let wet_sim = simulate_climate(&world, &wet_params, &sim_cfg, &mut NoopObserver).unwrap();
 
-        let hydrology = |sim, params| {
-            compute_edit_products(sim, &edit_elev, params)
-                .unwrap()
-                .hydrology
-        };
-        let dry_h = hydrology(&dry_sim, &dry_params);
-        let wet_h = hydrology(&wet_sim, &wet_params);
+        let products = |sim, params| compute_edit_products(sim, &edit_elev, params).unwrap();
+        let dry_h = products(&dry_sim, &dry_params).hydrology;
+        let wet = products(&wet_sim, &wet_params);
+        let wet_h = wet.hydrology;
 
         assert!(dry_h.is_valid_for(128, 64));
         assert!(wet_h.is_valid_for(128, 64));
@@ -533,7 +531,7 @@ mod tests {
         );
         assert!(wet_h.stats.max_discharge_m3ps > dry_h.stats.max_discharge_m3ps * 2.0);
 
-        let rivers = wet_h.extract_river_polylines(500.0);
+        let rivers = wet_h.extract_river_polylines(&wet.classification.koppen, 500.0);
         assert!(
             !rivers.polylines.is_empty(),
             "expected extracted river polylines on wet cordillera"
@@ -549,5 +547,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rivers_start_where_the_land_thaws() {
+        /// Everything higher (`m`) counts as frozen all year.
+        const FROZEN_FROM_M: f32 = 600.0;
+        const MIN_M3PS: f32 = 100.0;
+        let kind = SyntheticWorldKind::Cordillera;
+        let world = generate_synthetic_world(kind, 128, 64, kind.default_seed()).unwrap();
+        let elev = world.effective_grid(0.0);
+        let params = PlanetParams::default();
+        let sim = simulate_climate(&world, &params, &SimConfig::new(72, 36), &mut NoopObserver);
+        let hydrology = compute_edit_products(&sim.unwrap(), &elev, &params)
+            .unwrap()
+            .hydrology;
+        let sources_m3ps = |frozen_from_m: f32| -> Vec<f32> {
+            let class = |e: f32| match e {
+                e if e < 0.0 => KoppenClass::Ocean,
+                e if e >= frozen_from_m => KoppenClass::Ef,
+                _ => KoppenClass::Et,
+            };
+            let rivers = hydrology.extract_river_polylines(&elev.map(|&e| class(e).id()), MIN_M3PS);
+            let sources = rivers.polylines.iter().map(|river| river.vertices[0]);
+            sources
+                .map(|[lon, lat, discharge_m3ps]| {
+                    let (x, y) = elev.nearest_cell(f64::from(lat), f64::from(lon));
+                    assert!(*elev.get(x, y) < frozen_from_m, "a river starts on ice");
+                    discharge_m3ps
+                })
+                .collect()
+        };
+        let largest = |sources: &[f32]| sources.iter().copied().fold(0.0, f32::max);
+        let (thawed, partly) = (sources_m3ps(f32::INFINITY), sources_m3ps(FROZEN_FROM_M));
+        assert!(
+            largest(&partly) > largest(&thawed),
+            "rivers should leave the ice with the water from above it"
+        );
+        assert_eq!(sources_m3ps(0.0).len(), 0, "frozen land has no rivers");
     }
 }

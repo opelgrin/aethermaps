@@ -8,7 +8,7 @@ use crate::hydrology::{
     HydrologyConfig, HydrologyMaps, WaterBalanceGrids, route_hydrology_from_water_balance,
 };
 use crate::noise::SphericalNoise;
-use crate::{Biome, PlanetParams, WorldElevation};
+use crate::{Biome, KoppenClass, PlanetParams, WorldElevation};
 
 /// World with a mountain range, wide enough for a few main rivers.
 struct World {
@@ -408,4 +408,41 @@ fn river_lines_run_downstream_and_meet() {
         loose_ends += usize::from(!ends_well);
     }
     assert_eq!(loose_ends, 0, "of {} rivers", region.rivers.len());
+}
+
+/// Region with the same temperature at sea level all year.
+fn region_at(sealevel_c: f32) -> Region {
+    let mut snapshot = snapshot(frame(3.0, 179.0, 420.0));
+    for month in &mut snapshot.climate.sealevel_temp_c {
+        month.fill(sealevel_c);
+    }
+    generate_region(&snapshot, RegionSettings::default(), |_| Ok(())).expect("region")
+}
+
+#[test]
+fn rivers_start_where_the_land_thaws() {
+    // The ground is 1500 to 1600 m high, so 10 °C at sea level put the frost line in the middle.
+    let (warm, cold) = (region_at(25.0), region_at(10.0));
+    assert_eq!(
+        warm.discharge_m3ps, cold.discharge_m3ps,
+        "ice changes what is shown, not the water"
+    );
+    assert_eq!(warm.cover, cold.cover, "lakes stay");
+    let frozen = |x: usize, y: usize| *cold.koppen.get(x, y) == KoppenClass::Ef.id();
+    let (w, h) = (cold.koppen.width(), cold.koppen.height());
+    let projection = Projection::new(cold.frame.center_lat_deg, cold.frame.center_lon_deg);
+    let mut largest_source_m3ps = 0.0_f32;
+    for river in &cold.rivers {
+        // Lines from a lake start in the lake, beside the first cell of the river.
+        let [east_m, north_m, discharge_m3ps] = river.points[0];
+        let (lat, lon) = projection.map_to_lat_lon(f64::from(east_m), f64::from(north_m));
+        let (x, y) = cold.nearest_cell(lat, lon);
+        let thaws = (x.saturating_sub(1)..(x + 2).min(w))
+            .flat_map(|x| (y.saturating_sub(1)..(y + 2).min(h)).map(move |y| (x, y)))
+            .any(|(x, y)| !frozen(x, y));
+        assert!(thaws, "a river starts on ice");
+        largest_source_m3ps = largest_source_m3ps.max(discharge_m3ps);
+    }
+    assert_ne!(cold.rivers, warm.rivers);
+    assert!(f64::from(largest_source_m3ps) > 10.0 * faintest_river_m3ps(cold.cell_m));
 }

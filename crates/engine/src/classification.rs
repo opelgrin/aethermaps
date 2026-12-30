@@ -125,6 +125,13 @@ impl KoppenClass {
         }
     }
 
+    /// Whether a class ID marks land that stays frozen all year (`EF`: even the warmest month is below
+    /// `0 °C`). Water leaves such land as ice, so no rivers are shown on it.
+    #[must_use]
+    pub const fn is_frozen_all_year(id: u8) -> bool {
+        id == Self::Ef.id()
+    }
+
     /// Returns the numeric `u8` class ID (`0..=30`).
     #[must_use]
     pub const fn id(self) -> u8 {
