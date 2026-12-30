@@ -69,14 +69,14 @@ impl CoordinateConvention {
 }
 
 #[derive(Debug, Serialize)]
-struct LookupEntry {
-    id: u8,
-    code: String,
-    rgb: [u8; 3],
+pub(super) struct LookupEntry {
+    pub(super) id: u8,
+    pub(super) code: String,
+    pub(super) rgb: [u8; 3],
 }
 
 #[derive(Debug, Serialize)]
-struct BundleFileEntry {
+pub(super) struct BundleFileEntry {
     path: String,
     layer: String,
     dtype: &'static str,
@@ -90,7 +90,7 @@ struct BundleFileEntry {
 }
 
 #[derive(Debug, Serialize)]
-struct BundleLookupTables {
+pub(super) struct BundleLookupTables {
     biomes: Vec<LookupEntry>,
     koppen: Vec<LookupEntry>,
     zones: Vec<LookupEntry>,
@@ -139,19 +139,23 @@ struct MasksManifest<'a> {
 }
 
 /// Stateful writer bundling the sink, manifest file table, and chosen raster encoding.
-struct BundleWriter<'a> {
+pub(super) struct BundleWriter<'a> {
     sink: &'a mut OutputSink,
     files: Vec<BundleFileEntry>,
     encoding: BundleEncoding,
 }
 
 impl<'a> BundleWriter<'a> {
-    const fn new(sink: &'a mut OutputSink, encoding: BundleEncoding) -> Self {
+    pub(super) const fn new(sink: &'a mut OutputSink, encoding: BundleEncoding) -> Self {
         Self {
             sink,
             files: Vec::new(),
             encoding,
         }
+    }
+
+    pub(super) fn into_files(self) -> Vec<BundleFileEntry> {
+        self.files
     }
 
     /// Writes one encoded layer file and records its manifest entry.
@@ -166,7 +170,7 @@ impl<'a> BundleWriter<'a> {
         Ok(())
     }
 
-    fn write_f32(
+    pub(super) fn write_f32(
         &mut self,
         stem: &str,
         layer: &str,
@@ -204,7 +208,7 @@ impl<'a> BundleWriter<'a> {
         self.push_entry(entry, &bytes, compress)
     }
 
-    fn write_u8(
+    pub(super) fn write_u8(
         &mut self,
         stem: &str,
         layer: &str,
@@ -1001,7 +1005,7 @@ const WATER_MASK_TABLE: [(u8, &str, [u8; 3]); 4] = [
     (3, "ENDORHEIC_LAKE", [54, 174, 178]),
 ];
 
-fn build_lookup_tables() -> BundleLookupTables {
+pub(super) fn build_lookup_tables() -> BundleLookupTables {
     let biomes = (0..=Biome::MAX_ID)
         .filter_map(|id| {
             Biome::from_id(id).map(|b| LookupEntry {

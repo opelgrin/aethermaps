@@ -16,7 +16,10 @@
 
 mod bundle;
 mod png_render;
+mod regional;
 mod sink;
+
+pub use regional::{export_region_download_to_file, export_region_to_bytes, export_region_to_path};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -376,7 +379,7 @@ fn write_to_sink(
     }
 }
 
-fn file_name_or(path: &Path, fallback: &str) -> String {
+pub(super) fn file_name_or(path: &Path, fallback: &str) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(fallback)

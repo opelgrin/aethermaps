@@ -445,6 +445,7 @@ fn route_region(
             let body: RegionIdRequest = read_json_body(request)?;
             Ok(json_response(200, &session.delete_region(&body.id)?))
         }
+        (Method::Post, "export-download") => handle_region_export_download(request, session),
         (Method::Post, "new/cancel") => {
             session.cancel_region();
             Ok(Response::empty(StatusCode(204)).boxed())
@@ -642,12 +643,26 @@ fn binary_octet_response(bytes: Vec<u8>) -> ResponseBox {
 }
 
 fn handle_export_download(request: &mut Request, session: &WorldSession) -> HandlerResult {
+    stream_export_download(request, |req, path| {
+        session.with_world(|w| w.export_download_to_file(req, path))
+    })
+}
+
+fn handle_region_export_download(request: &mut Request, session: &WorldSession) -> HandlerResult {
+    stream_export_download(request, |req, path| {
+        session.with_region(|r| r.export_download_to_file(req, path))
+    })
+}
+
+fn stream_export_download(
+    request: &mut Request,
+    export: impl FnOnce(&ExportRequest, &Path) -> Result<(String, &'static str), EngineError>,
+) -> HandlerResult {
     let req: ExportRequest = read_json_body(request)?;
 
     let seq = TEMP_DOWNLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("aether_export_{}_{seq}.tmp", std::process::id()));
-    let result = session
-        .with_world(|w| w.export_download_to_file(&req, &path))
+    let result = export(&req, &path)
         .map_err(HttpError::from)
         .and_then(|meta| {
             let file = File::open(&path).map_err(|_| {

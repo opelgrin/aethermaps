@@ -332,6 +332,35 @@ impl RegionMap {
         &self.meta
     }
 
+    pub(crate) fn raw_region(&self) -> &Region {
+        &self.region
+    }
+
+    /// Exports this region to disk (PNG, heightmap, categorical masks, or game data bundle).
+    pub fn export_file(
+        &self,
+        req: &crate::export::ExportRequest,
+    ) -> Result<crate::export::ExportReport, EngineError> {
+        crate::export::export_region_to_path(self, req)
+    }
+
+    /// Exports this region into memory for testing or download.
+    pub fn export_to_bytes(
+        &self,
+        req: &crate::export::ExportRequest,
+    ) -> Result<crate::export::ExportBytesResult, EngineError> {
+        crate::export::export_region_to_bytes(self, req)
+    }
+
+    /// Streams this region's export download artifact directly to `dest_path`.
+    pub fn export_download_to_file(
+        &self,
+        req: &crate::export::ExportRequest,
+        dest_path: &std::path::Path,
+    ) -> Result<(String, &'static str), EngineError> {
+        crate::export::export_region_download_to_file(self, req, dest_path)
+    }
+
     /// Encodes a layer like [`WorldState::layer_wire_bytes`]. Rasters are flat maps, see
     /// [`Region`]. Layers that only make sense for the whole world are unknown here, and so is
     /// [`LayerId::LakeMask`], which [`Self::cover_wire_bytes`] stands in for.

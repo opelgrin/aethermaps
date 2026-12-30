@@ -453,7 +453,7 @@ pub(super) fn encode_rgb_png(img: &RgbImage) -> Result<Vec<u8>, EngineError> {
     Ok(cursor.into_inner())
 }
 
-fn slice_min_max(data: &[f32]) -> (f32, f32) {
+pub(super) fn slice_min_max(data: &[f32]) -> (f32, f32) {
     let (min_v, max_v) = if data.len() >= 65_536 {
         data.par_chunks(65_536)
             .map(|chunk| {

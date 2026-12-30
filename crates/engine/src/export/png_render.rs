@@ -256,7 +256,7 @@ pub(super) fn render_single_png(
     encode_rgb_png(&img)
 }
 
-fn draw_legend_strip(
+pub(super) fn draw_legend_strip(
     img: &mut RgbImage,
     width: usize,
     y_start: usize,

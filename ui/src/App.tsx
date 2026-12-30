@@ -850,12 +850,13 @@ export function App() {
         <ExportModal
           open={exportOpen}
           hasSimulation={hasSimulation}
-          activeLayer={session.activeLayer}
-          selectedMonth={selectedMonth}
+          activeLayer={viewedRegion ? regionMap.layer : session.activeLayer}
+          selectedMonth={viewedRegion ? regionMap.month : selectedMonth}
           bookmarks={session.meta?.bookmarks ?? []}
+          region={viewedRegion}
           isTauri={runtimeMode === "tauri"}
           onClose={() => setExportOpen(false)}
-          onRunExport={session.handleRunExport}
+          onRunExport={viewedRegion ? session.handleRunRegionExport : session.handleRunExport}
         />
       )}
       </div>

@@ -518,19 +518,19 @@ export const TopBar = memo(function TopBar({
 
       {/* Right Actions: Export + Split Sim-Res / Simulate + Zen */}
       <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          data-testid="export-btn"
+          title={`Creator & Game-Dev Export Pack (${shortcutLabel("file.export")})`}
+          onClick={onOpenExport}
+          className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
+        >
+          <Download className="h-3 w-3 text-brass" />
+          <span className="hidden xl:inline">Export</span>
+        </button>
+
         {regionName === null && (
           <>
-            <button
-              type="button"
-              data-testid="export-btn"
-              title={`Creator & Game-Dev Export Pack (${shortcutLabel("file.export")})`}
-              onClick={onOpenExport}
-              className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
-            >
-              <Download className="h-3 w-3 text-brass" />
-              <span className="hidden xl:inline">Export</span>
-            </button>
-
             <div className="flex items-center overflow-hidden rounded-sm border border-line-strong bg-sunken">
               <select
                 aria-label="Simulation grid resolution"

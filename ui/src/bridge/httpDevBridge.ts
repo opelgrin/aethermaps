@@ -345,8 +345,16 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as CellClimateReport;
   }
 
-  async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
-    const resp = await this.postJsonRaw("/api/world/export-download", req);
+  exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    return this.downloadExport("/api/world/export-download", req);
+  }
+
+  exportRegionInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    return this.downloadExport("/api/region/export-download", req);
+  }
+
+  private async downloadExport(endpoint: string, req: ExportRequest): Promise<ExportOutcome> {
+    const resp = await this.postJsonRaw(endpoint, req);
     const buf = await resp.arrayBuffer();
     const filename = resp.headers.get("X-Aether-Filename") ?? "aethermaps_export.zip";
     const contentType = resp.headers.get("Content-Type") ?? "application/octet-stream";

@@ -320,9 +320,27 @@ export class TauriBridge implements EngineBridge {
     return invoke<ExportReport>("export_file", { req });
   }
 
+  private exportRegionFile(req: ExportRequest): Promise<ExportReport> {
+    return invoke<ExportReport>("export_region_file", { req });
+  }
+
   async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
     const meta = await this.getWorldMeta();
-    const slug = slugifyFilename(meta.name);
+    return this.runExportDialog(meta.name, req, (next) => this.exportFile(next));
+  }
+
+  async exportRegionInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    const meta = await this.getWorldMeta();
+    const name = meta.region?.name ?? meta.name;
+    return this.runExportDialog(name, req, (next) => this.exportRegionFile(next));
+  }
+
+  private async runExportDialog(
+    name: string,
+    req: ExportRequest,
+    run: (next: ExportRequest) => Promise<ExportReport>,
+  ): Promise<ExportOutcome | null> {
+    const slug = slugifyFilename(name);
 
     const isSinglePng = req.format === "png_render" && !req.include_monthly_sequence;
     const isSingleHeightmapPng = req.format === "heightmap16_bit" && !req.as_zip;
@@ -357,7 +375,7 @@ export class TauriBridge implements EngineBridge {
     }
 
     if (!chosen) return null;
-    const report = await this.exportFile({ ...req, destination_path: chosen });
+    const report = await run({ ...req, destination_path: chosen });
     return {
       label: report.output_path,
       fileCount: report.files_written.length,

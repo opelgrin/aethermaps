@@ -357,6 +357,18 @@ async fn rename_region(
     run_session_task(&state, move |session| session.rename_region(&id, &name)).await
 }
 
+/// Exports the currently open regional map to disk.
+#[tauri::command]
+async fn export_region_file(
+    state: SessionState<'_>,
+    req: ExportRequest,
+) -> CommandResult<ExportReport> {
+    run_session_task(&state, move |session| {
+        session.with_region(|r| r.export_file(&req))
+    })
+    .await
+}
+
 /// Deletes a saved regional map, closing it if it is currently open.
 #[tauri::command]
 async fn delete_region(state: SessionState<'_>, id: String) -> CommandResult<WorldMeta> {
@@ -735,6 +747,7 @@ pub fn run() {
             update_region,
             rename_region,
             delete_region,
+            export_region_file,
             cancel_create_region,
             fetch_region_layer,
             fetch_region_cover,

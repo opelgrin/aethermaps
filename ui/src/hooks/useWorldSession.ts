@@ -1225,6 +1225,17 @@ export function useWorldSession({
     [applyMeta, bridge, reportError],
   );
 
+  const handleRunRegionExport = useCallback(
+    async (req: ExportRequest) => {
+      const outcome = await bridge.exportRegionInteractive(req);
+      if (outcome) {
+        onShowToast(`Exported ${outcome.label} (${(outcome.bytes / 1024).toFixed(1)} KB)`);
+      }
+      return outcome;
+    },
+    [bridge, onShowToast],
+  );
+
   const handleRunExport = useCallback(
     async (req: ExportRequest) => {
       await flushPendingParams();
@@ -1329,6 +1340,7 @@ export function useWorldSession({
     handleSaveCurrentBookmark,
     handleDeleteBookmark,
     handleRunExport,
+    handleRunRegionExport,
     toggleOverlay,
     updateParam,
     updateSimGrid,
