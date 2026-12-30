@@ -16,7 +16,7 @@ mod wire;
 mod tests;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use crate::classification::{Biome, ClimateZone, KoppenClass};
 use crate::climate::{
@@ -51,7 +51,8 @@ use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
 pub use plates::{PlateEditRequest, PlatePreviewRequest};
 pub(crate) use plates::{build_from_plates, preview_plates_wire};
-pub use regions::{RegionMap, RegionMeta, RegionProgress, RegionSpec};
+use regions::SavedRegions;
+pub use regions::{RegionMap, RegionMeta, RegionProgress, RegionSpec, SavedRegion};
 pub use runner::ErosionRunResult;
 pub(crate) use runner::{
     BuiltWorld, ErosionOutput, ErosionSnapshot, SimulationOutput, SimulationSnapshot, build_world,
@@ -76,6 +77,8 @@ pub struct WorldState {
     params: PlanetParams,
     sim_config: SimConfig,
     terrain_revision: u64,
+    /// Monotonically increasing revision bumped on every committed simulation.
+    sim_revision: u64,
     simulation_stale: bool,
     cache: Option<SimulationCache>,
     history: TileUndoStack,
@@ -83,8 +86,8 @@ pub struct WorldState {
     /// Plates the terrain was built from, or the single one of a blank ocean; `None` for worlds made
     /// in other ways.
     plates: Option<WorldPlates>,
-    /// The region made last. It keeps showing the world as it was then.
-    region: Option<Arc<RegionMap>>,
+    /// Saved regional maps and the one currently open. They keep showing the world as it was when made.
+    regions: SavedRegions,
     /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
     /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a
     /// simulation can adopt new params without a terrain revision bump.
@@ -108,12 +111,13 @@ impl WorldState {
             params: PlanetParams::default(),
             sim_config: SimConfig::default(),
             terrain_revision: 1,
+            sim_revision: 0,
             simulation_stale: true,
             cache: None,
             history: TileUndoStack::default(),
             bookmarks: Vec::new(),
             plates: None,
-            region: None,
+            regions: SavedRegions::default(),
             elevation_stats_cache: Mutex::new(None),
         }
     }
@@ -182,7 +186,8 @@ impl WorldState {
             redo_depth: self.history.redo_depth(),
             bookmarks: self.bookmarks.clone(),
             has_plates: self.plates.is_some(),
-            region: self.region.as_ref().map(|map| map.meta().clone()),
+            region: self.regions.active_meta(),
+            regions: self.regions.all_metas(),
         }
     }
 
@@ -341,8 +346,9 @@ impl WorldState {
         self.sim_config = SimConfig::new(manifest.sim_width, manifest.sim_height);
         self.bookmarks = manifest.bookmarks;
         self.plates = plates;
-        self.region = None;
+        self.regions.clear();
         self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.sim_revision = self.sim_revision.saturating_add(1);
         self.simulation_stale = true;
         self.cache = None;
         self.history.clear();
@@ -358,7 +364,8 @@ impl WorldState {
         self.history.clear();
         self.bookmarks.clear();
         self.plates = None;
-        self.region = None;
+        self.regions.clear();
+        self.sim_revision = self.sim_revision.saturating_add(1);
     }
 
     /// Records that the newest undo step changed the terrain apart from its plates.
@@ -469,6 +476,10 @@ impl WorldState {
             || self.params != output.params
             || self.sim_config != output.sim_config;
         self.cache = Some(output.cache);
+        self.sim_revision = self.sim_revision.saturating_add(1);
+        if !self.simulation_stale {
+            self.refresh_regions_outdated();
+        }
         output.summary
     }
 

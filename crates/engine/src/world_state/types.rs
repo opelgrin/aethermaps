@@ -164,8 +164,11 @@ pub struct WorldMeta {
     pub bookmarks: Vec<ViewportBookmark>,
     /// Whether the world has plates to edit: it was built from them, or began as a blank ocean.
     pub has_plates: bool,
-    /// The regional map made last from this world.
+    /// The regional map that is currently open, if any.
     pub region: Option<RegionMeta>,
+    /// All regional maps saved with this world, in creation order.
+    #[serde(default)]
+    pub regions: Vec<RegionMeta>,
 }
 
 /// Request specification for creating a fresh world in the editor.

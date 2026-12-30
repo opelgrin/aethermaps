@@ -65,12 +65,41 @@ pub struct Region {
     monthly: climate::MonthlyClimate,
 }
 
+/// Finished terrain and ground cover of a region on its working grid, with lakes and marshes
+/// already placed. Rivers, climate, and biomes are recalculated from this and the
+/// [`RegionSnapshot`] when the region is opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionTerrain {
+    /// Height of the ground, or surface of lakes (`m`), on the working grid.
+    pub elevation_m: Vec<f32>,
+    /// [`Cover`] id of every cell on the working grid.
+    pub cover: Vec<u8>,
+}
+
+impl RegionTerrain {
+    fn from_surface(surface: &terrain::Surface) -> Self {
+        Self {
+            elevation_m: surface.height_m.par_iter().map(|&e| to_f32(e)).collect(),
+            cover: surface.waters.cover.par_iter().map(|c| c.id()).collect(),
+        }
+    }
+}
+
 /// Builds a region. `progress` receives the finished share of the work and may stop it.
 pub fn generate_region(
     world: &RegionSnapshot,
     settings: RegionSettings,
-    mut progress: impl FnMut(f64) -> Result<(), EngineError>,
+    progress: impl FnMut(f64) -> Result<(), EngineError>,
 ) -> Result<Region, EngineError> {
+    build_region(world, settings, progress).map(|(region, _)| region)
+}
+
+/// Builds a region and returns both its derived view and the finished working-grid terrain to save.
+pub fn build_region(
+    world: &RegionSnapshot,
+    settings: RegionSettings,
+    mut progress: impl FnMut(f64) -> Result<(), EngineError>,
+) -> Result<(Region, RegionTerrain), EngineError> {
     /// Share of the work before rivers are routed for the last time.
     const TERRAIN_SHARE: f64 = 0.95;
     settings.validate()?;
@@ -78,7 +107,26 @@ pub fn generate_region(
     let flow = discharge::route(world, &surface);
     let wetness = riverside::wetness(&surface, &flow);
     riverside::add_marshes(world, settings.variation, &mut surface, &wetness);
+    let saved = RegionTerrain::from_surface(&surface);
+    progress(1.0)?;
+    let region = finish_region(world, &surface, &flow, &wetness)?;
+    Ok((region, saved))
+}
 
+/// Recalculates rivers, climate, and biomes for saved terrain and its [`RegionSnapshot`].
+pub fn reopen_region(world: &RegionSnapshot, saved: &RegionTerrain) -> Result<Region, EngineError> {
+    let surface = terrain::surface_from_saved(world, saved)?;
+    let flow = discharge::route(world, &surface);
+    let wetness = riverside::wetness(&surface, &flow);
+    finish_region(world, &surface, &flow, &wetness)
+}
+
+fn finish_region(
+    world: &RegionSnapshot,
+    surface: &terrain::Surface,
+    flow: &discharge::Flow,
+    wetness: &[f32],
+) -> Result<Region, EngineError> {
     let (w, h) = world.levels.frame_cells;
     let (west, north) = world.levels.border;
     let index = |x: usize, y: usize| (y + north) * surface.grid.w + x + west;
@@ -95,15 +143,14 @@ pub fn generate_region(
         .collect();
     let rivers = rivers::RiverMap {
         world,
-        surface: &surface,
-        flow: &flow,
+        surface,
+        flow,
         border: (west, north),
         size: (w, h),
     };
     let sites = (0..w * h)
         .into_par_iter()
         .map(|cell| &surface.sites[index(cell % w, cell / w)]);
-    progress(1.0)?;
     let at = |x: usize, y: usize| &climates[y * w + x];
     Ok(Region {
         frame: world.frame,

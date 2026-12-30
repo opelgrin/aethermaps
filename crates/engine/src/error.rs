@@ -111,6 +111,10 @@ pub enum EngineError {
     #[error("no regional map is open")]
     NoRegion,
 
+    /// Requested a saved regional map that does not exist.
+    #[error("regional map `{id}` was not found")]
+    RegionNotFound { id: String },
+
     /// Requested an unknown raster layer identifier.
     #[error("unknown layer identifier: `{name}`")]
     UnknownLayer { name: String },
@@ -167,6 +171,7 @@ impl EngineError {
             Self::SimulationRequired => "simulation_required",
             Self::SimulationOutdated => "simulation_outdated",
             Self::NoRegion => "no_region",
+            Self::RegionNotFound { .. } => "region_not_found",
             Self::UnknownLayer { .. } => "unknown_layer",
             Self::InvalidImage { .. } => "invalid_image",
             Self::InvalidProject { .. } => "invalid_project",
@@ -244,6 +249,12 @@ mod tests {
             (EngineError::SimulationRequired, "simulation_required"),
             (EngineError::SimulationOutdated, "simulation_outdated"),
             (EngineError::NoRegion, "no_region"),
+            (
+                EngineError::RegionNotFound {
+                    id: "region-1".to_string(),
+                },
+                "region_not_found",
+            ),
             (
                 EngineError::UnknownLayer { name: "x".into() },
                 "unknown_layer",

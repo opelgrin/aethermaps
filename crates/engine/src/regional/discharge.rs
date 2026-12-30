@@ -15,7 +15,7 @@ use super::snapshot::RegionSnapshot;
 use super::terrain::Surface;
 use super::trunks::Course;
 use super::warp::Bends;
-use super::water::{Cover, curve};
+use super::water::curve;
 
 /// Least and greatest change of the runoff between two gauges.
 const RUNOFF_CHANGE: (f64, f64) = (0.25, 4.0);
@@ -83,7 +83,7 @@ pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
         inflow[entry.cell as usize] += entry.discharge_m3ps;
     }
     let mut gauges = gauges(world, &surface.grid, 1);
-    gauges.retain(|gauge| surface.waters.cover[gauge.cell as usize] == Cover::Land);
+    gauges.retain(|gauge| surface.waters.cover[gauge.cell as usize].has_rivers());
     match_gauges(&network, &gauges, &mut runoff, &mut inflow);
     for (own, inflow) in runoff.iter_mut().zip(inflow) {
         *own += inflow;

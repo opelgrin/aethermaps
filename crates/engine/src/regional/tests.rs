@@ -446,3 +446,40 @@ fn rivers_start_where_the_land_thaws() {
     assert_ne!(cold.rivers, warm.rivers);
     assert!(f64::from(largest_source_m3ps) > 10.0 * faintest_river_m3ps(cold.cell_m));
 }
+
+#[test]
+fn reopen_region_matches_built_region_exactly() {
+    let snap = snapshot(frame(3.0, 179.0, 420.0));
+    let (built, saved) =
+        build_region(&snap, RegionSettings::default(), |_| Ok(())).expect("build region");
+    let reopened = reopen_region(&snap, &saved).expect("reopen region");
+    assert_eq!(reopened, built);
+}
+
+#[test]
+fn reopen_region_rejects_bad_terrain() {
+    let snap = snapshot(frame(3.0, 179.0, 420.0));
+    let (_, saved) =
+        build_region(&snap, RegionSettings::default(), |_| Ok(())).expect("build region");
+
+    let mut bad_len = saved.clone();
+    bad_len.elevation_m.pop();
+    assert!(matches!(
+        reopen_region(&snap, &bad_len),
+        Err(EngineError::BufferLengthMismatch { .. })
+    ));
+
+    let mut bad_nan = saved.clone();
+    bad_nan.elevation_m[0] = f32::NAN;
+    assert!(matches!(
+        reopen_region(&snap, &bad_nan),
+        Err(EngineError::NonFiniteValue { .. })
+    ));
+
+    let mut bad_cover = saved;
+    bad_cover.cover[0] = u8::MAX;
+    assert!(matches!(
+        reopen_region(&snap, &bad_cover),
+        Err(EngineError::InvalidProject { .. })
+    ));
+}

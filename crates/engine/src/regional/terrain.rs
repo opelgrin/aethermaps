@@ -210,21 +210,7 @@ impl Builder<'_> {
     }
 
     fn sites(&self, grid: &MapGrid, octaves: Octaves) -> Vec<Site> {
-        let place = |p: Vec3| {
-            let (lat, lon) = super::frame::lat_lon_deg(p);
-            let (x, y) = self.world.layout.frac(lat, lon);
-            [to_f32(x), to_f32(y)]
-        };
-        (0..grid.w * grid.h)
-            .into_par_iter()
-            .map(|i| {
-                let p = self.point(grid, i);
-                Site {
-                    here: place(p),
-                    source: place(self.bends.ragged_source(p, octaves)),
-                }
-            })
-            .collect()
+        grid_sites(self.world, grid, &self.bends, octaves)
     }
 
     /// Heights of the coarser level at every cell, bent by what the finer cells can show in addition.
@@ -560,6 +546,85 @@ impl RegionSnapshot {
         }
         SquareCells { of, area_m2 }
     }
+}
+
+/// World position of every cell of `grid`, before and after bending.
+fn grid_sites(
+    world: &RegionSnapshot,
+    grid: &MapGrid,
+    bends: &Bends,
+    octaves: Octaves,
+) -> Vec<Site> {
+    let place = |p: Vec3| {
+        let (lat, lon) = super::frame::lat_lon_deg(p);
+        let (x, y) = world.layout.frac(lat, lon);
+        [to_f32(x), to_f32(y)]
+    };
+    (0..grid.w * grid.h)
+        .into_par_iter()
+        .map(|i| {
+            let p = world.point(grid, i);
+            Site {
+                here: place(p),
+                source: place(bends.ragged_source(p, octaves)),
+            }
+        })
+        .collect()
+}
+
+/// Reconstructs a finished [`Surface`] from saved working-grid terrain and ground cover so rivers,
+/// climate, and biomes can be recalculated without regenerating relief or local lakes.
+pub(super) fn surface_from_saved(
+    world: &RegionSnapshot,
+    terrain: &super::RegionTerrain,
+) -> Result<Surface, EngineError> {
+    let grid = world.levels.finest;
+    let expected = grid.w * grid.h;
+    if terrain.elevation_m.len() != expected {
+        return Err(EngineError::BufferLengthMismatch {
+            expected,
+            actual: terrain.elevation_m.len(),
+        });
+    }
+    if terrain.cover.len() != expected {
+        return Err(EngineError::BufferLengthMismatch {
+            expected,
+            actual: terrain.cover.len(),
+        });
+    }
+    if terrain.elevation_m.iter().any(|e| !e.is_finite()) {
+        return Err(EngineError::NonFiniteValue {
+            context: "RegionTerrain::elevation_m",
+        });
+    }
+    let cover: Vec<Cover> = terrain
+        .cover
+        .iter()
+        .map(|&id| {
+            Cover::from_id(id).ok_or_else(|| EngineError::InvalidProject {
+                detail: format!("unknown regional ground cover id {id}"),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let bends = Bends::new(world.world_cell_rad);
+    let octaves = bends.octaves(grid.cell_m / EARTH_RADIUS_M);
+    let sites = grid_sites(world, &grid, &bends, octaves);
+    let base_m = base_heights(world, &sites);
+    let mut waters = Waters::new(world, &grid, &bends, &sites, &base_m);
+    waters.cover = cover;
+    for (i, &cell_cover) in waters.cover.iter().enumerate() {
+        if matches!(cell_cover, Cover::ClosedLake | Cover::Pan) {
+            waters.sinks.push(cell_u32(i));
+        }
+    }
+    Ok(Surface {
+        geom: D8Geometry::planar(grid.w, grid.h, grid.cell_m),
+        grid,
+        sites,
+        waters,
+        height_m: terrain.elevation_m.iter().map(|&e| f64::from(e)).collect(),
+        silted: Vec::new(),
+    })
 }
 
 /// Smooth height at a fractional column and row of a map.

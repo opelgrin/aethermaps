@@ -86,7 +86,7 @@ pub(super) fn wetness(surface: &Surface, flow: &Flow) -> Vec<f32> {
         let cell = cell as usize;
         let discharge_m3ps = match surface.waters.cover[cell] {
             Cover::Lake => SHORE_M3PS,
-            Cover::Land => to_f32(flow.discharge_m3ps[cell]),
+            Cover::Land | Cover::Marsh => to_f32(flow.discharge_m3ps[cell]),
             _ => continue,
         };
         let height_m = to_f32(surface.height_m[cell]);

@@ -746,7 +746,7 @@ const fn engine_error_status(err: &EngineError) -> u16 {
         | EngineError::SimulationOutdated
         | EngineError::NoRegion
         | EngineError::NoPlates => 409,
-        EngineError::UnknownLayer { .. } => 404,
+        EngineError::UnknownLayer { .. } | EngineError::RegionNotFound { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,
         EngineError::InvalidDimensions { .. }

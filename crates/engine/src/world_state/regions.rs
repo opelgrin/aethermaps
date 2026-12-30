@@ -10,7 +10,7 @@ use crate::grid::{Grid, extend_f32_slice_le_bytes, wrap_lon_deg};
 use crate::params::BoundedParam;
 use crate::regional::{
     Cover, DEFAULT_REGION_KM, MAX_REGION_KM, MIN_REGION_KM, Region, RegionDetail, RegionFrame,
-    RegionSettings, RegionSnapshot, WorldClimate,
+    RegionSettings, RegionSnapshot, RegionTerrain, WorldClimate,
 };
 
 use super::WorldState;
@@ -19,6 +19,13 @@ use super::wire::{encode_f32_wire, encode_u8_wire};
 
 /// Name of a region that the user left unnamed.
 const DEFAULT_NAME: &str = "Regional Map";
+
+fn normalize_name(name: &str) -> String {
+    match name.trim() {
+        "" => DEFAULT_NAME.to_string(),
+        trimmed => trimmed.to_string(),
+    }
+}
 
 /// A region to be created.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,12 +60,14 @@ impl RegionSpec {
     }
 }
 
-/// What the user interface needs to know about a finished region.
+/// What the user interface needs to know about a saved region.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegionMeta {
+    /// Permanent identifier of this region within the project.
+    pub id: String,
     #[serde(flatten)]
     pub spec: RegionSpec,
-    /// Counts finished regions, to tell them apart.
+    /// Counts finished builds/updates of this region, to tell them apart.
     pub revision: u64,
     /// Cell size (`m`).
     pub cell_m: f64,
@@ -66,6 +75,9 @@ pub struct RegionMeta {
     pub width: usize,
     /// Rows of its rasters.
     pub height: usize,
+    /// Whether the world data in this region's snapshot has changed since it was made.
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 /// Progress of a region being made.
@@ -75,11 +87,153 @@ pub struct RegionProgress {
     pub fraction: f64,
 }
 
+/// A saved region with its snapshot and finished working-grid terrain.
+#[derive(Debug)]
+pub struct SavedRegion {
+    id: String,
+    spec: RegionSpec,
+    snapshot: Arc<RegionSnapshot>,
+    terrain: Arc<RegionTerrain>,
+    revision: u64,
+    cell_m: f64,
+    width: usize,
+    height: usize,
+    outdated: bool,
+}
+
+impl SavedRegion {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn meta(&self) -> RegionMeta {
+        RegionMeta {
+            id: self.id.clone(),
+            spec: self.spec.clone(),
+            revision: self.revision,
+            cell_m: self.cell_m,
+            width: self.width,
+            height: self.height,
+            outdated: self.outdated,
+        }
+    }
+
+    #[must_use]
+    pub const fn snapshot(&self) -> &Arc<RegionSnapshot> {
+        &self.snapshot
+    }
+
+    #[must_use]
+    pub const fn terrain(&self) -> &Arc<RegionTerrain> {
+        &self.terrain
+    }
+}
+
+/// All regions saved with a world, plus the one currently open.
+#[derive(Debug)]
+pub(crate) struct SavedRegions {
+    entries: Vec<SavedRegion>,
+    active: Option<Arc<RegionMap>>,
+    next_id: u64,
+    next_revision: u64,
+}
+
+impl Default for SavedRegions {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            active: None,
+            next_id: 1,
+            next_revision: 1,
+        }
+    }
+}
+
+impl SavedRegions {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.active = None;
+        self.next_id = 1;
+        self.next_revision = 1;
+    }
+
+    fn alloc_id(&mut self) -> String {
+        let id = format!("region-{}", self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    const fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1);
+        rev
+    }
+
+    fn find(&self, id: &str) -> Result<&SavedRegion, EngineError> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })
+    }
+
+    fn find_mut(&mut self, id: &str) -> Result<&mut SavedRegion, EngineError> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })
+    }
+
+    pub(crate) fn active(&self) -> Option<Arc<RegionMap>> {
+        self.active.clone()
+    }
+
+    pub(crate) fn active_meta(&self) -> Option<RegionMeta> {
+        self.active.as_ref().map(|map| map.meta().clone())
+    }
+
+    pub(crate) fn all_metas(&self) -> Vec<RegionMeta> {
+        self.entries.iter().map(SavedRegion::meta).collect()
+    }
+
+    fn sync_active_meta(&mut self) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let Some(entry) = self.entries.iter().find(|e| e.id == active.meta.id) else {
+            self.active = None;
+            return;
+        };
+        let meta = entry.meta();
+        if active.meta != meta {
+            self.active = Some(Arc::new(active.with_meta(meta)));
+        }
+    }
+}
+
+/// Snapshot metadata captured when preparing to create or update a region.
+#[derive(Debug)]
+pub(crate) struct PreparedRegion {
+    pub(crate) spec: RegionSpec,
+    pub(crate) snapshot: RegionSnapshot,
+    pub(crate) sim_revision: u64,
+}
+
+/// Data captured under a short lock to reopen a saved region lock-free.
+#[derive(Debug)]
+pub(crate) struct PreparedOpenRegion {
+    pub(crate) id: String,
+    pub(crate) revision: u64,
+    pub(crate) snapshot: Arc<RegionSnapshot>,
+    pub(crate) terrain: Arc<RegionTerrain>,
+}
+
 /// A finished region with its name and settings.
 #[derive(Debug)]
 pub struct RegionMap {
     meta: RegionMeta,
-    region: Region,
+    region: Arc<Region>,
 }
 
 impl RegionMap {
@@ -93,20 +247,17 @@ impl RegionMap {
         LayerId::Discharge,
     ];
 
-    pub(crate) fn new(mut spec: RegionSpec, region: Region, revision: u64) -> Self {
-        spec.name = match spec.name.trim() {
-            "" => DEFAULT_NAME.to_string(),
-            name => name.to_string(),
-        };
+    pub(crate) fn new(meta: RegionMeta, region: Region) -> Self {
         Self {
-            meta: RegionMeta {
-                spec,
-                revision,
-                cell_m: region.cell_m,
-                width: region.elevation_m.width(),
-                height: region.elevation_m.height(),
-            },
-            region,
+            meta,
+            region: Arc::new(region),
+        }
+    }
+
+    fn with_meta(&self, meta: RegionMeta) -> Self {
+        Self {
+            meta,
+            region: Arc::clone(&self.region),
         }
     }
 
@@ -215,8 +366,7 @@ impl RegionMap {
 }
 
 impl WorldState {
-    /// Copies what a region needs from the world, whose simulation has to be up to date.
-    pub(crate) fn region_snapshot(&self, spec: &RegionSpec) -> Result<RegionSnapshot, EngineError> {
+    fn take_region_snapshot(&self, spec: &RegionSpec) -> Result<RegionSnapshot, EngineError> {
         spec.frame.validate()?;
         spec.settings.validate()?;
         let cache = self.cache.as_ref().ok_or(EngineError::SimulationRequired)?;
@@ -236,14 +386,204 @@ impl WorldState {
         )
     }
 
-    /// Opens a finished region in place of the last one.
-    pub(crate) fn commit_region(&mut self, map: RegionMap) -> WorldMeta {
-        self.region = Some(Arc::new(map));
+    fn snapshot_is_outdated(
+        &self,
+        spec: &RegionSpec,
+        snapshot: &RegionSnapshot,
+        taken_at_sim_revision: u64,
+    ) -> bool {
+        if self.cache.is_none() || self.simulation_stale {
+            return false;
+        }
+        if self.sim_revision == taken_at_sim_revision {
+            return false;
+        }
+        self.take_region_snapshot(spec)
+            .is_ok_and(|fresh| fresh != *snapshot)
+    }
+
+    /// Copies what a new region needs from the world, whose simulation has to be up to date.
+    pub(crate) fn prepare_region(
+        &self,
+        mut spec: RegionSpec,
+    ) -> Result<PreparedRegion, EngineError> {
+        spec.name = normalize_name(&spec.name);
+        let snapshot = self.take_region_snapshot(&spec)?;
+        Ok(PreparedRegion {
+            spec,
+            snapshot,
+            sim_revision: self.sim_revision,
+        })
+    }
+
+    /// Copies what updating an existing region needs, keeping its saved settings and name.
+    pub(crate) fn prepare_region_update(&self, id: &str) -> Result<PreparedRegion, EngineError> {
+        let entry = self.regions.find(id)?;
+        let snapshot = self.take_region_snapshot(&entry.spec)?;
+        Ok(PreparedRegion {
+            spec: entry.spec.clone(),
+            snapshot,
+            sim_revision: self.sim_revision,
+        })
+    }
+
+    /// Saves a newly built region with a fresh permanent ID and opens it.
+    pub(crate) fn commit_region(
+        &mut self,
+        prepared: PreparedRegion,
+        terrain: RegionTerrain,
+        region: Region,
+    ) -> WorldMeta {
+        let outdated =
+            self.snapshot_is_outdated(&prepared.spec, &prepared.snapshot, prepared.sim_revision);
+        let id = self.regions.alloc_id();
+        let revision = self.regions.alloc_revision();
+        let entry = SavedRegion {
+            id,
+            spec: prepared.spec,
+            snapshot: Arc::new(prepared.snapshot),
+            terrain: Arc::new(terrain),
+            revision,
+            cell_m: region.cell_m,
+            width: region.elevation_m.width(),
+            height: region.elevation_m.height(),
+            outdated,
+        };
+        let meta = entry.meta();
+        self.regions.entries.push(entry);
+        self.regions.active = Some(Arc::new(RegionMap::new(meta, region)));
         self.meta()
     }
 
-    /// The region made last from the open world.
+    /// Replaces a saved region's snapshot and terrain, keeping its permanent ID and current name.
+    pub(crate) fn commit_region_update(
+        &mut self,
+        id: &str,
+        prepared: PreparedRegion,
+        terrain: RegionTerrain,
+        region: Region,
+    ) -> Result<WorldMeta, EngineError> {
+        let outdated =
+            self.snapshot_is_outdated(&prepared.spec, &prepared.snapshot, prepared.sim_revision);
+        let revision = self.regions.alloc_revision();
+        let entry = self.regions.find_mut(id)?;
+        entry.snapshot = Arc::new(prepared.snapshot);
+        entry.terrain = Arc::new(terrain);
+        entry.revision = revision;
+        entry.cell_m = region.cell_m;
+        entry.width = region.elevation_m.width();
+        entry.height = region.elevation_m.height();
+        entry.outdated = outdated;
+        let meta = entry.meta();
+        if self
+            .regions
+            .active
+            .as_ref()
+            .is_some_and(|active| active.meta.id == id)
+        {
+            self.regions.active = Some(Arc::new(RegionMap::new(meta, region)));
+        }
+        Ok(self.meta())
+    }
+
+    /// Captures immutable references to reopen a saved region lock-free.
+    pub(crate) fn prepare_open_region(&self, id: &str) -> Result<PreparedOpenRegion, EngineError> {
+        let entry = self.regions.find(id)?;
+        Ok(PreparedOpenRegion {
+            id: entry.id.clone(),
+            revision: entry.revision,
+            snapshot: Arc::clone(&entry.snapshot),
+            terrain: Arc::clone(&entry.terrain),
+        })
+    }
+
+    /// Opens a recalculated region if the saved entry still exists at the same revision.
+    pub(crate) fn commit_open_region(
+        &mut self,
+        id: &str,
+        expected_revision: u64,
+        region: Region,
+    ) -> Result<WorldMeta, EngineError> {
+        let entry = self.regions.find(id)?;
+        if entry.revision != expected_revision {
+            return Err(EngineError::Cancelled);
+        }
+        let meta = entry.meta();
+        self.regions.active = Some(Arc::new(RegionMap::new(meta, region)));
+        Ok(self.meta())
+    }
+
+    /// Renames a saved region, updating the active view if it is open.
+    pub fn rename_region(&mut self, id: &str, name: &str) -> Result<WorldMeta, EngineError> {
+        let entry = self.regions.find_mut(id)?;
+        entry.spec.name = normalize_name(name);
+        self.regions.sync_active_meta();
+        Ok(self.meta())
+    }
+
+    /// Deletes a saved region, closing it if it is currently open.
+    pub fn delete_region(&mut self, id: &str) -> Result<WorldMeta, EngineError> {
+        let Some(pos) = self.regions.entries.iter().position(|entry| entry.id == id) else {
+            return Err(EngineError::RegionNotFound { id: id.to_string() });
+        };
+        self.regions.entries.remove(pos);
+        if self
+            .regions
+            .active
+            .as_ref()
+            .is_some_and(|active| active.meta.id == id)
+        {
+            self.regions.active = None;
+        }
+        Ok(self.meta())
+    }
+
+    /// Recomputes `outdated` for every saved region against the current simulation.
+    pub(crate) fn refresh_regions_outdated(&mut self) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        if self.simulation_stale {
+            return;
+        }
+        let world_climate = WorldClimate {
+            climate: &cache.climate,
+            surface_elevation_m: cache.climate_elev_m(),
+            orographic_budget: &cache.edit_products.orographic_budget,
+        };
+        for entry in &mut self.regions.entries {
+            if let Ok(fresh) = RegionSnapshot::take(
+                entry.spec.frame,
+                entry.spec.detail,
+                &cache.effective_edit,
+                &cache.edit_products.hydrology,
+                &world_climate,
+            ) {
+                entry.outdated = fresh != *entry.snapshot;
+            }
+        }
+        self.regions.sync_active_meta();
+    }
+
+    /// Metadata of every saved region, in creation order.
+    #[must_use]
+    pub fn regions_meta(&self) -> Vec<RegionMeta> {
+        self.regions.all_metas()
+    }
+
+    /// Metadata of a single saved region.
+    pub fn region_meta(&self, id: &str) -> Result<RegionMeta, EngineError> {
+        Ok(self.regions.find(id)?.meta())
+    }
+
+    /// The region currently open from this world.
     pub fn region(&self) -> Result<Arc<RegionMap>, EngineError> {
-        self.region.clone().ok_or(EngineError::NoRegion)
+        self.regions.active().ok_or(EngineError::NoRegion)
+    }
+
+    /// Every saved region with its snapshot and working-grid terrain.
+    #[must_use]
+    pub fn saved_regions(&self) -> &[SavedRegion] {
+        &self.regions.entries
     }
 }

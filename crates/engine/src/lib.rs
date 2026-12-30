@@ -98,8 +98,8 @@ pub use world_build::{
 pub use world_state::{
     CellClimateReport, ErosionRunResult, LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest,
     NewWorldSpec, NewWorldTerrain, PlateEditRequest, PlatePreviewRequest, RegionMap, RegionMeta,
-    RegionProgress, RegionSpec, SimProgressEvent, SimSummary, TerrainPreviewRequest, WorldMeta,
-    WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
+    RegionProgress, RegionSpec, SavedRegion, SimProgressEvent, SimSummary, TerrainPreviewRequest,
+    WorldMeta, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).
