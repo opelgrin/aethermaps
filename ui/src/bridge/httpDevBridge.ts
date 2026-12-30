@@ -209,6 +209,27 @@ export class HttpDevBridge implements EngineBridge {
     return meta;
   }
 
+  openRegion(id: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/open", { id });
+  }
+
+  async updateRegion(id: string, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<RegionProgress, { meta: WorldMeta }>(
+      "/api/region/update",
+      { id },
+      onProgress,
+    );
+    return meta;
+  }
+
+  renameRegion(id: string, name: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/rename", { id, name });
+  }
+
+  deleteRegion(id: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/delete", { id });
+  }
+
   async cancelCreateRegion(): Promise<void> {
     await this.postJsonRaw("/api/region/new/cancel", {});
   }

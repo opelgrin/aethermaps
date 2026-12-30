@@ -40,6 +40,8 @@ interface TopBarProps {
   editingPlates: boolean;
   /** Name of the regional map on show, in place of the world. */
   regionName: string | null;
+  /** Whether the regional map on show is outdated relative to the world. */
+  regionOutdated?: boolean;
   onLeaveRegion: () => void;
   simStale: boolean;
   isZen: boolean;
@@ -124,6 +126,7 @@ export const TopBar = memo(function TopBar({
   eroding,
   editingPlates,
   regionName,
+  regionOutdated = false,
   onLeaveRegion,
   simStale,
   isZen,
@@ -298,6 +301,15 @@ export const TopBar = memo(function TopBar({
             >
               {regionName}
             </span>
+            {regionOutdated && (
+              <span
+                data-testid="region-outdated-badge"
+                title="The world changed since this region was made. Update it from the Regional Map panel."
+                className="shrink-0 rounded-xs border border-brass-line bg-brass-soft px-1.5 py-0.5 text-[10px] font-medium text-brass"
+              >
+                Outdated
+              </span>
+            )}
           </nav>
         )}
         {meta && regionName === null && (

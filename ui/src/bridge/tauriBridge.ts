@@ -169,6 +169,27 @@ export class TauriBridge implements EngineBridge {
     );
   }
 
+  openRegion(id: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("open_region", { id });
+  }
+
+  updateRegion(id: string, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RegionProgress, WorldMeta>(
+      REGION_PROGRESS_EVENT,
+      onProgress,
+      "update_region",
+      { id },
+    );
+  }
+
+  renameRegion(id: string, name: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("rename_region", { id, name });
+  }
+
+  deleteRegion(id: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("delete_region", { id });
+  }
+
   async cancelCreateRegion(): Promise<void> {
     await invoke("cancel_create_region");
   }

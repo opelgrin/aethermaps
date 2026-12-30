@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
-import { ArrowRight, LoaderCircle, Map as MapIcon, X } from "lucide-react";
+import { ArrowRight, LoaderCircle, Map as MapIcon, Pencil, RefreshCw, Trash2, X } from "lucide-react";
 
-import { REGION_BOUNDS, type RegionDetail, type RegionFrame } from "../../bridge";
+import { REGION_BOUNDS, type RegionDetail, type RegionFrame, type RegionMeta } from "../../bridge";
 import type { RegionMode, SimulationIssue } from "../../hooks/useRegionMode";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { DEFAULT_REGION, REGION_DETAIL_TIERS } from "../../lib/engine.generated";
@@ -80,8 +80,16 @@ function SideField({
   );
 }
 
-/** Progress of the map being made, in place of the button that started it. */
-function BuildProgress({ fraction, onCancel }: { fraction: number; onCancel: () => void }) {
+/** Progress of a map being made or updated. */
+function BuildProgress({
+  fraction,
+  label = "Making the map",
+  onCancel,
+}: {
+  fraction: number;
+  label?: string;
+  onCancel: () => void;
+}) {
   const [cancelling, setCancelling] = useState(false);
   const percent = Math.round(100 * fraction);
   return (
@@ -89,7 +97,7 @@ function BuildProgress({ fraction, onCancel }: { fraction: number; onCancel: () 
       <div className="flex items-center gap-2">
         <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin text-brass" />
         <span role="status" className="flex-1 font-medium text-ink">
-          {cancelling ? "Cancelling…" : "Making the map"}
+          {cancelling ? "Cancelling…" : label}
         </span>
         <span className="font-mono text-[10px] text-ink-muted tabular-nums">{percent}%</span>
       </div>
@@ -154,7 +162,7 @@ function FrameSettings({
   const nameId = useId();
   const units = useUnitSystem();
   const { draft, changeDraft, setFrame } = mode;
-  const locked = mode.build !== null;
+  const locked = mode.build !== null || mode.updating !== null;
   const [cols, rows] = regionCells(frame, cellM);
   return (
     <>
@@ -257,15 +265,169 @@ function FrameSettings({
   );
 }
 
+const ICON_BUTTON =
+  "rounded-xs p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40";
+
+function SavedRegionRow({
+  region,
+  mode,
+  disabled,
+}: {
+  region: RegionMeta;
+  mode: RegionMode;
+  disabled: boolean;
+}) {
+  const units = useUnitSystem();
+  const [editing, setEditing] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const isUpdating = mode.updating?.id === region.id;
+  const commitRename = () => {
+    const next = editing?.trim() ?? "";
+    setEditing(null);
+    if (next && next !== region.name) void mode.rename(region.id, next);
+  };
+  if (isUpdating && mode.updating) {
+    return (
+      <div
+        data-testid="region-row"
+        data-region-id={region.id}
+        className="rounded-sm border border-line-strong bg-sunken px-2 py-2"
+      >
+        <BuildProgress
+          fraction={mode.updating.fraction}
+          label={`Updating ${region.name}`}
+          onCancel={mode.cancelBuild}
+        />
+      </div>
+    );
+  }
+  return (
+    <div
+      data-testid="region-row"
+      data-region-id={region.id}
+      className="flex flex-col gap-1 rounded-sm border border-line bg-sunken/70 px-2 py-1.5"
+    >
+      <div className="flex items-center gap-1.5">
+        {editing !== null ? (
+          <input
+            type="text"
+            autoFocus
+            data-testid="region-rename-input"
+            maxLength={80}
+            value={editing}
+            onChange={(e) => setEditing(e.target.value)}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setEditing(null);
+              if (e.key === "Enter") e.currentTarget.blur();
+            }}
+            className="min-w-0 flex-1 rounded-xs border border-brass-line bg-panel px-1.5 py-0.5 text-xs text-ink focus:outline-none"
+          />
+        ) : (
+          <button
+            type="button"
+            data-testid="region-open"
+            disabled={disabled}
+            onClick={() => void mode.open(region.id)}
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-brass disabled:opacity-50"
+          >
+            <span className="truncate font-medium text-ink">{region.name}</span>
+            <ArrowRight className="h-3 w-3 shrink-0 text-ink-subtle" />
+          </button>
+        )}
+        {region.outdated && (
+          <span
+            data-testid="region-row-outdated"
+            className="shrink-0 rounded-xs border border-brass-line bg-brass-soft px-1 py-0.5 text-[10px] font-medium text-brass"
+          >
+            Outdated
+          </span>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-1">
+        <span className="truncate font-mono text-[10px] text-ink-muted tabular-nums">
+          {formatFrameSize(region.width_km, region.height_km, units)} · {formatCellSize(region.cell_m, units)}
+        </span>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {confirmDelete ? (
+            <>
+              <button
+                type="button"
+                data-testid="region-delete-confirm"
+                disabled={disabled}
+                onClick={() => {
+                  setConfirmDelete(false);
+                  void mode.remove(region.id);
+                }}
+                className="rounded-xs bg-danger-soft px-1.5 py-0.5 text-[10px] font-medium text-danger hover:bg-danger/20"
+              >
+                Delete
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                className="rounded-xs px-1 py-0.5 text-[10px] text-ink-muted hover:text-ink"
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-testid="region-rename"
+                title="Rename region"
+                aria-label={`Rename ${region.name}`}
+                disabled={disabled}
+                onClick={() => setEditing(region.name)}
+                className={ICON_BUTTON}
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                data-testid="region-update"
+                title={
+                  mode.canUpdate
+                    ? "Update region from the current world"
+                    : "Run Simulate first to update this region"
+                }
+                aria-label={`Update ${region.name}`}
+                disabled={disabled || !mode.canUpdate}
+                onClick={() => void mode.update(region.id)}
+                className={`${ICON_BUTTON} ${region.outdated && mode.canUpdate ? "text-brass hover:text-brass" : ""}`}
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                data-testid="region-delete"
+                title="Delete region"
+                aria-label={`Delete ${region.name}`}
+                disabled={disabled}
+                onClick={() => setConfirmDelete(true)}
+                className={`${ICON_BUTTON} hover:text-danger`}
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface RegionSetupPanelProps {
   mode: RegionMode;
   onShowFrame: (frame: RegionFrame) => void;
 }
 
-/** Guides the user from drawing a frame to the finished regional map. */
+/** Guides the user from drawing a frame to the finished regional map, and lists saved ones. */
 export function RegionSetupPanel({ mode, onShowFrame }: RegionSetupPanelProps) {
   const units = useUnitSystem();
-  const { frame, cellM, existing, build } = mode;
+  const { frame, cellM, savedRegions, build, updating } = mode;
+  const locked = build !== null || updating !== null;
   return (
     <aside
       aria-label="New regional map"
@@ -274,11 +436,11 @@ export function RegionSetupPanel({ mode, onShowFrame }: RegionSetupPanelProps) {
       className="pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col gap-3 overflow-y-auto rounded-md border border-line-strong/80 bg-panel/92 px-3 py-2.5 text-xs shadow-atlas backdrop-blur-md"
     >
       <div className="flex items-center justify-between">
-        <h2 className="text-[13px] font-semibold text-ink">New regional map</h2>
+        <h2 className="text-[13px] font-semibold text-ink">Regional maps</h2>
         <button
           type="button"
           title="Close (R)"
-          disabled={build !== null}
+          disabled={locked}
           onClick={mode.leave}
           className="rounded-xs p-0.5 text-ink-muted transition hover:bg-hover hover:text-ink disabled:opacity-40"
         >
@@ -302,25 +464,17 @@ export function RegionSetupPanel({ mode, onShowFrame }: RegionSetupPanelProps) {
         </p>
       )}
 
-      <div className="flex flex-col gap-2 border-t border-line pt-2.5">
-        {existing && (
-          <button
-            type="button"
-            data-testid="region-open"
-            disabled={build !== null}
-            onClick={mode.open}
-            className={SECONDARY_BUTTON}
-          >
-            <span className="min-w-0 truncate">Open {existing.name}</span>
-            <ArrowRight className="h-3.5 w-3.5 shrink-0" />
-          </button>
-        )}
-        <p data-testid="region-not-saved" className="text-[11px] leading-relaxed text-ink-subtle">
-          {existing && frame
-            ? `The new map takes the place of ${existing.name}. Regional maps are not saved with the project yet.`
-            : "Regional maps are not saved with the project yet. One is kept until you close it."}
-        </p>
-      </div>
+      {savedRegions.length > 0 && (
+        <div
+          data-testid="region-list"
+          className="flex flex-col gap-1.5 border-t border-line pt-2.5"
+        >
+          <h3 className="text-[11px] font-medium text-ink-muted">Saved regions</h3>
+          {savedRegions.map((region) => (
+            <SavedRegionRow key={region.id} region={region} mode={mode} disabled={locked} />
+          ))}
+        </div>
+      )}
     </aside>
   );
 }

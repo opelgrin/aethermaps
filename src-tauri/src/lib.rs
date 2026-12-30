@@ -326,6 +326,43 @@ async fn create_region(
     .await
 }
 
+/// Reopens a saved regional map, recalculating its rivers, climate, and biomes.
+#[tauri::command]
+async fn open_region(state: SessionState<'_>, id: String) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| session.open_region(&id)).await
+}
+
+/// Rebuilds a saved regional map from the current simulation, keeping its ID and name.
+#[tauri::command]
+async fn update_region(
+    app: AppHandle,
+    state: SessionState<'_>,
+    id: String,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.update_region(&id, |progress| {
+            let _ = app.emit(REGION_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+/// Renames a saved regional map.
+#[tauri::command]
+async fn rename_region(
+    state: SessionState<'_>,
+    id: String,
+    name: String,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| session.rename_region(&id, &name)).await
+}
+
+/// Deletes a saved regional map, closing it if it is currently open.
+#[tauri::command]
+async fn delete_region(state: SessionState<'_>, id: String) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| session.delete_region(&id)).await
+}
+
 /// Stops the regional map being made, if any; the open one stays as it is.
 #[tauri::command]
 #[expect(
@@ -694,6 +731,10 @@ pub fn run() {
             preview_plates,
             rebuild_plates,
             create_region,
+            open_region,
+            update_region,
+            rename_region,
+            delete_region,
             cancel_create_region,
             fetch_region_layer,
             fetch_region_cover,

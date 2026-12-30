@@ -280,6 +280,10 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         handle_create_region(request, session);
         return;
     }
+    if method == Method::Post && path == "/api/region/update" {
+        handle_update_region(request, session);
+        return;
+    }
 
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
@@ -333,7 +337,7 @@ fn route(
             handle_layer(&p["/api/world/layer/".len()..], query, session)
         }
         (_, p) if p.starts_with("/api/region/") => {
-            route_region(method, &p["/api/region/".len()..], query, session)
+            route_region(request, method, &p["/api/region/".len()..], query, session)
         }
         (Method::Post, "/api/world/params") => {
             let req: ParamsRequest = read_json_body(request)?;
@@ -400,6 +404,7 @@ fn route(
 
 /// Endpoints of the open regional map.
 fn route_region(
+    request: &mut Request,
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -424,6 +429,21 @@ fn route_region(
             Ok(binary_octet_response(
                 session.with_region(|r| r.layer_wire_bytes(layer, month))?,
             ))
+        }
+        (Method::Post, "open") => {
+            let body: RegionIdRequest = read_json_body(request)?;
+            Ok(json_response(200, &session.open_region(&body.id)?))
+        }
+        (Method::Post, "rename") => {
+            let body: RenameRegionRequest = read_json_body(request)?;
+            Ok(json_response(
+                200,
+                &session.rename_region(&body.id, &body.name)?,
+            ))
+        }
+        (Method::Post, "delete") => {
+            let body: RegionIdRequest = read_json_body(request)?;
+            Ok(json_response(200, &session.delete_region(&body.id)?))
         }
         (Method::Post, "new/cancel") => {
             session.cancel_region();
@@ -540,11 +560,32 @@ fn handle_rebuild_plates(mut request: Request, session: &WorldSession) {
     }
 }
 
+#[derive(Deserialize)]
+struct RegionIdRequest {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct RenameRegionRequest {
+    id: String,
+    name: String,
+}
+
 /// Makes a regional map, streaming progress like [`handle_create_world`].
 fn handle_create_region(mut request: Request, session: &WorldSession) {
     match read_json_body::<RegionSpec>(&mut request) {
         Ok(spec) => stream_run(request, "meta", |on_progress| {
             session.create_region(spec, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
+/// Rebuilds an existing saved region from the current simulation, streaming progress.
+fn handle_update_region(mut request: Request, session: &WorldSession) {
+    match read_json_body::<RegionIdRequest>(&mut request) {
+        Ok(body) => stream_run(request, "meta", |on_progress| {
+            session.update_region(&body.id, on_progress)
         }),
         Err(err) => respond(request, error_response(&err)),
     }

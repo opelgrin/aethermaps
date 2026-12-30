@@ -299,8 +299,10 @@ export interface WorldMeta {
   undo_depth: number;
   redo_depth: number;
   bookmarks: ViewportBookmark[];
-  /** The regional map made last from this world. */
+  /** The regional map currently open from this world. */
   region: RegionMeta | null;
+  /** All regional maps saved with this world, in creation order. */
+  regions: RegionMeta[];
 }
 
 /** Part of the world that a regional map covers: a rectangle in its own map projection. */
@@ -326,12 +328,16 @@ export interface RegionSpec extends RegionFrame {
 }
 
 export interface RegionMeta extends RegionSpec {
-  /** Counts finished regions, to tell them apart. */
+  /** Permanent identifier of this region within the project. */
+  id: string;
+  /** Counts finished builds/updates of this region, to tell them apart. */
   revision: number;
   cell_m: number;
   /** Columns and rows of its rasters, which are flat maps with open edges. */
   width: number;
   height: number;
+  /** Whether the world data in this region's snapshot has changed since it was made. */
+  outdated: boolean;
 }
 
 /** Engine-enforced limits plus the slider step each control uses. */
@@ -909,8 +915,16 @@ export interface EngineBridge {
   /** Stops a running `createWorld` or `rebuildPlates`, which then rejects as cancelled and changes
    * nothing. */
   cancelCreateWorld(): Promise<void>;
-  /** Makes a regional map of the open world, which then holds it as `WorldMeta.region`. */
+  /** Makes a regional map of the open world, saves it, and opens it as `WorldMeta.region`. */
   createRegion(spec: RegionSpec, onProgress: RegionProgressCb): Promise<WorldMeta>;
+  /** Reopens a saved region by recalculating its rivers, climate, and biomes. */
+  openRegion(id: string): Promise<WorldMeta>;
+  /** Rebuilds a saved region from the current simulation, keeping its ID and name. */
+  updateRegion(id: string, onProgress: RegionProgressCb): Promise<WorldMeta>;
+  /** Renames a saved region. */
+  renameRegion(id: string, name: string): Promise<WorldMeta>;
+  /** Deletes a saved region, closing it if currently open. */
+  deleteRegion(id: string): Promise<WorldMeta>;
   /** Stops a running `createRegion`, which then rejects as cancelled and changes nothing. */
   cancelCreateRegion(): Promise<void>;
   fetchRegionLayer(layer: LayerId, month?: number): Promise<LayerRaster>;

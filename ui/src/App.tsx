@@ -560,6 +560,7 @@ export function App() {
         eroding={session.eroding}
         editingPlates={editingPlates}
         regionName={viewedRegion?.name ?? null}
+        regionOutdated={viewedRegion?.outdated ?? false}
         onLeaveRegion={leaveRegions}
         simStale={session.simStale}
         isZen={layout.isZen}

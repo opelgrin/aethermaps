@@ -46,6 +46,7 @@ describe("HttpDevBridge", () => {
       redo_depth: 0,
       bookmarks: [],
       region: null,
+      regions: [],
     };
 
     const rawElev = new Float32Array([-1200, -50, 250, 3100, -500, 0, 120, 900]);
@@ -411,6 +412,7 @@ describe("HttpDevBridge", () => {
         redo_depth: 0,
         bookmarks: [],
         region: null,
+      regions: [],
       },
       summary: {
         iterations: 16,

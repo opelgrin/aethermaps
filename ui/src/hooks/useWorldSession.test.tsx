@@ -57,6 +57,7 @@ const META: WorldMeta = {
   redo_depth: 0,
   bookmarks: [],
   region: null,
+  regions: [],
 };
 
 const RASTER: LayerRaster = { bytes: new Uint8Array(8), width: 2, height: 1 };

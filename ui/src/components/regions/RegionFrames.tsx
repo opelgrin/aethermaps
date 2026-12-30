@@ -1,6 +1,6 @@
 import { memo } from "react";
 
-import type { RegionFrame } from "../../bridge";
+import type { RegionFrame, RegionMeta } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { frameOutline, surroundsPole } from "../../lib/regions";
 import { formatCellSize, formatFrameSize } from "../../lib/units";
@@ -13,8 +13,8 @@ export interface RegionCanvasView {
   frame: RegionFrame | null;
   /** Cell size (`m`) chosen for `frame` under the current detail budget. */
   cellM: number | null;
-  /** The region that was made last. */
-  existing: (RegionFrame & { name: string }) | null;
+  /** Saved regional maps shown as outlines. */
+  saved: readonly RegionMeta[];
   /** Takes the frame while the user draws or drags it; `null` while it must not change. */
   onChange: ((frame: RegionFrame | null) => void) | null;
 }
@@ -42,17 +42,34 @@ function labelPlace(view: MapView, points: readonly ScreenPoint[]): ScreenPoint 
   return { x, y };
 }
 
-function Outline({ view, frame, dashed }: { view: MapView; frame: RegionFrame; dashed: boolean }) {
+function Outline({
+  view,
+  frame,
+  dashed,
+  outdated = false,
+}: {
+  view: MapView;
+  frame: RegionFrame;
+  dashed: boolean;
+  outdated?: boolean;
+}) {
   const path = frameOutline(frame);
   const line = surfacePath(view, path);
   const isClosed =
     !surroundsPole(frame) && pathOnScreen(view, path).every((point) => point !== null);
   const dash = dashed ? "6 5" : undefined;
+  const stroke = outdated ? "#c49c57" : "#fff";
   return (
     <g strokeLinejoin="round">
-      {isClosed && <path d={line} className="fill-pin-ring" opacity={dashed ? 0.06 : 0.14} />}
+      {isClosed && (
+        <path
+          d={line}
+          className={outdated ? "fill-brass" : "fill-pin-ring"}
+          opacity={dashed ? 0.08 : 0.14}
+        />
+      )}
       <path d={line} fill="none" stroke="#000" strokeOpacity={0.5} strokeWidth={dashed ? 3 : 4} strokeDasharray={dash} />
-      <path d={line} fill="none" stroke="#fff" strokeWidth={dashed ? 1.25 : 2} strokeDasharray={dash} />
+      <path d={line} fill="none" stroke={stroke} strokeWidth={dashed ? 1.5 : 2} strokeDasharray={dash} />
     </g>
   );
 }
@@ -74,7 +91,7 @@ function FrameLabel({ view, frame, children }: { view: MapView; frame: RegionFra
 /** Outlines of regions on the world map; the map itself handles the pointer. */
 export const RegionFrames = memo(function RegionFrames({
   view,
-  regions: { frame, cellM, existing, onChange },
+  regions: { frame, cellM, saved, onChange },
 }: {
   view: MapView;
   regions: RegionCanvasView;
@@ -85,7 +102,9 @@ export const RegionFrames = memo(function RegionFrames({
   return (
     <>
       <svg aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full">
-        {existing && <Outline view={view} frame={existing} dashed />}
+        {saved.map((region) => (
+          <Outline key={region.id} view={view} frame={region} dashed outdated={region.outdated} />
+        ))}
         {frame && (
           <g
             data-testid="region-frame"
@@ -112,11 +131,15 @@ export const RegionFrames = memo(function RegionFrames({
           </g>
         )}
       </svg>
-      {existing && !frame && (
-        <FrameLabel view={view} frame={existing}>
-          {existing.name}
-        </FrameLabel>
-      )}
+      {!frame &&
+        saved.map((region) => (
+          <FrameLabel key={region.id} view={view} frame={region}>
+            <span>{region.name}</span>
+            {region.outdated && (
+              <span className="ml-1.5 text-[10px] text-brass">Outdated</span>
+            )}
+          </FrameLabel>
+        ))}
       {frame && (
         <FrameLabel view={view} frame={frame}>
           <span data-testid="region-size">

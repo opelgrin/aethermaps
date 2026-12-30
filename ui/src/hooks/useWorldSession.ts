@@ -1132,6 +1132,7 @@ export function useWorldSession({
         });
         if (session !== worldSessionRef.current) return false;
         applyMeta(newMeta);
+        setProjectDirty(true);
         return true;
       } catch (err) {
         if (!isCancelledError(err) && session === worldSessionRef.current) {
@@ -1141,6 +1142,87 @@ export function useWorldSession({
       }
     },
     [applyMeta, bridge, flushPendingParams, reportError, settleTerrain],
+  );
+
+  /** Reopens a saved region by recalculating its rivers, climate, and biomes. */
+  const handleOpenRegion = useCallback(
+    async (id: string): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        const newMeta = await bridge.openRegion(id);
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        return true;
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+        return false;
+      }
+    },
+    [applyMeta, bridge, reportError],
+  );
+
+  /** Rebuilds a saved region from the current simulation, keeping its ID and name. */
+  const handleUpdateRegion = useCallback(
+    async (id: string, onProgress: RegionProgressCb): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        await flushPendingParams();
+        if (!(await settleTerrain())) return false;
+        const newMeta = await bridge.updateRegion(id, (progress) => {
+          if (session === worldSessionRef.current) onProgress(progress);
+        });
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        setProjectDirty(true);
+        return true;
+      } catch (err) {
+        if (!isCancelledError(err) && session === worldSessionRef.current) {
+          reportError(err);
+        }
+        return false;
+      }
+    },
+    [applyMeta, bridge, flushPendingParams, reportError, settleTerrain],
+  );
+
+  /** Renames a saved region. */
+  const handleRenameRegion = useCallback(
+    async (id: string, name: string): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        const newMeta = await bridge.renameRegion(id, name);
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        setProjectDirty(true);
+        return true;
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+        return false;
+      }
+    },
+    [applyMeta, bridge, reportError],
+  );
+
+  /** Deletes a saved region, closing it if it is open. */
+  const handleDeleteRegion = useCallback(
+    async (id: string): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        const newMeta = await bridge.deleteRegion(id);
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        setProjectDirty(true);
+        return true;
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+        return false;
+      }
+    },
+    [applyMeta, bridge, reportError],
   );
 
   const handleRunExport = useCallback(
@@ -1230,6 +1312,10 @@ export function useWorldSession({
     handleCancelCreateWorld,
     handleRebuildPlates,
     handleCreateRegion,
+    handleOpenRegion,
+    handleUpdateRegion,
+    handleRenameRegion,
+    handleDeleteRegion,
     settleTerrain,
     reportError,
     handleImportHeightmap,

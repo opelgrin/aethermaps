@@ -46,18 +46,28 @@ function newDraft(): RegionDraft {
   };
 }
 
-/** Name for the map after one called `last`, counting on from names given by the app. */
-function nextName(last = ""): string {
-  const number = /^Region (\d+)$/.exec(last)?.[1];
-  return `Region ${number ? Number(number) + 1 : 1}`;
+/** Name for a new map, counting on from existing `Region <n>` names. */
+function nextName(regions: readonly RegionMeta[]): string {
+  const used = regions.reduce((max, region) => {
+    const number = /^Region (\d+)$/.exec(region.name)?.[1];
+    return number ? Math.max(max, Number(number)) : max;
+  }, 0);
+  return `Region ${used + 1}`;
 }
 
 /**
- * Regional maps within the app: picking the place of a new one, making it, and opening it. What the
- * open map shows is up to `useRegionMap`.
+ * Regional maps within the app: picking the place of a new one, making it, and managing saved
+ * ones. What the open map shows is up to `useRegionMap`.
  */
 export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: UseRegionModeArgs) {
-  const { worldCount, handleCreateRegion } = session;
+  const {
+    worldCount,
+    handleCreateRegion,
+    handleOpenRegion,
+    handleUpdateRegion,
+    handleRenameRegion,
+    handleDeleteRegion,
+  } = session;
   // Another world ends whatever was going on in the last one.
   const [state, setState] = useState<{ phase: RegionPhase; world: number }>({
     phase: "off",
@@ -71,12 +81,19 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   const [frame, setFrame] = useState<RegionFrame | null>(null);
   const [draft, setDraft] = useState(newDraft);
   const [build, setBuild] = useState<RegionProgress | null>(null);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
 
-  const existing: RegionMeta | null = session.meta?.region ?? null;
+  const savedRegions = useMemo<readonly RegionMeta[]>(
+    () => session.meta?.regions ?? [],
+    [session.meta?.regions],
+  );
+  const existing: RegionMeta | null = session.meta?.region ?? savedRegions.at(-1) ?? null;
   const picking = phase === "pick";
-  const viewed = phase === "view" ? existing : null;
-  const building = picking && build !== null;
-  const defaultName = nextName(existing?.name);
+  const viewed = phase === "view" ? (session.meta?.region ?? null) : null;
+  const building = picking && build !== null && updatingId === null;
+  const updating = picking && build !== null && updatingId !== null;
+  const busy = build !== null;
+  const defaultName = nextName(savedRegions);
 
   const start = useCallback(() => {
     onLeaveTools();
@@ -85,11 +102,11 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     setPhase("pick");
   }, [onLeaveTools, setPhase]);
 
-  /** Holds back what would get in the way of the map being made. */
+  /** Holds back what would get in the way of the map being made or updated. */
   const blocks = useCallback((): boolean => {
-    if (building) onShowToast("Wait for the regional map, or cancel it first");
-    return building;
-  }, [building, onShowToast]);
+    if (building || updating) onShowToast("Wait for the regional map, or cancel it first");
+    return building || updating;
+  }, [building, onShowToast, updating]);
 
   /** Holds back work on the world while it is out of sight, too. */
   const blocksWorld = useCallback((): boolean => {
@@ -110,27 +127,64 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     else start();
   }, [leave, picking, start]);
 
-  const open = useCallback(() => {
+  const enterView = useCallback(() => {
     onLeaveTools();
     setFrame(null);
     setPhase("view");
   }, [onLeaveTools, setPhase]);
 
+  const open = useCallback(
+    async (id?: string) => {
+      const targetId = id ?? existing?.id;
+      if (!targetId) return;
+      if (session.meta?.region?.id !== targetId) {
+        const opened = await handleOpenRegion(targetId);
+        if (!opened) return;
+      }
+      enterView();
+    },
+    [enterView, existing?.id, handleOpenRegion, session.meta?.region?.id],
+  );
+
   const variation = parseSeed(draft.variation);
   const issue = simulationIssue(session);
-  const worldIsBusy = building || session.simRunning || session.eroding;
-  const canCreate = issue === null && !worldIsBusy && frame !== null && variation !== null;
+  const worldIsBusy = busy || session.simRunning || session.eroding;
+  const canUpdate = issue === null && !worldIsBusy;
+  const canCreate = canUpdate && frame !== null && variation !== null;
   const editHeight = session.meta?.edit_height ?? 512;
   const cellM = frame ? regionCellM(frame, draft.detail, editHeight) : null;
   const create = useCallback(async () => {
     if (!frame || variation === null) return;
     const { name, ruggedness, detail } = draft;
+    setUpdatingId(null);
     setBuild({ fraction: 0 });
     const spec = { ...frame, name: name.trim() || defaultName, ruggedness, variation, detail };
     const created = await handleCreateRegion(spec, setBuild);
     setBuild(null);
-    if (created) open();
-  }, [defaultName, draft, frame, handleCreateRegion, open, variation]);
+    if (created) enterView();
+  }, [defaultName, draft, enterView, frame, handleCreateRegion, variation]);
+
+  const update = useCallback(
+    async (id: string) => {
+      if (!canUpdate) return;
+      setUpdatingId(id);
+      setBuild({ fraction: 0 });
+      await handleUpdateRegion(id, setBuild);
+      setBuild(null);
+      setUpdatingId(null);
+    },
+    [canUpdate, handleUpdateRegion],
+  );
+
+  const rename = useCallback(
+    (id: string, name: string) => handleRenameRegion(id, name),
+    [handleRenameRegion],
+  );
+
+  const remove = useCallback(
+    (id: string) => handleDeleteRegion(id),
+    [handleDeleteRegion],
+  );
 
   const cancelBuild = useCallback(() => void bridge.cancelCreateRegion(), [bridge]);
   const changeDraft = useCallback(
@@ -142,24 +196,26 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   const escape = useCallback((): boolean => {
     if (!picking) return viewed !== null;
     // A map being made is cancelled with its own button, not by accident.
-    if (building) return true;
+    if (busy) return true;
     if (frame) setFrame(null);
     else leave();
     return true;
-  }, [building, frame, leave, picking, viewed]);
+  }, [busy, frame, leave, picking, viewed]);
 
   const canvasView = useMemo<RegionCanvasView | null>(
-    () => (picking ? { frame, cellM, existing, onChange: building ? null : setFrame } : null),
-    [building, cellM, existing, frame, picking],
+    () =>
+      picking ? { frame, cellM, saved: savedRegions, onChange: busy ? null : setFrame } : null,
+    [busy, cellM, frame, picking, savedRegions],
   );
 
   return {
-    /** Whether `toggle` has anything to do: maps need a world that was simulated before. */
-    available: picking || Boolean(session.meta?.has_simulation),
+    /** Whether `toggle` has anything to do: worlds need a simulation or saved regions. */
+    available: picking || Boolean(session.meta?.has_simulation) || savedRegions.length > 0,
     picking,
     /** The regional map that takes the place of the world map. */
     viewed,
     existing,
+    savedRegions,
     frame,
     setFrame,
     cellM,
@@ -168,9 +224,15 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     defaultName,
     simulationIssue: issue,
     canCreate,
+    canUpdate,
     create,
+    update,
+    rename,
+    remove,
     /** Progress of the map being made. */
     build: building ? build : null,
+    /** Region currently being updated, and its progress. */
+    updating: updating && updatingId ? { id: updatingId, fraction: build.fraction } : null,
     cancelBuild,
     toggle,
     open,
