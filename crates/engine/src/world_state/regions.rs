@@ -88,7 +88,7 @@ pub struct RegionProgress {
 }
 
 /// A saved region with its snapshot and finished working-grid terrain.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SavedRegion {
     id: String,
     spec: RegionSpec,
@@ -125,6 +125,57 @@ impl SavedRegion {
         &self.snapshot
     }
 
+    /// Builds a [`SavedRegion`] from a decoded project archive, validating dimensions and terrain.
+    pub(crate) fn from_archive(
+        meta: RegionMeta,
+        snapshot: RegionSnapshot,
+        terrain: RegionTerrain,
+    ) -> Result<Self, EngineError> {
+        if meta.id.trim().is_empty() {
+            return Err(EngineError::InvalidProject {
+                detail: "saved region id must be non-empty".to_string(),
+            });
+        }
+        meta.spec.frame.validate()?;
+        meta.spec.settings.validate()?;
+        let (cell_m, width, height) = snapshot.frame_meta();
+        if meta.width != width || meta.height != height || (meta.cell_m - cell_m).abs() > 1.0e-6 {
+            return Err(EngineError::InvalidProject {
+                detail: format!(
+                    "saved region `{}` dimensions do not match snapshot",
+                    meta.id
+                ),
+            });
+        }
+        let expected_cells = snapshot.working_cells();
+        if terrain.elevation_m.len() != expected_cells || terrain.cover.len() != expected_cells {
+            return Err(EngineError::InvalidProject {
+                detail: format!("saved region `{}` terrain length mismatch", meta.id),
+            });
+        }
+        if terrain.elevation_m.iter().any(|e| !e.is_finite()) {
+            return Err(EngineError::InvalidProject {
+                detail: format!("saved region `{}` contains non-finite elevation", meta.id),
+            });
+        }
+        if terrain.cover.iter().any(|&id| Cover::from_id(id).is_none()) {
+            return Err(EngineError::InvalidProject {
+                detail: format!("saved region `{}` contains unknown cover id", meta.id),
+            });
+        }
+        Ok(Self {
+            id: meta.id,
+            spec: meta.spec,
+            snapshot: Arc::new(snapshot),
+            terrain: Arc::new(terrain),
+            revision: meta.revision,
+            cell_m,
+            width,
+            height,
+            outdated: meta.outdated,
+        })
+    }
+
     #[must_use]
     pub const fn terrain(&self) -> &Arc<RegionTerrain> {
         &self.terrain
@@ -152,6 +203,21 @@ impl Default for SavedRegions {
 }
 
 impl SavedRegions {
+    pub(crate) fn from_loaded(entries: Vec<SavedRegion>) -> Self {
+        let max_id = entries
+            .iter()
+            .filter_map(|e| e.id.strip_prefix("region-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let max_rev = entries.iter().map(|e| e.revision).max().unwrap_or(0);
+        Self {
+            entries,
+            active: None,
+            next_id: max_id.saturating_add(1),
+            next_revision: max_rev.saturating_add(1),
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.active = None;

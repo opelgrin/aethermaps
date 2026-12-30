@@ -53,7 +53,7 @@ pub(super) struct ClimatePatch {
     pub(super) sealevel_temp_c: Vec<Vec<f32>>,
     /// Rain and snow (`mm/month`).
     pub(super) precip_mm: Vec<Vec<f32>>,
-    lapse_rate_c_per_m: f32,
+    pub(super) lapse_rate_c_per_m: f32,
 }
 
 impl ClimatePatch {

@@ -313,13 +313,24 @@ impl WorldState {
     /// Encodes the current world into `.aether` archive bytes.
     pub fn save_project_bytes(&self) -> Result<Vec<u8>, EngineError> {
         let manifest = self.project_manifest();
-        encode_project_archive(&manifest, &self.elevation, self.plates.as_ref())
+        encode_project_archive(
+            &manifest,
+            &self.elevation,
+            self.plates.as_ref(),
+            self.saved_regions(),
+        )
     }
 
     /// Saves the current world to a `.aether` file on disk, returning the archive size in bytes.
     pub fn save_project_path(&self, path: &Path) -> Result<usize, EngineError> {
         let manifest = self.project_manifest();
-        save_project_file(path, &manifest, &self.elevation, self.plates.as_ref())
+        save_project_file(
+            path,
+            &manifest,
+            &self.elevation,
+            self.plates.as_ref(),
+            self.saved_regions(),
+        )
     }
 
     /// Loads a `.aether` archive from memory bytes, replacing the active world session.
@@ -339,6 +350,7 @@ impl WorldState {
             manifest,
             elevation,
             plates,
+            regions,
         } = archive;
         self.name = manifest.name;
         self.elevation = elevation;
@@ -346,7 +358,7 @@ impl WorldState {
         self.sim_config = SimConfig::new(manifest.sim_width, manifest.sim_height);
         self.bookmarks = manifest.bookmarks;
         self.plates = plates;
-        self.regions.clear();
+        self.regions = SavedRegions::from_loaded(regions);
         self.terrain_revision = self.terrain_revision.saturating_add(1);
         self.sim_revision = self.sim_revision.saturating_add(1);
         self.simulation_stale = true;

@@ -1,10 +1,12 @@
 //! The part of the world's grid that lies under a region.
 
+use serde::{Deserialize, Serialize};
+
 use crate::grid::{Grid, to_f32};
 
 /// Which world cells a patch holds. Columns count eastwards from `x0`, across the date line if need
 /// be; a patch around a pole holds all of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PatchLayout {
     pub(super) world_w: usize,
     pub(super) world_h: usize,

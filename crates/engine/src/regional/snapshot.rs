@@ -1,5 +1,8 @@
 //! Copy of the world data that a region is made from.
 
+use serde::{Deserialize, Serialize};
+
+use crate::climate::MONTHS_PER_YEAR;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::hydrology::{HydrologyConfig, HydrologyMaps, LakeKind};
@@ -18,8 +21,14 @@ const OUTLINE_POINTS: usize = 48;
 /// Rounds that spread the runoff of the land over nearby sea, so that bent coasts find it.
 const SPREAD_ROUNDS: u32 = 3;
 
+/// Largest working grid allowed when decoding a saved regional map (`32M` cells).
+pub(crate) const MAX_REGION_WORK_CELLS: usize = 32 * 1024 * 1024;
+/// Bytes stored per patch cell in `snapshot.bin.zst`:
+/// 5 static `f32`s + 24 monthly `f32`s + `(u8 lake kind, f32 lake level)`.
+const SNAPSHOT_BYTES_PER_CELL: usize = 5 * 4 + 2 * MONTHS_PER_YEAR * 4 + 5;
+
 /// Grids that terrain is built on, from the coarsest to that of the finished map.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Levels {
     /// Working area on the finest cells.
     pub(super) finest: MapGrid,
@@ -148,6 +157,216 @@ impl RegionSnapshot {
             elevation_m: patch_elevation_m,
             rivers,
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn frame_meta(&self) -> (f64, usize, usize) {
+        (
+            self.levels.finest.cell_m,
+            self.levels.frame_cells.0,
+            self.levels.frame_cells.1,
+        )
+    }
+
+    #[must_use]
+    pub(crate) const fn working_cells(&self) -> usize {
+        self.levels.finest.w * self.levels.finest.h
+    }
+
+    #[must_use]
+    pub(crate) fn encode_header(&self) -> SnapshotHeader {
+        SnapshotHeader {
+            frame: self.frame,
+            projection: self.projection,
+            levels: self.levels,
+            world_cell_rad: self.world_cell_rad,
+            layout: self.layout,
+            lapse_rate_c_per_m: self.climate.lapse_rate_c_per_m,
+            rivers: self.rivers.clone(),
+        }
+    }
+
+    /// Encodes all snapshot rasters as exact little-endian bytes for Zstd storage.
+    #[must_use]
+    pub(crate) fn encode_rasters(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.layout.len() * SNAPSHOT_BYTES_PER_CELL);
+        let push_f32s = |out: &mut Vec<u8>, values: &[f32]| {
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        push_f32s(&mut out, &self.elevation_m);
+        push_f32s(&mut out, &self.smooth_elevation_m);
+        push_f32s(&mut out, &self.runoff_mm);
+        push_f32s(&mut out, &self.pet_mm);
+        push_f32s(&mut out, &self.lake_loss_mm);
+        for month in &self.climate.sealevel_temp_c {
+            push_f32s(&mut out, month);
+        }
+        for month in &self.climate.precip_mm {
+            push_f32s(&mut out, month);
+        }
+        for lake in &self.lakes {
+            match lake {
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0.0_f32.to_le_bytes());
+                }
+                Some(near) => {
+                    out.push(if near.closed { 2 } else { 1 });
+                    out.extend_from_slice(&near.level_m.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    /// Reconstructs and validates a [`RegionSnapshot`] from its archived header and raster bytes.
+    pub(crate) fn from_archive(
+        header: SnapshotHeader,
+        rasters: &[u8],
+    ) -> Result<Self, EngineError> {
+        let expected_bytes = header.expected_raster_bytes()?;
+        header.expected_working_cells()?;
+        if rasters.len() != expected_bytes {
+            return Err(EngineError::BufferLengthMismatch {
+                expected: expected_bytes,
+                actual: rasters.len(),
+            });
+        }
+        let patch_len = header.layout.len();
+        let mut cursor = rasters;
+        let mut take_f32s = |count: usize| -> Vec<f32> {
+            let (head, rest) = cursor.split_at(count * 4);
+            cursor = rest;
+            let (chunks, _) = head.as_chunks::<4>();
+            chunks.iter().map(|&b| f32::from_le_bytes(b)).collect()
+        };
+        let elevation_m = take_f32s(patch_len);
+        let smooth_elevation_m = take_f32s(patch_len);
+        let runoff_mm = take_f32s(patch_len);
+        let pet_mm = take_f32s(patch_len);
+        let lake_loss_mm = take_f32s(patch_len);
+        let sealevel_temp_c = (0..MONTHS_PER_YEAR).map(|_| take_f32s(patch_len)).collect();
+        let precip_mm = (0..MONTHS_PER_YEAR).map(|_| take_f32s(patch_len)).collect();
+        let mut lakes = Vec::with_capacity(patch_len);
+        for _ in 0..patch_len {
+            let kind = cursor[0];
+            let level_m = f32::from_le_bytes([cursor[1], cursor[2], cursor[3], cursor[4]]);
+            cursor = &cursor[5..];
+            lakes.push(match kind {
+                0 => None,
+                1 => Some(NearLake {
+                    level_m,
+                    closed: false,
+                }),
+                2 => Some(NearLake {
+                    level_m,
+                    closed: true,
+                }),
+                _ => {
+                    return Err(EngineError::InvalidProject {
+                        detail: format!("unknown snapshot lake kind {kind}"),
+                    });
+                }
+            });
+        }
+        Ok(Self {
+            frame: header.frame,
+            projection: header.projection,
+            levels: header.levels,
+            world_cell_rad: header.world_cell_rad,
+            layout: header.layout,
+            elevation_m,
+            smooth_elevation_m,
+            runoff_mm,
+            pet_mm,
+            lake_loss_mm,
+            climate: ClimatePatch {
+                sealevel_temp_c,
+                precip_mm,
+                lapse_rate_c_per_m: header.lapse_rate_c_per_m,
+            },
+            lakes,
+            rivers: header.rivers,
+        })
+    }
+}
+
+/// JSON metadata stored alongside `snapshot.bin.zst` in `.aether` project archives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SnapshotHeader {
+    frame: RegionFrame,
+    projection: Projection,
+    levels: Levels,
+    world_cell_rad: f64,
+    layout: PatchLayout,
+    lapse_rate_c_per_m: f32,
+    rivers: Vec<MainRiver>,
+}
+
+impl SnapshotHeader {
+    /// Validates layout dimensions and returns the exact byte length of `snapshot.bin.zst`.
+    pub(crate) fn expected_raster_bytes(&self) -> Result<usize, EngineError> {
+        self.frame.validate()?;
+        if !self.world_cell_rad.is_finite()
+            || self.world_cell_rad <= 0.0
+            || !self.lapse_rate_c_per_m.is_finite()
+        {
+            return Err(EngineError::InvalidProject {
+                detail: "invalid region snapshot scale or lapse rate".to_string(),
+            });
+        }
+        let l = self.layout;
+        if l.w == 0
+            || l.h == 0
+            || l.world_w == 0
+            || l.world_h == 0
+            || l.w > l.world_w
+            || l.h > l.world_h
+        {
+            return Err(EngineError::InvalidProject {
+                detail: "invalid region snapshot patch dimensions".to_string(),
+            });
+        }
+        l.w.checked_mul(l.h)
+            .and_then(|cells| cells.checked_mul(SNAPSHOT_BYTES_PER_CELL))
+            .ok_or_else(|| EngineError::InvalidProject {
+                detail: "region snapshot raster size overflow".to_string(),
+            })
+    }
+
+    /// Validates working-grid metadata and returns `finest.w * finest.h`.
+    pub(crate) fn expected_working_cells(&self) -> Result<usize, EngineError> {
+        let g = self.levels.finest;
+        let (fw, fh) = self.levels.frame_cells;
+        let (bx, by) = self.levels.border;
+        let expected_w = fw.checked_add(bx.saturating_mul(2));
+        let expected_h = fh.checked_add(by.saturating_mul(2));
+        if !g.cell_m.is_finite()
+            || g.cell_m <= 0.0
+            || fw == 0
+            || fh == 0
+            || expected_w != Some(g.w)
+            || expected_h != Some(g.h)
+        {
+            return Err(EngineError::InvalidProject {
+                detail: "invalid region snapshot working grid".to_string(),
+            });
+        }
+        let cells =
+            g.w.checked_mul(g.h)
+                .ok_or_else(|| EngineError::InvalidProject {
+                    detail: "region working grid size overflow".to_string(),
+                })?;
+        if cells > MAX_REGION_WORK_CELLS {
+            return Err(EngineError::InvalidProject {
+                detail: format!(
+                    "region working grid ({cells} cells) exceeds safety limit ({MAX_REGION_WORK_CELLS})"
+                ),
+            });
+        }
+        Ok(cells)
     }
 }
 

@@ -1,5 +1,7 @@
 //! The world's main rivers, which every region has to reproduce.
 
+use serde::{Deserialize, Serialize};
+
 use crate::d8::{D8_OFFSETS, d8_neighbor};
 use crate::erosion::local_relief;
 use crate::error::EngineError;
@@ -28,7 +30,7 @@ const SMOOTHING_ROUNDS: u32 = 2;
 const NOWHERE: u32 = u32::MAX;
 
 /// What a main river runs through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Course {
     Valley,
     Lake,
@@ -36,7 +38,7 @@ pub(super) enum Course {
 }
 
 /// One world cell on the way of a main river.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct RiverPoint {
     /// Place on the smooth world, before it is bent.
     pub(super) source: Vec3,
@@ -49,7 +51,7 @@ pub(super) struct RiverPoint {
 
 /// A river from its first main cell to the sea, a lake without outlet, or a larger river. The last
 /// point is where it ends.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct MainRiver {
     pub(super) points: Vec<RiverPoint>,
     /// Whether the water stays at the last point instead of flowing on.

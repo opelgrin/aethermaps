@@ -28,6 +28,7 @@ pub use frame::{
 };
 pub use rivers::{FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RiverLine, faintest_river_m3ps};
 pub use snapshot::RegionSnapshot;
+pub(crate) use snapshot::SnapshotHeader;
 pub use terrain::RegionSettings;
 pub use trunks::MAIN_RIVER_M3PS;
 pub use water::Cover;

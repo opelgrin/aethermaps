@@ -182,7 +182,7 @@ pub(super) fn cell_count(cells: f64) -> usize {
 /// Lambert azimuthal equal-area projection around the centre of a frame.
 ///
 /// Map positions are metres east and north of the centre.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Projection {
     center: Vec3,
     east: Vec3,
@@ -234,7 +234,7 @@ impl Projection {
 }
 
 /// Square cells of a flat map: `x = 0` is west and `y = 0` is north.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct MapGrid {
     pub(super) w: usize,
     pub(super) h: usize,
