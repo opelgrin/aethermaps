@@ -14,7 +14,7 @@ use super::config::{
     RAIN_WEIGHT_FLOOR, THERMAL_DIFFUSIVITY_M2, USUAL_DEPOSITION, VALLEY_WIDTH_M,
 };
 use super::diffusion::Sphere;
-use super::drainage::SphericalD8Geometry;
+use super::drainage::D8Geometry;
 use super::rivers::{ErosionStep, Rivers, SETTLING};
 use super::shores::wear_shores;
 use super::thermal::{Talus, TalusScratch};
@@ -70,7 +70,7 @@ struct Pass<'a> {
 
 impl<'a> Pass<'a> {
     fn new(raster: &'a Grid<f32>, config: &'a GlobalErosionConfig, step: ErosionStep) -> Self {
-        let geom = SphericalD8Geometry::from_grid(raster);
+        let geom = D8Geometry::from_grid(raster);
         let before_m = geom.merge(raster.as_slice());
         let cells_m = before_m.clone();
         let ground = vec![GROUND_PER_MYR; geom.cell_count()];
@@ -140,7 +140,7 @@ impl<'a> Pass<'a> {
     }
 
     /// Heights after the pass (`m`), plus the work grid's D8 geometry for optional reuse by waves.
-    fn finish(self) -> Result<(Grid<f32>, SphericalD8Geometry), EngineError> {
+    fn finish(self) -> Result<(Grid<f32>, D8Geometry), EngineError> {
         let geom = self.rivers.into_geom();
         let change_m = geom.delta_to_raster(&self.before_m, &self.cells_m);
         let values: Vec<f32> = self
@@ -259,7 +259,7 @@ pub fn erode_global(
     }
 
     let (mut carved_m, work_geom) = pass.finish()?;
-    let mut wear = |terrain_m: &mut Grid<f32>, existing_geom: Option<&SphericalD8Geometry>| {
+    let mut wear = |terrain_m: &mut Grid<f32>, existing_geom: Option<&D8Geometry>| {
         let shores = config.wear_coasts && config.hydraulic_strength > 0.0;
         shores
             .then(|| wear_shores(terrain_m, existing_geom, config, &step, weather, observer))

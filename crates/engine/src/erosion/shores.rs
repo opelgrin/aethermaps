@@ -6,7 +6,7 @@ use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 
 use super::config::{ErosionObserver, ErosionWeather, GROUND_PER_MYR, GlobalErosionConfig};
-use super::drainage::SphericalD8Geometry;
+use super::drainage::D8Geometry;
 use super::rivers::{Coasts, ErosionStep, WAVE_CUT_M, Waves};
 use super::work_grid::RIVER_GRID_HEIGHT;
 
@@ -17,7 +17,7 @@ use super::work_grid::RIVER_GRID_HEIGHT;
 /// cells they would miss small islands and leave bars in front of drowned land.
 pub(super) fn wear_shores(
     terrain_m: &mut Grid<f32>,
-    existing_geom: Option<&SphericalD8Geometry>,
+    existing_geom: Option<&D8Geometry>,
     config: &GlobalErosionConfig,
     step: &ErosionStep,
     weather: Option<&ErosionWeather>,
@@ -28,7 +28,7 @@ pub(super) fn wear_shores(
     let geom = if let Some(g) = existing_geom {
         g
     } else {
-        owned_geom = SphericalD8Geometry::from_grid(terrain_m);
+        owned_geom = D8Geometry::from_grid(terrain_m);
         &owned_geom
     };
     let waves = weather

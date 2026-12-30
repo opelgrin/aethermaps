@@ -33,9 +33,9 @@ pub use config::{
     ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, ErosionWeather,
     GlobalErosionConfig, GlobalErosionSummary, NoopErosionObserver,
 };
-pub(crate) use config::{ErosionBrushParams, FLEXURE_M};
+pub(crate) use config::{ErosionBrushParams, FLEXURE_M, GROUND_PER_MYR, NO_RECEIVER};
 pub(crate) use diffusion::Sphere;
-pub(crate) use drainage::SphericalD8Geometry;
+pub(crate) use drainage::{D8Geometry, DrainageNetwork};
 pub use global::erode_global;
 pub(crate) use rivers::{
     Coasts, ErosionStep, HARD_ROCK_PER_MYR, Rivers, SETTLING, SOFT_ROCK_PER_MYR, WAVE_CUT_M,

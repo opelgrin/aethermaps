@@ -16,7 +16,7 @@ fn rivers() -> Rivers {
 
 /// [`rivers`] on `2h x h` cells.
 fn rivers_on(h: usize) -> Rivers {
-    let geom = SphericalD8Geometry::from_grid(&Grid::new(2 * h, h, 0.0_f32).expect("grid"));
+    let geom = D8Geometry::from_grid(&Grid::new(2 * h, h, 0.0_f32).expect("grid"));
     let rock = vec![SOFT_ROCK_PER_MYR; geom.cell_count()];
     Rivers::new(geom, rock, 0.0, SETTLING)
 }

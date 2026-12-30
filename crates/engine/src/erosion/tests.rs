@@ -7,8 +7,8 @@ use crate::noise::SphericalNoise;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
 use super::{
-    ErosionObserver, ErosionPreset, ErosionWeather, GlobalErosionConfig, NoopErosionObserver,
-    SphericalD8Geometry, erode_global,
+    D8Geometry, ErosionObserver, ErosionPreset, ErosionWeather, GlobalErosionConfig,
+    NoopErosionObserver, erode_global,
 };
 
 fn total_spherical_volume(grid: &Grid<f32>) -> f64 {
@@ -267,7 +267,7 @@ fn erosion_carves_the_same_land_alike_at_the_pole_and_the_equator() {
 #[test]
 fn merged_cells_are_square_and_neighbors_agree() {
     let grid = Grid::new(256, 128, 0.0_f32).expect("grid");
-    let geom = SphericalD8Geometry::from_grid(&grid);
+    let geom = D8Geometry::from_grid(&grid);
     let mut links = std::collections::HashMap::new();
     let mut area_m2 = 0.0;
     for cell in 0..geom.cell_count() {

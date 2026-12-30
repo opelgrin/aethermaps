@@ -5,22 +5,30 @@ use std::collections::VecDeque;
 
 use rayon::prelude::*;
 
-use crate::d8::{D8_OFFSETS, FloodQueue, d8_neighbor, precompute_row_d8_distances};
+use crate::d8::{
+    D8_OFFSETS, FloodQueue, d8_neighbor, d8_row_distances, precompute_row_d8_distances,
+};
 use crate::grid::{Grid, to_f32};
 use crate::math::cell_u32;
 
 use super::config::NO_RECEIVER;
 
-/// Cells that rivers and landslides work on: the grid's own cells, merged along parallels near the
-/// poles so that every cell is roughly square.
+/// Cells that rivers and landslides work on, on the whole globe or on a flat local map.
+///
+/// On the globe these are the grid's own cells, merged along parallels near the poles so that every
+/// cell is roughly square.
 ///
 /// Meridians converge, so a raster cell near a pole is a full row tall but only a sliver wide.
 /// Valleys are at least one cell wide, so slivers would each carve their own, and all of them would
 /// point at the pole. Merging gives valleys the same smallest width everywhere.
-pub(crate) struct SphericalD8Geometry {
+///
+/// A local map has square cells of one size and open edges: rivers leave through any of them.
+pub(crate) struct D8Geometry {
     /// Raster size.
     pub(crate) w: usize,
     pub(crate) h: usize,
+    /// Whether rows continue from their last cell to their first, as they do around the globe.
+    pub(crate) wraps: bool,
     /// Raster step distances (`m`) and cell areas (`m²`) per row.
     pub(crate) row_d8_dist: Vec<[f64; 8]>,
     pub(crate) row_area_m2: Vec<f64>,
@@ -54,7 +62,7 @@ const MIN_CELLS_PER_ROW: usize = 4;
 /// keeps every merged cell as close to square as possible (`1/√2..=√2`).
 const WIDEST_MERGED_CELL: f64 = std::f64::consts::SQRT_2;
 
-impl SphericalD8Geometry {
+impl D8Geometry {
     pub(crate) fn from_grid(grid: &Grid<f32>) -> Self {
         let (w, h) = (grid.width(), grid.height());
         let row_d8_dist = precompute_row_d8_distances(grid);
@@ -87,21 +95,61 @@ impl SphericalD8Geometry {
             let count = rows[y].count;
             rows[y].uniform_interior = rows[y - 1].count == count && rows[y + 1].count == count;
         }
-        let row_of_cell = rows
-            .iter()
-            .enumerate()
-            .flat_map(|(y, row)| {
-                std::iter::repeat_n(u16::try_from(y).unwrap_or(u16::MAX), row.count)
+        Self {
+            w,
+            h,
+            wraps: true,
+            row_d8_dist,
+            row_area_m2,
+            row_of_cell: rows_of_cells(&rows),
+            rows,
+        }
+    }
+
+    /// Flat map of `w x h` square cells of `cell_m` with open edges.
+    pub(crate) fn planar(w: usize, h: usize, cell_m: f64) -> Self {
+        let dist_m = d8_row_distances(cell_m, cell_m, cell_m, cell_m);
+        let area_m2 = cell_m * cell_m;
+        let rows: Vec<CellRow> = (0..h)
+            .map(|y| CellRow {
+                start: y * w,
+                count: w,
+                merged: 1,
+                merged_area_m2: area_m2,
+                dist_m,
+                inv_dist_m: dist_m.map(|d| 1.0 / d),
+                uniform_interior: y > 0 && y + 1 < h,
             })
             .collect();
         Self {
             w,
             h,
-            row_d8_dist,
-            row_area_m2,
+            wraps: false,
+            row_d8_dist: vec![dist_m; h],
+            row_area_m2: vec![area_m2; h],
+            row_of_cell: rows_of_cells(&rows),
             rows,
-            row_of_cell,
         }
+    }
+
+    /// Cells along the open edges of a flat map; none on the globe.
+    pub(crate) fn open_edges(&self) -> impl Iterator<Item = usize> {
+        let (w, h) = (self.w, self.h);
+        let rows = if self.wraps { 0..0 } else { 0..h };
+        rows.flat_map(move |y| {
+            let step = if y == 0 || y + 1 == h {
+                1
+            } else {
+                (w - 1).max(1)
+            };
+            (0..w).step_by(step).map(move |x| y * w + x)
+        })
+    }
+
+    /// Whether every neighbor of cell `k` of `row` is found by plain index offsets.
+    #[inline]
+    const fn has_plain_neighbors(&self, row: &CellRow, k: usize) -> bool {
+        row.uniform_interior && (self.wraps || (k > 0 && k + 1 < row.count))
     }
 
     /// Height of every cell (`m`).
@@ -224,8 +272,8 @@ impl SphericalD8Geometry {
     pub(crate) fn for_each_neighbor_inv(&self, cell: usize, mut visit: impl FnMut(usize, f64)) {
         let y = usize::from(self.row_of_cell[cell]);
         let row = &self.rows[y];
-        if row.uniform_interior {
-            let k = cell - row.start;
+        let k = cell - row.start;
+        if self.has_plain_neighbors(row, k) {
             let count = row.count;
             let kw = if k == 0 { count - 1 } else { k - 1 };
             let ke = if k + 1 == count { 0 } else { k + 1 };
@@ -251,7 +299,7 @@ impl SphericalD8Geometry {
         let y = usize::from(self.row_of_cell[cell]);
         let row = &self.rows[y];
         let k = cell - row.start;
-        if row.uniform_interior {
+        if self.has_plain_neighbors(row, k) {
             let count = row.count;
             let kw = if k == 0 { count - 1 } else { k - 1 };
             let ke = if k + 1 == count { 0 } else { k + 1 };
@@ -276,6 +324,14 @@ impl SphericalD8Geometry {
             .all(|n| n.count == row.count)
         {
             for (dir, &dist_m) in row.dist_m.iter().enumerate() {
+                let beyond_edge = match D8_OFFSETS[dir].0 {
+                    ..0 => k == 0,
+                    0 => false,
+                    1.. => k + 1 == row.count,
+                };
+                if beyond_edge && !self.wraps {
+                    continue;
+                }
                 let Some((nx, ny)) = d8_neighbor(k, y, dir, row.count, self.h) else {
                     continue;
                 };
@@ -311,6 +367,14 @@ impl SphericalD8Geometry {
             }
         }
     }
+}
+
+/// Row of every cell.
+fn rows_of_cells(rows: &[CellRow]) -> Vec<u16> {
+    rows.iter()
+        .enumerate()
+        .flat_map(|(y, row)| std::iter::repeat_n(u16::try_from(y).unwrap_or(u16::MAX), row.count))
+        .collect()
 }
 
 /// Distances (`m`) from a cell of row `y` to its eight neighbours when `merged` raster cells form
@@ -351,6 +415,8 @@ pub(crate) struct DrainageNetwork {
     pub(crate) order: Vec<u32>,
     /// Rainfall-weighted upstream area including the cell itself (`m²`).
     pub(crate) drainage_m2: Vec<f32>,
+    /// Cells on land where rivers end, such as lakes without an outlet.
+    pub(crate) sinks: Vec<u32>,
     /// Reusable Priority-Flood open queue.
     heap: FloodQueue,
     /// Reusable Barnes (2014) FIFO pit queue for depression/flat cells.
@@ -367,19 +433,15 @@ impl DrainageNetwork {
             donor_count: vec![0; n],
             order: Vec::with_capacity(n),
             drainage_m2: vec![0.0; n],
+            sinks: Vec::new(),
             heap: FloodQueue::default(),
             pit: VecDeque::new(),
         }
     }
 
-    /// Routes water over `eff_m`. Cells below `0.0` are the sea that all rivers end in; without any,
-    /// everything drains to the lowest cell.
-    pub(crate) fn route(
-        &mut self,
-        eff_m: &[f32],
-        geom: &SphericalD8Geometry,
-        rain_weights: &[f32],
-    ) {
+    /// Routes water over `eff_m`. Rivers end in the sea (cells below `0.0`), in [`Self::sinks`], and at
+    /// the open edges of a flat map. Without any of these, everything drains to the lowest cell.
+    pub(crate) fn route(&mut self, eff_m: &[f32], geom: &D8Geometry, rain_weights: &[f32]) {
         priority_flood_order(eff_m, geom, self);
         assign_d8_receivers(geom, self);
         build_topological_order(self);
@@ -387,8 +449,9 @@ impl DrainageNetwork {
     }
 }
 
-/// Seeds the Barnes (2014) Priority-Flood heap from coastal ocean cells (or the global minimum).
-fn seed_priority_flood(eff_m: &[f32], geom: &SphericalD8Geometry, flow: &mut DrainageNetwork) {
+/// Seeds the Barnes (2014) Priority-Flood heap from coastal ocean cells, sinks, and open edges (or
+/// the global minimum).
+fn seed_priority_flood(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
     flow.heap.clear();
     flow.pit.clear();
 
@@ -441,11 +504,19 @@ fn seed_priority_flood(eff_m: &[f32], geom: &SphericalD8Geometry, flow: &mut Dra
             },
         );
 
-    if has_ocean {
-        for idx in seeds {
-            flow.heap.push(0.0, idx);
+    for idx in seeds {
+        flow.heap.push(0.0, idx);
+    }
+    let mut has_outlet = has_ocean;
+    let sinks = flow.sinks.iter().map(|&i| i as usize);
+    for idx in geom.open_edges().chain(sinks) {
+        has_outlet = true;
+        if flow.flood_rank[idx] != 0 {
+            flow.flood_rank[idx] = 0;
+            flow.heap.push(eff_m[idx], cell_u32(idx));
         }
-    } else {
+    }
+    if !has_outlet {
         flow.flood_rank[lowest.0] = 0;
         flow.heap.push(lowest.1, cell_u32(lowest.0));
     }
@@ -453,7 +524,7 @@ fn seed_priority_flood(eff_m: &[f32], geom: &SphericalD8Geometry, flow: &mut Dra
 
 /// Barnes (2014) Improved Priority-Flood pass filling depressions and assigning strict monotone
 /// `flood_rank`. Cells at or below the current spill level bypass the heap via a FIFO pit queue.
-fn priority_flood_order(eff_m: &[f32], geom: &SphericalD8Geometry, flow: &mut DrainageNetwork) {
+fn priority_flood_order(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
     flow.filled_elev.copy_from_slice(eff_m);
     seed_priority_flood(eff_m, geom, flow);
     let mut rank_counter = 1_u32;
@@ -478,7 +549,7 @@ fn priority_flood_order(eff_m: &[f32], geom: &SphericalD8Geometry, flow: &mut Dr
 }
 
 /// Selects each active cell's steepest-descent D8 receiver on `(filled_elev, flood_rank)`.
-fn assign_d8_receivers(geom: &SphericalD8Geometry, flow: &mut DrainageNetwork) {
+fn assign_d8_receivers(geom: &D8Geometry, flow: &mut DrainageNetwork) {
     let filled = &flow.filled_elev;
     let rank = &flow.flood_rank;
 
@@ -550,11 +621,7 @@ fn build_topological_order(flow: &mut DrainageNetwork) {
 }
 
 /// Accumulates rainfall-weighted spherical drainage area (`m²`) upstream → downstream.
-fn accumulate_drainage_area(
-    geom: &SphericalD8Geometry,
-    rain_weights: &[f32],
-    flow: &mut DrainageNetwork,
-) {
+fn accumulate_drainage_area(geom: &D8Geometry, rain_weights: &[f32], flow: &mut DrainageNetwork) {
     let receiver = &flow.receiver;
     flow.drainage_m2
         .par_iter_mut()

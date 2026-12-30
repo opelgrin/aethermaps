@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 
-use super::super::drainage::SphericalD8Geometry;
+use super::super::drainage::D8Geometry;
 use super::ErosionStep;
 
 /// Rock (`m`) that waves on a straight ocean coast wear off a cell of about 20 km while a river of
@@ -115,7 +115,7 @@ pub(super) struct OpenWater {
 }
 
 impl OpenWater {
-    pub(super) fn new(geom: &SphericalD8Geometry) -> Self {
+    pub(super) fn new(geom: &D8Geometry) -> Self {
         let cell_m = geom.dy_m();
         let mut looks_m = Vec::new();
         let mut distance_m = 1.5 * cell_m;
@@ -142,7 +142,7 @@ impl OpenWater {
     /// tells water from land by raster index, and `waves` weights every direction.
     pub(super) fn around(
         &self,
-        geom: &SphericalD8Geometry,
+        geom: &D8Geometry,
         idx: usize,
         is_sea: impl Fn(usize) -> bool,
         waves: Option<&Waves>,
@@ -203,7 +203,7 @@ pub(crate) struct Coasts {
 
 impl Coasts {
     /// `wave_cut_m` is usually [`WAVE_CUT_M`]. Without `waves`, they are alike everywhere.
-    pub(crate) fn new(geom: &SphericalD8Geometry, wave_cut_m: f64, waves: Option<Waves>) -> Self {
+    pub(crate) fn new(geom: &D8Geometry, wave_cut_m: f64, waves: Option<Waves>) -> Self {
         Self {
             open_water: OpenWater::new(geom),
             wave_cut_m,
@@ -218,7 +218,7 @@ impl Coasts {
     /// `true`, cells below `step.sea_level_m` are skipped without ray-marching.
     pub(crate) fn wear(
         &self,
-        geom: &SphericalD8Geometry,
+        geom: &D8Geometry,
         erodibility: &[f64],
         elevation_m: &mut [f64],
         lost_m: &mut [f64],

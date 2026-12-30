@@ -15,7 +15,7 @@ pub(crate) const NO_RECEIVER: u32 = u32::MAX;
 pub(super) const VALLEY_WIDTH_M: f64 = 40_000.0;
 /// Erodibility of the ground (`1/Myr`), halfway between shield rock and loose sediment. The tool
 /// cannot know the rock under a painted or imported map.
-pub(super) const GROUND_PER_MYR: f64 = 0.13;
+pub(crate) const GROUND_PER_MYR: f64 = 0.13;
 /// Time that one iteration at full hydraulic strength stands for (`Myr`).
 pub(super) const ITERATION_MYR: f64 = 0.35;
 /// Deposition setting at which rivers drop their load as readily as real ones.
