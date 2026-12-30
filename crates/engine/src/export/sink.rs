@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use image::{GrayImage, ImageBuffer, ImageFormat, Luma, RgbImage};
 use rayon::prelude::*;
+use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -206,6 +207,13 @@ impl OutputSink {
     }
 }
 
+/// Encodes a manifest or sidecar; `what` names it in errors.
+pub(super) fn to_json(value: &impl Serialize, what: &str) -> Result<Vec<u8>, EngineError> {
+    serde_json::to_vec_pretty(value).map_err(|err| EngineError::ExportFailed {
+        detail: format!("failed to serialize {what}: {err}"),
+    })
+}
+
 pub(super) fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -340,6 +348,19 @@ pub(super) fn build_water_mask_cropped(
     out
 }
 
+/// Intensity of a river in masks (`64..=255`), by the logarithm of its discharge over that of the
+/// smallest river, `min_ln`.
+pub(super) fn river_intensity(discharge_m3ps: f32, min_ln: f32) -> u8 {
+    let norm = ((discharge_m3ps.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped u8 intensity in 64..=255"
+    )]
+    let intensity = (64.0 + norm * 191.0).round() as u8;
+    intensity
+}
+
 /// Intensity by discharge, `0` where no river is shown.
 pub(super) fn build_river_mask_cropped(
     discharge: &Grid<f32>,
@@ -363,14 +384,7 @@ pub(super) fn build_river_mask_cropped(
                 *dst = if frozen || q < min_discharge_m3ps {
                     0
                 } else {
-                    let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "clamped u8 intensity in 64..=255"
-                    )]
-                    let scaled = (64.0 + norm * 191.0).round() as u8;
-                    scaled
+                    river_intensity(q, min_ln)
                 };
             }
         });

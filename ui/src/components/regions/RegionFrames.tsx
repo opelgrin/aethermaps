@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 
 import type { RegionFrame, RegionMeta } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
@@ -42,7 +42,7 @@ function labelPlace(view: MapView, points: readonly ScreenPoint[]): ScreenPoint 
   return { x, y };
 }
 
-function Outline({
+const Outline = memo(function Outline({
   view,
   frame,
   dashed,
@@ -53,12 +53,11 @@ function Outline({
   dashed: boolean;
   outdated?: boolean;
 }) {
-  const path = frameOutline(frame);
+  const path = useMemo(() => frameOutline(frame), [frame]);
   const line = surfacePath(view, path);
   const isClosed =
     !surroundsPole(frame) && pathOnScreen(view, path).every((point) => point !== null);
   const dash = dashed ? "6 5" : undefined;
-  const stroke = outdated ? "#c49c57" : "#fff";
   return (
     <g strokeLinejoin="round">
       {isClosed && (
@@ -69,10 +68,10 @@ function Outline({
         />
       )}
       <path d={line} fill="none" stroke="#000" strokeOpacity={0.5} strokeWidth={dashed ? 3 : 4} strokeDasharray={dash} />
-      <path d={line} fill="none" stroke={stroke} strokeWidth={dashed ? 1.5 : 2} strokeDasharray={dash} />
+      <path d={line} fill="none" stroke="#fff" className={outdated ? "stroke-brass" : undefined} strokeWidth={dashed ? 1.5 : 2} strokeDasharray={dash} />
     </g>
   );
-}
+});
 
 function FrameLabel({ view, frame, children }: { view: MapView; frame: RegionFrame; children: React.ReactNode }) {
   const outline = pathOnScreen(view, frameOutline(frame)).filter((point) => point !== null);

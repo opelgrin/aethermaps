@@ -31,6 +31,7 @@ pub use snapshot::RegionSnapshot;
 pub(crate) use snapshot::SnapshotHeader;
 pub use terrain::RegionSettings;
 pub use trunks::MAIN_RIVER_M3PS;
+pub(crate) use trunks::MainRivers;
 pub use water::Cover;
 
 use rayon::prelude::*;
@@ -83,6 +84,26 @@ impl RegionTerrain {
             elevation_m: surface.height_m.par_iter().map(|&e| to_f32(e)).collect(),
             cover: surface.waters.cover.par_iter().map(|c| c.id()).collect(),
         }
+    }
+
+    /// Checks terrain that may come from a file against the size of its working grid.
+    pub(crate) fn validate(&self, expected: usize) -> Result<(), EngineError> {
+        for actual in [self.elevation_m.len(), self.cover.len()] {
+            if actual != expected {
+                return Err(EngineError::BufferLengthMismatch { expected, actual });
+            }
+        }
+        if self.elevation_m.iter().any(|e| !e.is_finite()) {
+            return Err(EngineError::NonFiniteValue {
+                context: "RegionTerrain::elevation_m",
+            });
+        }
+        if let Some(id) = self.cover.iter().find(|&&id| Cover::from_id(id).is_none()) {
+            return Err(EngineError::InvalidProject {
+                detail: format!("unknown regional ground cover id {id}"),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -148,6 +169,7 @@ fn finish_region(
         flow,
         border: (west, north),
         size: (w, h),
+        climates: &climates,
     };
     let sites = (0..w * h)
         .into_par_iter()

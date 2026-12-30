@@ -51,6 +51,7 @@ use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
 pub use plates::{PlateEditRequest, PlatePreviewRequest};
 pub(crate) use plates::{build_from_plates, preview_plates_wire};
+pub(crate) use regions::PreparedRegion;
 use regions::SavedRegions;
 pub use regions::{RegionMap, RegionMeta, RegionProgress, RegionSpec, SavedRegion};
 pub use runner::ErosionRunResult;
@@ -376,7 +377,7 @@ impl WorldState {
         self.history.clear();
         self.bookmarks.clear();
         self.plates = None;
-        self.regions.clear();
+        self.regions = SavedRegions::default();
         self.sim_revision = self.sim_revision.saturating_add(1);
     }
 
@@ -489,9 +490,7 @@ impl WorldState {
             || self.sim_config != output.sim_config;
         self.cache = Some(output.cache);
         self.sim_revision = self.sim_revision.saturating_add(1);
-        if !self.simulation_stale {
-            self.refresh_regions_outdated();
-        }
+        self.refresh_regions_outdated();
         output.summary
     }
 

@@ -28,7 +28,6 @@ function makeMode(overrides: Partial<RegionMode> = {}): RegionMode {
     available: true,
     picking: true,
     viewed: null,
-    existing: null,
     savedRegions: [],
     frame: { center_lat_deg: 0, center_lon_deg: 0, width_km: 400, height_km: 300 },
     setFrame: vi.fn(),
@@ -43,6 +42,7 @@ function makeMode(overrides: Partial<RegionMode> = {}): RegionMode {
     update: vi.fn(async () => {}),
     rename: vi.fn(async () => true),
     remove: vi.fn(async () => true),
+    busy: false,
     build: null,
     updating: null,
     cancelBuild: vi.fn(),
@@ -187,6 +187,7 @@ describe("RegionSetupPanel", () => {
           mode={makeMode({
             savedRegions: [SAVED_REGION],
             frame: null,
+            busy: true,
             updating: { id: "region-1", fraction: 0.42 },
           })}
           onShowFrame={vi.fn()}

@@ -69,14 +69,20 @@ struct WorldRivers<'a> {
     is_main: Vec<bool>,
 }
 
-/// Traces the main rivers of the world. `elevation_m` is relative to sea level.
-pub(super) fn main_rivers(
-    elevation_m: &Grid<f32>,
-    hydrology: &HydrologyMaps,
-) -> Result<Vec<MainRiver>, EngineError> {
-    let world = WorldRivers::new(elevation_m, hydrology);
-    let beds_m = world.beds(&local_relief(elevation_m, 0.0)?);
-    Ok(world.trace(&beds_m))
+/// All main rivers of a world.
+#[derive(Debug)]
+pub(crate) struct MainRivers(pub(super) Vec<MainRiver>);
+
+impl MainRivers {
+    /// `elevation_m` is relative to sea level.
+    pub(crate) fn trace(
+        elevation_m: &Grid<f32>,
+        hydrology: &HydrologyMaps,
+    ) -> Result<Self, EngineError> {
+        let world = WorldRivers::new(elevation_m, hydrology);
+        let beds_m = world.beds(&local_relief(elevation_m, 0.0)?);
+        Ok(Self(world.trace(&beds_m)))
+    }
 }
 
 impl<'a> WorldRivers<'a> {

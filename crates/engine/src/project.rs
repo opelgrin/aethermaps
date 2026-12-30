@@ -27,7 +27,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::climate::SimConfig;
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{Grid, extend_f32_slice_le_bytes};
 use crate::params::PlanetParams;
 use crate::regional::{RegionSnapshot, RegionTerrain, SnapshotHeader};
 use crate::tectonics::{PlateLayout, WorldPlates};
@@ -573,10 +573,11 @@ fn read_and_validate_manifest<R: Read + Seek>(
     Ok(manifest)
 }
 
-fn write_zstd_bytes_entry<W: Write + Seek>(
+/// Adds a zstd-compressed entry whose content `write` streams.
+fn write_zstd_entry<W: Write + Seek>(
     writer: &mut ZipWriter<W>,
     name: &str,
-    bytes: &[u8],
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
 ) -> Result<(), EngineError> {
     let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     writer
@@ -589,17 +590,23 @@ fn write_zstd_bytes_entry<W: Write + Seek>(
             detail: format!("failed to initialize zstd encoder for `{name}`: {err}"),
         }
     })?;
-    encoder
-        .write_all(bytes)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zstd write `{name}` failed: {err}"),
-        })?;
+    write(&mut encoder).map_err(|err| EngineError::InvalidProject {
+        detail: format!("zstd write `{name}` failed: {err}"),
+    })?;
     encoder
         .finish()
         .map_err(|err| EngineError::InvalidProject {
             detail: format!("zstd finish `{name}` failed: {err}"),
         })?;
     Ok(())
+}
+
+fn write_zstd_bytes_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), EngineError> {
+    write_zstd_entry(writer, name, |out| out.write_all(bytes))
 }
 
 fn write_zstd_f32_entry<W: Write + Seek>(
@@ -607,42 +614,24 @@ fn write_zstd_f32_entry<W: Write + Seek>(
     name: &str,
     values: &[f32],
 ) -> Result<(), EngineError> {
-    let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    writer
-        .start_file(name, bin_opts)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zip start `{name}` failed: {err}"),
-        })?;
-    let mut encoder = zstd::stream::Encoder::new(writer, ZSTD_LEVEL).map_err(|err| {
-        EngineError::InvalidProject {
-            detail: format!("failed to initialize zstd encoder for `{name}`: {err}"),
+    write_zstd_entry(writer, name, |out| {
+        let mut chunk_buf = Vec::with_capacity(64 * 1024);
+        for chunk in values.chunks(16 * 1024) {
+            chunk_buf.clear();
+            extend_f32_slice_le_bytes(&mut chunk_buf, chunk);
+            out.write_all(&chunk_buf)?;
         }
-    })?;
-    let mut chunk_buf = Vec::with_capacity(64 * 1024);
-    for slice in values.chunks(16 * 1024) {
-        chunk_buf.clear();
-        for &v in slice {
-            chunk_buf.extend_from_slice(&v.to_le_bytes());
-        }
-        encoder
-            .write_all(&chunk_buf)
-            .map_err(|err| EngineError::InvalidProject {
-                detail: format!("zstd write `{name}` failed: {err}"),
-            })?;
-    }
-    encoder
-        .finish()
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zstd finish `{name}` failed: {err}"),
-        })?;
-    Ok(())
+        Ok(())
+    })
 }
 
-fn read_zstd_bytes_entry<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
+/// Decompresses an entry up to one byte past its expected size, which is enough to tell that it is
+/// too long without reading a ZIP bomb.
+fn open_zstd_entry<'a, R: Read + Seek>(
+    archive: &'a mut ZipArchive<R>,
     name: &str,
     expected_bytes: usize,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<impl Read + 'a, EngineError> {
     let entry = archive
         .by_name(name)
         .map_err(|err| EngineError::InvalidProject {
@@ -651,19 +640,28 @@ fn read_zstd_bytes_entry<R: Read + Seek>(
     let decoder = zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to open zstd stream for `{name}`: {err}"),
     })?;
+    Ok(decoder.take(expected_bytes as u64 + 1))
+}
+
+fn oversized_entry(name: &str, expected_bytes: usize) -> EngineError {
+    EngineError::InvalidProject {
+        detail: format!("`{name}` decompressed payload exceeds expected {expected_bytes} bytes"),
+    }
+}
+
+fn read_zstd_bytes_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    expected_bytes: usize,
+) -> Result<Vec<u8>, EngineError> {
     let mut out = Vec::with_capacity(expected_bytes);
-    decoder
-        .take(expected_bytes as u64 + 1)
+    open_zstd_entry(archive, name, expected_bytes)?
         .read_to_end(&mut out)
         .map_err(|err| EngineError::InvalidProject {
             detail: format!("failed to decompress `{name}`: {err}"),
         })?;
     if out.len() > expected_bytes {
-        return Err(EngineError::InvalidProject {
-            detail: format!(
-                "`{name}` decompressed payload exceeds expected {expected_bytes} bytes"
-            ),
-        });
+        return Err(oversized_entry(name, expected_bytes));
     }
     if out.len() != expected_bytes {
         return Err(EngineError::BufferLengthMismatch {
@@ -680,15 +678,7 @@ fn read_zstd_f32_entry<R: Read + Seek>(
     expected_cells: usize,
     expected_bytes: usize,
 ) -> Result<Vec<f32>, EngineError> {
-    let entry = archive
-        .by_name(name)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("missing `{name}` in .aether archive: {err}"),
-        })?;
-    let decoder = zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
-        detail: format!("failed to open zstd stream for `{name}`: {err}"),
-    })?;
-    let mut limited = decoder.take(expected_bytes as u64 + 1);
+    let mut limited = open_zstd_entry(archive, name, expected_bytes)?;
     let mut data = Vec::with_capacity(expected_cells);
     let mut buf = vec![0_u8; 64 * 1024];
     let mut leftover = [0_u8; 4];
@@ -706,11 +696,7 @@ fn read_zstd_f32_entry<R: Read + Seek>(
         }
         total_read += n;
         if total_read > expected_bytes {
-            return Err(EngineError::InvalidProject {
-                detail: format!(
-                    "`{name}` decompressed payload exceeds expected {expected_bytes} bytes"
-                ),
-            });
+            return Err(oversized_entry(name, expected_bytes));
         }
 
         let mut slice = &buf[..n];

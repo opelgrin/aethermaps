@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::climate::MONTHS_PER_YEAR;
 use crate::error::EngineError;
-use crate::grid::{Grid, to_f32};
+use crate::grid::{Grid, extend_f32_slice_le_bytes, to_f32};
 use crate::hydrology::{HydrologyConfig, HydrologyMaps, LakeKind};
 
 use super::climate::{ClimatePatch, WorldClimate};
 use super::frame::{MapGrid, Projection, RegionDetail, RegionFrame, border_cells, dot};
 use super::patch::PatchLayout;
-use super::trunks::{MainRiver, main_rivers};
+use super::trunks::{MainRiver, MainRivers};
 
 /// Largest cells of the first level, relative to a world cell.
 const COARSEST_CELL: f64 = 0.6;
@@ -113,6 +113,20 @@ impl RegionSnapshot {
         hydrology: &HydrologyMaps,
         climate: &WorldClimate<'_>,
     ) -> Result<Self, EngineError> {
+        let rivers = MainRivers::trace(elevation_m, hydrology)?;
+        Self::take_with_rivers(frame, detail, elevation_m, hydrology, climate, &rivers)
+    }
+
+    /// Like [`Self::take`] with the main rivers of the same world, which take longer to find than
+    /// everything else and serve any number of regions.
+    pub(crate) fn take_with_rivers(
+        frame: RegionFrame,
+        detail: RegionDetail,
+        elevation_m: &Grid<f32>,
+        hydrology: &HydrologyMaps,
+        climate: &WorldClimate<'_>,
+        rivers: &MainRivers,
+    ) -> Result<Self, EngineError> {
         frame.validate()?;
         let (w, h) = (elevation_m.width(), elevation_m.height());
         let ground = climate.surface_elevation_m;
@@ -134,13 +148,13 @@ impl RegionSnapshot {
         let levels = Levels::new(&frame, detail, elevation_m.dy_m());
         let layout = patch_under(&frame, projection, &levels, (w, h));
         let patch_elevation_m = layout.copy(elevation_m);
-        let mut rivers = main_rivers(elevation_m, hydrology)?;
-        rivers.retain(|river| {
+        let passes = |river: &&MainRiver| {
             river
                 .points
                 .iter()
                 .any(|p| is_near(projection, &levels, p.source))
-        });
+        };
+        let rivers = rivers.0.iter().filter(passes).cloned().collect();
         let on_land = |field| spread_over_sea(&layout, &patch_elevation_m, field);
         Ok(Self {
             frame,
@@ -190,33 +204,25 @@ impl RegionSnapshot {
     #[must_use]
     pub(crate) fn encode_rasters(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.layout.len() * SNAPSHOT_BYTES_PER_CELL);
-        let push_f32s = |out: &mut Vec<u8>, values: &[f32]| {
-            for &v in values {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        };
-        push_f32s(&mut out, &self.elevation_m);
-        push_f32s(&mut out, &self.smooth_elevation_m);
-        push_f32s(&mut out, &self.runoff_mm);
-        push_f32s(&mut out, &self.pet_mm);
-        push_f32s(&mut out, &self.lake_loss_mm);
-        for month in &self.climate.sealevel_temp_c {
-            push_f32s(&mut out, month);
-        }
-        for month in &self.climate.precip_mm {
-            push_f32s(&mut out, month);
+        let statics = [
+            &self.elevation_m,
+            &self.smooth_elevation_m,
+            &self.runoff_mm,
+            &self.pet_mm,
+            &self.lake_loss_mm,
+        ];
+        let monthly = [&self.climate.sealevel_temp_c, &self.climate.precip_mm];
+        for raster in statics.into_iter().chain(monthly.into_iter().flatten()) {
+            extend_f32_slice_le_bytes(&mut out, raster);
         }
         for lake in &self.lakes {
-            match lake {
-                None => {
-                    out.push(0);
-                    out.extend_from_slice(&0.0_f32.to_le_bytes());
-                }
-                Some(near) => {
-                    out.push(if near.closed { 2 } else { 1 });
-                    out.extend_from_slice(&near.level_m.to_le_bytes());
-                }
-            }
+            let (kind, level_m) = match lake {
+                None => (LakeKind::None, 0.0),
+                Some(near) if near.closed => (LakeKind::Endorheic, near.level_m),
+                Some(near) => (LakeKind::Freshwater, near.level_m),
+            };
+            out.push(kind.id());
+            out.extend_from_slice(&level_m.to_le_bytes());
         }
         out
     }
@@ -254,22 +260,13 @@ impl RegionSnapshot {
             let kind = cursor[0];
             let level_m = f32::from_le_bytes([cursor[1], cursor[2], cursor[3], cursor[4]]);
             cursor = &cursor[5..];
-            lakes.push(match kind {
-                0 => None,
-                1 => Some(NearLake {
-                    level_m,
-                    closed: false,
-                }),
-                2 => Some(NearLake {
-                    level_m,
-                    closed: true,
-                }),
-                _ => {
-                    return Err(EngineError::InvalidProject {
-                        detail: format!("unknown snapshot lake kind {kind}"),
-                    });
-                }
-            });
+            let kind = LakeKind::from_id(kind).ok_or_else(|| EngineError::InvalidProject {
+                detail: format!("unknown snapshot lake kind {kind}"),
+            })?;
+            lakes.push((kind != LakeKind::None).then_some(NearLake {
+                level_m,
+                closed: kind == LakeKind::Endorheic,
+            }));
         }
         Ok(Self {
             frame: header.frame,

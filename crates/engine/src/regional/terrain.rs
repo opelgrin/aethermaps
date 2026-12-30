@@ -579,50 +579,24 @@ pub(super) fn surface_from_saved(
     terrain: &super::RegionTerrain,
 ) -> Result<Surface, EngineError> {
     let grid = world.levels.finest;
-    let expected = grid.w * grid.h;
-    if terrain.elevation_m.len() != expected {
-        return Err(EngineError::BufferLengthMismatch {
-            expected,
-            actual: terrain.elevation_m.len(),
-        });
-    }
-    if terrain.cover.len() != expected {
-        return Err(EngineError::BufferLengthMismatch {
-            expected,
-            actual: terrain.cover.len(),
-        });
-    }
-    if terrain.elevation_m.iter().any(|e| !e.is_finite()) {
-        return Err(EngineError::NonFiniteValue {
-            context: "RegionTerrain::elevation_m",
-        });
-    }
-    let cover: Vec<Cover> = terrain
+    terrain.validate(grid.w * grid.h)?;
+    let cover = terrain
         .cover
-        .iter()
-        .map(|&id| {
-            Cover::from_id(id).ok_or_else(|| EngineError::InvalidProject {
-                detail: format!("unknown regional ground cover id {id}"),
-            })
-        })
-        .collect::<Result<_, _>>()?;
+        .par_iter()
+        .map(|&id| Cover::from_id(id).unwrap_or(Cover::Land))
+        .collect();
     let bends = Bends::new(world.world_cell_rad);
     let octaves = bends.octaves(grid.cell_m / EARTH_RADIUS_M);
-    let sites = grid_sites(world, &grid, &bends, octaves);
-    let base_m = base_heights(world, &sites);
-    let mut waters = Waters::new(world, &grid, &bends, &sites, &base_m);
-    waters.cover = cover;
-    for (i, &cell_cover) in waters.cover.iter().enumerate() {
-        if matches!(cell_cover, Cover::ClosedLake | Cover::Pan) {
-            waters.sinks.push(cell_u32(i));
-        }
-    }
     Ok(Surface {
         geom: D8Geometry::planar(grid.w, grid.h, grid.cell_m),
         grid,
-        sites,
-        waters,
-        height_m: terrain.elevation_m.iter().map(|&e| f64::from(e)).collect(),
+        sites: grid_sites(world, &grid, &bends, octaves),
+        waters: Waters::from_cover(world, &grid, &bends, cover),
+        height_m: terrain
+            .elevation_m
+            .par_iter()
+            .map(|&e| f64::from(e))
+            .collect(),
         silted: Vec::new(),
     })
 }

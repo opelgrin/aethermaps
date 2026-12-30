@@ -131,11 +131,37 @@ impl Waters {
             sinks,
         };
         waters.close_lakes_at_edges(grid);
+        waters.add_rivers(world, grid, bends);
+        waters
+    }
+
+    /// Waters of a finished map, whose `cover` is known and whose ground no longer changes: only
+    /// the beds of main rivers have a level.
+    pub(super) fn from_cover(
+        world: &RegionSnapshot,
+        grid: &MapGrid,
+        bends: &Bends,
+        cover: Vec<Cover>,
+    ) -> Self {
+        let sinks = (0..cover.len())
+            .filter(|&i| matches!(cover[i], Cover::ClosedLake | Cover::Pan))
+            .map(cell_u32)
+            .collect();
+        let mut waters = Self {
+            level_m: vec![f64::NAN; cover.len()],
+            cover,
+            inflows: Vec::new(),
+            sinks,
+        };
+        waters.add_rivers(world, grid, bends);
+        waters
+    }
+
+    fn add_rivers(&mut self, world: &RegionSnapshot, grid: &MapGrid, bends: &Bends) {
         let octaves = bends.octaves(grid.cell_m / crate::grid::EARTH_RADIUS_M);
         for river in &world.rivers {
-            waters.add_river(world, grid, bends, octaves, river);
+            self.add_river(world, grid, bends, octaves, river);
         }
-        waters
     }
 
     /// Lakes that reach the open edge would lose all their water there. A low rim makes them use the

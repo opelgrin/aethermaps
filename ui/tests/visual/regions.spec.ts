@@ -235,7 +235,7 @@ test.describe("Regional maps", () => {
       await page.reload();
       await expect(page.getByTestId("map-webgl-canvas")).toHaveAttribute("data-rendered-layer", /./);
       await page.keyboard.press("r");
-      await page.getByTestId("region-open").click();
+      await page.getByRole("button", { name, exact: true }).click();
       const canvas = page.getByTestId("region-canvas");
       await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
       await page.waitForTimeout(400);

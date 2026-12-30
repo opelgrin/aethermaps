@@ -29,6 +29,12 @@ function simulationIssue({ meta, simStale, simRunning }: WorldSession): Simulati
   return meta?.has_simulation ? "outdated" : "missing";
 }
 
+/** A map being made, or the saved region `id` being updated, and the finished share of the work. */
+interface RegionJob {
+  id: string | null;
+  fraction: number;
+}
+
 interface UseRegionModeArgs {
   bridge: EngineBridge;
   session: WorldSession;
@@ -80,19 +86,15 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   );
   const [frame, setFrame] = useState<RegionFrame | null>(null);
   const [draft, setDraft] = useState(newDraft);
-  const [build, setBuild] = useState<RegionProgress | null>(null);
-  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [job, setJob] = useState<RegionJob | null>(null);
 
   const savedRegions = useMemo<readonly RegionMeta[]>(
     () => session.meta?.regions ?? [],
     [session.meta?.regions],
   );
-  const existing: RegionMeta | null = session.meta?.region ?? savedRegions.at(-1) ?? null;
   const picking = phase === "pick";
   const viewed = phase === "view" ? (session.meta?.region ?? null) : null;
-  const building = picking && build !== null && updatingId === null;
-  const updating = picking && build !== null && updatingId !== null;
-  const busy = build !== null;
+  const busy = job !== null;
   const defaultName = nextName(savedRegions);
 
   const start = useCallback(() => {
@@ -104,9 +106,10 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
 
   /** Holds back what would get in the way of the map being made or updated. */
   const blocks = useCallback((): boolean => {
-    if (building || updating) onShowToast("Wait for the regional map, or cancel it first");
-    return building || updating;
-  }, [building, onShowToast, updating]);
+    const waits = picking && busy;
+    if (waits) onShowToast("Wait for the regional map, or cancel it first");
+    return waits;
+  }, [busy, onShowToast, picking]);
 
   /** Holds back work on the world while it is out of sight, too. */
   const blocksWorld = useCallback((): boolean => {
@@ -134,16 +137,11 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   }, [onLeaveTools, setPhase]);
 
   const open = useCallback(
-    async (id?: string) => {
-      const targetId = id ?? existing?.id;
-      if (!targetId) return;
-      if (session.meta?.region?.id !== targetId) {
-        const opened = await handleOpenRegion(targetId);
-        if (!opened) return;
-      }
-      enterView();
+    async (id: string) => {
+      const isOpen = session.meta?.region?.id === id;
+      if (isOpen || (await handleOpenRegion(id))) enterView();
     },
-    [enterView, existing?.id, handleOpenRegion, session.meta?.region?.id],
+    [enterView, handleOpenRegion, session.meta?.region?.id],
   );
 
   const variation = parseSeed(draft.variation);
@@ -156,34 +154,23 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   const create = useCallback(async () => {
     if (!frame || variation === null) return;
     const { name, ruggedness, detail } = draft;
-    setUpdatingId(null);
-    setBuild({ fraction: 0 });
+    const track = ({ fraction }: RegionProgress) => setJob({ id: null, fraction });
+    track({ fraction: 0 });
     const spec = { ...frame, name: name.trim() || defaultName, ruggedness, variation, detail };
-    const created = await handleCreateRegion(spec, setBuild);
-    setBuild(null);
+    const created = await handleCreateRegion(spec, track);
+    setJob(null);
     if (created) enterView();
   }, [defaultName, draft, enterView, frame, handleCreateRegion, variation]);
 
   const update = useCallback(
     async (id: string) => {
       if (!canUpdate) return;
-      setUpdatingId(id);
-      setBuild({ fraction: 0 });
-      await handleUpdateRegion(id, setBuild);
-      setBuild(null);
-      setUpdatingId(null);
+      const track = ({ fraction }: RegionProgress) => setJob({ id, fraction });
+      track({ fraction: 0 });
+      await handleUpdateRegion(id, track);
+      setJob(null);
     },
     [canUpdate, handleUpdateRegion],
-  );
-
-  const rename = useCallback(
-    (id: string, name: string) => handleRenameRegion(id, name),
-    [handleRenameRegion],
-  );
-
-  const remove = useCallback(
-    (id: string) => handleDeleteRegion(id),
-    [handleDeleteRegion],
   );
 
   const cancelBuild = useCallback(() => void bridge.cancelCreateRegion(), [bridge]);
@@ -214,7 +201,6 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     picking,
     /** The regional map that takes the place of the world map. */
     viewed,
-    existing,
     savedRegions,
     frame,
     setFrame,
@@ -227,12 +213,14 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     canUpdate,
     create,
     update,
-    rename,
-    remove,
+    rename: handleRenameRegion,
+    remove: handleDeleteRegion,
+    /** Whether a map is being made or updated. */
+    busy,
     /** Progress of the map being made. */
-    build: building ? build : null,
+    build: picking && job?.id === null ? { fraction: job.fraction } : null,
     /** Region currently being updated, and its progress. */
-    updating: updating && updatingId ? { id: updatingId, fraction: build.fraction } : null,
+    updating: picking && job?.id ? { id: job.id, fraction: job.fraction } : null,
     cancelBuild,
     toggle,
     open,

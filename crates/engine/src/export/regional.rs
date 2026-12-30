@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use image::RgbImage;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -14,8 +13,9 @@ use crate::climate::{CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, check_mo
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::palette::{
-    biome_color, blend_rgb, discharge_color, elevation_color, koppen_color, ocean_tint,
-    precip_annual_color, precip_monthly_color, scale_rgb, temperature_color,
+    CLOSED_LAKE_RGB, LAKE_RGB, MARSH_RGB, MASK_LAND_RGB, MASK_SEA_RGB, PAN_RGB, biome_color,
+    blend_rgb, discharge_color, elevation_color, koppen_color, precip_annual_color,
+    precip_monthly_color, scale_rgb, temperature_color,
 };
 use crate::regional::{Cover, Region, faintest_river_m3ps};
 use crate::world_state::{LayerId, RegionMap};
@@ -23,14 +23,14 @@ use crate::world_state::{LayerId, RegionMap};
 use super::bundle::{
     BundleFileEntry, BundleLookupTables, BundleWriter, LookupEntry, build_lookup_tables,
 };
-use super::png_render::draw_legend_strip;
+use super::png_render::{class_rgb, finish_png};
 use super::sink::{
-    OutputSink, encode_f32_as_png16, encode_rgb_png, encode_u8_as_png8, slice_min_max,
-    write_single_file,
+    OutputSink, encode_f32_as_png16, encode_u8_as_png8, river_intensity, slice_min_max, to_json,
 };
 use super::{
-    BundleEncoding, ExportBytesResult, ExportFormat, ExportMonthlyLayer, ExportReport,
-    ExportRequest, MONTH_NUMS, MONTH_SLUGS, file_name_or, has_extension, sanitize_filename,
+    BundleEncoding, ExportBytesResult, ExportContent, ExportFormat, ExportMonthlyLayer,
+    ExportOverlayConfig, ExportReport, ExportRequest, MONTH_NUMS, MONTH_SLUGS, sanitize_filename,
+    write_download, write_to_bytes, write_to_path,
 };
 
 const PROJECTION_ID: &str = "lambert_azimuthal_equal_area";
@@ -134,98 +134,58 @@ struct RegionRiversJson<'a> {
     #[serde(flatten)]
     spatial: RegionSpatialMeta<'a>,
     point_format: &'static str,
-    rivers: Vec<Vec<[f32; 3]>>,
+    rivers: Vec<&'a [[f32; 3]]>,
 }
 
-/// Exports a regional map to disk (file, folder, or `.zip` archive).
-pub fn export_region_to_path(
-    map: &RegionMap,
-    req: &ExportRequest,
-) -> Result<ExportReport, EngineError> {
-    let dest = Path::new(&req.destination_path);
-    if req.destination_path.trim().is_empty() {
-        return Err(EngineError::ExportFailed {
-            detail: "destination_path cannot be empty".to_string(),
-        });
+impl RegionMap {
+    /// Exports this region to `req.destination_path` (file, folder, or `.zip` archive).
+    pub fn export_file(&self, req: &ExportRequest) -> Result<ExportReport, EngineError> {
+        write_to_path(self, req)
     }
-    let wants_zip = req.as_zip || has_extension(dest, "zip");
-    if is_single_png(req) && !wants_zip {
-        let png = render_region_png(map.raw_region(), req, req.month)?;
-        write_single_file(dest, &png)?;
-        return Ok(ExportReport {
-            format: req.format,
-            output_path: dest.display().to_string(),
-            files_written: vec![file_name_or(dest, "render.png")],
-            total_bytes: png.len() as u64,
-        });
+
+    /// Exports this region into memory (single PNG or `.zip`).
+    pub fn export_to_bytes(&self, req: &ExportRequest) -> Result<ExportBytesResult, EngineError> {
+        write_to_bytes(self, req)
     }
-    if matches!(req.format, ExportFormat::Heightmap16Bit)
-        && !wants_zip
-        && has_extension(dest, "png")
-    {
-        let (png, sidecar) = encode_region_heightmap_pair(map)?;
-        let sidecar_path = dest.with_extension("json");
-        write_single_file(dest, &png)?;
-        write_single_file(&sidecar_path, &sidecar)?;
-        return Ok(ExportReport {
-            format: req.format,
-            output_path: dest.display().to_string(),
-            files_written: vec![
-                file_name_or(dest, "heightmap.png"),
-                file_name_or(&sidecar_path, "heightmap.json"),
-            ],
-            total_bytes: (png.len() + sidecar.len()) as u64,
-        });
+
+    /// Streams this region's export download (single PNG or `.zip`) directly to `dest_path`.
+    pub fn export_download_to_file(
+        &self,
+        req: &ExportRequest,
+        dest_path: &Path,
+    ) -> Result<(String, &'static str), EngineError> {
+        write_download(self, req, dest_path)
     }
-    let mut sink = if wants_zip {
-        OutputSink::new_zip_file(dest)?
-    } else {
-        OutputSink::new_dir(dest)?
-    };
-    write_region_to_sink(map, req, &mut sink)?;
-    sink.finish_to_report(req.format, dest)
 }
 
-/// Exports a regional map into memory (single PNG or `.zip`).
-pub fn export_region_to_bytes(
-    map: &RegionMap,
-    req: &ExportRequest,
-) -> Result<ExportBytesResult, EngineError> {
-    let (filename, content_type) = region_download_metadata(map, req);
-    let bytes = if is_single_png(req) {
-        render_region_png(map.raw_region(), req, req.month)?
-    } else {
-        let mut sink = OutputSink::new_zip_memory();
-        write_region_to_sink(map, req, &mut sink)?;
-        sink.finish_to_bytes()?
-    };
-    Ok(ExportBytesResult {
-        filename,
-        content_type,
-        bytes,
-    })
-}
-
-/// Streams a regional export download (single PNG or `.zip`) directly to `dest_path`.
-pub fn export_region_download_to_file(
-    map: &RegionMap,
-    req: &ExportRequest,
-    dest_path: &Path,
-) -> Result<(String, &'static str), EngineError> {
-    let (filename, content_type) = region_download_metadata(map, req);
-    if is_single_png(req) {
-        let png = render_region_png(map.raw_region(), req, req.month)?;
-        write_single_file(dest_path, &png)?;
-    } else {
-        let mut sink = OutputSink::new_zip_file(dest_path)?;
-        write_region_to_sink(map, req, &mut sink)?;
-        sink.finish_to_report(req.format, dest_path)?;
+impl ExportContent for RegionMap {
+    fn download_metadata(&self, req: &ExportRequest) -> (String, &'static str) {
+        region_download_metadata(self, req)
     }
-    Ok((filename, content_type))
-}
 
-const fn is_single_png(req: &ExportRequest) -> bool {
-    matches!(req.format, ExportFormat::PngRender) && !req.include_monthly_sequence
+    fn sequence_layer(&self, req: &ExportRequest) -> Result<LayerId, EngineError> {
+        resolve_region_layer(req)
+    }
+
+    fn render_png(
+        &self,
+        req: &ExportRequest,
+        month: Option<usize>,
+    ) -> Result<Vec<u8>, EngineError> {
+        render_region_png(self.raw_region(), req, month)
+    }
+
+    fn heightmap_pair(&self, _req: &ExportRequest) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
+        encode_region_heightmap_pair(self)
+    }
+
+    fn write_masks(&self, _req: &ExportRequest, sink: &mut OutputSink) -> Result<(), EngineError> {
+        write_region_masks(self, sink)
+    }
+
+    fn write_bundle(&self, req: &ExportRequest, sink: &mut OutputSink) -> Result<(), EngineError> {
+        write_region_bundle(self, req, sink)
+    }
 }
 
 fn resolve_region_layer(req: &ExportRequest) -> Result<LayerId, EngineError> {
@@ -259,45 +219,17 @@ fn region_download_metadata(map: &RegionMap, req: &ExportRequest) -> (String, &'
     }
 }
 
-fn write_region_to_sink(
-    map: &RegionMap,
-    req: &ExportRequest,
-    sink: &mut OutputSink,
-) -> Result<(), EngineError> {
-    match req.format {
-        ExportFormat::PngRender if req.include_monthly_sequence => {
-            let layer = resolve_region_layer(req)?;
-            for (m, slug) in MONTH_SLUGS.iter().enumerate() {
-                let png = render_region_png(map.raw_region(), req, Some(m))?;
-                sink.write_entry(&format!("{}_{slug}.png", layer.as_str()), &png, true)?;
-            }
-            Ok(())
-        }
-        ExportFormat::PngRender => {
-            let png = render_region_png(map.raw_region(), req, req.month)?;
-            sink.write_entry("render.png", &png, true)
-        }
-        ExportFormat::Heightmap16Bit => {
-            let (png, sidecar) = encode_region_heightmap_pair(map)?;
-            sink.write_entry("heightmap.png", &png, true)?;
-            sink.write_entry("heightmap.json", &sidecar, false)
-        }
-        ExportFormat::CategoricalMasks => write_region_masks(map, sink),
-        ExportFormat::GameDataBundle => write_region_bundle(map, req, sink),
-    }
-}
-
 fn cover_lookup_table() -> Vec<LookupEntry> {
     Cover::ALL
         .into_iter()
         .map(|c| {
             let rgb = match c {
-                Cover::Land => [120, 166, 92],
-                Cover::Sea => [18, 52, 102],
-                Cover::Lake => [42, 138, 212],
-                Cover::ClosedLake => [54, 174, 178],
-                Cover::Pan => [206, 194, 164],
-                Cover::Marsh => [96, 140, 112],
+                Cover::Land => MASK_LAND_RGB,
+                Cover::Sea => MASK_SEA_RGB,
+                Cover::Lake => LAKE_RGB,
+                Cover::ClosedLake => CLOSED_LAKE_RGB,
+                Cover::Pan => PAN_RGB,
+                Cover::Marsh => MARSH_RGB,
             };
             LookupEntry {
                 id: c.id(),
@@ -323,7 +255,7 @@ fn encode_region_heightmap_pair(map: &RegionMap) -> Result<(Vec<u8>, Vec<u8>), E
         min_elevation_m: min_m,
         max_elevation_m: max_m,
     };
-    let json = to_json(&sidecar, "heightmap sidecar")?;
+    let json = to_json(&sidecar, "regional heightmap sidecar")?;
     Ok((png, json))
 }
 
@@ -340,14 +272,7 @@ fn region_river_mask(region: &Region) -> Vec<u8> {
             if !has_rivers || q < threshold {
                 0
             } else {
-                let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped u8 intensity in 64..=255"
-                )]
-                let scaled = (64.0 + norm * 191.0).round() as u8;
-                scaled
+                river_intensity(q, min_ln)
             }
         })
         .collect()
@@ -381,7 +306,7 @@ fn write_region_masks(map: &RegionMap, sink: &mut OutputSink) -> Result<(), Engi
     };
     sink.write_entry(
         "masks_manifest.json",
-        &to_json(&manifest, "masks manifest")?,
+        &to_json(&manifest, "regional masks manifest")?,
         false,
     )
 }
@@ -391,52 +316,34 @@ fn write_f32_layer(
     stem: &str,
     layer: &str,
     units: &'static str,
-    size: (usize, usize),
     month: Option<usize>,
     grid: &Grid<f32>,
 ) -> Result<(), EngineError> {
     let data = grid.as_slice();
     let (min_v, max_v) = slice_min_max(data);
+    let size = (grid.width(), grid.height());
     writer.write_f32(stem, layer, units, size, month, (data, min_v, max_v))
 }
 
 fn write_bundle_monthly(
     writer: &mut BundleWriter<'_>,
     region: &Region,
-    size: (usize, usize),
     monthly_layers: &[ExportMonthlyLayer],
 ) -> Result<(), EngineError> {
+    type MonthRaster = fn(&Region, usize) -> Result<Grid<f32>, EngineError>;
     for &monthly in monthly_layers {
-        match monthly {
-            ExportMonthlyLayer::Temperature => {
-                for (m, num) in MONTH_NUMS.iter().enumerate() {
-                    let grid = region.month_temp_c(m)?;
-                    write_f32_layer(
-                        writer,
-                        &format!("monthly/{num}/temperature"),
-                        "temperature",
-                        "degC",
-                        size,
-                        Some(m),
-                        &grid,
-                    )?;
-                }
-            }
+        let (layer, units, raster): (_, _, MonthRaster) = match monthly {
+            ExportMonthlyLayer::Temperature => ("temperature", "degC", Region::month_temp_c),
             ExportMonthlyLayer::Precipitation => {
-                for (m, num) in MONTH_NUMS.iter().enumerate() {
-                    let grid = region.month_precip_mm(m)?;
-                    write_f32_layer(
-                        writer,
-                        &format!("monthly/{num}/precipitation"),
-                        "precipitation",
-                        "mm/month",
-                        size,
-                        Some(m),
-                        &grid,
-                    )?;
-                }
+                ("precipitation", "mm/month", Region::month_precip_mm)
             }
-            _ => {}
+            // Only the world has the others.
+            _ => continue,
+        };
+        for (month, num) in MONTH_NUMS.iter().enumerate() {
+            let stem = format!("monthly/{num}/{layer}");
+            let grid = raster(region, month)?;
+            write_f32_layer(writer, &stem, layer, units, Some(month), &grid)?;
         }
     }
     Ok(())
@@ -472,7 +379,7 @@ fn write_region_bundle(
             &region.annual_precip_mm,
         ),
     ] {
-        write_f32_layer(&mut writer, stem, layer, units, size, None, grid)?;
+        write_f32_layer(&mut writer, stem, layer, units, None, grid)?;
     }
     for (stem, layer, units, grid) in [
         ("static/cover", "cover", "cover_id", &region.cover),
@@ -481,7 +388,7 @@ fn write_region_bundle(
     ] {
         writer.write_u8(stem, layer, units, size, None, grid.as_slice())?;
     }
-    write_bundle_monthly(&mut writer, region, size, &req.monthly_layers)?;
+    write_bundle_monthly(&mut writer, region, &req.monthly_layers)?;
 
     let files = writer.into_files();
     if req.include_rivers_json {
@@ -489,9 +396,13 @@ fn write_region_bundle(
             schema_version: 1,
             spatial: RegionSpatialMeta::from_map(map),
             point_format: "[east_m, north_m, discharge_m3ps]",
-            rivers: region.rivers.iter().map(|r| r.points.clone()).collect(),
+            rivers: region.rivers.iter().map(|r| r.points.as_slice()).collect(),
         };
-        sink.write_entry("rivers.json", &to_json(&rivers, "rivers.json")?, false)?;
+        sink.write_entry(
+            "rivers.json",
+            &to_json(&rivers, "regional rivers.json")?,
+            false,
+        )?;
     }
 
     let manifest = RegionBundleManifest {
@@ -506,7 +417,7 @@ fn write_region_bundle(
     };
     sink.write_entry(
         "manifest.json",
-        &to_json(&manifest, "bundle manifest")?,
+        &to_json(&manifest, "regional bundle manifest")?,
         false,
     )
 }
@@ -515,42 +426,23 @@ struct RegionRenderCtx<'a> {
     region: &'a Region,
     layer: LayerId,
     month: Option<usize>,
-    temp: Option<&'a Grid<f32>>,
-    precip: Option<&'a Grid<f32>>,
-    overlays: super::ExportOverlayConfig,
+    /// Temperature or rain of `month` or the year, if `layer` shows it.
+    climate: Option<Cow<'a, Grid<f32>>>,
+    overlays: ExportOverlayConfig,
     river_threshold: f32,
 }
 
 fn shade_region_cell(ctx: &RegionRenderCtx<'_>, x: usize, y: usize) -> [u8; 3] {
     let region = ctx.region;
     let elev = *region.elevation_m.get(x, y);
-    let cover = Cover::from_id(*region.cover.get(x, y)).unwrap_or(Cover::Land);
+    let cover = region.cover_at(x, y);
+    let climate = || ctx.climate.as_deref().map_or(0.0, |grid| *grid.get(x, y));
     let mut rgb = match ctx.layer {
-        LayerId::Biome => {
-            let id = *region.biome.get(x, y);
-            if id == 0 {
-                ocean_tint(elev)
-            } else {
-                biome_color(id)
-            }
-        }
-        LayerId::Koppen => {
-            let id = *region.koppen.get(x, y);
-            if id == 0 {
-                ocean_tint(elev)
-            } else {
-                koppen_color(id)
-            }
-        }
-        LayerId::Temperature => temperature_color(ctx.temp.map_or(0.0, |g| *g.get(x, y))),
-        LayerId::Precipitation => {
-            let value = ctx.precip.map_or(0.0, |g| *g.get(x, y));
-            if ctx.month.is_some() {
-                precip_monthly_color(value)
-            } else {
-                precip_annual_color(value)
-            }
-        }
+        LayerId::Biome => class_rgb(*region.biome.get(x, y), elev, biome_color),
+        LayerId::Koppen => class_rgb(*region.koppen.get(x, y), elev, koppen_color),
+        LayerId::Temperature => temperature_color(climate()),
+        LayerId::Precipitation if ctx.month.is_some() => precip_monthly_color(climate()),
+        LayerId::Precipitation => precip_annual_color(climate()),
         LayerId::Discharge => discharge_color(*region.discharge_m3ps.get(x, y)),
         _ => elevation_color(elev),
     };
@@ -562,9 +454,9 @@ fn shade_region_cell(ctx: &RegionRenderCtx<'_>, x: usize, y: usize) -> [u8; 3] {
     }
     if ctx.overlays.lakes && matches!(cover, Cover::Lake | Cover::ClosedLake) {
         let lake_rgb = if cover == Cover::ClosedLake {
-            [54, 174, 178]
+            CLOSED_LAKE_RGB
         } else {
-            [46, 134, 198]
+            LAKE_RGB
         };
         rgb = blend_rgb(rgb, lake_rgb, 0.72);
     }
@@ -589,36 +481,23 @@ fn render_region_png(
     if let Some(m) = month {
         check_month(m)?;
     }
-    let temp: Option<Cow<'_, Grid<f32>>> = if layer == LayerId::Temperature {
-        Some(match month {
-            Some(m) => Cow::Owned(region.month_temp_c(m)?),
-            None => Cow::Borrowed(&region.annual_temp_c),
-        })
-    } else {
-        None
-    };
-    let precip: Option<Cow<'_, Grid<f32>>> = if layer == LayerId::Precipitation {
-        Some(match month {
-            Some(m) => Cow::Owned(region.month_precip_mm(m)?),
-            None => Cow::Borrowed(&region.annual_precip_mm),
-        })
-    } else {
-        None
+    let climate = match layer {
+        LayerId::Temperature => Some(region.temp_c(month)?),
+        LayerId::Precipitation => Some(region.precip_mm(month)?),
+        _ => None,
     };
 
     let (w, h) = (region.elevation_m.width(), region.elevation_m.height());
     let legend_h = if req.overlays.include_legend { 28 } else { 0 };
-    let total_h = h + legend_h;
     let ctx = RegionRenderCtx {
         region,
         layer,
         month,
-        temp: temp.as_deref(),
-        precip: precip.as_deref(),
+        climate,
         overlays: req.overlays,
         river_threshold: to_f32(faintest_river_m3ps(region.cell_m)),
     };
-    let mut raw = vec![0_u8; w * total_h * 3];
+    let mut raw = vec![0_u8; w * (h + legend_h) * 3];
     raw[..w * h * 3]
         .par_chunks_exact_mut(w * 3)
         .enumerate()
@@ -629,19 +508,7 @@ fn render_region_png(
             }
         });
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "rendered image dimensions fit in u32"
-    )]
-    let mut img = RgbImage::from_raw(w as u32, total_h as u32, raw).ok_or_else(|| {
-        EngineError::ExportFailed {
-            detail: "failed to construct regional RGB image buffer".to_string(),
-        }
-    })?;
-    if legend_h > 0 {
-        draw_legend_strip(&mut img, w, h, legend_h, layer, month);
-    }
-    encode_rgb_png(&img)
+    finish_png(raw, (w, h), legend_h, layer, month)
 }
 
 fn planar_hillshade(elev: &Grid<f32>, cell_m: f64, x: usize, y: usize) -> f32 {
@@ -677,12 +544,6 @@ fn is_coast_cell(region: &Region, x: usize, y: usize) -> bool {
         .any(|(nx, ny)| *region.cover.get(nx, ny) == sea_id)
 }
 
-fn to_json(value: &impl Serialize, what: &str) -> Result<Vec<u8>, EngineError> {
-    serde_json::to_vec_pretty(value).map_err(|err| EngineError::ExportFailed {
-        detail: format!("failed to serialize regional {what}: {err}"),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Read};
@@ -691,7 +552,6 @@ mod tests {
 
     use super::*;
     use crate::climate::SimConfig;
-    use crate::export::ExportOverlayConfig;
     use crate::params::PlanetParams;
     use crate::regional::{RegionDetail, RegionFrame, RegionSettings};
     use crate::terrain::SyntheticWorldKind;

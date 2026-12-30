@@ -15,7 +15,9 @@ use crate::hydrology::{
     DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, RiverNetwork, RiverPolyline,
     WaterBalanceSpinup,
 };
-use crate::palette::{biome_color, koppen_color, zone_color};
+use crate::palette::{
+    CLOSED_LAKE_RGB, LAKE_RGB, MASK_LAND_RGB, MASK_SEA_RGB, biome_color, koppen_color, zone_color,
+};
 use crate::params::PlanetParams;
 use crate::project::GeoCropBounds;
 use crate::solar::solar_declination_rad;
@@ -26,7 +28,7 @@ use crate::water_balance::{
 use super::sink::{
     OutputSink, build_river_mask_cropped, build_water_mask_cropped, encode_f32_as_png16,
     encode_u8_as_png8, extract_cropped_f32, extract_cropped_u8, sample_sim_field_to_target,
-    slice_min_max_u8,
+    slice_min_max_u8, to_json,
 };
 use super::{
     BundleEncoding, BundleResolution, ExportMonthlyLayer, ExportRequest, ExportSource, MONTH_NUMS,
@@ -269,22 +271,8 @@ pub(super) fn encode_heightmap_16bit_pair(
         crop_bounds: bounds,
         coordinate_convention: CoordinateConvention::standard(),
     };
-    let sidecar_json =
-        serde_json::to_vec_pretty(&sidecar).map_err(|err| EngineError::ExportFailed {
-            detail: format!("failed to serialize heightmap sidecar JSON: {err}"),
-        })?;
+    let sidecar_json = to_json(&sidecar, "heightmap sidecar JSON")?;
     Ok((png, sidecar_json))
-}
-
-pub(super) fn write_heightmap_16bit(
-    src: &ExportSource<'_>,
-    req: &ExportRequest,
-    sink: &mut OutputSink,
-) -> Result<(), EngineError> {
-    let (png, sidecar_json) = encode_heightmap_16bit_pair(src, req)?;
-    sink.write_entry("heightmap.png", &png, true)?;
-    sink.write_entry("heightmap.json", &sidecar_json, false)?;
-    Ok(())
 }
 
 pub(super) fn write_categorical_masks(
@@ -343,10 +331,7 @@ pub(super) fn write_categorical_masks(
         files: masks.iter().map(|(name, _)| (*name).to_string()).collect(),
         lookup_tables: build_lookup_tables(),
     };
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|err| EngineError::ExportFailed {
-            detail: format!("failed to serialize masks manifest: {err}"),
-        })?;
+    let manifest_bytes = to_json(&manifest, "masks manifest")?;
     sink.write_entry("masks_manifest.json", &manifest_bytes, false)?;
     Ok(())
 }
@@ -386,10 +371,7 @@ pub(super) fn write_game_data_bundle(
         files: writer.files,
         lookup_tables: build_lookup_tables(),
     };
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|err| EngineError::ExportFailed {
-            detail: format!("failed to serialize game bundle manifest.json: {err}"),
-        })?;
+    let manifest_bytes = to_json(&manifest, "game bundle manifest.json")?;
     writer
         .sink
         .write_entry("manifest.json", &manifest_bytes, false)?;
@@ -479,10 +461,7 @@ fn write_bundle_rivers_json(
     } else {
         raw_network
     };
-    let rivers_bytes =
-        serde_json::to_vec_pretty(&network).map_err(|err| EngineError::ExportFailed {
-            detail: format!("failed to serialize rivers.json: {err}"),
-        })?;
+    let rivers_bytes = to_json(&network, "rivers.json")?;
     writer
         .sink
         .write_entry("static/rivers.json", &rivers_bytes, false)?;
@@ -999,10 +978,10 @@ const D8_TABLE: [(u8, &str, isize, isize); 9] = [
 ];
 
 const WATER_MASK_TABLE: [(u8, &str, [u8; 3]); 4] = [
-    (0, "OCEAN", [18, 52, 102]),
-    (1, "LAND", [120, 166, 92]),
-    (2, "FRESHWATER_LAKE", [42, 138, 212]),
-    (3, "ENDORHEIC_LAKE", [54, 174, 178]),
+    (0, "OCEAN", MASK_SEA_RGB),
+    (1, "LAND", MASK_LAND_RGB),
+    (2, "FRESHWATER_LAKE", LAKE_RGB),
+    (3, "ENDORHEIC_LAKE", CLOSED_LAKE_RGB),
 ];
 
 pub(super) fn build_lookup_tables() -> BundleLookupTables {

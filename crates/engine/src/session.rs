@@ -15,8 +15,8 @@ use crate::regional::{build_region, reopen_region};
 use crate::tectonics::EditReplay;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 use crate::world_state::{
-    ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, RegionMap,
-    RegionProgress, RegionSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, PreparedRegion,
+    RegionMap, RegionProgress, RegionSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
     build_from_plates, build_world, execute_global_erosion, execute_simulation,
     preview_plates_wire,
 };
@@ -136,27 +136,7 @@ impl WorldSession {
         spec: RegionSpec,
         on_progress: impl FnMut(RegionProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let generation = self.region_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut observer = SessionObserver {
-            latest: &self.region_generation,
-            generation,
-            on_progress,
-        };
-        let prepared = self.with_world(|w| w.prepare_region(spec))?;
-        let (region, terrain) =
-            build_region(&prepared.snapshot, prepared.spec.settings, |fraction| {
-                observer.forward(RegionProgress { fraction });
-                if observer.is_superseded() {
-                    return Err(EngineError::Cancelled);
-                }
-                Ok(())
-            })?;
-        self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
-            Ok(w.commit_region(prepared, terrain, region))
-        })
+        self.run_region_build(|w| w.prepare_region(spec), on_progress)
     }
 
     /// Rebuilds an existing saved region from the current simulation, keeping its permanent ID and
@@ -166,13 +146,21 @@ impl WorldSession {
         id: &str,
         on_progress: impl FnMut(RegionProgress),
     ) -> Result<WorldMeta, EngineError> {
+        self.run_region_build(|w| w.prepare_region_update(id), on_progress)
+    }
+
+    fn run_region_build(
+        &self,
+        prepare: impl FnOnce(&WorldState) -> Result<PreparedRegion, EngineError>,
+        on_progress: impl FnMut(RegionProgress),
+    ) -> Result<WorldMeta, EngineError> {
         let generation = self.region_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut observer = SessionObserver {
             latest: &self.region_generation,
             generation,
             on_progress,
         };
-        let prepared = self.with_world(|w| w.prepare_region_update(id))?;
+        let prepared = self.with_world(|w| prepare(w))?;
         let (region, terrain) =
             build_region(&prepared.snapshot, prepared.spec.settings, |fraction| {
                 observer.forward(RegionProgress { fraction });
@@ -185,7 +173,7 @@ impl WorldSession {
             if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
-            w.commit_region_update(id, prepared, terrain, region)
+            w.commit_region(prepared, terrain, region)
         })
     }
 
@@ -194,7 +182,7 @@ impl WorldSession {
     pub fn open_region(&self, id: &str) -> Result<WorldMeta, EngineError> {
         let prepared = self.with_world(|w| w.prepare_open_region(id))?;
         let region = reopen_region(&prepared.snapshot, &prepared.terrain)?;
-        self.with_world(|w| w.commit_open_region(&prepared.id, prepared.revision, region))
+        self.with_world(|w| w.commit_open_region(id, prepared.revision, region))
     }
 
     /// Renames a saved region.

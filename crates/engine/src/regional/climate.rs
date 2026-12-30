@@ -3,6 +3,8 @@
 //! Every month's temperature and rain come from the world. Temperature then follows the fine
 //! relief, and so does rain within each world cell. Classes follow by the rules of the world.
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 
 use crate::classification::{
@@ -192,6 +194,20 @@ impl MonthlyClimate {
 }
 
 impl Region {
+    /// Mean temperature (`°C`) of a month counted from `0`, or of the year.
+    pub fn temp_c(&self, month: Option<usize>) -> Result<Cow<'_, Grid<f32>>, EngineError> {
+        month.map_or(Ok(Cow::Borrowed(&self.annual_temp_c)), |month| {
+            self.month_temp_c(month).map(Cow::Owned)
+        })
+    }
+
+    /// Rain and snow (`mm`) of a month counted from `0`, or of the year.
+    pub fn precip_mm(&self, month: Option<usize>) -> Result<Cow<'_, Grid<f32>>, EngineError> {
+        month.map_or(Ok(Cow::Borrowed(&self.annual_precip_mm)), |month| {
+            self.month_precip_mm(month).map(Cow::Owned)
+        })
+    }
+
     /// Mean temperature of a month (`°C`), counted from `0`.
     pub fn month_temp_c(&self, month: usize) -> Result<Grid<f32>, EngineError> {
         self.month_raster(month, |cell| self.temp_at_c(month, cell))

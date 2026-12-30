@@ -7,6 +7,7 @@ import type {
   DirtyPatch,
   EngineBridge,
   ErosionProgress,
+  ExportOutcome,
   ExportRequest,
   GlobalErosionConfig,
   GlobalErosionSummary,
@@ -1119,15 +1120,37 @@ export function useWorldSession({
     [applyMeta, bridge, clearSimulatedViews, flushPendingParams, onShowToast, reloadElevation, reportError],
   );
 
-  /** Makes a regional map of the open world; resolves with whether the world now holds it. */
-  const handleCreateRegion = useCallback(
-    async (spec: RegionSpec, onProgress: RegionProgressCb): Promise<boolean> => {
+  /** Applies a change to the saved regions; resolves with whether the world now has it. */
+  const changeRegions = useCallback(
+    async (change: () => Promise<WorldMeta>, { opensOnly = false } = {}): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        const newMeta = await change();
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        if (!opensOnly) setProjectDirty(true);
+        return true;
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+        return false;
+      }
+    },
+    [applyMeta, reportError],
+  );
+
+  /** Runs a cancellable build of a region from the world as the user sees it. */
+  const buildRegion = useCallback(
+    async (
+      build: (onProgress: RegionProgressCb) => Promise<WorldMeta>,
+      onProgress: RegionProgressCb,
+    ): Promise<boolean> => {
       const session = worldSessionRef.current;
       setErrorMessage(null);
       try {
         await flushPendingParams();
         if (!(await settleTerrain())) return false;
-        const newMeta = await bridge.createRegion(spec, (progress) => {
+        const newMeta = await build((progress) => {
           if (session === worldSessionRef.current) onProgress(progress);
         });
         if (session !== worldSessionRef.current) return false;
@@ -1141,111 +1164,62 @@ export function useWorldSession({
         return false;
       }
     },
-    [applyMeta, bridge, flushPendingParams, reportError, settleTerrain],
+    [applyMeta, flushPendingParams, reportError, settleTerrain],
   );
 
-  /** Reopens a saved region by recalculating its rivers, climate, and biomes. */
-  const handleOpenRegion = useCallback(
-    async (id: string): Promise<boolean> => {
-      const session = worldSessionRef.current;
-      setErrorMessage(null);
-      try {
-        const newMeta = await bridge.openRegion(id);
-        if (session !== worldSessionRef.current) return false;
-        applyMeta(newMeta);
-        return true;
-      } catch (err) {
-        if (session === worldSessionRef.current) reportError(err);
-        return false;
-      }
-    },
-    [applyMeta, bridge, reportError],
+  /** Makes a regional map of the open world; resolves with whether the world now holds it. */
+  const handleCreateRegion = useCallback(
+    (spec: RegionSpec, onProgress: RegionProgressCb) =>
+      buildRegion((forward) => bridge.createRegion(spec, forward), onProgress),
+    [bridge, buildRegion],
   );
 
   /** Rebuilds a saved region from the current simulation, keeping its ID and name. */
   const handleUpdateRegion = useCallback(
-    async (id: string, onProgress: RegionProgressCb): Promise<boolean> => {
-      const session = worldSessionRef.current;
-      setErrorMessage(null);
-      try {
-        await flushPendingParams();
-        if (!(await settleTerrain())) return false;
-        const newMeta = await bridge.updateRegion(id, (progress) => {
-          if (session === worldSessionRef.current) onProgress(progress);
-        });
-        if (session !== worldSessionRef.current) return false;
-        applyMeta(newMeta);
-        setProjectDirty(true);
-        return true;
-      } catch (err) {
-        if (!isCancelledError(err) && session === worldSessionRef.current) {
-          reportError(err);
-        }
-        return false;
-      }
-    },
-    [applyMeta, bridge, flushPendingParams, reportError, settleTerrain],
+    (id: string, onProgress: RegionProgressCb) =>
+      buildRegion((forward) => bridge.updateRegion(id, forward), onProgress),
+    [bridge, buildRegion],
+  );
+
+  /** Reopens a saved region by recalculating its rivers, climate, and biomes. */
+  const handleOpenRegion = useCallback(
+    (id: string) => changeRegions(() => bridge.openRegion(id), { opensOnly: true }),
+    [bridge, changeRegions],
   );
 
   /** Renames a saved region. */
   const handleRenameRegion = useCallback(
-    async (id: string, name: string): Promise<boolean> => {
-      const session = worldSessionRef.current;
-      setErrorMessage(null);
-      try {
-        const newMeta = await bridge.renameRegion(id, name);
-        if (session !== worldSessionRef.current) return false;
-        applyMeta(newMeta);
-        setProjectDirty(true);
-        return true;
-      } catch (err) {
-        if (session === worldSessionRef.current) reportError(err);
-        return false;
-      }
-    },
-    [applyMeta, bridge, reportError],
+    (id: string, name: string) => changeRegions(() => bridge.renameRegion(id, name)),
+    [bridge, changeRegions],
   );
 
   /** Deletes a saved region, closing it if it is open. */
   const handleDeleteRegion = useCallback(
-    async (id: string): Promise<boolean> => {
-      const session = worldSessionRef.current;
-      setErrorMessage(null);
-      try {
-        const newMeta = await bridge.deleteRegion(id);
-        if (session !== worldSessionRef.current) return false;
-        applyMeta(newMeta);
-        setProjectDirty(true);
-        return true;
-      } catch (err) {
-        if (session === worldSessionRef.current) reportError(err);
-        return false;
-      }
-    },
-    [applyMeta, bridge, reportError],
+    (id: string) => changeRegions(() => bridge.deleteRegion(id)),
+    [bridge, changeRegions],
   );
 
-  const handleRunRegionExport = useCallback(
-    async (req: ExportRequest) => {
-      const outcome = await bridge.exportRegionInteractive(req);
+  const announceExport = useCallback(
+    (outcome: ExportOutcome | null) => {
       if (outcome) {
         onShowToast(`Exported ${outcome.label} (${(outcome.bytes / 1024).toFixed(1)} KB)`);
       }
       return outcome;
     },
-    [bridge, onShowToast],
+    [onShowToast],
+  );
+
+  const handleRunRegionExport = useCallback(
+    async (req: ExportRequest) => announceExport(await bridge.exportRegionInteractive(req)),
+    [announceExport, bridge],
   );
 
   const handleRunExport = useCallback(
     async (req: ExportRequest) => {
       await flushPendingParams();
-      const outcome = await bridge.exportInteractive(req);
-      if (outcome) {
-        onShowToast(`Exported ${outcome.label} (${(outcome.bytes / 1024).toFixed(1)} KB)`);
-      }
-      return outcome;
+      return announceExport(await bridge.exportInteractive(req));
     },
-    [bridge, flushPendingParams, onShowToast],
+    [announceExport, bridge, flushPendingParams],
   );
 
   const toggleOverlay = useCallback((key: keyof OverlayOptions) => {

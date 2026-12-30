@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crate::classification::KoppenClass;
 use crate::grid::to_f32;
 
+use super::climate::CellClimate;
 use super::discharge::Flow;
 use super::snapshot::RegionSnapshot;
 use super::terrain::Surface;
@@ -42,6 +43,8 @@ pub(super) struct RiverMap<'a> {
     pub(super) flow: &'a Flow,
     pub(super) border: (usize, usize),
     pub(super) size: (usize, usize),
+    /// Climate of the cells in the frame, row by row.
+    pub(super) climates: &'a [CellClimate],
 }
 
 impl RiverMap<'_> {
@@ -151,11 +154,20 @@ impl RiverMap<'_> {
 
     /// Whether a cell stays frozen all year.
     fn is_frozen(&self, cell: usize) -> bool {
-        let elev_m = to_f32(self.surface.height_m[cell]);
-        let climate = self
-            .world
-            .climate_at(&self.surface.sites[cell], elev_m, false);
-        KoppenClass::is_frozen_all_year(climate.koppen)
+        let grid_w = self.surface.grid.w;
+        let (x, y) = (
+            (cell % grid_w).wrapping_sub(self.border.0),
+            (cell / grid_w).wrapping_sub(self.border.1),
+        );
+        let koppen = if x < self.size.0 && y < self.size.1 {
+            self.climates[y * self.size.0 + x].koppen
+        } else {
+            // Rivers go on for a cell beyond the frame.
+            let elev_m = to_f32(self.surface.height_m[cell]);
+            let site = &self.surface.sites[cell];
+            self.world.climate_at(site, elev_m, false).koppen
+        };
+        KoppenClass::is_frozen_all_year(koppen)
     }
 
     /// Lake whose outlet is `cell`.

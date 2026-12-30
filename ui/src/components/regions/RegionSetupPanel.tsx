@@ -162,7 +162,7 @@ function FrameSettings({
   const nameId = useId();
   const units = useUnitSystem();
   const { draft, changeDraft, setFrame } = mode;
-  const locked = mode.build !== null || mode.updating !== null;
+  const locked = mode.busy;
   const [cols, rows] = regionCells(frame, cellM);
   return (
     <>
@@ -268,25 +268,122 @@ function FrameSettings({
 const ICON_BUTTON =
   "rounded-xs p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40";
 
-function SavedRegionRow({
-  region,
-  mode,
-  disabled,
-}: {
+interface SavedRegionProps {
   region: RegionMeta;
   mode: RegionMode;
   disabled: boolean;
-}) {
-  const units = useUnitSystem();
-  const [editing, setEditing] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const isUpdating = mode.updating?.id === region.id;
-  const commitRename = () => {
-    const next = editing?.trim() ?? "";
-    setEditing(null);
+}
+
+/** Field that renames a saved region when the user leaves it. */
+function RenameField({
+  region,
+  mode,
+  onDone,
+}: Omit<SavedRegionProps, "disabled"> & { onDone: () => void }) {
+  const [name, setName] = useState(region.name);
+  const commit = () => {
+    const next = name.trim();
+    onDone();
     if (next && next !== region.name) void mode.rename(region.id, next);
   };
-  if (isUpdating && mode.updating) {
+  return (
+    <input
+      type="text"
+      autoFocus
+      data-testid="region-rename-input"
+      maxLength={80}
+      value={name}
+      onChange={(e) => setName(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") onDone();
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+      className="min-w-0 flex-1 rounded-xs border border-brass-line bg-panel px-1.5 py-0.5 text-xs text-ink focus:outline-none"
+    />
+  );
+}
+
+/** Buttons that rename, update, and delete a saved region. */
+function RegionActions({
+  region,
+  mode,
+  disabled,
+  onRename,
+}: SavedRegionProps & { onRename: () => void }) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  if (confirmDelete) {
+    return (
+      <>
+        <button
+          type="button"
+          data-testid="region-delete-confirm"
+          disabled={disabled}
+          onClick={() => {
+            setConfirmDelete(false);
+            void mode.remove(region.id);
+          }}
+          className="rounded-xs bg-danger-soft px-1.5 py-0.5 text-[10px] font-medium text-danger hover:bg-danger/20"
+        >
+          Delete
+        </button>
+        <button
+          type="button"
+          onClick={() => setConfirmDelete(false)}
+          className="rounded-xs px-1 py-0.5 text-[10px] text-ink-muted hover:text-ink"
+        >
+          Cancel
+        </button>
+      </>
+    );
+  }
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="region-rename"
+        title="Rename region"
+        aria-label={`Rename ${region.name}`}
+        disabled={disabled}
+        onClick={onRename}
+        className={ICON_BUTTON}
+      >
+        <Pencil className="h-3 w-3" />
+      </button>
+      <button
+        type="button"
+        data-testid="region-update"
+        title={
+          mode.canUpdate
+            ? "Update region from the current world"
+            : "Run Simulate first to update this region"
+        }
+        aria-label={`Update ${region.name}`}
+        disabled={disabled || !mode.canUpdate}
+        onClick={() => void mode.update(region.id)}
+        className={`${ICON_BUTTON} ${region.outdated && mode.canUpdate ? "text-brass hover:text-brass" : ""}`}
+      >
+        <RefreshCw className="h-3 w-3" />
+      </button>
+      <button
+        type="button"
+        data-testid="region-delete"
+        title="Delete region"
+        aria-label={`Delete ${region.name}`}
+        disabled={disabled}
+        onClick={() => setConfirmDelete(true)}
+        className={`${ICON_BUTTON} hover:text-danger`}
+      >
+        <Trash2 className="h-3 w-3" />
+      </button>
+    </>
+  );
+}
+
+function SavedRegionRow({ region, mode, disabled }: SavedRegionProps) {
+  const units = useUnitSystem();
+  const [editing, setEditing] = useState(false);
+  if (mode.updating?.id === region.id) {
     return (
       <div
         data-testid="region-row"
@@ -308,21 +405,8 @@ function SavedRegionRow({
       className="flex flex-col gap-1 rounded-sm border border-line bg-sunken/70 px-2 py-1.5"
     >
       <div className="flex items-center gap-1.5">
-        {editing !== null ? (
-          <input
-            type="text"
-            autoFocus
-            data-testid="region-rename-input"
-            maxLength={80}
-            value={editing}
-            onChange={(e) => setEditing(e.target.value)}
-            onBlur={commitRename}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") setEditing(null);
-              if (e.key === "Enter") e.currentTarget.blur();
-            }}
-            className="min-w-0 flex-1 rounded-xs border border-brass-line bg-panel px-1.5 py-0.5 text-xs text-ink focus:outline-none"
-          />
+        {editing ? (
+          <RenameField region={region} mode={mode} onDone={() => setEditing(false)} />
         ) : (
           <button
             type="button"
@@ -349,69 +433,12 @@ function SavedRegionRow({
           {formatFrameSize(region.width_km, region.height_km, units)} · {formatCellSize(region.cell_m, units)}
         </span>
         <div className="flex shrink-0 items-center gap-0.5">
-          {confirmDelete ? (
-            <>
-              <button
-                type="button"
-                data-testid="region-delete-confirm"
-                disabled={disabled}
-                onClick={() => {
-                  setConfirmDelete(false);
-                  void mode.remove(region.id);
-                }}
-                className="rounded-xs bg-danger-soft px-1.5 py-0.5 text-[10px] font-medium text-danger hover:bg-danger/20"
-              >
-                Delete
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(false)}
-                className="rounded-xs px-1 py-0.5 text-[10px] text-ink-muted hover:text-ink"
-              >
-                Cancel
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                data-testid="region-rename"
-                title="Rename region"
-                aria-label={`Rename ${region.name}`}
-                disabled={disabled}
-                onClick={() => setEditing(region.name)}
-                className={ICON_BUTTON}
-              >
-                <Pencil className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                data-testid="region-update"
-                title={
-                  mode.canUpdate
-                    ? "Update region from the current world"
-                    : "Run Simulate first to update this region"
-                }
-                aria-label={`Update ${region.name}`}
-                disabled={disabled || !mode.canUpdate}
-                onClick={() => void mode.update(region.id)}
-                className={`${ICON_BUTTON} ${region.outdated && mode.canUpdate ? "text-brass hover:text-brass" : ""}`}
-              >
-                <RefreshCw className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                data-testid="region-delete"
-                title="Delete region"
-                aria-label={`Delete ${region.name}`}
-                disabled={disabled}
-                onClick={() => setConfirmDelete(true)}
-                className={`${ICON_BUTTON} hover:text-danger`}
-              >
-                <Trash2 className="h-3 w-3" />
-              </button>
-            </>
-          )}
+          <RegionActions
+            region={region}
+            mode={mode}
+            disabled={disabled}
+            onRename={() => setEditing(true)}
+          />
         </div>
       </div>
     </div>
@@ -426,8 +453,7 @@ interface RegionSetupPanelProps {
 /** Guides the user from drawing a frame to the finished regional map, and lists saved ones. */
 export function RegionSetupPanel({ mode, onShowFrame }: RegionSetupPanelProps) {
   const units = useUnitSystem();
-  const { frame, cellM, savedRegions, build, updating } = mode;
-  const locked = build !== null || updating !== null;
+  const { frame, cellM, savedRegions, build, busy: locked } = mode;
   return (
     <aside
       aria-label="New regional map"
