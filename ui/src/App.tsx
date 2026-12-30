@@ -216,7 +216,7 @@ export function App() {
     [plateEditsBlock, regionBlocksWorld],
   );
   /** Something at work keeps the plates from being edited. */
-  const platesBusy = plates.busy || regions.build !== null;
+  const platesBusy = plates.busy || regions.busy;
 
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);

@@ -375,6 +375,30 @@ describe("App", () => {
       expect(find("region-tool-btn")).not.toBeNull();
     });
 
+    it("keeps plates from being edited while a saved map is updated", async () => {
+      const region = {
+        ...{ id: "region-1", name: "Westmark", revision: 1, outdated: true },
+        ...{ center_lat_deg: 10, center_lon_deg: 20, width_km: 800, height_km: 600 },
+        ...{ ruggedness: 1, variation: 1, detail: "standard", cell_m: 500, width: 1600, height: 1200 },
+      };
+      let finish: (updated: boolean) => void = () => {};
+      const handleUpdateRegion = vi.fn(() => new Promise<boolean>((resolve) => (finish = resolve)));
+      const meta = { ...makeSession().meta, regions: [region] } as unknown as Session["meta"];
+      await show({}, { meta, handleUpdateRegion });
+      const editPlates = () => find("edit-plates-btn") as HTMLButtonElement | null;
+      await press("r");
+      expect(editPlates()?.disabled).toBe(false);
+
+      await click(find("region-update"));
+      expect(handleUpdateRegion).toHaveBeenCalledOnce();
+      expect(editPlates()?.disabled).toBe(true);
+      await press("t");
+      expect(editor.start).not.toHaveBeenCalled();
+
+      await act(async () => finish(true));
+      expect(editPlates()?.disabled).toBe(false);
+    });
+
     it("gives way to a brush and to plate editing", async () => {
       await show();
       await press("r");
