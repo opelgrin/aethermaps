@@ -221,6 +221,7 @@ impl WorldState {
         }
         RegionSnapshot::take(
             spec.frame,
+            spec.settings.detail,
             &cache.effective_edit,
             &cache.edit_products.hydrology,
             &WorldClimate {

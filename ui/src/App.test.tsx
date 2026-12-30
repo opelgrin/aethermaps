@@ -348,6 +348,23 @@ describe("App", () => {
   });
 
   describe("regional maps", () => {
+    it("is unavailable before a simulation has run", async () => {
+      await show({}, {
+        meta: { name: "World", bookmarks: [], has_plates: true, has_simulation: false } as unknown as Session["meta"],
+      });
+      expect((find("region-tool-btn") as HTMLButtonElement | null)?.disabled).toBe(true);
+      await press("r");
+      expect(find("region-setup-panel")).toBeNull();
+    });
+
+    it("remains accessible when the simulation is outdated, without a second simulate button", async () => {
+      await show({}, { simStale: true });
+      expect((find("region-tool-btn") as HTMLButtonElement | null)?.disabled).toBe(false);
+      await press("r");
+      expect(find("region-setup-panel")).not.toBeNull();
+      expect(find("region-simulate")).toBeNull();
+    });
+
     it("shows the settings of a new map in place of the inspector", async () => {
       await show();
       await press("r");

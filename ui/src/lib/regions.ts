@@ -1,5 +1,12 @@
-import { REGION_BOUNDS, type RegionFrame } from "../bridge";
-import { DEFAULT_REGION, MAX_REGION_CELLS, REGION_CELL_SIZES_M } from "./engine.generated";
+import { REGION_BOUNDS, type RegionDetail, type RegionFrame } from "../bridge";
+import {
+  DEFAULT_REGION,
+  MAX_REGION_CELLS,
+  MIN_REGION_CELL_M,
+  REGION_BORDER_WORLD_CELLS,
+  REGION_DETAIL_TIERS,
+  REGION_WIDEST_BORDER,
+} from "./engine.generated";
 import { courseTo, destination, type GlobePath, type LatLon } from "./globe";
 
 const DEG_TO_RAD = Math.PI / 180;
@@ -227,11 +234,50 @@ export function surroundsPole(frame: RegionFrame): boolean {
   return isInFrame(frame, { lat, lon: 0 });
 }
 
-/** Cell size (`m`) the engine gives a region of this size. */
-export function regionCellM(frame: Pick<RegionFrame, "width_km" | "height_km">): number {
-  const longestM = 1000 * Math.max(frame.width_km, frame.height_km);
-  const [finest, ...coarser] = REGION_CELL_SIZES_M;
-  return [finest, ...coarser].find((cellM) => longestM <= cellM * MAX_REGION_CELLS) ??
-    coarser[coarser.length - 1] ??
-    finest;
+/** Meridional spacing (`m`) of a world grid of height `editHeight`. */
+export function worldCellM(editHeight: number): number {
+  return (EARTH_RADIUS_KM * 1000 * Math.PI) / Math.max(1, editHeight);
+}
+
+function cellMForBudget(widthM: number, heightM: number, cellWorldM: number, budget: number): number {
+  const borderM = REGION_BORDER_WORLD_CELLS * cellWorldM;
+  const fromWorldBorder = Math.sqrt(((widthM + 2 * borderM) * (heightM + 2 * borderM)) / budget);
+  if (borderM <= REGION_WIDEST_BORDER * fromWorldBorder) return fromWorldBorder;
+  const k = 2 * REGION_WIDEST_BORDER;
+  if (budget <= k * k) return borderM / REGION_WIDEST_BORDER;
+  const area = widthM * heightM;
+  const disc = (k * (widthM - heightM)) ** 2 + 4 * area * budget;
+  const invCellM = (-k * (widthM + heightM) + Math.sqrt(disc)) / (2 * area);
+  return 1 / invCellM;
+}
+
+function snapCellM(rawM: number): number {
+  const step = rawM < 200 ? 10 : rawM < 500 ? 25 : rawM < 1000 ? 50 : 100;
+  return Math.ceil(rawM / step) * step;
+}
+
+/** Cell size (`m`) the engine gives a region for `detail` and `editHeight`. */
+export function regionCellM(
+  frame: Pick<RegionFrame, "width_km" | "height_km">,
+  detail: RegionDetail,
+  editHeight: number,
+): number {
+  const widthM = 1000 * frame.width_km;
+  const heightM = 1000 * frame.height_km;
+  const budget =
+    REGION_DETAIL_TIERS.find((tier) => tier.id === detail)?.maxWorkingCells ??
+    REGION_DETAIL_TIERS[1]?.maxWorkingCells ??
+    4_000_000;
+  const minForSide = Math.max(widthM, heightM) / MAX_REGION_CELLS;
+  const minForBudget = cellMForBudget(widthM, heightM, worldCellM(editHeight), budget);
+  return snapCellM(Math.max(MIN_REGION_CELL_M, minForSide, minForBudget));
+}
+
+/** Visible column and row counts of a region at `cellM`, matching `RegionFrame::cells_for`. */
+export function regionCells(
+  frame: Pick<RegionFrame, "width_km" | "height_km">,
+  cellM: number,
+): [number, number] {
+  const count = (km: number) => 2 * Math.max(1, Math.round((0.5 * km * 1000) / cellM));
+  return [count(frame.width_km), count(frame.height_km)];
 }

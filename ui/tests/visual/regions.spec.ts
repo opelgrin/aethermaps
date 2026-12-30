@@ -74,6 +74,14 @@ test.describe("Regional maps", () => {
     await page.goto("/?skipWelcome=1&glReadback=1");
     await expect(page.getByTestId("map-webgl-canvas")).toHaveAttribute("data-rendered-layer", "elevation");
 
+    // Maps require a simulated world, so the tool stays unavailable until Simulate runs.
+    await expect(page.getByTestId("region-tool-btn")).toBeDisabled();
+    await page.keyboard.press("r");
+    await expect(page.getByTestId("region-setup-panel")).toHaveCount(0);
+
+    await page.getByTestId("simulate-button").click();
+    await expect(page.getByTestId("region-tool-btn")).toBeEnabled({ timeout: 60_000 });
+
     await page.keyboard.press("r");
     await expect(page.getByTestId("region-setup-panel")).toBeVisible();
     await shot(page, "01_tool");
@@ -100,11 +108,8 @@ test.describe("Regional maps", () => {
     expect(moved.width).toBe(smaller.width);
     expect(moved.lon).toBeGreaterThan(smaller.lon + 5);
 
-    // Maps need the climate of the world.
-    await expect(page.getByTestId("region-needs-simulation")).toBeVisible();
-    await shot(page, "03_needs_simulation");
-    await page.getByTestId("region-simulate").click();
-    await expect(page.getByTestId("region-create")).toBeEnabled({ timeout: 60_000 });
+    await expect(page.getByTestId("region-needs-simulation")).toHaveCount(0);
+    await expect(page.getByTestId("region-create")).toBeEnabled();
 
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("region-frame")).toHaveCount(0);

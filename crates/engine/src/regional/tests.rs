@@ -93,6 +93,7 @@ fn snapshot(frame: RegionFrame) -> RegionSnapshot {
     let world = world();
     RegionSnapshot::take(
         frame,
+        RegionDetail::Standard,
         &world.elevation_m,
         &world.hydrology,
         &world.climate(),

@@ -348,7 +348,7 @@ export function App() {
   const terrainHotkeys: ToolHotkeys = {
     selectTool,
     editPlates: plates.available && !plates.busy && !regions.build ? () => void plates.start() : undefined,
-    toggleRegionTool: session.meta ? regions.toggle : undefined,
+    toggleRegionTool: session.meta && (hasSimulation || pickingRegion) ? regions.toggle : undefined,
     toggleLastBrush: () => {
       if (leaveRegions()) setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
     },
@@ -671,6 +671,7 @@ export function App() {
                   onToggleLayersPopover={handleToggleLayersPopover}
                   onToggleRightPanel={toggleInspector}
                   pickingRegion={pickingRegion}
+                  regionDisabled={!hasSimulation}
                   onToggleRegionTool={regions.toggle}
                   onOpenShortcuts={openShortcuts}
                   onEditPlates={plates.available ? plates.start : undefined}
@@ -743,7 +744,6 @@ export function App() {
                   stale: session.simStale,
                   running: session.simRunning,
                   blocked: session.eroding,
-                  onRun: simulate,
                 }}
                 onShowFrame={showFrame}
               />

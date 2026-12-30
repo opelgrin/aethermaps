@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { REGION_BOUNDS, type RegionFrame } from "../bridge";
-import { REGION_CELL_SIZES_M } from "./engine.generated";
+import { MAX_REGION_CELLS, MIN_REGION_CELL_M } from "./engine.generated";
 import type { LatLon } from "./globe";
 import {
   FRAME_GRIPS,
@@ -134,11 +134,29 @@ describe("frames", () => {
     expect(surroundsPole(defaultFrame({ lat: 80, lon: 0 }))).toBe(false);
   });
 
-  it("get coarser cells as they grow", () => {
+  it("get coarser cells as they grow without cliff jumps", () => {
     const { min, max } = REGION_BOUNDS.width_km;
-    const cells = [min, 400, 900, max].map((width_km) => regionCellM({ width_km, height_km: min }));
-    expect(cells[0]).toBe(Math.min(...REGION_CELL_SIZES_M));
-    expect(cells[3]).toBe(Math.max(...REGION_CELL_SIZES_M));
+    const editHeight = 512;
+    const cells = [min, 400, 900, max].map((width_km) =>
+      regionCellM({ width_km, height_km: min }, "standard", editHeight),
+    );
+    expect(cells[0]).toBe(MIN_REGION_CELL_M);
     expect([...cells].sort((a, b) => a - b)).toEqual(cells);
+    const c400 = regionCellM({ width_km: 400, height_km: 400 }, "standard", editHeight);
+    const c401 = regionCellM({ width_km: 401, height_km: 401 }, "standard", editHeight);
+    expect(c401 / c400).toBeLessThan(1.2);
+    const strip = regionCellM({ width_km: 2000, height_km: 200 }, "standard", editHeight);
+    const square = regionCellM({ width_km: 2000, height_km: 2000 }, "standard", editHeight);
+    expect(strip).toBeLessThan(square);
+    expect(2000_000 / strip).toBeLessThanOrEqual(MAX_REGION_CELLS);
+  });
+
+  it("give finer cells at higher detail tiers", () => {
+    const frame = { width_km: 400, height_km: 300 };
+    const draft = regionCellM(frame, "draft", 512);
+    const standard = regionCellM(frame, "standard", 512);
+    const detailed = regionCellM(frame, "detailed", 512);
+    expect(draft).toBeGreaterThan(standard);
+    expect(standard).toBeGreaterThan(detailed);
   });
 });

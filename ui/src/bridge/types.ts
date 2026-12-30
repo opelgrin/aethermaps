@@ -319,6 +319,9 @@ export interface RegionFrame {
   height_km: number;
 }
 
+/** Working-cell budget that determines a regional map's cell size. */
+export type RegionDetail = "draft" | "standard" | "detailed";
+
 /** A regional map to be made; mirrors `RegionSpec` in the engine. */
 export interface RegionSpec extends RegionFrame {
   name: string;
@@ -326,6 +329,8 @@ export interface RegionSpec extends RegionFrame {
   variation: number;
   /** Strength of that detail, `1` as the climate and relief suggest. */
   ruggedness: number;
+  /** Working-cell budget that determines the cell size. */
+  detail: RegionDetail;
 }
 
 export interface RegionMeta extends RegionSpec {

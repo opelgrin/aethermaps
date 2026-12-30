@@ -14,7 +14,7 @@ use crate::grid::{EARTH_RADIUS_M, to_f32};
 use crate::noise::SphericalNoise;
 use crate::params::BoundedParam;
 
-use super::frame::{MapGrid, Vec3};
+use super::frame::{MapGrid, RegionDetail, Vec3};
 use super::patch::{Sampling, catmull_rom_weights, whole};
 use super::snapshot::RegionSnapshot;
 use super::trunks::mm_yr_m2_to_m3ps;
@@ -56,13 +56,16 @@ const COVERED_SHARE: f64 = 0.9;
 const MIN_RUGGEDNESS: f32 = 0.25;
 const MAX_RUGGEDNESS: f32 = 2.5;
 
-/// Choices that change a region's relief but not its main rivers, lakes, and coasts.
+/// Choices that change a region's relief and detail but not its main rivers, lakes, and coasts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RegionSettings {
     /// Seed of the small-scale relief.
     pub variation: u64,
     /// Height of the added relief, `1.0` as usual.
     pub ruggedness: f32,
+    /// Working-cell budget that determines the cell size.
+    #[serde(default)]
+    pub detail: RegionDetail,
 }
 
 impl RegionSettings {
@@ -90,6 +93,7 @@ impl Default for RegionSettings {
         Self {
             variation: 0,
             ruggedness: 1.0,
+            detail: RegionDetail::default(),
         }
     }
 }

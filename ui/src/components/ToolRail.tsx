@@ -18,6 +18,7 @@ import {
 import type { BrushKind } from "../bridge";
 import { BRUSH_TOOL_ORDER } from "../lib/hotkeys";
 import type { ActiveTool } from "../lib/hotkeys";
+import { shortcutLabel } from "../lib/shortcuts";
 import type { ViewMode } from "../webgl/types";
 import { ErodeBrushIcon, GlobalErosionIcon } from "./ui/ErosionIcons";
 import { PlatesIcon } from "./ui/PlatesIcon";
@@ -35,6 +36,7 @@ interface ToolRailProps {
   editPlatesDisabled: boolean;
   /** Whether the user is picking the place of a regional map. */
   pickingRegion: boolean;
+  regionDisabled: boolean;
   onToggleRegionTool: () => void;
   onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
@@ -62,6 +64,7 @@ export const ToolRail = memo(function ToolRail({
   onEditPlates,
   editPlatesDisabled,
   pickingRegion,
+  regionDisabled,
   onToggleRegionTool,
   onToggleLayersPopover,
   onToggleRightPanel,
@@ -136,9 +139,14 @@ export const ToolRail = memo(function ToolRail({
         <RailButton
           testId="region-tool-btn"
           active={pickingRegion}
+          disabled={regionDisabled && !pickingRegion}
           label="New Regional Map"
           hotkey="R"
-          description="Frame part of the world and make a detailed map of it"
+          description={
+            regionDisabled && !pickingRegion
+              ? `Run simulation first (${shortcutLabel("world.simulate")})`
+              : "Frame part of the world and make a detailed map of it"
+          }
           onClick={onToggleRegionTool}
         >
           <Scan className="h-4 w-4" />
@@ -212,30 +220,34 @@ export function RailButton({
     ? "bg-hover text-ink ring-1 ring-line-strong"
     : "bg-brass-soft text-brass ring-1 ring-brass-line";
 
+  const button = (
+    <button
+      type="button"
+      data-testid={testId}
+      aria-label={label}
+      aria-pressed={active}
+      disabled={disabled}
+      onClick={onClick}
+      className={`relative flex h-8 w-8 items-center justify-center rounded-sm transition ${
+        active
+          ? activeStyle
+          : "text-ink-muted hover:bg-hover hover:text-ink"
+      } disabled:cursor-not-allowed disabled:opacity-35`}
+    >
+      {active && !subtleActive && (
+        <span
+          aria-hidden="true"
+          className="absolute top-1.5 bottom-1.5 -left-1.5 w-[2px] rounded-r-xs bg-brass"
+        />
+      )}
+      {children}
+    </button>
+  );
+
   return (
     <Tooltip.Root>
       <Tooltip.Trigger asChild>
-        <button
-          type="button"
-          data-testid={testId}
-          aria-label={label}
-          aria-pressed={active}
-          disabled={disabled}
-          onClick={onClick}
-          className={`relative flex h-8 w-8 items-center justify-center rounded-sm transition ${
-            active
-              ? activeStyle
-              : "text-ink-muted hover:bg-hover hover:text-ink"
-          } disabled:cursor-not-allowed disabled:opacity-35`}
-        >
-          {active && !subtleActive && (
-            <span
-              aria-hidden="true"
-              className="absolute top-1.5 bottom-1.5 -left-1.5 w-[2px] rounded-r-xs bg-brass"
-            />
-          )}
-          {children}
-        </button>
+        {disabled ? <span className="inline-flex cursor-not-allowed">{button}</span> : button}
       </Tooltip.Trigger>
       <Tooltip.Portal>
         <Tooltip.Content

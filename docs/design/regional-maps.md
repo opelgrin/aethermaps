@@ -40,14 +40,21 @@ Regional rasters stay row-major with north at the top and west on the left, but 
 
 ### Cell size
 
-Cell size follows from the longest side, with at most `2000` cells per side:
+Cell size follows from a **working-cell budget** (the visible frame plus its hidden border), so build time and memory stay predictable across frame shapes and sizes instead of jumping sharply on small resizes or under-using elongated maps.
 
-| Longest side | Cell |
-|---|---|
-| up to `200 km` | `100 m` |
-| up to `400 km` | `200 m` |
-| up to `1000 km` | `500 m` |
-| up to `2000 km` | `1 km` |
+The user picks a **Detail** tier (`Standard` by default), anchored to the app's world-grid tiers and a typical viewport:
+
+| Detail | Working-cell budget | Typical visible cells | Anchor |
+|---|---|---|---|
+| `Draft` | `1M` | `~0.5M` | Matches the default `1024×512` world grid for fast iteration |
+| `Standard` (default) | `4M` | `~2M` | Matches the `2048×1024` detailed world grid and a `1080p` viewport (`~38 MB` finished RAM, `~10 MB` saved terrain uncompressed at `19 B` / `5 B` per cell) |
+| `Detailed` | `16M` | `~8M` | Matches the `4096×2048` power-user world grid |
+
+The engine picks the smallest cell size (at least `100 m`) that keeps:
+- total working cells (frame plus `1.5` world cells of hidden border on each side, capped at `600` cells) within the selected budget, and
+- each visible side within `4096` cells (matching baseline WebGL2 `MAX_TEXTURE_SIZE`).
+
+It then rounds up to a clean step (`10 m` below `200 m`, `25 m` below `500 m`, `50 m` below `1 km`, `100 m` from `1 km`), so resizing never causes sudden multi-factor jumps.
 
 ## Generation
 
@@ -91,8 +98,8 @@ Overlapping regions should agree on main rivers and coasts, because those do not
 
 ## Using it
 
-1. **Select.** A **New Regional Map** tool (`R`) lets the user drag a frame on the 2D map or the globe, then move it or resize it by its corners and sides. A click places a frame of `400 × 300 km`. The frame is drawn in its true shape on the ground, with a readout such as `820 × 610 km · 500 m cells`.
-2. **Set up.** The right panel holds the name, size, ruggedness, and variation (seed). If the simulation is missing or outdated, it offers to run it first. The variation starts at random, so that two maps of one place differ.
+1. **Select.** A **New Regional Map** tool (`R`) lets the user drag a frame on the 2D map or the globe, then move it or resize it by its corners and sides. A click places a frame of `400 × 300 km`. The frame is drawn in its true shape on the ground, with a readout such as `820 × 610 km · 350 m cells`.
+2. **Set up.** The right panel holds the name, size, detail (`Draft`, `Standard`, `Detailed`), ruggedness, and variation (seed), and shows the resulting cell dimensions and cell size. The tool is unavailable until a simulation has run; if the simulation is outdated, creation is disabled with a note pointing to the top bar's Simulate button. The variation starts at random, so that two maps of one place differ.
 3. **Create.** Generation runs in the background with progress and can be cancelled.
 4. **View.** The region takes the place of the world map ([below](#region-view)). A `World › Region name` breadcrumb leads back.
 5. **Manage.** Saved regions appear as outlines on the world map and in a list, where they can be opened, renamed, updated, and deleted.

@@ -1,11 +1,12 @@
 import { useId, useState, type ReactNode } from "react";
-import { ArrowRight, LoaderCircle, Map as MapIcon, Play, X } from "lucide-react";
+import { ArrowRight, LoaderCircle, Map as MapIcon, X } from "lucide-react";
 
 import { REGION_BOUNDS, type RegionFrame } from "../../bridge";
 import type { RegionMode } from "../../hooks/useRegionMode";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
-import { DEFAULT_REGION } from "../../lib/engine.generated";
-import { regionCellM } from "../../lib/regions";
+import { DEFAULT_REGION, REGION_DETAIL_TIERS } from "../../lib/engine.generated";
+import { regionCellM, regionCells } from "../../lib/regions";
+import { shortcutLabel } from "../../lib/shortcuts";
 import { formatCellSize, formatFrameSize, kmToMi, type UnitSystem } from "../../lib/units";
 import { SeedField } from "../new-world/SeedField";
 import { ProgressBar } from "../ui/ProgressBar";
@@ -111,43 +112,34 @@ interface SimulationState {
   has: boolean;
   stale: boolean;
   running: boolean;
-  /** Whether something else keeps the simulation from starting. */
+  /** Whether something else keeps the map from being made. */
   blocked: boolean;
-  onRun: () => void;
 }
 
-/** Starts the map, or the simulation it needs first. */
+/** Starts the map, or explains why the world must be simulated first. */
 function CreateButton({ mode, simulation }: { mode: RegionMode; simulation: SimulationState }) {
-  if (simulation.has && !simulation.stale) {
-    return (
+  const ready = simulation.has && !simulation.stale;
+  const note = simulation.running
+    ? "Wait for the simulation to finish before making the map."
+    : simulation.has
+      ? `The world has changed since its last simulation. Run Simulate (${shortcutLabel("world.simulate")}) in the top bar first.`
+      : `A regional map takes its climate and rivers from the world. Run Simulate (${shortcutLabel("world.simulate")}) in the top bar first.`;
+  return (
+    <div className="flex flex-col gap-2">
+      {!ready && (
+        <p data-testid="region-needs-simulation" className="leading-relaxed text-ink-muted">
+          {note}
+        </p>
+      )}
       <button
         type="button"
         data-testid="region-create"
-        disabled={!mode.canCreate || simulation.running || simulation.blocked}
+        disabled={!ready || !mode.canCreate || simulation.running || simulation.blocked}
         onClick={() => void mode.create()}
         className={PRIMARY_BUTTON}
       >
         <MapIcon className="h-3.5 w-3.5 text-brass" />
         Create map
-      </button>
-    );
-  }
-  return (
-    <div data-testid="region-needs-simulation" className="flex flex-col gap-2">
-      <p className="leading-relaxed text-ink-muted">
-        {simulation.has
-          ? "The world has changed since its last simulation. Run it again, so that the map gets the climate and rivers of the world as it is now."
-          : "A regional map takes its climate and rivers from the world. Run the simulation first."}
-      </p>
-      <button
-        type="button"
-        data-testid="region-simulate"
-        disabled={simulation.running || simulation.blocked}
-        onClick={simulation.onRun}
-        className={PRIMARY_BUTTON}
-      >
-        <Play className="h-3 w-3 fill-brass text-brass" />
-        {simulation.running ? "Simulating…" : "Run simulation"}
       </button>
     </div>
   );
@@ -165,8 +157,10 @@ function FrameSettings({
 }) {
   const nameId = useId();
   const units = useUnitSystem();
-  const { draft, changeDraft, setFrame } = mode;
+  const { draft, changeDraft, setFrame, editHeight } = mode;
   const locked = mode.build !== null;
+  const cellM = regionCellM(frame, draft.detail, editHeight);
+  const [cols, rows] = regionCells(frame, cellM);
   return (
     <>
       <div>
@@ -190,30 +184,62 @@ function FrameSettings({
           <SideField side="width_km" label="Width" frame={frame} disabled={locked} onChange={setFrame} />
           <SideField side="height_km" label="Height" frame={frame} disabled={locked} onChange={setFrame} />
         </div>
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-ink-muted">
-          <span title="Larger maps have larger cells">
-            Cells of {formatCellSize(regionCellM(frame), units)}
-          </span>
-          <span className="flex gap-3">
-            <button
-              type="button"
-              data-testid="region-zoom-to-frame"
-              onClick={() => onShowFrame(frame)}
-              className="font-medium text-brass hover:underline"
-            >
-              Zoom to frame
-            </button>
-            <button
-              type="button"
-              data-testid="region-draw-again"
-              disabled={locked}
-              onClick={() => setFrame(null)}
-              className="font-medium text-brass hover:underline disabled:opacity-50"
-            >
-              Draw again
-            </button>
-          </span>
+        <div className="mt-1.5 flex items-center justify-end gap-3 text-[11px]">
+          <button
+            type="button"
+            data-testid="region-zoom-to-frame"
+            onClick={() => onShowFrame(frame)}
+            className="font-medium text-brass hover:underline"
+          >
+            Zoom to frame
+          </button>
+          <button
+            type="button"
+            data-testid="region-draw-again"
+            disabled={locked}
+            onClick={() => setFrame(null)}
+            className="font-medium text-brass hover:underline disabled:opacity-50"
+          >
+            Draw again
+          </button>
         </div>
+      </div>
+      <div>
+        <span className="mb-1 block text-[11px] text-ink-muted">Detail</span>
+        <div
+          role="radiogroup"
+          aria-label="Region detail"
+          className="grid grid-cols-3 gap-0.5 rounded-sm border border-line-strong bg-sunken p-0.5"
+        >
+          {REGION_DETAIL_TIERS.map((tier) => {
+            const active = draft.detail === tier.id;
+            return (
+              <button
+                key={tier.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                data-testid={`region-detail-${tier.id}`}
+                disabled={locked}
+                onClick={() => changeDraft({ detail: tier.id })}
+                className={`rounded-xs px-1.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                  active
+                    ? "bg-panel-raised text-ink shadow-xs"
+                    : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                {tier.label}
+              </button>
+            );
+          })}
+        </div>
+        <p
+          data-testid="region-grid-summary"
+          title="Cell size is chosen to fit the frame and its hidden border inside the detail budget"
+          className="mt-1 font-mono text-[11px] text-ink-muted tabular-nums"
+        >
+          {cols} × {rows} · {formatCellSize(cellM, units)} cells
+        </p>
       </div>
       <StudioSlider
         label="Ruggedness"

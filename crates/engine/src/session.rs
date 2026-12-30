@@ -565,9 +565,16 @@ mod tests {
                 .expect("simulation")
         };
         simulate();
+        let spec = region_spec(20.0);
+        let world_cell_m = crate::grid::EARTH_RADIUS_M * std::f64::consts::PI / 16.0;
+        let expected_cell_m = spec.frame.cell_m_for(spec.settings.detail, world_cell_m);
         let meta = create().expect("region").region.expect("open region");
         assert_eq!(meta.spec.name, "Test Region");
-        assert_eq!((meta.width, meta.height), (1_600, 1_200));
+        assert!((meta.cell_m - expected_cell_m).abs() < f64::EPSILON);
+        assert_eq!(
+            (meta.width, meta.height),
+            spec.frame.cells_for(expected_cell_m)
+        );
 
         let heights = || {
             session

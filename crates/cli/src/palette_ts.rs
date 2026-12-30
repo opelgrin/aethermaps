@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use aether_engine::regional::{Cover, MAX_REGION_CELLS, REGION_CELL_SIZES_M};
+use aether_engine::regional::{
+    BORDER_WORLD_CELLS, Cover, MAX_REGION_CELLS, MIN_REGION_CELL_M, RegionDetail, WIDEST_BORDER,
+};
 use aether_engine::tectonics::{
     Archetype, BoundaryKind, BoundarySetting, ContinentGeology, PlateEdit, Province, TectonicParams,
 };
@@ -272,11 +274,26 @@ fn push_regions(out: &mut String) {
     );
     let _ = writeln!(
         out,
-        "\n/** Cell sizes of regional maps (`m`); a map uses the first that keeps it within `MAX_REGION_CELLS` a side. */\n\
-         export const REGION_CELL_SIZES_M = {REGION_CELL_SIZES_M:?} as const;\n\
-         export const MAX_REGION_CELLS = {MAX_REGION_CELLS};\n\n\
+        "\n/** Working-cell budget rules for regional maps (visible frame plus hidden border). */\n\
+         export const MAX_REGION_CELLS = {MAX_REGION_CELLS};\n\
+         export const MIN_REGION_CELL_M = {MIN_REGION_CELL_M};\n\
+         export const REGION_BORDER_WORLD_CELLS = {BORDER_WORLD_CELLS};\n\
+         export const REGION_WIDEST_BORDER = {WIDEST_BORDER};\n\
+         export const REGION_DETAIL_TIERS = ["
+    );
+    for detail in RegionDetail::ALL {
+        let _ = writeln!(
+            out,
+            "  {{ id: \"{}\", label: \"{}\", maxWorkingCells: {} }},",
+            detail.as_str(),
+            detail.display_name(),
+            detail.max_working_cells()
+        );
+    }
+    out.push_str(
+        "] as const;\n\n\
          /** Ids of what covers a cell of a regional map. */\n\
-         export const REGION_COVER = {{"
+         export const REGION_COVER = {\n",
     );
     for (name, cover) in [
         ("land", Cover::Land),

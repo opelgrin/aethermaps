@@ -372,9 +372,16 @@ export const REGION_LIMITS = {
   ruggedness: { min: 0.25, max: 2.5 },
 } as const;
 
-/** Cell sizes of regional maps (`m`); a map uses the first that keeps it within `MAX_REGION_CELLS` a side. */
-export const REGION_CELL_SIZES_M = [100.0, 200.0, 500.0, 1000.0] as const;
-export const MAX_REGION_CELLS = 2000;
+/** Working-cell budget rules for regional maps (visible frame plus hidden border). */
+export const MAX_REGION_CELLS = 4096;
+export const MIN_REGION_CELL_M = 100;
+export const REGION_BORDER_WORLD_CELLS = 1.5;
+export const REGION_WIDEST_BORDER = 600;
+export const REGION_DETAIL_TIERS = [
+  { id: "draft", label: "Draft", maxWorkingCells: 1000000 },
+  { id: "standard", label: "Standard", maxWorkingCells: 4000000 },
+  { id: "detailed", label: "Detailed", maxWorkingCells: 16000000 },
+] as const;
 
 /** Ids of what covers a cell of a regional map. */
 export const REGION_COVER = {

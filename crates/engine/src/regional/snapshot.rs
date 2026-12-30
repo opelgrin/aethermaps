@@ -5,14 +5,12 @@ use crate::grid::{Grid, to_f32};
 use crate::hydrology::{HydrologyConfig, HydrologyMaps, LakeKind};
 
 use super::climate::{ClimatePatch, WorldClimate};
-use super::frame::{MapGrid, Projection, RegionFrame, dot};
+use super::frame::{
+    BORDER_WORLD_CELLS, MapGrid, Projection, RegionDetail, RegionFrame, WIDEST_BORDER, dot,
+};
 use super::patch::PatchLayout;
 use super::trunks::{MainRiver, main_rivers};
 
-/// Hidden land around the frame, in world cells. It keeps edge effects out of the finished map.
-const BORDER_WORLD_CELLS: f64 = 1.5;
-/// Widest border in cells of the finished map, which limits the work in coarse worlds.
-const WIDEST_BORDER: usize = 600;
 /// Largest cells of the first level, relative to a world cell.
 const COARSEST_CELL: f64 = 0.6;
 /// World cells kept around the working area, for smooth sampling and bends.
@@ -27,6 +25,8 @@ const SPREAD_ROUNDS: u32 = 3;
 pub(super) struct Levels {
     /// Working area on the finest cells.
     pub(super) finest: MapGrid,
+    /// Columns and rows of the visible frame.
+    pub(super) frame_cells: (usize, usize),
     /// Number of times the coarsest grid is doubled.
     pub(super) doublings: u32,
     /// Columns and rows of hidden land west and north of the frame.
@@ -34,8 +34,8 @@ pub(super) struct Levels {
 }
 
 impl Levels {
-    fn new(frame: &RegionFrame, world_cell_m: f64) -> Self {
-        let cell_m = frame.cell_m();
+    fn new(frame: &RegionFrame, detail: RegionDetail, world_cell_m: f64) -> Self {
+        let cell_m = frame.cell_m_for(detail, world_cell_m);
         let mut doublings = 0;
         while cell_m * f64::from(2_u32 << doublings) <= COARSEST_CELL * world_cell_m {
             doublings += 1;
@@ -44,10 +44,12 @@ impl Levels {
         let block = 2_usize << doublings;
         let border =
             super::frame::cell_count(BORDER_WORLD_CELLS * world_cell_m / cell_m).min(WIDEST_BORDER);
-        let (w, h) = frame.cells();
+        let frame_cells = frame.cells_for(cell_m);
+        let (w, h) = frame_cells;
         let [work_w, work_h] = [w, h].map(|n| (n + 2 * border).next_multiple_of(block));
         Self {
             finest: MapGrid::centered(work_w, work_h, cell_m),
+            frame_cells,
             doublings,
             border: ((work_w - w) / 2, (work_h - h) / 2),
         }
@@ -96,10 +98,11 @@ pub struct RegionSnapshot {
 }
 
 impl RegionSnapshot {
-    /// Copies what `frame` needs. `elevation_m` is relative to sea level; `hydrology` and `climate`
-    /// belong to it.
+    /// Copies what `frame` needs at `detail`. `elevation_m` is relative to sea level; `hydrology`
+    /// and `climate` belong to it.
     pub fn take(
         frame: RegionFrame,
+        detail: RegionDetail,
         elevation_m: &Grid<f32>,
         hydrology: &HydrologyMaps,
         climate: &WorldClimate<'_>,
@@ -122,7 +125,7 @@ impl RegionSnapshot {
             }
         }
         let projection = Projection::new(frame.center_lat_deg, frame.center_lon_deg);
-        let levels = Levels::new(&frame, elevation_m.dy_m());
+        let levels = Levels::new(&frame, detail, elevation_m.dy_m());
         let layout = patch_under(&frame, projection, &levels, (w, h));
         let patch_elevation_m = layout.copy(elevation_m);
         let mut rivers = main_rivers(elevation_m, hydrology)?;

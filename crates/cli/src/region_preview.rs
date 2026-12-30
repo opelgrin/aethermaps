@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aether_engine::regional::{
-    OverlapCheck, Region, RegionChecks, RegionFrame, RegionSettings, RegionSnapshot, WorldClimate,
-    generate_region,
+    OverlapCheck, Region, RegionChecks, RegionDetail, RegionFrame, RegionSettings, RegionSnapshot,
+    WorldClimate, generate_region,
 };
 use aether_engine::tectonics::{TectonicParams, generate_tectonic_world};
 use aether_engine::world_build::NoopWorldBuildObserver;
@@ -44,6 +44,9 @@ pub(crate) struct RegionPreviewArgs {
     /// Height of the added relief (1 = usual).
     #[arg(long, default_value_t = 1.0)]
     ruggedness: f32,
+    /// Working-cell budget that determines the cell size.
+    #[arg(long, value_enum, default_value_t = PreviewDetail::Standard)]
+    detail: PreviewDetail,
     /// Edit grid width of the world.
     #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
     edit_width: usize,
@@ -63,6 +66,23 @@ pub(crate) struct RegionPreviewArgs {
     /// Maps are judged by eye on these. On Earth, they are places that people know.
     #[arg(long, conflicts_with = "frames")]
     gallery: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PreviewDetail {
+    Draft,
+    Standard,
+    Detailed,
+}
+
+impl From<PreviewDetail> for RegionDetail {
+    fn from(value: PreviewDetail) -> Self {
+        match value {
+            PreviewDetail::Draft => Self::Draft,
+            PreviewDetail::Standard => Self::Standard,
+            PreviewDetail::Detailed => Self::Detailed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -172,20 +192,24 @@ fn preview(
     frame: RegionFrame,
     source: &Source,
 ) -> Result<RegionReport> {
+    let detail = args.detail.into();
     let settings = RegionSettings {
         variation: args.variation,
         ruggedness: args.ruggedness,
+        detail,
     };
     let start = Instant::now();
-    let snapshot = source.snapshot(frame)?;
+    let snapshot = source.snapshot(frame, detail)?;
     let region = generate_region(&snapshot, settings, |_| Ok(()))?;
     let build_ms = start.elapsed().as_secs_f64() * 1.0e3;
     let checks = region.check(&snapshot);
     let biome_difference = source.biome_difference(&region);
     let summary = format!(
-        "{:.0} x {:.0} KM | {:.0} M CELLS | {:.1} S | HEIGHT OFF BY {:.0} M (P95 {:.0}) OVER {} CELLS | LAND {:.1}% (WORLD {:.1}%), {:.2}% MISPLACED | DISCHARGE OFF BY {:.1}% (P95 {:.1}%) AT {} POINTS | BIOMES DIFFER ON {:.1}%",
+        "{:.0} x {:.0} KM | {} x {} ({:.0} M CELLS) | {:.1} S | HEIGHT OFF BY {:.0} M (P95 {:.0}) OVER {} CELLS | LAND {:.1}% (WORLD {:.1}%), {:.2}% MISPLACED | DISCHARGE OFF BY {:.1}% (P95 {:.1}%) AT {} POINTS | BIOMES DIFFER ON {:.1}%",
         frame.width_km,
         frame.height_km,
+        region.elevation_m.width(),
+        region.elevation_m.height(),
         region.cell_m,
         build_ms * 1.0e-3,
         checks.elevation_error_p50_m,
@@ -252,7 +276,7 @@ impl Source {
         })
     }
 
-    fn snapshot(&self, frame: RegionFrame) -> Result<RegionSnapshot> {
+    fn snapshot(&self, frame: RegionFrame, detail: RegionDetail) -> Result<RegionSnapshot> {
         let climate = WorldClimate {
             climate: &self.run.climate,
             surface_elevation_m: self.run.climate_elev_m(),
@@ -261,6 +285,7 @@ impl Source {
         let (elevation_m, hydrology) = (&self.run.edit, &self.run.hydro);
         Ok(RegionSnapshot::take(
             frame,
+            detail,
             elevation_m,
             hydrology,
             &climate,
@@ -317,7 +342,7 @@ fn check_overlap(
         variation: settings.variation + 1,
         ..settings
     };
-    let snapshot = source.snapshot(frame)?;
+    let snapshot = source.snapshot(frame, other_settings.detail)?;
     let other = generate_region(&snapshot, other_settings, |_| Ok(()))?;
     let overlap = region.check_overlap(&other, RIVER_M3PS, REACH_M);
     println!(

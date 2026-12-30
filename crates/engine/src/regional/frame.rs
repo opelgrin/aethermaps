@@ -8,16 +8,68 @@ use crate::noise::SphericalNoise;
 
 pub(super) type Vec3 = [f64; 3];
 
-/// Most cells along one side of a region.
-pub const MAX_REGION_CELLS: usize = 2_000;
-/// Cell sizes of regions (`m`), finest first.
-pub const REGION_CELL_SIZES_M: [f64; 4] = [100.0, 200.0, 500.0, 1_000.0];
+/// Most visible cells along one side of a region, matching baseline WebGL2 `MAX_TEXTURE_SIZE`.
+pub const MAX_REGION_CELLS: usize = 4_096;
+/// Smallest cell size of a region (`m`).
+pub const MIN_REGION_CELL_M: f64 = 100.0;
+/// Hidden land around the frame, in world cells. It keeps edge effects out of the finished map.
+pub const BORDER_WORLD_CELLS: f64 = 1.5;
+/// Widest border in cells of the finished map, which limits the work in coarse worlds.
+pub const WIDEST_BORDER: usize = 600;
 /// Shortest side of a region (`km`).
 pub const MIN_REGION_KM: f32 = 20.0;
-/// Longest side of a region (`km`): [`MAX_REGION_CELLS`] of the largest cells.
+/// Longest side of a region (`km`).
 pub const MAX_REGION_KM: f32 = 2_000.0;
 /// Width and height of a region that the user did not size (`km`).
 pub const DEFAULT_REGION_KM: (f32, f32) = (400.0, 300.0);
+
+/// Working-cell budget that determines a region's cell size (visible frame plus hidden border).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionDetail {
+    /// `1M` working cells (`~0.5M` visible on a typical frame), for quick iteration.
+    Draft,
+    /// `4M` working cells (`~2M` visible), matching the detailed world grid and a 1080p viewport.
+    #[default]
+    Standard,
+    /// `16M` working cells (`~8M` visible), matching the power-user world grid.
+    Detailed,
+}
+
+impl RegionDetail {
+    /// All tiers, fastest first.
+    pub const ALL: [Self; 3] = [Self::Draft, Self::Standard, Self::Detailed];
+
+    /// Stable identifier used in JSON and the CLI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Standard => "standard",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    /// Label shown to the user.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Draft => "Draft",
+            Self::Standard => "Standard",
+            Self::Detailed => "Detailed",
+        }
+    }
+
+    /// Maximum cells in the working grid (visible frame plus hidden border).
+    #[must_use]
+    pub const fn max_working_cells(self) -> usize {
+        match self {
+            Self::Draft => 1_000_000,
+            Self::Standard => 4_000_000,
+            Self::Detailed => 16_000_000,
+        }
+    }
+}
 
 /// Rectangle on the ground, with north up at its centre.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -54,22 +106,62 @@ impl RegionFrame {
         Ok(())
     }
 
-    /// Cell size (`m`): the finest that keeps the longest side within [`MAX_REGION_CELLS`].
+    /// Cell size (`m`) that fits the working grid (frame plus hidden border) inside `detail`'s
+    /// budget and keeps each visible side within [`MAX_REGION_CELLS`].
     #[must_use]
-    pub fn cell_m(&self) -> f64 {
-        let longest_m = self.width_km.max(self.height_km) * 1.0e3;
-        REGION_CELL_SIZES_M
-            .into_iter()
-            .find(|cell_m| longest_m <= cell_m * MAX_REGION_CELLS as f64)
-            .unwrap_or(REGION_CELL_SIZES_M[3])
+    pub fn cell_m_for(&self, detail: RegionDetail, world_cell_m: f64) -> f64 {
+        let width_m = self.width_km * 1.0e3;
+        let height_m = self.height_km * 1.0e3;
+        let min_for_side = width_m.max(height_m) / MAX_REGION_CELLS as f64;
+        let min_for_budget = cell_m_for_budget(
+            width_m,
+            height_m,
+            world_cell_m.max(0.0),
+            detail.max_working_cells() as f64,
+        );
+        snap_cell_m(MIN_REGION_CELL_M.max(min_for_side).max(min_for_budget))
     }
 
-    /// Number of columns and rows, both even.
+    /// Number of visible columns and rows at `cell_m`, both even.
     #[must_use]
-    pub fn cells(&self) -> (usize, usize) {
-        let count = |km: f64| 2 * cell_count(0.5 * km * 1.0e3 / self.cell_m());
+    pub fn cells_for(&self, cell_m: f64) -> (usize, usize) {
+        let count = |km: f64| 2 * cell_count(0.5 * km * 1.0e3 / cell_m);
         (count(self.width_km), count(self.height_km))
     }
+}
+
+/// Smallest cell size (`m`) whose working grid (frame plus hidden border) fits in `budget`.
+fn cell_m_for_budget(width_m: f64, height_m: f64, world_cell_m: f64, budget: f64) -> f64 {
+    let border_m = BORDER_WORLD_CELLS * world_cell_m;
+    let widest_border = WIDEST_BORDER as f64;
+    let from_world_border =
+        ((width_m + 2.0 * border_m) * (height_m + 2.0 * border_m) / budget).sqrt();
+    if border_m <= widest_border * from_world_border {
+        return from_world_border;
+    }
+    // When the border hits its cell cap, solve `(W*u + 2b)(H*u + 2b) = budget` for `u = 1/cell_m`.
+    let k = 2.0 * widest_border;
+    if budget <= k * k {
+        return border_m / widest_border;
+    }
+    let area = width_m * height_m;
+    let disc = (k * (width_m - height_m)).powi(2) + 4.0 * area * budget;
+    let inv_cell_m = (-k * (width_m + height_m) + disc.sqrt()) / (2.0 * area);
+    1.0 / inv_cell_m
+}
+
+/// Rounds a cell size (`m`) up to a clean human-readable step without big jumps.
+fn snap_cell_m(raw_m: f64) -> f64 {
+    let step = if raw_m < 200.0 {
+        10.0
+    } else if raw_m < 500.0 {
+        25.0
+    } else if raw_m < 1_000.0 {
+        50.0
+    } else {
+        100.0
+    };
+    (raw_m / step).ceil() * step
 }
 
 /// Rounds a positive number of cells to at least one.
@@ -258,27 +350,61 @@ mod tests {
     }
 
     #[test]
-    fn cell_size_follows_the_longest_side() {
+    fn cell_size_fits_working_budget_and_side_cap() {
+        let world_cell_m = EARTH_RADIUS_M * std::f64::consts::PI / 512.0;
         let frame = |width_km, height_km| RegionFrame {
             center_lat_deg: 0.0,
             center_lon_deg: 0.0,
             width_km,
             height_km,
         };
-        for (km, cell_m) in [
-            (150.0, 100.0),
-            (200.0, 100.0),
-            (201.0, 200.0),
-            (1_000.0, 500.0),
-            (2_000.0, 1_000.0),
-        ] {
-            assert!((frame(km, 40.0).cell_m() - cell_m).abs() < f64::EPSILON);
-            let (w, h) = frame(40.0, km).cells();
-            assert!(w <= MAX_REGION_CELLS && h <= MAX_REGION_CELLS);
+        let working_cells = |f: RegionFrame, cell_m: f64| {
+            let (w, h) = f.cells_for(cell_m);
+            let border = cell_count(BORDER_WORLD_CELLS * world_cell_m / cell_m).min(WIDEST_BORDER);
+            (w + 2 * border) * (h + 2 * border)
+        };
+        for detail in RegionDetail::ALL {
+            for (w_km, h_km) in [
+                (20.0, 20.0),
+                (200.0, 200.0),
+                (400.0, 300.0),
+                (401.0, 401.0),
+                (2_000.0, 200.0),
+                (2_000.0, 2_000.0),
+            ] {
+                let f = frame(w_km, h_km);
+                let cell_m = f.cell_m_for(detail, world_cell_m);
+                assert!(cell_m >= MIN_REGION_CELL_M);
+                let (w, h) = f.cells_for(cell_m);
+                assert!(w <= MAX_REGION_CELLS && h <= MAX_REGION_CELLS);
+                assert!(
+                    working_cells(f, cell_m) <= detail.max_working_cells() + 100_000,
+                    "{detail:?} {w_km}x{h_km}: {cell_m}m -> {} working cells",
+                    working_cells(f, cell_m)
+                );
+            }
         }
-        let largest = frame(f64::from(MAX_REGION_KM), 100.0);
-        assert!(largest.validate().is_ok());
-        assert_eq!(largest.cells().0, MAX_REGION_CELLS);
+        // Elongated frame gets finer cells than a square of the same longest side.
+        let strip = frame(2_000.0, 200.0);
+        let square = frame(2_000.0, 2_000.0);
+        assert!(
+            strip.cell_m_for(RegionDetail::Standard, world_cell_m)
+                < square.cell_m_for(RegionDetail::Standard, world_cell_m)
+        );
+        // No cliff jump between 400 and 401 km.
+        let c400 = frame(400.0, 400.0).cell_m_for(RegionDetail::Standard, world_cell_m);
+        let c401 = frame(401.0, 401.0).cell_m_for(RegionDetail::Standard, world_cell_m);
+        assert!(c401 / c400 < 1.2, "{c400} -> {c401}");
+        // Higher detail tiers never produce coarser cells.
+        let f = frame(400.0, 300.0);
+        assert!(
+            f.cell_m_for(RegionDetail::Draft, world_cell_m)
+                > f.cell_m_for(RegionDetail::Standard, world_cell_m)
+        );
+        assert!(
+            f.cell_m_for(RegionDetail::Standard, world_cell_m)
+                > f.cell_m_for(RegionDetail::Detailed, world_cell_m)
+        );
         assert!(frame(2_001.0, 100.0).validate().is_err());
         assert!(frame(f64::NAN, 100.0).validate().is_err());
     }

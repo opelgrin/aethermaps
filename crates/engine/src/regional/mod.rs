@@ -23,8 +23,8 @@ mod water;
 pub use checks::{OverlapCheck, RegionChecks, RiverCheck};
 pub use climate::WorldClimate;
 pub use frame::{
-    DEFAULT_REGION_KM, MAX_REGION_CELLS, MAX_REGION_KM, MIN_REGION_KM, Projection,
-    REGION_CELL_SIZES_M, RegionFrame,
+    BORDER_WORLD_CELLS, DEFAULT_REGION_KM, MAX_REGION_CELLS, MAX_REGION_KM, MIN_REGION_CELL_M,
+    MIN_REGION_KM, Projection, RegionDetail, RegionFrame, WIDEST_BORDER,
 };
 pub use rivers::RiverLine;
 pub use snapshot::RegionSnapshot;
@@ -79,7 +79,7 @@ pub fn generate_region(
     let wetness = riverside::wetness(&surface, &flow);
     riverside::add_marshes(world, settings.variation, &mut surface, &wetness);
 
-    let (w, h) = world.frame.cells();
+    let (w, h) = world.levels.frame_cells;
     let (west, north) = world.levels.border;
     let index = |x: usize, y: usize| (y + north) * surface.grid.w + x + west;
     let climates: Vec<_> = (0..w * h)

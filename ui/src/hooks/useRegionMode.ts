@@ -1,9 +1,10 @@
 import { useCallback, useMemo, useState } from "react";
 
-import type { EngineBridge, RegionFrame, RegionMeta, RegionProgress } from "../bridge";
+import type { EngineBridge, RegionDetail, RegionFrame, RegionMeta, RegionProgress } from "../bridge";
 import type { RegionCanvasView } from "../components/regions/RegionFrames";
 import { parseSeed, randomSeed } from "../components/new-world/seed";
 import { DEFAULT_REGION } from "../lib/engine.generated";
+import { regionCellM } from "../lib/regions";
 import type { WorldSession } from "./useWorldSession";
 
 type RegionPhase = "off" | "pick" | "view";
@@ -15,6 +16,8 @@ export interface RegionDraft {
   ruggedness: number;
   /** Text of the seed field. */
   variation: string;
+  /** Working-cell budget that determines the cell size. */
+  detail: RegionDetail;
 }
 
 interface UseRegionModeArgs {
@@ -26,7 +29,12 @@ interface UseRegionModeArgs {
 }
 
 function newDraft(): RegionDraft {
-  return { name: "", ruggedness: DEFAULT_REGION.ruggedness, variation: String(randomSeed()) };
+  return {
+    name: "",
+    ruggedness: DEFAULT_REGION.ruggedness,
+    variation: String(randomSeed()),
+    detail: "standard",
+  };
 }
 
 /** Name for the map after one called `last`, counting on from names given by the app. */
@@ -101,11 +109,13 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
 
   const variation = parseSeed(draft.variation);
   const canCreate = frame !== null && variation !== null && !building;
+  const editHeight = session.meta?.edit_height ?? 512;
+  const cellM = frame ? regionCellM(frame, draft.detail, editHeight) : null;
   const create = useCallback(async () => {
     if (!frame || variation === null) return;
-    const { name, ruggedness } = draft;
+    const { name, ruggedness, detail } = draft;
     setBuild({ fraction: 0 });
-    const spec = { ...frame, name: name.trim() || defaultName, ruggedness, variation };
+    const spec = { ...frame, name: name.trim() || defaultName, ruggedness, variation, detail };
     const created = await handleCreateRegion(spec, setBuild);
     setBuild(null);
     if (created) open();
@@ -128,8 +138,8 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   }, [building, frame, leave, picking, viewed]);
 
   const canvasView = useMemo<RegionCanvasView | null>(
-    () => (picking ? { frame, existing, onChange: building ? null : setFrame } : null),
-    [building, existing, frame, picking],
+    () => (picking ? { frame, cellM, existing, onChange: building ? null : setFrame } : null),
+    [building, cellM, existing, frame, picking],
   );
 
   return {
@@ -139,6 +149,8 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     existing,
     frame,
     setFrame,
+    cellM,
+    editHeight,
     draft,
     changeDraft,
     defaultName,

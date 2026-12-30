@@ -2,7 +2,7 @@ import { memo } from "react";
 
 import type { RegionFrame } from "../../bridge";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
-import { frameOutline, regionCellM, surroundsPole } from "../../lib/regions";
+import { frameOutline, surroundsPole } from "../../lib/regions";
 import { formatCellSize, formatFrameSize } from "../../lib/units";
 import { pathOnScreen, surfacePath, type MapView, type ScreenPoint } from "../../webgl/mapView";
 import { placedGrips } from "./frameDrag";
@@ -11,6 +11,8 @@ import { placedGrips } from "./frameDrag";
 export interface RegionCanvasView {
   /** Frame of the region to be made. */
   frame: RegionFrame | null;
+  /** Cell size (`m`) chosen for `frame` under the current detail budget. */
+  cellM: number | null;
   /** The region that was made last. */
   existing: (RegionFrame & { name: string }) | null;
   /** Takes the frame while the user draws or drags it; `null` while it must not change. */
@@ -72,7 +74,7 @@ function FrameLabel({ view, frame, children }: { view: MapView; frame: RegionFra
 /** Outlines of regions on the world map; the map itself handles the pointer. */
 export const RegionFrames = memo(function RegionFrames({
   view,
-  regions: { frame, existing, onChange },
+  regions: { frame, cellM, existing, onChange },
 }: {
   view: MapView;
   regions: RegionCanvasView;
@@ -120,10 +122,12 @@ export const RegionFrames = memo(function RegionFrames({
           <span data-testid="region-size">
             {formatFrameSize(frame.width_km, frame.height_km, units)}
           </span>
-          <span className="text-ink-muted">
-            {" "}
-            · {formatCellSize(regionCellM(frame), units)} cells
-          </span>
+          {cellM !== null && (
+            <span className="text-ink-muted">
+              {" "}
+              · {formatCellSize(cellM, units)} cells
+            </span>
+          )}
         </FrameLabel>
       )}
     </>
