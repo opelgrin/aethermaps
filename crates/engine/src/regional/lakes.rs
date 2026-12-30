@@ -386,7 +386,10 @@ impl Surface {
     /// Fills a hollow with water, or levels the floor of a dry one.
     fn settle(&mut self, hollow: &Hollow, fate: Fate) {
         let (cover, count) = match fate {
-            Fate::Plain => return,
+            Fate::Plain => {
+                self.silted.extend(&hollow.cells);
+                return;
+            }
             Fate::Lake => {
                 for &cell in &hollow.cells {
                     self.waters.cover[cell as usize] = Cover::Lake;

@@ -4,11 +4,13 @@
 //! the region from that copy alone. The design is described in `docs/design/regional-maps.md`.
 
 mod checks;
+mod climate;
 mod discharge;
 mod frame;
 mod lakes;
 mod patch;
 mod plains;
+mod riverside;
 mod snapshot;
 mod terrain;
 #[cfg(test)]
@@ -18,11 +20,14 @@ mod warp;
 mod water;
 
 pub use checks::{OverlapCheck, RegionChecks, RiverCheck};
+pub use climate::WorldClimate;
 pub use frame::{MAX_REGION_CELLS, MIN_REGION_KM, Projection, REGION_CELL_SIZES_M, RegionFrame};
 pub use snapshot::RegionSnapshot;
 pub use terrain::RegionSettings;
 pub use trunks::MAIN_RIVER_M3PS;
 pub use water::Cover;
+
+use rayon::prelude::*;
 
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
@@ -41,6 +46,15 @@ pub struct Region {
     pub cover: Grid<u8>,
     /// River discharge (`m³/s`).
     pub discharge_m3ps: Grid<f32>,
+    /// [`KoppenClass`](crate::KoppenClass) of every cell, `0` on the sea.
+    pub koppen: Grid<u8>,
+    /// [`Biome`](crate::Biome) of every cell, `0` on the sea. Lakes have that of their shores, and
+    /// land beside rivers is greener than its rain allows.
+    pub biome: Grid<u8>,
+    /// Annual mean temperature (`°C`).
+    pub annual_temp_c: Grid<f32>,
+    /// Annual rain and snow (`mm`).
+    pub annual_precip_mm: Grid<f32>,
 }
 
 /// Builds a region. `progress` receives the finished share of the work and may stop it.
@@ -51,18 +65,38 @@ pub fn generate_region(
 ) -> Result<Region, EngineError> {
     /// Share of the work before rivers are routed for the last time.
     const TERRAIN_SHARE: f64 = 0.95;
-    let surface = terrain::build(world, settings, |share| progress(TERRAIN_SHARE * share))?;
-    let discharge = discharge::route(world, &surface);
-    progress(1.0)?;
+    let mut surface = terrain::build(world, settings, |share| progress(TERRAIN_SHARE * share))?;
+    let flow = discharge::route(world, &surface);
+    let wetness = riverside::wetness(&surface, &flow);
+    riverside::add_marshes(world, settings.variation, &mut surface, &wetness);
 
     let (w, h) = world.frame.cells();
     let (west, north) = world.levels.border;
     let index = |x: usize, y: usize| (y + north) * surface.grid.w + x + west;
+    let climates: Vec<_> = (0..w * h)
+        .into_par_iter()
+        .map(|cell| {
+            let i = index(cell % w, cell / w);
+            world.climate_at(
+                &surface.sites[i],
+                to_f32(surface.height_m[i]),
+                wetness[i] > 0.0,
+            )
+        })
+        .collect();
+    progress(1.0)?;
+    let climate = |x: usize, y: usize| &climates[y * w + x];
     Ok(Region {
         frame: world.frame,
         cell_m: surface.grid.cell_m,
         elevation_m: Grid::from_par_fn(w, h, |x, y| to_f32(surface.height_m[index(x, y)]))?,
         cover: Grid::from_par_fn(w, h, |x, y| surface.waters.cover[index(x, y)] as u8)?,
-        discharge_m3ps: Grid::from_par_fn(w, h, |x, y| to_f32(discharge[index(x, y)].max(0.0)))?,
+        discharge_m3ps: Grid::from_par_fn(w, h, |x, y| {
+            to_f32(flow.discharge_m3ps[index(x, y)].max(0.0))
+        })?,
+        koppen: Grid::from_par_fn(w, h, |x, y| climate(x, y).koppen)?,
+        biome: Grid::from_par_fn(w, h, |x, y| climate(x, y).biome)?,
+        annual_temp_c: Grid::from_par_fn(w, h, |x, y| climate(x, y).temp_c)?,
+        annual_precip_mm: Grid::from_par_fn(w, h, |x, y| climate(x, y).precip_mm)?,
     })
 }

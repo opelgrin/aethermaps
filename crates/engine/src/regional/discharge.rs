@@ -66,8 +66,15 @@ pub(super) fn own_runoff(world: &RegionSnapshot, surface: &Surface) -> Vec<f64> 
         .collect()
 }
 
-/// Discharge of every cell of the working area (`m³/s`).
-pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Vec<f64> {
+/// Rivers of the working area.
+pub(super) struct Flow {
+    pub(super) network: DrainageNetwork,
+    /// Discharge of every cell (`m³/s`).
+    pub(super) discharge_m3ps: Vec<f64>,
+}
+
+/// Finds the way and discharge of all rivers.
+pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
     let mut runoff = own_runoff(world, surface);
     let heights: Vec<f32> = surface.height_m.par_iter().map(|&e| to_f32(e)).collect();
     let mut network = DrainageNetwork::new(heights.len());
@@ -84,7 +91,10 @@ pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Vec<f64> {
     for (own, inflow) in runoff.iter_mut().zip(inflow) {
         *own += inflow;
     }
-    downstream_sums(&network, runoff)
+    Flow {
+        discharge_m3ps: downstream_sums(&network, runoff),
+        network,
+    }
 }
 
 fn downstream(network: &DrainageNetwork, cell: usize) -> Option<usize> {

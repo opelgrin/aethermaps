@@ -7,15 +7,18 @@ use aether_engine::{Grid, HydrologyMaps};
 use anyhow::{Context, Result};
 use image::RgbaImage;
 
-use super::tectonics::shade;
+use super::tectonics::{light, shade};
 use super::{
     BG_COLOR, ENDORHEIC_LAKE_COLOR, FRESHWATER_LAKE_COLOR, GUTTER, HEADER_H, MARGIN, RIVER_COLOR,
     TEXT_MUTED, TEXT_PRIMARY, blend, opaque,
 };
 use crate::font::draw_text;
+use crate::palette::{apply_shade, biome_color};
 
 /// Pale salt and clay.
 const PAN_COLOR: [u8; 3] = [226, 218, 200];
+/// Reeds and open water, drawn as short dashes.
+const MARSH_COLOR: [u8; 3] = [64, 132, 150];
 /// Longest side of each map in the sheet (`px`).
 const SHEET_PX: usize = 1_000;
 /// Discharge (`m³/s`) of the smallest rivers drawn on pixels of 1 km. Rivers need a catchment many
@@ -25,18 +28,33 @@ const FAINTEST_RIVER_M3PS: f32 = 6.0;
 /// Discharge (`m³/s`) of the smallest rivers drawn in world cells.
 const FAINTEST_WORLD_RIVER_M3PS: f32 = 100.0;
 
+/// What land shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layer {
+    Elevation,
+    Biome,
+}
+
+/// World data drawn beside a region.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorldMaps<'a> {
+    pub(crate) elevation_m: &'a Grid<f32>,
+    pub(crate) hydrology: &'a HydrologyMaps,
+    pub(crate) biome: &'a Grid<u8>,
+}
+
 /// Draws a region beside its part of the world, in the same projection.
 pub(crate) fn render_region_sheet(
     title: &str,
     subtitle: &str,
-    region: &Region,
-    world: (&Grid<f32>, &HydrologyMaps),
+    (region, layer): (&Region, Layer),
+    world: WorldMaps<'_>,
     out: &Path,
 ) -> Result<()> {
     let (w, h) = (region.elevation_m.width(), region.elevation_m.height());
     let block = w.max(h).div_ceil(SHEET_PX);
-    let detail = render_region(region, block)?;
-    let overview = render_world_part(region, world, block);
+    let detail = render_region(region, layer, block)?;
+    let overview = render_world_part(region, layer, world, block);
     let (map_w, map_h) = detail.dimensions();
     let top = MARGIN + HEADER_H;
     let mut img = RgbaImage::from_pixel(
@@ -53,8 +71,8 @@ pub(crate) fn render_region_sheet(
 }
 
 /// Writes the map at one pixel per cell.
-pub(crate) fn render_region_full(region: &Region, out: &Path) -> Result<()> {
-    save(&render_region(region, 1)?, out)
+pub(crate) fn render_region_full(region: &Region, layer: Layer, out: &Path) -> Result<()> {
+    save(&render_region(region, layer, 1)?, out)
 }
 
 fn save(img: &RgbaImage, out: &Path) -> Result<()> {
@@ -69,7 +87,7 @@ fn faintest_river_m3ps(region: &Region, block: usize) -> f32 {
 }
 
 /// Shaded relief with rivers and lakes, one pixel per `block x block` cells.
-fn render_region(region: &Region, block: usize) -> Result<RgbaImage> {
+fn render_region(region: &Region, layer: Layer, block: usize) -> Result<RgbaImage> {
     let (w, h) = (
         region.elevation_m.width() / block,
         region.elevation_m.height() / block,
@@ -89,15 +107,16 @@ fn render_region(region: &Region, block: usize) -> Result<RgbaImage> {
         let at = |x: usize, y: usize| f64::from(*elevation.get(x.min(w - 1), y.min(h - 1)));
         let right = (at(x + 1, y) - at(x.saturating_sub(1), y)) / (2.0 * step_m);
         let down = (at(x, y + 1) - at(x, y.saturating_sub(1))) / (2.0 * step_m);
-        let cover = *region
-            .cover
-            .get(x * block + block / 2, y * block + block / 2);
+        let middle = (x * block + block / 2, y * block + block / 2);
+        let cover = *region.cover.get(middle.0, middle.1);
         let color = if cover == Cover::Lake as u8 {
             opaque(FRESHWATER_LAKE_COLOR)
         } else if cover == Cover::ClosedLake as u8 {
             opaque(ENDORHEIC_LAKE_COLOR)
         } else if cover == Cover::Pan as u8 {
             opaque(PAN_COLOR)
+        } else if cover == Cover::Marsh as u8 && marsh_mark(x, y) {
+            opaque(MARSH_COLOR)
         } else {
             // Slopes steepen as cells shrink, so finer maps need less exaggeration.
             let soften = (step_m / 20_000.0).powf(0.45);
@@ -107,14 +126,20 @@ fn render_region(region: &Region, block: usize) -> Result<RgbaImage> {
             } else {
                 elev_m.max(0.0)
             };
-            shade(elev_m, right * soften, down * soften)
+            let (right, down) = (right * soften, down * soften);
+            if layer == Layer::Biome && cover != Cover::Sea as u8 {
+                let biome = *region.biome.get(middle.0, middle.1);
+                apply_shade(biome_color(biome), light(elev_m, right, down))
+            } else {
+                shade(elev_m, right, down)
+            }
         };
         img.put_pixel(px(x), px(y), color);
     }
     let faintest = faintest_river_m3ps(region, block);
     for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
         let strongest = cells(x, y)
-            .filter(|&(x, y)| *region.cover.get(x, y) == Cover::Land as u8)
+            .filter(|&(x, y)| Cover::has_rivers(*region.cover.get(x, y)))
             .map(|(x, y)| *region.discharge_m3ps.get(x, y))
             .fold(0.0, f32::max);
         if strongest >= faintest {
@@ -122,6 +147,11 @@ fn render_region(region: &Region, block: usize) -> Result<RgbaImage> {
         }
     }
     Ok(img)
+}
+
+/// Whether a pixel of marsh belongs to a dash: three pixels long, in every other row, offset by row.
+const fn marsh_mark(x: usize, y: usize) -> bool {
+    y.is_multiple_of(3) && (x + 3 * (y / 3)) % 6 < 3
 }
 
 /// Rivers get wider with their discharge, relative to the faintest one shown.
@@ -144,7 +174,8 @@ fn draw_river_pixel(img: &mut RgbaImage, x: usize, y: usize, relative: f32) {
 /// World cells under the frame, with main rivers and lakes.
 fn render_world_part(
     region: &Region,
-    (elevation_m, hydrology): (&Grid<f32>, &HydrologyMaps),
+    layer: Layer,
+    world: WorldMaps<'_>,
     block: usize,
 ) -> RgbaImage {
     let (w, h) = (
@@ -154,14 +185,17 @@ fn render_world_part(
     let mut img = RgbaImage::new(px(w), px(h));
     for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
         let (lat, lon) = region.lat_lon_deg(x * block, y * block);
-        let (sx, sy) = elevation_m.nearest_cell(lat, lon);
-        let lake = *hydrology.lake_mask.get(sx, sy);
+        let (sx, sy) = world.elevation_m.nearest_cell(lat, lon);
+        let lake = *world.hydrology.lake_mask.get(sx, sy);
         let mut color = match lake {
-            0 => super::tectonics::shaded_relief(elevation_m, sx, sy),
+            0 if layer == Layer::Biome && *world.elevation_m.get(sx, sy) >= 0.0 => {
+                opaque(biome_color(*world.biome.get(sx, sy)))
+            }
+            0 => super::tectonics::shaded_relief(world.elevation_m, sx, sy),
             1 => opaque(FRESHWATER_LAKE_COLOR),
             _ => opaque(ENDORHEIC_LAKE_COLOR),
         };
-        let discharge = *hydrology.discharge_m3ps.get(sx, sy);
+        let discharge = *world.hydrology.discharge_m3ps.get(sx, sy);
         if lake == 0 && discharge >= FAINTEST_WORLD_RIVER_M3PS {
             let strength = (discharge / FAINTEST_WORLD_RIVER_M3PS)
                 .log10()

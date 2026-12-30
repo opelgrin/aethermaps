@@ -95,7 +95,7 @@ impl Region {
             cells += 1;
             let covers = (self.cover.as_slice()[i], other.cover.as_slice()[j]);
             coast += u32::from(is_sea(covers.0) != is_sea(covers.1));
-            if covers != (Cover::Land as u8, Cover::Land as u8) {
+            if !(Cover::has_rivers(covers.0) && Cover::has_rivers(covers.1)) {
                 continue;
             }
             let heights = (
@@ -225,7 +225,7 @@ impl Region {
                 let cell = gauge.cell as usize;
                 (gauge, cell % grid.w, cell / grid.w)
             })
-            .filter(|&(_, x, y)| *self.cover.get(x, y) == Cover::Land as u8)
+            .filter(|&(_, x, y)| Cover::has_rivers(*self.cover.get(x, y)))
             .map(|(gauge, x, y)| RiverCheck {
                 cell: (x, y),
                 bed_m: gauge.bed_m,

@@ -301,6 +301,11 @@ pub(super) fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> 
 
 /// Elevation color lit from the top left, given the slopes to the right and down.
 pub(super) fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
+    apply_shade(elevation_color(elev_m), light(elev_m, right, down))
+}
+
+/// Brightness of ground lit from the top left, given the slopes to the right and down.
+pub(super) fn light(elev_m: f32, right: f64, down: f64) -> f32 {
     /// Vertical exaggeration, as a brightness change per unit of slope.
     const EXAGGERATION: f64 = 22.0;
     let strength = if elev_m >= 0.0 {
@@ -313,7 +318,7 @@ pub(super) fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
         reason = "light is within 0.55..1.32"
     )]
     let light = (1.0 + (right + down) * 0.7 * strength).clamp(0.55, 1.32) as f32;
-    apply_shade(elevation_color(elev_m), light)
+    light
 }
 
 /// Renders shaded terrain of up to a dozen worlds side by side.

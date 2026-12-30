@@ -5,23 +5,23 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aether_engine::regional::{
-    OverlapCheck, Region, RegionChecks, RegionFrame, RegionSettings, RegionSnapshot,
+    OverlapCheck, Region, RegionChecks, RegionFrame, RegionSettings, RegionSnapshot, WorldClimate,
     generate_region,
 };
 use aether_engine::tectonics::{TectonicParams, generate_tectonic_world};
 use aether_engine::world_build::NoopWorldBuildObserver;
 use aether_engine::{
     CustomTerrainParams, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, Grid, HydrologyMaps,
-    PlanetParams, SimConfig, SyntheticWorldKind, WorldElevation, WorldSimOptions,
+    OrographicBudget, PlanetParams, SimConfig, SyntheticWorldKind, WorldElevation, WorldSimOptions,
     generate_procedural_world, generate_synthetic_world,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
-use crate::atlas::regional::{render_region_full, render_region_sheet};
+use crate::atlas::regional::{Layer, WorldMaps, render_region_full, render_region_sheet};
 use crate::fixtures::EarthFixtures;
-use crate::run_world;
+use crate::{WorldRun, run_world};
 
 #[derive(Debug, Args)]
 pub(crate) struct RegionPreviewArgs {
@@ -85,6 +85,8 @@ struct RegionReport {
     cell_m: f64,
     build_ms: f64,
     checks: RegionChecks,
+    /// Share of land that would have to change its biome to match the shares of the world.
+    biome_difference: f64,
     overlap: Option<OverlapCheck>,
 }
 
@@ -127,10 +129,11 @@ pub(crate) fn run(args: &RegionPreviewArgs) -> Result<()> {
         .world
         .to_possible_value()
         .map_or_else(String::new, |v| v.get_name().to_string());
+    let source = Source::new(run)?;
     let mut reports = Vec::new();
     for (name, frame) in frames {
         let name = format!("{slug}_{name}");
-        reports.push(preview(args, &name, frame, &run.edit, &run.hydro)?);
+        reports.push(preview(args, &name, frame, &source)?);
     }
     let path = args.out.join(format!("{slug}_report.json"));
     fs::write(&path, serde_json::to_string_pretty(&reports)?)
@@ -168,20 +171,20 @@ fn preview(
     args: &RegionPreviewArgs,
     name: &str,
     frame: RegionFrame,
-    elevation_m: &Grid<f32>,
-    hydrology: &HydrologyMaps,
+    source: &Source,
 ) -> Result<RegionReport> {
     let settings = RegionSettings {
         variation: args.variation,
         ruggedness: args.ruggedness,
     };
     let start = Instant::now();
-    let snapshot = RegionSnapshot::take(frame, elevation_m, hydrology)?;
+    let snapshot = source.snapshot(frame)?;
     let region = generate_region(&snapshot, settings, |_| Ok(()))?;
     let build_ms = start.elapsed().as_secs_f64() * 1.0e3;
     let checks = region.check(&snapshot);
+    let biome_difference = source.biome_difference(&region);
     let summary = format!(
-        "{:.0} x {:.0} KM | {:.0} M CELLS | {:.1} S | HEIGHT OFF BY {:.0} M (P95 {:.0}) OVER {} CELLS | LAND {:.1}% (WORLD {:.1}%), {:.2}% MISPLACED | DISCHARGE OFF BY {:.1}% (P95 {:.1}%) AT {} POINTS",
+        "{:.0} x {:.0} KM | {:.0} M CELLS | {:.1} S | HEIGHT OFF BY {:.0} M (P95 {:.0}) OVER {} CELLS | LAND {:.1}% (WORLD {:.1}%), {:.2}% MISPLACED | DISCHARGE OFF BY {:.1}% (P95 {:.1}%) AT {} POINTS | BIOMES DIFFER ON {:.1}%",
         frame.width_km,
         frame.height_km,
         region.cell_m,
@@ -195,6 +198,7 @@ fn preview(
         100.0 * checks.discharge_error_p50,
         100.0 * checks.discharge_error_p95,
         checks.rivers.len(),
+        100.0 * biome_difference,
     );
     println!(
         "{name} ({:.1}, {:.1})\n  {}",
@@ -202,18 +206,21 @@ fn preview(
         frame.center_lon_deg,
         summary.to_lowercase()
     );
-    render_region_sheet(
-        &name.to_uppercase().replace('_', " "),
-        &summary,
-        &region,
-        (elevation_m, hydrology),
-        &args.out.join(format!("{name}.png")),
-    )?;
-    if args.full {
-        render_region_full(&region, &args.out.join(format!("{name}_full.png")))?;
+    for (layer, suffix) in [(Layer::Elevation, ""), (Layer::Biome, "_biome")] {
+        render_region_sheet(
+            &name.to_uppercase().replace('_', " "),
+            &summary,
+            (&region, layer),
+            source.maps(),
+            &args.out.join(format!("{name}{suffix}.png")),
+        )?;
+        if args.full {
+            let path = args.out.join(format!("{name}{suffix}_full.png"));
+            render_region_full(&region, layer, &path)?;
+        }
     }
     let overlap = if args.overlap {
-        Some(check_overlap(&region, settings, elevation_m, hydrology)?)
+        Some(check_overlap(&region, settings, source)?)
     } else {
         None
     };
@@ -223,8 +230,69 @@ fn preview(
         cell_m: region.cell_m,
         build_ms,
         checks,
+        biome_difference,
         overlap,
     })
+}
+
+/// A finished world to take regions from.
+struct Source {
+    run: WorldRun,
+    orographic_budget: OrographicBudget,
+}
+
+impl Source {
+    fn new(run: WorldRun) -> Result<Self> {
+        let orographic_budget = run
+            .climate
+            .moisture
+            .orographic_budget(run.climate_elev_m())?;
+        Ok(Self {
+            run,
+            orographic_budget,
+        })
+    }
+
+    fn snapshot(&self, frame: RegionFrame) -> Result<RegionSnapshot> {
+        let climate = WorldClimate {
+            climate: &self.run.climate,
+            surface_elevation_m: self.run.climate_elev_m(),
+            orographic_budget: &self.orographic_budget,
+        };
+        let (elevation_m, hydrology) = (&self.run.edit, &self.run.hydro);
+        Ok(RegionSnapshot::take(
+            frame,
+            elevation_m,
+            hydrology,
+            &climate,
+        )?)
+    }
+
+    const fn maps(&self) -> WorldMaps<'_> {
+        WorldMaps {
+            elevation_m: &self.run.edit,
+            hydrology: &self.run.hydro,
+            biome: &self.run.edit_classes.biome,
+        }
+    }
+
+    /// Share of land that would have to change its biome for all of them to cover as much of the
+    /// region as they do in the world.
+    fn biome_difference(&self, region: &Region) -> f64 {
+        let mut counts = [[0.0_f64; 256]; 2];
+        for (i, &biome) in region.biome.as_slice().iter().enumerate() {
+            let w = region.biome.width();
+            let (lat, lon) = region.lat_lon_deg(i % w, i / w);
+            let (x, y) = self.run.edit.nearest_cell(lat, lon);
+            counts[0][usize::from(biome)] += 1.0;
+            counts[1][usize::from(*self.run.edit_classes.biome.get(x, y))] += 1.0;
+        }
+        let land = counts.map(|count| count[1..].iter().sum::<f64>().max(1.0));
+        (1..256)
+            .map(|b| (counts[0][b] / land[0] - counts[1][b] / land[1]).abs())
+            .sum::<f64>()
+            / 2.0
+    }
 }
 
 /// Builds a larger region with another variation, a quarter of the frame to the northeast, and
@@ -232,8 +300,7 @@ fn preview(
 fn check_overlap(
     region: &Region,
     settings: RegionSettings,
-    elevation_m: &Grid<f32>,
-    hydrology: &HydrologyMaps,
+    source: &Source,
 ) -> Result<OverlapCheck> {
     /// Smallest river that has to be the same (`m³/s`); the world view shows rivers of this size.
     const RIVER_M3PS: f32 = 600.0;
@@ -251,7 +318,7 @@ fn check_overlap(
         variation: settings.variation + 1,
         ..settings
     };
-    let snapshot = RegionSnapshot::take(frame, elevation_m, hydrology)?;
+    let snapshot = source.snapshot(frame)?;
     let other = generate_region(&snapshot, other_settings, |_| Ok(()))?;
     let overlap = region.check_overlap(&other, RIVER_M3PS, REACH_M);
     println!(

@@ -58,7 +58,7 @@ A region depends only on its settings and on a **snapshot** of the world data it
 3. **Add relief.** Repeatedly double the resolution, roughen the ground in proportion to the surrounding relief, carve valleys, and restore the averages of the world cells.
 4. **Add local lakes** and level out other hollows ([below](#local-lakes)).
 5. **Route the water.** World rivers enter at the border with their discharge. Runoff inside comes from the world, so totals match. Rivers may leave through any edge.
-6. **Apply the climate.** Rain and winds are interpolated from the world. Temperature follows the fine relief. Biomes and Köppen classes are recalculated on the fine cells.
+6. **Apply the climate** and find the biomes ([below](#climate-and-biomes)).
 
 River and erosion code gets one shared description of the grid's shape, with two kinds: the wrapping globe, and a flat map with open edges. The solvers themselves are not duplicated.
 
@@ -75,6 +75,15 @@ The world map leaves out lakes below `8,000 km²`. Regions show smaller ones, do
 - **Filled hollows become plains** that fall gently and unevenly towards their outlet, so that streams wind across them. This happens at every cell size on the way to the final one. Otherwise streams cut straight trenches across hollows.
 
 Local lakes belong to the region. They depend on its variation, do not appear on the world map, and do not change the world's climate or rivers. Main rivers still show the discharge of the world.
+
+### Climate and biomes
+
+- **Temperature** comes from the world for every month and follows the fine relief: `6.5 °C` colder per km of height.
+- **Rain** comes from the world for every month, which already includes windward and dry sides of mountain ranges. Within a world cell, high ground gets more and valley floors get less, in proportion to their height above or below the average. The average stays that of the world.
+- **Köppen classes and biomes** follow from both by the same rules as for the world, so valleys, slopes, and summits differ. Their borders are ragged like coasts, and do not show the world's cells.
+- **Rivers water dry land.** On the floodplain of a river, desert and scrub become savanna or grassland, and grassland and savanna become forest. The floodplain reaches farther beside larger rivers, up to about `8 km` for one like the Nile, and ends where the ground rises.
+- **Marshes** form in wet climates, in hollows that filled up with sediment and on low ground beside lakes and rivers. They are a kind of ground, like lakes, and keep the biome around them.
+- **The world's climate stays as it is.** Lakes and marshes of a region do not change rain, temperature, or runoff.
 
 ### Overlapping regions
 
@@ -93,7 +102,7 @@ The bookmarks menu is currently titled "Viewport Bookmarks & Regional Crops", an
 
 ## Saving and world changes
 
-A project stores each region's permanent ID, settings, snapshot, and finished terrain. Rivers, climate, and biomes are recalculated from these when the region is opened. Storing the terrain makes the file larger, but keeps an app update from altering a map that is already in use.
+A project stores each region's permanent ID, settings, snapshot, and finished terrain with its lakes and marshes. Rivers, climate, and biomes are recalculated from these when the region is opened. Storing the terrain makes the file larger, but keeps an app update from altering a map that is already in use.
 
 When the world changes, a region stays as it is. It is marked **outdated** only if the world data in its snapshot has changed. **Update** takes a new snapshot and generates the region again, keeping its name and everything placed on it.
 
@@ -155,7 +164,20 @@ Judged by eye on 26 ordinary places in 4 worlds (`--gallery`):
 
 Known limits: lakes keep away from main rivers, so none of these flows through a local lake. Some tributaries run beside a main river for a while before they join it.
 
+### Climate and biomes results
+
+Tried on the gallery of 26 places, judged by eye:
+
+- Biomes follow the relief: forest, bare rock, and ice lie above each other on mountains, and valleys reach into the highlands. No borders follow the world's cells.
+- Biomes cover nearly the same shares as in the world: the difference is at most about 5% of the land, except in the Alps (16%) and the Great Basin (13%). There, one world cell holds valleys and summits, which a region tells apart.
+- Rain by height answers the question whether `25 km` is fine enough: no finer slopes are needed.
+- The climate takes `0.1`–`0.2 s`, so it can be recalculated whenever a region is opened.
+
+Known limits:
+
+- Rain has no dry and wet sides on ridges within a world cell.
+- A small region in the middle of one biome has a single colour. The view needs relief shading to stay readable.
+
 ## Open questions
 
 - **Smallest region.** Below a few world cells, almost nothing comes from the world.
-- **Detail in rain.** Is `25 km` enough for believable biomes in narrow valleys, or does a region need finer slopes?

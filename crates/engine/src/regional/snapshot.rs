@@ -4,6 +4,7 @@ use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 use crate::hydrology::{HydrologyConfig, HydrologyMaps, LakeKind};
 
+use super::climate::{ClimatePatch, WorldClimate};
 use super::frame::{MapGrid, Projection, RegionFrame, dot};
 use super::patch::PatchLayout;
 use super::trunks::{MainRiver, main_rivers};
@@ -89,28 +90,36 @@ pub struct RegionSnapshot {
     pub(super) pet_mm: Vec<f32>,
     /// Annual evaporation of open water less rain, plus the runoff that a lake replaces (`mm`).
     pub(super) lake_loss_mm: Vec<f32>,
+    pub(super) climate: ClimatePatch,
     pub(super) lakes: Vec<Option<NearLake>>,
     pub(super) rivers: Vec<MainRiver>,
 }
 
 impl RegionSnapshot {
-    /// Copies what `frame` needs. `elevation_m` is relative to sea level and `hydrology` belongs to
-    /// it.
+    /// Copies what `frame` needs. `elevation_m` is relative to sea level; `hydrology` and `climate`
+    /// belong to it.
     pub fn take(
         frame: RegionFrame,
         elevation_m: &Grid<f32>,
         hydrology: &HydrologyMaps,
+        climate: &WorldClimate<'_>,
     ) -> Result<Self, EngineError> {
         frame.validate()?;
         let (w, h) = (elevation_m.width(), elevation_m.height());
-        if (hydrology.flow_dir.width(), hydrology.flow_dir.height()) != (w, h) {
-            return Err(EngineError::GridDimensionMismatch {
-                context: "RegionSnapshot::take",
-                expected_width: w,
-                expected_height: h,
-                actual_width: hydrology.flow_dir.width(),
-                actual_height: hydrology.flow_dir.height(),
-            });
+        let ground = climate.surface_elevation_m;
+        for (actual_width, actual_height) in [
+            (hydrology.flow_dir.width(), hydrology.flow_dir.height()),
+            (ground.width(), ground.height()),
+        ] {
+            if (actual_width, actual_height) != (w, h) {
+                return Err(EngineError::GridDimensionMismatch {
+                    context: "RegionSnapshot::take",
+                    expected_width: w,
+                    expected_height: h,
+                    actual_width,
+                    actual_height,
+                });
+            }
         }
         let projection = Projection::new(frame.center_lat_deg, frame.center_lon_deg);
         let levels = Levels::new(&frame, elevation_m.dy_m());
@@ -134,6 +143,7 @@ impl RegionSnapshot {
             lake_loss_mm: on_land(lake_loss_mm(&layout, hydrology)),
             runoff_mm: on_land(layout.copy(&hydrology.annual_runoff_mm)),
             pet_mm: on_land(layout.copy(&hydrology.annual_pet_mm)),
+            climate: ClimatePatch::take(&layout, &patch_elevation_m, climate)?,
             lakes: near_lakes(&layout, &patch_elevation_m, hydrology),
             elevation_m: patch_elevation_m,
             rivers,
@@ -225,7 +235,11 @@ fn lake_loss_mm(layout: &PatchLayout, hydrology: &HydrologyMaps) -> Vec<f32> {
 }
 
 /// Gives sea cells near land the average of their neighbours.
-fn spread_over_sea(layout: &PatchLayout, elevation_m: &[f32], field: Vec<f32>) -> Vec<f32> {
+pub(super) fn spread_over_sea(
+    layout: &PatchLayout,
+    elevation_m: &[f32],
+    field: Vec<f32>,
+) -> Vec<f32> {
     let mut known: Vec<bool> = elevation_m.iter().map(|&e| e >= 0.0).collect();
     let mut field = field;
     for _ in 0..SPREAD_ROUNDS {

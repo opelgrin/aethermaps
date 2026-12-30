@@ -30,6 +30,16 @@ pub enum Cover {
     ClosedLake = 3,
     /// Flat floor of a dried-out lake.
     Pan = 4,
+    /// Wet, level ground by a river or lake.
+    Marsh = 5,
+}
+
+impl Cover {
+    /// Whether rivers run over a cell with this number, which is neither a lake nor the sea.
+    #[must_use]
+    pub const fn has_rivers(cover: u8) -> bool {
+        cover == Self::Land as u8 || cover == Self::Marsh as u8
+    }
 }
 
 /// Water of a river that comes from outside.

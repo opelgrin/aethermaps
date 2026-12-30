@@ -95,6 +95,8 @@ pub(super) struct Surface {
     pub(super) waters: Waters,
     /// Height of the ground, or surface of lakes (`m`).
     pub(super) height_m: Vec<f64>,
+    /// Cells of hollows that filled up with sediment.
+    pub(super) silted: Vec<u32>,
 }
 
 /// Land that has to stand above the water beside it.
@@ -161,6 +163,7 @@ impl Builder<'_> {
                 .zip(bumps)
                 .map(|(e, bump)| (e + bump).max(LOWEST_LAND_M))
                 .collect(),
+            silted: Vec::new(),
         };
         self.carve(&mut surface);
         surface
@@ -339,7 +342,8 @@ impl RegionSnapshot {
         self.sample(&self.lake_loss_mm, site)
     }
 
-    fn sample(&self, field: &[f32], site: &Site) -> f64 {
+    /// Value of a field of the world at a site.
+    pub(super) fn sample(&self, field: &[f32], site: &Site) -> f64 {
         f64::from(self.layout.sample(field, site.source(), Sampling::Linear))
     }
 }
