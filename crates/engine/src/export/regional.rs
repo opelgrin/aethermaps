@@ -9,6 +9,7 @@ use std::path::Path;
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::classification::KoppenClass;
 use crate::climate::{CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, check_month};
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
@@ -259,20 +260,28 @@ fn encode_region_heightmap_pair(map: &RegionMap) -> Result<(Vec<u8>, Vec<u8>), E
     Ok((png, json))
 }
 
+/// Whether a cell shows a river of at least `faintest_m3ps`. As for [`Region::rivers`], land that
+/// stays frozen all year has none.
+fn shows_river(region: &Region, x: usize, y: usize, faintest_m3ps: f32) -> bool {
+    *region.discharge_m3ps.get(x, y) >= faintest_m3ps
+        && region.cover_at(x, y).has_rivers()
+        && !KoppenClass::is_frozen_all_year(*region.koppen.get(x, y))
+}
+
 fn region_river_mask(region: &Region) -> Vec<u8> {
     let threshold = to_f32(faintest_river_m3ps(region.cell_m));
     let min_ln = threshold.max(1e-3).ln();
+    let w = region.discharge_m3ps.width();
     region
         .discharge_m3ps
         .as_slice()
         .par_iter()
-        .zip(region.cover.as_slice())
-        .map(|(&q, &cover_id)| {
-            let has_rivers = Cover::from_id(cover_id).is_some_and(Cover::has_rivers);
-            if !has_rivers || q < threshold {
-                0
-            } else {
+        .enumerate()
+        .map(|(i, &q)| {
+            if shows_river(region, i % w, i / w, threshold) {
                 river_intensity(q, min_ln)
+            } else {
+                0
             }
         })
         .collect()
@@ -460,10 +469,7 @@ fn shade_region_cell(ctx: &RegionRenderCtx<'_>, x: usize, y: usize) -> [u8; 3] {
         };
         rgb = blend_rgb(rgb, lake_rgb, 0.72);
     }
-    if ctx.overlays.rivers
-        && cover.has_rivers()
-        && *region.discharge_m3ps.get(x, y) >= ctx.river_threshold
-    {
+    if ctx.overlays.rivers && shows_river(region, x, y, ctx.river_threshold) {
         rgb = blend_rgb(rgb, [38, 126, 198], 0.8);
     }
     if ctx.overlays.coastlines && cover != Cover::Sea && is_coast_cell(region, x, y) {
@@ -673,5 +679,32 @@ mod tests {
         assert!(b_zip.index_for_name("monthly/01/wind_u.f32.bin").is_none());
         let rivers = read_zip_json(&mut b_zip, "rivers.json");
         assert_eq!(rivers["projection"], PROJECTION_ID);
+    }
+
+    #[test]
+    fn exports_show_no_rivers_on_land_frozen_all_year() {
+        let session = test_session_with_region();
+        let mut region = session
+            .with_region(|r| Ok(r.raw_region().clone()))
+            .expect("region");
+        let render = |region: &Region, rivers: bool| {
+            let mut req = base_req(ExportFormat::PngRender);
+            req.layer = Some(LayerId::Elevation);
+            req.overlays.rivers = rivers;
+            render_region_png(region, &req, None).expect("png")
+        };
+        assert_ne!(render(&region, true), render(&region, false));
+
+        // Freeze the map down to the middle one of its river cells.
+        let before = region_river_mask(&region);
+        let rivers: Vec<usize> = (0..before.len()).filter(|&i| before[i] > 0).collect();
+        let thaw = rivers[rivers.len() / 2];
+        region.koppen.as_mut_slice()[..thaw].fill(KoppenClass::Ef.id());
+        let mask = region_river_mask(&region);
+        assert!(mask[..thaw].iter().all(|&v| v == 0), "rivers on ice");
+        assert_eq!(mask[thaw..], before[thaw..], "rivers stay where it thaws");
+
+        region.koppen.as_mut_slice().fill(KoppenClass::Ef.id());
+        assert_eq!(render(&region, true), render(&region, false));
     }
 }
