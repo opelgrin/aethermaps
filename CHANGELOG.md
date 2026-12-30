@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 ### Added
 - **Plate Editor (Beta):** Worlds built from plates have a new **Edit Plates** tool (`T`) that works on the 2D map and the 3D globe. Drag arrows to change where plates head and how fast, move and turn continents, and add, move, resize, or remove ocean plates, with a live preview. Split a plate by drawing a line across it (`S`), continent and all, and pull the halves apart to open a new sea between matching coasts, or join neighbours into one plate (`J`). Paint continents (`C`) with a wide brush: pick a kind of land (mixed, ancient shield, plains, old mountains, highland, or inland basin) and a width, then paint where the land goes, or click for a round continent. You paint about how much land there is and where, and natural coasts form while you paint. Further strokes extend a continent into any shape. Remove continents to leave open ocean. Click a boundary to read what happens there. **Build terrain** then makes new mountains, coasts, and islands from the edited plates, in a single step you can undo.
 - **Plates from Scratch (Beta):** A new **Blank Ocean** world now starts as a single plate of ocean floor. Open **Edit Plates** to split it or add plates of any size, paint continents, set everything moving, and build the terrain. Blank worlds can still be sculpted with brushes as before.
