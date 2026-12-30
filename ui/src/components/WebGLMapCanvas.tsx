@@ -10,6 +10,7 @@ import type {
 import { LAYER_SPECS, rasterAsFloat32 } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
 import { mapResolution, type RenderPreferences } from "../lib/renderQuality";
+import { useCanvasSize, useGlRenderer, useRedrawFrame } from "../hooks/useMapCanvas";
 import { useMapInteraction } from "../hooks/useMapInteraction";
 import type { ResolvedTheme } from "../lib/theme";
 import {
@@ -32,7 +33,8 @@ import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import type { LayerShaderParams } from "../webgl/luts";
 import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
-import { MapRenderer, type GpuCapabilities } from "../webgl/MapRenderer";
+import { MapRenderer } from "../webgl/MapRenderer";
+import type { GpuCapabilities } from "../webgl/SurfaceTextures";
 import { clampTextureDims } from "../webgl/textureScale";
 import { fromScreen } from "../webgl/mapView";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
@@ -206,22 +208,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const brushRingRef = useRef<BrushRingHandle | null>(null);
-  const rendererRef = useRef<MapRenderer | null>(null);
-  const canvasRectRef = useRef<DOMRect | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const nextStrokeIdRef = useRef<number>(1);
-  const frameRef = useRef<number | null>(null);
+  const { scheduleRedraw, redrawRef } = useRedrawFrame();
 
-  const [viewport, setViewport] = useState<{ width: number; height: number; dpr: number }>({
-    width: 0,
-    height: 0,
-    dpr: 1,
-  });
   const [cam2d, setCam2d] = useState<Camera2D>(DEFAULT_CAMERA_2D);
   const [cam3d, setCam3d] = useState<Camera3D>(DEFAULT_CAMERA_3D);
-  const [glError, setGlError] = useState<string | null>(null);
-  const [gpuCaps, setGpuCaps] = useState<GpuCapabilities | null>(null);
-  const [contextVersion, setContextVersion] = useState(0);
+  const { rendererRef, glError, gpuCaps, contextVersion } = useGlRenderer(canvasRef, MapRenderer);
+  const { viewport, canvasRectRef } = useCanvasSize(containerRef, canvasRef);
   const [isPanning, setIsPanning] = useState(false);
 
   const isBrushMode = activeTool !== "inspect" && !spacePanActive;
@@ -272,21 +266,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const { width: pixelWidth, height: pixelHeight, supersampling } = gpuCaps
     ? mapResolution(viewport, gpuCaps, rendering, renderingActive)
     : { width: 0, height: 0, supersampling: 1 };
-  const redrawRef = useRef<() => void>(() => {});
-
   // Plate edges follow the smooth boundary lines, whatever the preference for data layers.
   const classification = plateView ? "cartographic" : rendering.classification;
   const interactive =
     rendering.adaptive && renderingActive && classification === "cartographic";
-  // Camera events and brush patches share one frame, using the latest committed view.
-  const scheduleRedraw = useCallback(() => {
-    if (frameRef.current !== null) return;
-    frameRef.current = window.requestAnimationFrame(() => {
-      frameRef.current = null;
-      redrawRef.current();
-    });
-  }, []);
-
   const zoomStep = useCallback(
     (multiplier: number) => {
       markZoom();
@@ -348,7 +331,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       renderer.updateElevationRect(x, y, width, height, patch.elevation, elevView ?? undefined);
       scheduleRedraw();
     },
-    [editHeight, editWidth, elevView, scheduleRedraw],
+    [rendererRef, editHeight, editWidth, elevView, scheduleRedraw],
   );
 
   const captureCameraSnapshot = useCallback((): ViewportCameraSnapshot => {
@@ -426,96 +409,6 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     ],
   );
 
-  // Initialize single WebGL2 renderer + handle GPU context loss/restore cleanly
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const initRenderer = () => {
-      try {
-        rendererRef.current?.dispose();
-        // `?glReadback=1` keeps the drawing buffer readable for Playwright pixel assertions.
-        const preserveDrawingBuffer = new URLSearchParams(window.location.search).has("glReadback");
-        const renderer = new MapRenderer(canvas, { preserveDrawingBuffer });
-        rendererRef.current = renderer;
-        setGpuCaps(renderer.getGpuCapabilities());
-        setGlError(null);
-        setContextVersion((v) => v + 1);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        queueMicrotask(() => setGlError(msg));
-      }
-    };
-
-    const handleContextLost = (e: Event) => {
-      e.preventDefault();
-      rendererRef.current = null;
-      setGpuCaps(null);
-      setGlError("WebGL2 graphics context was lost — waiting for recovery…");
-    };
-
-    const handleContextRestored = () => {
-      initRenderer();
-    };
-
-    canvas.addEventListener("webglcontextlost", handleContextLost);
-    canvas.addEventListener("webglcontextrestored", handleContextRestored);
-    initRenderer();
-
-    return () => {
-      canvas.removeEventListener("webglcontextlost", handleContextLost);
-      canvas.removeEventListener("webglcontextrestored", handleContextRestored);
-      if (frameRef.current !== null) {
-        window.cancelAnimationFrame(frameRef.current);
-        frameRef.current = null;
-      }
-      rendererRef.current?.dispose();
-      rendererRef.current = null;
-    };
-  }, []);
-
-  // Track container dimensions & devicePixelRatio changes cleanly (also refreshes cached rect)
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    const updateSize = () => {
-      const rect = container.getBoundingClientRect();
-      canvasRectRef.current = canvasRef.current?.getBoundingClientRect() ?? rect;
-      const dpr = window.devicePixelRatio || 1;
-      setViewport({
-        width: Math.max(1, Math.floor(rect.width)),
-        height: Math.max(1, Math.floor(rect.height)),
-        dpr,
-      });
-    };
-
-    updateSize();
-    const observer = new ResizeObserver(updateSize);
-    observer.observe(container);
-    window.addEventListener("resize", updateSize);
-
-    let dprMedia: MediaQueryList | null = null;
-    const subscribeDpr = () => {
-      dprMedia?.removeEventListener("change", onDprChange);
-      if (typeof window.matchMedia === "function") {
-        dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
-        dprMedia.addEventListener("change", onDprChange);
-      }
-    };
-    const onDprChange = () => {
-      updateSize();
-      subscribeDpr();
-    };
-    subscribeDpr();
-
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", updateSize);
-      dprMedia?.removeEventListener("change", onDprChange);
-    };
-  }, []);
-
   // Non-passive wheel listener so preventDefault() never triggers passive-event console errors
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -556,35 +449,35 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [viewMode, markZoom]);
+  }, [canvasRectRef, viewMode, markZoom]);
 
   // Sync elevation texture to GPU
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer || !elevationBuffer || editWidth <= 0 || editHeight <= 0) return;
     renderer.setElevation(elevationBuffer, editWidth, editHeight);
-  }, [elevationBuffer, editWidth, editHeight, contextVersion]);
+  }, [rendererRef, elevationBuffer, editWidth, editHeight, contextVersion]);
 
   // Sync active data texture + LUT to GPU (passing memoized lutPreview to avoid double build)
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer || !dataBuffer || dataWidth <= 0 || dataHeight <= 0) return;
     renderer.setDataLayer(dataBuffer, dataWidth, dataHeight, lutPreview);
-  }, [dataBuffer, dataWidth, dataHeight, lutPreview, contextVersion]);
+  }, [rendererRef, dataBuffer, dataWidth, dataHeight, lutPreview, contextVersion]);
 
   // Sync lake mask texture to GPU
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     renderer.setLakeMask(lakeMaskBuffer, editWidth, editHeight);
-  }, [lakeMaskBuffer, editWidth, editHeight, contextVersion]);
+  }, [rendererRef, lakeMaskBuffer, editWidth, editHeight, contextVersion]);
 
   // Sync vector overlays to GPU VBOs
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     renderer.setRivers(rivers);
-  }, [rivers, contextVersion]);
+  }, [rendererRef, rivers, contextVersion]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -595,7 +488,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       windField?.width ?? 0,
       windField?.height ?? 0,
     );
-  }, [windField, contextVersion]);
+  }, [rendererRef, windField, contextVersion]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -606,12 +499,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       oceanCurrentField?.width ?? 0,
       oceanCurrentField?.height ?? 0,
     );
-  }, [oceanCurrentField, contextVersion]);
+  }, [rendererRef, oceanCurrentField, contextVersion]);
 
   const plateBoundaries = plateView?.boundaries ?? null;
   useEffect(() => {
     rendererRef.current?.setPlateBoundaries(plateBoundaries);
-  }, [plateBoundaries, contextVersion]);
+  }, [rendererRef, plateBoundaries, contextVersion]);
 
   // Camera changes and queued brush patches share the same backing size and theme.
   const redraw = useCallback(() => {
@@ -628,6 +521,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       interactive,
     });
   }, [
+    rendererRef,
     viewMode, theme, pixelWidth, pixelHeight, supersampling,
     classification, interactive, cam2d, cam3d, overlays,
   ]);
@@ -636,6 +530,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     redrawRef.current = redraw;
     scheduleRedraw();
   }, [
+    redrawRef,
     scheduleRedraw,
     redraw,
     elevationBuffer,
@@ -677,7 +572,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           : null;
       return { ...point, value, elevationM };
     },
-    [cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
+    [canvasRectRef, cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
   );
 
   const brushRadiusDeg = brushRadiusKm / KM_PER_DEG;

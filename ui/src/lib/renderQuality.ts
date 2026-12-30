@@ -1,4 +1,4 @@
-import type { GpuCapabilities } from "../webgl/MapRenderer";
+import type { GpuCapabilities } from "../webgl/SurfaceTextures";
 import type { ClassificationMode } from "../webgl/types";
 
 export type RenderQuality = "auto" | "performance" | "balanced" | "high";
