@@ -12,7 +12,7 @@ use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 
 use super::patch::PatchLayout;
-use super::snapshot::{RegionSnapshot, spread_over_sea};
+use super::snapshot::RegionSnapshot;
 use super::terrain::Site;
 
 /// Additional rain per metre above the average height of the surroundings (`1/m`): about 5% per
@@ -48,7 +48,7 @@ const fn watered(biome: Biome) -> Biome {
 pub(super) struct ClimatePatch {
     /// Temperature at sea level (`°C`).
     pub(super) sealevel_temp_c: Vec<Vec<f32>>,
-    /// Rain and snow (`mm/month`), continued over the sea near land.
+    /// Rain and snow (`mm/month`).
     pub(super) precip_mm: Vec<Vec<f32>>,
     lapse_rate_c_per_m: f32,
 }
@@ -56,7 +56,6 @@ pub(super) struct ClimatePatch {
 impl ClimatePatch {
     pub(super) fn take(
         layout: &PatchLayout,
-        elevation_m: &[f32],
         world: &WorldClimate<'_>,
     ) -> Result<Self, EngineError> {
         let temperature = &world.climate.temperature;
@@ -75,7 +74,7 @@ impl ClimatePatch {
             .collect();
         let precip_mm = (0..MONTHS_PER_YEAR)
             .map(|month| {
-                let rain = (0..layout.len())
+                (0..layout.len())
                     .map(|i| {
                         world.climate.moisture.sample_precip_point_mm(
                             month,
@@ -84,8 +83,7 @@ impl ClimatePatch {
                             world.orographic_budget,
                         )
                     })
-                    .collect::<Result<Vec<f32>, _>>()?;
-                Ok(spread_over_sea(layout, elevation_m, rain))
+                    .collect()
             })
             .collect::<Result<_, EngineError>>()?;
         Ok(Self {

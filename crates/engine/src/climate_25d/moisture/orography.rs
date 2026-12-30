@@ -41,7 +41,8 @@ pub(crate) struct OrographicCellGeo {
     lon_deg: f64,
     cos_lat: f64,
     dlon_per_m: f64,
-    elev_m: f64,
+    /// Height of the ground, or of the sea surface (`0`), below the air (`m`).
+    surface_m: f64,
 }
 
 /// Longitude and horizontal stencils shared by every cell of an edit-grid column.
@@ -83,7 +84,7 @@ impl OrographicRow {
         }
     }
 
-    /// Geometry of the cell where this row meets `column`.
+    /// Geometry of the cell where this row meets `column`, whose ground or sea floor is at `elev_m`.
     #[inline]
     pub(crate) fn cell(&self, column: OrographicColumn, elev_m: f64) -> OrographicCellGeo {
         OrographicCellGeo {
@@ -99,7 +100,7 @@ impl OrographicRow {
             lon_deg: column.lon_deg,
             cos_lat: self.cos_lat,
             dlon_per_m: DEG_LAT_PER_M / self.cos_lat,
-            elev_m,
+            surface_m: elev_m.max(0.0),
         }
     }
 }
@@ -140,7 +141,8 @@ impl OrographicContext {
     }
 }
 
-/// Smith–Barstad orographic precipitation (`mm/month`) of a single edit-grid cell, with
+/// Smith–Barstad orographic precipitation (`mm/month`) of a single edit-grid cell on land or at sea
+/// (air dried by a range stays dry beyond the coast, until the shadow tapers off), with
 /// windward gains kept within the synoptic supply by `budget_scale` (one month of
 /// [`OrographicBudget`](super::OrographicBudget)).
 #[inline]
@@ -153,11 +155,10 @@ pub(crate) fn sample_orographic_precip_stencil_mm(
 ) -> f32 {
     let p_syn = f64::from(fields.precip_synoptic_mm.sample_stencil(cell.sim_stencil)).max(0.0);
 
-    // Ocean cells receive pure synoptic precipitation without terrain modulation.
-    if cell.elev_m < 0.0 || p_syn <= 0.0 {
-        return to_f32(p_syn);
+    if p_syn <= 0.0 {
+        return 0.0;
     }
-    let factor = land_orographic_factor(fields, cell, ctx);
+    let factor = orographic_factor(fields, cell, ctx);
     if factor <= 1.0 {
         return to_f32(p_syn * factor);
     }
@@ -165,10 +166,10 @@ pub(crate) fn sample_orographic_precip_stencil_mm(
     to_f32(p_syn * (1.0 + gain_scale * (factor - 1.0)))
 }
 
-/// Dimensionless slope and rain-shadow factor on synoptic rain over a land cell, before balancing.
+/// Dimensionless slope and rain-shadow factor on synoptic rain over a cell, before balancing.
 #[inline]
 #[must_use]
-pub(super) fn land_orographic_factor(
+pub(super) fn orographic_factor(
     fields: &OrographicFields<'_>,
     cell: OrographicCellGeo,
     ctx: &OrographicContext,
@@ -271,7 +272,7 @@ fn sample_upwind_barrier_excess_m(
         let s_lat = (cell.lat_deg + upwind_step.1 * dist_m).clamp(-89.5, 89.5);
         let s_lon = cell.lon_deg + upwind_step.0 * dist_m;
         let h_up = f64::from(elev.sample_bilinear(s_lat, s_lon).max(0.0));
-        let excess_m = (h_up - cell.elev_m - 300.0).max(0.0) * dist_wt;
+        let excess_m = (h_up - cell.surface_m - 300.0).max(0.0) * dist_wt;
         max_upwind_excess_m = max_upwind_excess_m.max(excess_m);
     }
     max_upwind_excess_m
@@ -299,8 +300,8 @@ pub(crate) fn sample_orographic_precip_cell_mm(
 /// Downscales one month of synoptic precipitation (`mm/month`) onto `edit_effective_elev_m`
 /// using Smith & Barstad (2004) linear orographic uplift (`u · ∇h`) with advective cloud
 /// conversion/fallout smoothing and upwind barrier rain-shadow stripping. Rain moves from
-/// shadows to slopes, but the land total does not exceed that of the synoptic field (to within the
-/// budget's inland sampling on fine edit grids).
+/// shadows to slopes, but the total does not exceed that of the synoptic field (to within the
+/// budget's sampling on fine edit grids).
 pub(crate) fn downscale_orographic_precip_month_mm(
     fields: &OrographicFields<'_>,
     params: &OrographicDownscaleParams,

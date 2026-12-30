@@ -79,7 +79,7 @@ Local lakes belong to the region. They depend on its variation, do not appear on
 ### Climate and biomes
 
 - **Temperature** comes from the world for every month and follows the fine relief: `6.5 °C` colder per km of height.
-- **Rain** comes from the world for every month, which already includes windward and dry sides of mountain ranges. Within a world cell, high ground gets more and valley floors get less, in proportion to their height above or below the average. The average stays that of the world.
+- **Rain** comes from the world for every month, which already includes windward and dry sides of mountain ranges. Within a world cell, high ground gets more and valley floors get less, in proportion to their height above or below the average. The average stays that of the world. The sea takes its rain from the world in the same way, so dry sides of mountains continue over the sea beside them.
 - **Köppen classes and biomes** follow from both by the same rules as for the world, so valleys, slopes, and summits differ. Their borders are ragged like coasts, and do not show the world's cells.
 - **Rivers water dry land.** On the floodplain of a river, desert and scrub become savanna or grassland, and grassland and savanna become forest. The floodplain reaches farther beside larger rivers, up to about `8 km` for one like the Nile, and ends where the ground rises.
 - **Marshes** form in wet climates, in hollows that filled up with sediment and on low ground beside lakes and rivers. They are a kind of ground, like lakes, and keep the biome around them.

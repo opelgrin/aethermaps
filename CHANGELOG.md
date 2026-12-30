@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Rain at Coasts behind Mountains:** The dry side of a mountain range now continues over the sea and fades out there. Before, rain could jump to several times as much from the last land cell to the first sea cell.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

@@ -2,7 +2,8 @@
 //!
 //! The sim-grid moisture balance already decides how much rain a mountain region receives,
 //! including its broad slopes. The edit-grid modulation only decides where inside that region it
-//! falls, so windward gains must not exceed what the lee slopes and rain shadows give up.
+//! falls, so windward gains must not exceed what the lee slopes and rain shadows give up. Shadows over
+//! the sea count as well, so an island can have more rain than the sea around it.
 //!
 //! Only the gains are scaled back: flat land and shadows keep their own factor. Where shadows
 //! remove more than the windward side gains, the difference stays in the air as vapour; raining it
@@ -14,16 +15,18 @@ use crate::climate::{MONTHS_PER_YEAR, OrographicDownscaleParams, into_monthly};
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 
-use super::config::{OROG_BUDGET_NODE_SPACING_DEG, OROG_BUDGET_SAMPLE_SPACING_M};
+use super::config::{
+    OROG_BUDGET_NODE_SPACING_DEG, OROG_BUDGET_SAMPLE_SPACING_M, OROG_SHADOW_TAPER_END_M,
+};
 use super::orography::{
-    OrographicColumn, OrographicContext, OrographicFields, OrographicRow, land_orographic_factor,
+    OrographicColumn, OrographicContext, OrographicFields, OrographicRow, orographic_factor,
 };
 
 /// Scales (`0..=1`) applied to the windward rain gains of the edit grid so that the orographic
 /// modulation never adds rain to a region, one grid per month (`0..12`).
 ///
 /// Gains and losses are summed onto the grid nodes with the same weights that later interpolate the
-/// scale. Those weights add up to `1` in every cell, so the land gains cannot exceed the losses,
+/// scale. Those weights add up to `1` in every cell, so the gains cannot exceed the losses,
 /// while the scale stays continuous (no visible cell edges).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrographicBudget {
@@ -59,7 +62,7 @@ pub(super) fn orographic_budget_scale(
     BudgetPass::new(fields, params)?.scale(fields)
 }
 
-/// Area-weighted land rain (`mm·m²`) that the modulation adds and removes around one grid node.
+/// Area-weighted rain (`mm·m²`) that the modulation adds and removes around one grid node.
 #[derive(Clone, Copy, Default)]
 struct NodeRain {
     gained: f64,
@@ -132,7 +135,7 @@ impl BudgetPass {
         Grid::from_vec(width, self.nodes.height(), scale)
     }
 
-    /// Sums the land rain moved in edit row `y` onto the two node rows around it, returned with the
+    /// Sums the rain moved in edit row `y` onto the two node rows around it, returned with the
     /// index of each node row's first cell.
     fn sum_edit_row(
         &self,
@@ -146,13 +149,10 @@ impl BudgetPass {
         let mut sums = [(); 2].map(|()| vec![NodeRain::default(); self.nodes.width()]);
         self.blocks.for_each_sample(y, |x, cells| {
             let elev_m = f64::from(*elev.get(x, y));
-            if elev_m < 0.0 {
-                return;
-            }
             let column = self.columns[x];
             let cell = row.cell(column, elev_m);
             let synoptic = f64::from(fields.precip_synoptic_mm.sample_stencil(cell.sim_stencil));
-            let change = synoptic * (land_orographic_factor(fields, cell, &self.ctx) - 1.0);
+            let change = synoptic * (orographic_factor(fields, cell, &self.ctx) - 1.0);
             let rain = NodeRain {
                 gained: change.max(0.0),
                 lost: (-change).max(0.0),
@@ -222,16 +222,17 @@ fn widened_row_scale(row: &[NodeRain], lat_deg: f64) -> Vec<f32> {
 /// How the cells of one square block of the edit grid are sampled.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockSampling {
-    /// No land.
+    /// Open sea out of reach of any mountain.
     Skip,
-    /// The centre cell stands for the whole block.
+    /// Inland, where the centre cell stands for the whole block.
     Centre,
-    /// Every cell, since land covers only part of the surroundings.
+    /// Every cell, near coasts and at sea, where rain shadows can be narrow.
     Every,
 }
 
 /// Edit-grid cells sampled for the budget: one per [`OROG_BUDGET_SAMPLE_SPACING_M`] inland, and
-/// every cell near coasts so that small islands are neither missed nor judged by a single slope.
+/// every cell near coasts and in rain shadows at sea, so that small islands are neither missed nor
+/// judged by a single slope.
 struct SampleBlocks {
     /// Block edge length (cells).
     size: usize,
@@ -263,6 +264,7 @@ impl SampleBlocks {
             .collect();
         // Blocks cut short by the grid edge never count as full, so they are sampled in every cell.
         let is_full = |bx: usize, by: usize| land_cells[by * blocks_w + bx] == size * size;
+        let near_land = blocks_near_land(&land_cells, elev, size);
         let sampling = (0..land_cells.len())
             .map(|i| {
                 let (bx, by) = (i % blocks_w, i / blocks_w);
@@ -271,10 +273,10 @@ impl SampleBlocks {
                         .iter()
                         .all(|dx| is_full((bx + dx) % blocks_w, ny))
                 });
-                match (land_cells[i], inland) {
-                    (0, _) => BlockSampling::Skip,
-                    (_, true) => BlockSampling::Centre,
-                    (_, false) => BlockSampling::Every,
+                match (near_land[i], inland) {
+                    (false, _) => BlockSampling::Skip,
+                    (true, true) => BlockSampling::Centre,
+                    (true, false) => BlockSampling::Every,
                 }
             })
             .collect();
@@ -305,4 +307,45 @@ impl SampleBlocks {
             }
         }
     }
+}
+
+/// Which blocks of `size` cells lie on land or so near that its mountains can change their rain.
+/// `land_cells` counts the land cells of every block.
+fn blocks_near_land(land_cells: &[usize], elev: &Grid<f32>, size: usize) -> Vec<bool> {
+    let blocks_w = elev.width().div_ceil(size);
+    let blocks_h = land_cells.len() / blocks_w;
+    let block_m = size as f64 * elev.dy_m();
+    let reach = blocks_across(OROG_SHADOW_TAPER_END_M, block_m);
+    // Along rows first, then along columns, which covers a bit more than a circle.
+    let along_rows: Vec<bool> = (0..blocks_h)
+        .into_par_iter()
+        .flat_map_iter(|by| {
+            // Cells are narrowest on the side of the block that is nearer to the pole.
+            let last = ((by + 1) * size).min(elev.height()) - 1;
+            let narrowest_m = elev.dx_m(by * size).min(elev.dx_m(last)) * size as f64;
+            let reach = blocks_across(OROG_SHADOW_TAPER_END_M, narrowest_m).min(blocks_w / 2);
+            let row = &land_cells[by * blocks_w..][..blocks_w];
+            (0..blocks_w).map(move |bx| {
+                (0..=2 * reach).any(|k| row[(bx + blocks_w + k - reach) % blocks_w] > 0)
+            })
+        })
+        .collect();
+    (0..along_rows.len())
+        .map(|i| {
+            let (bx, by) = (i % blocks_w, i / blocks_w);
+            let rows = by.saturating_sub(reach)..(by + reach + 1).min(blocks_h);
+            rows.into_iter().any(|ny| along_rows[ny * blocks_w + bx])
+        })
+        .collect()
+}
+
+/// Number of blocks of `block_m` that cover `distance_m` from anywhere within a block.
+fn blocks_across(distance_m: f64, block_m: f64) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "positive ratio of physical lengths"
+    )]
+    let blocks = (distance_m / block_m).ceil() as usize;
+    blocks + 1
 }

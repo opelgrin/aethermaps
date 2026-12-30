@@ -241,6 +241,25 @@ fn climate_averages_agree_with_the_world_and_heights_are_colder() {
 }
 
 #[test]
+fn rain_does_not_jump_at_coasts() {
+    let region = region(frame(3.0, 150.0, 1_020.0), 0);
+    let (w, rain_mm) = (region.elevation_m.width(), &region.annual_precip_mm);
+    let is_sea = |x: usize, y: usize| *region.elevation_m.get(x, y) < 0.0;
+    let (mut worst, mut coast) = (1.0_f32, 0_u32);
+    for y in 0..region.elevation_m.height() {
+        for x in 1..w {
+            if is_sea(x, y) != is_sea(x - 1, y) {
+                let ratio = rain_mm.get(x, y) / rain_mm.get(x - 1, y);
+                worst = worst.max(ratio.max(1.0 / ratio));
+                coast += 1;
+            }
+        }
+    }
+    assert!(coast > 100, "only {coast} cells on coasts");
+    assert!(worst < 1.1, "rain changes by a factor of {worst}");
+}
+
+#[test]
 fn rivers_water_the_desert() {
     let mut snapshot = snapshot(frame(3.0, 179.0, 420.0));
     snapshot.pet_mm.fill(1_800.0);

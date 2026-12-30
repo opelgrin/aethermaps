@@ -143,7 +143,7 @@ impl RegionSnapshot {
             lake_loss_mm: on_land(lake_loss_mm(&layout, hydrology)),
             runoff_mm: on_land(layout.copy(&hydrology.annual_runoff_mm)),
             pet_mm: on_land(layout.copy(&hydrology.annual_pet_mm)),
-            climate: ClimatePatch::take(&layout, &patch_elevation_m, climate)?,
+            climate: ClimatePatch::take(&layout, climate)?,
             lakes: near_lakes(&layout, &patch_elevation_m, hydrology),
             elevation_m: patch_elevation_m,
             rivers,
@@ -235,11 +235,7 @@ fn lake_loss_mm(layout: &PatchLayout, hydrology: &HydrologyMaps) -> Vec<f32> {
 }
 
 /// Gives sea cells near land the average of their neighbours.
-pub(super) fn spread_over_sea(
-    layout: &PatchLayout,
-    elevation_m: &[f32],
-    field: Vec<f32>,
-) -> Vec<f32> {
+fn spread_over_sea(layout: &PatchLayout, elevation_m: &[f32], field: Vec<f32>) -> Vec<f32> {
     let mut known: Vec<bool> = elevation_m.iter().map(|&e| e >= 0.0).collect();
     let mut field = field;
     for _ in 0..SPREAD_ROUNDS {
