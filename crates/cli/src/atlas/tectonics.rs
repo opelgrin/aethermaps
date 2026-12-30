@@ -293,14 +293,14 @@ pub(crate) fn render_relief_pole_sheet(
 }
 
 /// Elevation colors of a map cell, lit from the northwest.
-fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> {
+pub(super) fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> {
     let dy_m = elev.dy_m();
     let (right, down) = central_gradient(elev, sx, sy, elev.dx_m(sy).max(0.25 * dy_m), dy_m);
     shade(*elev.get(sx, sy), right, down)
 }
 
 /// Elevation color lit from the top left, given the slopes to the right and down.
-fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
+pub(super) fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
     /// Vertical exaggeration, as a brightness change per unit of slope.
     const EXAGGERATION: f64 = 22.0;
     let strength = if elev_m >= 0.0 {

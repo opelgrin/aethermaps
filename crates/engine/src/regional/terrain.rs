@@ -1,0 +1,508 @@
+//! Relief of a region, from the shapes of the world down to small valleys.
+//!
+//! Every level doubles the resolution of the one before, adds bumps in proportion to the relief
+//! around them, and lets rivers carve valleys between them. The sea, lakes, and beds of main rivers
+//! come from the world and hold their level throughout. After every round of carving, land rises
+//! until its average over every world cell is that of the world again, as if uplift kept pace.
+
+use rayon::prelude::*;
+
+use crate::erosion::{D8Geometry, ErosionStep, GROUND_PER_MYR, Rivers};
+use crate::error::EngineError;
+use crate::grid::{EARTH_RADIUS_M, to_f32};
+use crate::noise::SphericalNoise;
+
+use super::frame::{MapGrid, Vec3};
+use super::patch::{Sampling, catmull_rom_weights, whole};
+use super::snapshot::RegionSnapshot;
+use super::trunks::mm_yr_m2_to_m3ps;
+use super::warp::{Bends, Octaves};
+use super::water::{Cover, Waters, base_heights};
+use super::{lakes, plains};
+
+/// Rounds of carving per level.
+const ROUNDS: u32 = 8;
+/// Duration of one round (`Myr`). Rivers cut in proportion to `√area / length`, which does not
+/// depend on the size of the cells, so all levels take the same time.
+const ROUND_MYR: f64 = 0.4;
+/// Spacing of new valleys in cells.
+const VALLEY_CELLS: f64 = 1.5;
+/// Height of new bumps relative to the relief around them, before noise.
+const ROUGHNESS: f64 = 0.45;
+/// Height of bumps on level ground with cells of 1 km (`m`), before noise.
+const LEVEL_GROUND_BUMPS_M: f64 = 7.0;
+/// Fewest cells of a grid in one bump.
+const MIN_CELLS_PER_BUMP: f64 = 3.0;
+/// Lowest land (`m`).
+const LOWEST_LAND_M: f64 = 0.5;
+/// Seed salt of the bumps.
+const BUMP_SALT: u64 = 0x6275_6d70;
+/// Seed salt of hard and soft rock.
+const ROCK_SALT: u64 = 0x726f_636b;
+/// Width of bodies of hard and soft rock (`km`).
+const ROCK_KM: f64 = 60.0;
+/// Runoff (`mm`) at which rock wears at its usual rate.
+pub(super) const USUAL_RUNOFF_MM: f64 = 350.0;
+/// Least and most water relative to usual runoff. Dry land was carved in wetter times.
+const RAIN_RANGE: (f64, f64) = (0.18, 4.0);
+/// Rounds of raising land to the world's averages.
+const RAISE_PASSES: u32 = 2;
+/// Share of a world cell that has to be on the grid for its average to count.
+const COVERED_SHARE: f64 = 0.9;
+
+/// Choices that change a region's relief but not its main rivers, lakes, and coasts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionSettings {
+    /// Seed of the small-scale relief.
+    pub variation: u64,
+    /// Height of the added relief, `1.0` as usual.
+    pub ruggedness: f64,
+}
+
+impl Default for RegionSettings {
+    fn default() -> Self {
+        Self {
+            variation: 0,
+            ruggedness: 1.0,
+        }
+    }
+}
+
+/// Where a cell lies in the world.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Site {
+    /// Column and row of the patch at the middle of the cell.
+    here: [f32; 2],
+    /// Column and row of the place that the bends move here.
+    source: [f32; 2],
+}
+
+impl Site {
+    pub(super) fn here(&self) -> (f64, f64) {
+        (f64::from(self.here[0]), f64::from(self.here[1]))
+    }
+
+    pub(super) fn source(&self) -> (f64, f64) {
+        (f64::from(self.source[0]), f64::from(self.source[1]))
+    }
+}
+
+/// Finished heights and waters on one grid.
+pub(super) struct Surface {
+    pub(super) grid: MapGrid,
+    pub(super) geom: D8Geometry,
+    pub(super) sites: Vec<Site>,
+    pub(super) waters: Waters,
+    /// Height of the ground, or surface of lakes (`m`).
+    pub(super) height_m: Vec<f64>,
+}
+
+/// Land that has to stand above the water beside it.
+struct Bank {
+    cell: u32,
+    lowest_m: f64,
+}
+
+/// Fixed inputs of all levels.
+struct Builder<'a> {
+    world: &'a RegionSnapshot,
+    settings: RegionSettings,
+    bends: Bends,
+    bumps: SphericalNoise,
+    rock: SphericalNoise,
+}
+
+/// Builds the terrain of a region. `level_done` receives the share of the work that is finished and
+/// may stop it.
+pub(super) fn build(
+    world: &RegionSnapshot,
+    settings: RegionSettings,
+    mut level_done: impl FnMut(f64) -> Result<(), EngineError>,
+) -> Result<Surface, EngineError> {
+    let builder = Builder {
+        world,
+        settings,
+        bends: Bends::new(world.world_cell_rad),
+        bumps: SphericalNoise::new(settings.variation.wrapping_add(BUMP_SALT)),
+        rock: SphericalNoise::new(settings.variation.wrapping_add(ROCK_SALT)),
+    };
+    let last = world.levels.doublings;
+    let mut surface = builder.level(0, None);
+    for level in 1..=last {
+        // Each level has four times as many cells as the one before.
+        level_done(0.25_f64.powi((last - level + 1).cast_signed()))?;
+        surface = builder.level(level, Some(&surface));
+    }
+    lakes::add_lakes(world, settings.variation, &mut surface);
+    plains::level_out(world, settings.variation, &mut surface);
+    level_done(1.0)?;
+    Ok(surface)
+}
+
+impl Builder<'_> {
+    fn level(&self, level: u32, coarse: Option<&Surface>) -> Surface {
+        let grid = self.world.levels.grid(level);
+        let octaves = self.bends.octaves(grid.cell_m / EARTH_RADIUS_M);
+        let sites = self.sites(&grid, octaves);
+        let base_m = base_heights(self.world, &sites);
+        let waters = Waters::new(self.world, &grid, &self.bends, &sites, &base_m);
+        let height_m = match coarse {
+            None => base_m.iter().map(|&e| f64::from(e)).collect(),
+            Some(coarse) => self.refined(&grid, coarse, octaves),
+        };
+        let bumps = self.bumps(&grid, coarse, &height_m);
+        let mut surface = Surface {
+            geom: D8Geometry::planar(grid.w, grid.h, grid.cell_m),
+            grid,
+            sites,
+            waters,
+            height_m: height_m
+                .into_par_iter()
+                .zip(bumps)
+                .map(|(e, bump)| (e + bump).max(LOWEST_LAND_M))
+                .collect(),
+        };
+        self.carve(&mut surface);
+        surface
+    }
+
+    fn point(&self, grid: &MapGrid, i: usize) -> Vec3 {
+        self.world.point(grid, i)
+    }
+
+    fn sites(&self, grid: &MapGrid, octaves: Octaves) -> Vec<Site> {
+        let place = |p: Vec3| {
+            let (lat, lon) = super::frame::lat_lon_deg(p);
+            let (x, y) = self.world.layout.frac(lat, lon);
+            [to_f32(x), to_f32(y)]
+        };
+        (0..grid.w * grid.h)
+            .into_par_iter()
+            .map(|i| {
+                let p = self.point(grid, i);
+                Site {
+                    here: place(p),
+                    source: place(self.bends.ragged_source(p, octaves)),
+                }
+            })
+            .collect()
+    }
+
+    /// Heights of the coarser level at every cell, bent by what the finer cells can show in addition.
+    fn refined(&self, grid: &MapGrid, coarse: &Surface, octaves: Octaves) -> Vec<f64> {
+        let shown = self.bends.octaves(coarse.grid.cell_m / EARTH_RADIUS_M);
+        let new = Octaves {
+            first: shown.end,
+            end: octaves.end,
+        };
+        (0..grid.w * grid.h)
+            .into_par_iter()
+            .map(|i| {
+                let source = self.bends.source(self.point(grid, i), new);
+                let (east_m, north_m) = self.world.projection.to_map(source);
+                sample_map(
+                    &coarse.grid,
+                    &coarse.height_m,
+                    coarse.grid.frac(east_m, north_m),
+                )
+            })
+            .collect()
+    }
+
+    /// Uneven ground that guides new valleys (`m`).
+    fn bumps(&self, grid: &MapGrid, coarse: Option<&Surface>, height_m: &[f64]) -> Vec<f64> {
+        let octaves = |cell_m: f64| self.bump_octaves(cell_m);
+        let first = coarse.map_or(0, |coarse| octaves(coarse.grid.cell_m));
+        let end = octaves(grid.cell_m);
+        let (relief_grid, relief) = match coarse {
+            Some(coarse) => (coarse.grid, relief_m(&coarse.grid, &coarse.height_m)),
+            None => (*grid, relief_m(grid, height_m)),
+        };
+        let level_ground_m = LEVEL_GROUND_BUMPS_M * (grid.cell_m * 1.0e-3).sqrt();
+        (0..height_m.len())
+            .into_par_iter()
+            .map(|i| {
+                let p = self.point(grid, i);
+                let noise: f64 = (first..end)
+                    .map(|octave| {
+                        let q = p.map(|c| {
+                            c * f64::from(1_u32 << octave) / self.longest_bump_rad()
+                                + 11.7 * f64::from(octave)
+                        });
+                        self.bumps.sample_3d(q[0], q[1], q[2])
+                    })
+                    .sum();
+                let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+                let around_m = sample_map(&relief_grid, &relief, relief_grid.frac(east_m, north_m));
+                self.settings.ruggedness * noise * (ROUGHNESS * around_m.max(0.0) + level_ground_m)
+            })
+            .collect()
+    }
+
+    /// Wavelength of the first octave of bumps: two world cells.
+    fn longest_bump_rad(&self) -> f64 {
+        2.0 * self.world.world_cell_rad
+    }
+
+    /// Number of octaves of bumps that cells of `cell_m` can show.
+    fn bump_octaves(&self, cell_m: f64) -> u32 {
+        let shortest_rad = MIN_CELLS_PER_BUMP * cell_m / EARTH_RADIUS_M;
+        let mut end = 0;
+        while self.longest_bump_rad() / f64::from(1_u32 << end) >= shortest_rad {
+            end += 1;
+        }
+        end
+    }
+
+    fn carve(&self, surface: &mut Surface) {
+        let geom = D8Geometry::planar(surface.grid.w, surface.grid.h, surface.grid.cell_m);
+        let mut rivers = Rivers::new(
+            geom,
+            self.erodibility(&surface.grid),
+            VALLEY_CELLS * surface.grid.cell_m,
+            0.0,
+        );
+        rivers.set_rain(self.rain(surface));
+        rivers.set_sinks(surface.waters.sinks.clone());
+        let step = ErosionStep {
+            sea_level_m: 0.0,
+            duration_myr: ROUND_MYR,
+        };
+        let banks = surface.banks();
+        surface.hold_waters();
+        surface.raise_banks(&banks);
+        // Streams would cut straight trenches across hollows.
+        plains::level_out(self.world, self.settings.variation, surface);
+        for _ in 0..ROUNDS {
+            rivers.carve(&mut surface.height_m, &step);
+            rivers.slide(&mut surface.height_m, step.sea_level_m);
+            for _ in 0..RAISE_PASSES {
+                surface.raise_to_world(self.world);
+            }
+            surface.hold_waters();
+            surface.raise_banks(&banks);
+        }
+    }
+
+    /// How fast rivers cut every cell (`1/Myr`).
+    fn erodibility(&self, grid: &MapGrid) -> Vec<f64> {
+        /// Factor between usual rock and the hardest or softest, before noise.
+        const CONTRAST: f64 = 5.0;
+        let frequency = 1.0e3 * ROCK_KM / EARTH_RADIUS_M;
+        (0..grid.w * grid.h)
+            .into_par_iter()
+            .map(|i| {
+                let q = self.point(grid, i).map(|c| c / frequency);
+                let noise = self.rock.fbm_sphere(q, 1.0, 3, 2.1, 0.5);
+                GROUND_PER_MYR * CONTRAST.powf(2.0 * noise)
+            })
+            .collect()
+    }
+
+    /// Water of every cell relative to usual runoff, with rivers from outside.
+    fn rain(&self, surface: &Surface) -> Vec<f32> {
+        let mut rain: Vec<f32> = surface
+            .sites
+            .par_iter()
+            .map(|site| {
+                let relative = self.world.runoff_mm(site) / USUAL_RUNOFF_MM;
+                to_f32(relative.clamp(RAIN_RANGE.0, RAIN_RANGE.1))
+            })
+            .collect();
+        let usual_m3ps = USUAL_RUNOFF_MM * surface.grid.cell_m.powi(2) * mm_yr_m2_to_m3ps();
+        for inflow in &surface.waters.inflows {
+            rain[inflow.cell as usize] += to_f32(inflow.discharge_m3ps / usual_m3ps);
+        }
+        rain
+    }
+}
+
+impl RegionSnapshot {
+    /// Place on the globe at the middle of a map cell.
+    pub(super) fn point(&self, grid: &MapGrid, i: usize) -> Vec3 {
+        let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+        self.projection.to_globe(east_m, north_m)
+    }
+
+    /// Annual runoff at a site (`mm`).
+    pub(super) fn runoff_mm(&self, site: &Site) -> f64 {
+        self.sample(&self.runoff_mm, site).max(0.0)
+    }
+
+    /// Annual potential evaporation at a site (`mm`).
+    pub(super) fn pet_mm(&self, site: &Site) -> f64 {
+        self.sample(&self.pet_mm, site)
+    }
+
+    /// Water that a lake at a site loses in a year, rain subtracted (`mm`). Negative where it gains.
+    pub(super) fn lake_loss_mm(&self, site: &Site) -> f64 {
+        self.sample(&self.lake_loss_mm, site)
+    }
+
+    fn sample(&self, field: &[f32], site: &Site) -> f64 {
+        f64::from(self.layout.sample(field, site.source(), Sampling::Linear))
+    }
+}
+
+impl Surface {
+    /// Puts the sea floor, lakes, and beds of main rivers back to their level.
+    fn hold_waters(&mut self) {
+        self.height_m
+            .par_iter_mut()
+            .zip(&self.waters.level_m)
+            .for_each(|(e, &level)| {
+                if !level.is_nan() {
+                    *e = level;
+                }
+            });
+    }
+
+    /// Lifts land beside lakes and main rivers above them, so that they stay in their beds.
+    fn raise_banks(&mut self, banks: &[Bank]) {
+        for bank in banks {
+            let e = &mut self.height_m[bank.cell as usize];
+            *e = e.max(bank.lowest_m);
+        }
+    }
+
+    /// Land beside lakes and main rivers.
+    fn banks(&self) -> Vec<Bank> {
+        /// Height of banks above the water (`m`).
+        const BANK_M: f64 = 0.5;
+        let (waters, geom) = (&self.waters, &self.geom);
+        (0..self.height_m.len())
+            .into_par_iter()
+            .filter(|&i| !waters.is_fixed(i))
+            .filter_map(|i| {
+                let mut water_m = f64::NEG_INFINITY;
+                geom.for_each_neighbor(i, |n, _| {
+                    if waters.is_fixed(n) && waters.cover[n] != Cover::Sea {
+                        water_m = water_m.max(waters.level_m[n]);
+                    }
+                });
+                water_m.is_finite().then(|| Bank {
+                    cell: crate::math::cell_u32(i),
+                    lowest_m: water_m + BANK_M,
+                })
+            })
+            .collect()
+    }
+
+    /// Shifts land smoothly towards the world's average over every world cell. Cells with water in
+    /// them are left alone, because their coast fixes their height.
+    fn raise_to_world(&mut self, world: &RegionSnapshot) {
+        let missing_m = world.missing_heights(self);
+        let cover = &self.waters.cover;
+        self.height_m
+            .par_iter_mut()
+            .zip(&self.sites)
+            .enumerate()
+            .for_each(|(i, (e, site))| {
+                if cover[i] == Cover::Land {
+                    let shift = world
+                        .layout
+                        .sample(&missing_m, site.here(), Sampling::Linear);
+                    *e = (*e + f64::from(shift)).max(LOWEST_LAND_M.min(*e));
+                }
+            });
+    }
+}
+
+impl RegionSnapshot {
+    /// Average height that land in every world cell lacks (`m`), zero where a cell holds water or is
+    /// not fully on the grid.
+    fn missing_heights(&self, surface: &Surface) -> Vec<f32> {
+        let groups = self.square_cells();
+        let count = groups.last().map_or(0, |&g| g as usize + 1);
+        let (mut sum, mut cells) = (vec![0.0_f64; count], vec![0_u32; count]);
+        let mut wet = vec![false; count];
+        for (i, site) in surface.sites.iter().enumerate() {
+            let cell = self.layout.nearest(site.here());
+            let group = groups[cell] as usize;
+            cells[group] += 1;
+            sum[group] += f64::from(self.elevation_m[cell]) - surface.height_m[i];
+            wet[group] |= surface.waters.cover[i] != Cover::Land;
+        }
+        let mut area_m2 = vec![0.0_f64; count];
+        for (cell, &group) in groups.iter().enumerate() {
+            area_m2[group as usize] += self.cell_area_m2(cell);
+        }
+        let cell_m2 = surface.grid.cell_m.powi(2);
+        groups
+            .iter()
+            .map(|&group| {
+                let g = group as usize;
+                let covered = f64::from(cells[g]) * cell_m2 >= COVERED_SHARE * area_m2[g];
+                if covered && !wet[g] && cells[g] > 0 {
+                    to_f32(sum[g] / f64::from(cells[g]))
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    /// Area of a cell of the patch (`m²`).
+    pub(super) fn cell_area_m2(&self, cell: usize) -> f64 {
+        let height_m = self.world_cell_rad * EARTH_RADIUS_M;
+        height_m * height_m * self.narrowing(cell / self.layout.w)
+    }
+
+    /// Width of the cells on a row of the patch relative to their height.
+    fn narrowing(&self, y: usize) -> f64 {
+        let row = (self.layout.y0 + y) as f64 + 0.5;
+        let square = 2.0 * self.layout.world_h as f64 / self.layout.world_w as f64;
+        square * (row * self.world_cell_rad).sin()
+    }
+
+    /// Number of the square cell that each cell of the patch belongs to: near a pole, neighbours on
+    /// a row share one.
+    pub(super) fn square_cells(&self) -> Vec<u32> {
+        let mut groups = Vec::with_capacity(self.layout.len());
+        let mut next = 0;
+        for y in 0..self.layout.h {
+            let across = super::frame::cell_count(1.0 / self.narrowing(y));
+            for x in 0..self.layout.w {
+                groups.push(next + crate::math::cell_u32(x / across));
+            }
+            next += crate::math::cell_u32(self.layout.w.div_ceil(across));
+        }
+        groups
+    }
+}
+
+/// Smooth height at a fractional column and row of a map.
+pub(super) fn sample_map(grid: &MapGrid, field: &[f64], (fx, fy): (f64, f64)) -> f64 {
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (wx, wy) = (catmull_rom_weights(fx - x0), catmull_rom_weights(fy - y0));
+    let (x0, y0) = (whole(x0), whole(y0));
+    let clamped = |i: isize, n: usize| i.clamp(0, n.cast_signed() - 1).cast_unsigned();
+    (0..4)
+        .map(|j: usize| {
+            let row = clamped(y0 + j.cast_signed() - 1, grid.h) * grid.w;
+            let across: f64 = (0..4)
+                .map(|i: usize| wx[i] * field[row + clamped(x0 + i.cast_signed() - 1, grid.w)])
+                .sum();
+            wy[j] * across
+        })
+        .sum()
+}
+
+/// Difference between the highest and lowest cell around each cell (`m`); the sea is level ground.
+fn relief_m(grid: &MapGrid, height_m: &[f64]) -> Vec<f64> {
+    (0..height_m.len())
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % grid.w, i / grid.w);
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for ny in y.saturating_sub(1)..=(y + 1).min(grid.h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(grid.w - 1) {
+                    let e = height_m[ny * grid.w + nx].max(0.0);
+                    low = low.min(e);
+                    high = high.max(e);
+                }
+            }
+            high - low
+        })
+        .collect()
+}

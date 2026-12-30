@@ -21,6 +21,7 @@ pub mod noise;
 pub mod palette;
 pub mod params;
 pub mod project;
+pub mod regional;
 pub mod sculpt;
 pub mod session;
 mod solar;

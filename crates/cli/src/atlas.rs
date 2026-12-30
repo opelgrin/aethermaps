@@ -1,5 +1,6 @@
 //! 2x3 visual atlas PNG composer and side-by-side diff heatmap renderer.
 
+pub(crate) mod regional;
 pub(crate) mod tectonics;
 
 use std::path::Path;

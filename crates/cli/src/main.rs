@@ -4,6 +4,7 @@ mod fixtures;
 mod font;
 mod palette;
 mod palette_ts;
+mod region_preview;
 mod report;
 mod serve_dev;
 mod tectonics_preview;
@@ -243,6 +244,8 @@ enum Command {
     },
     /// Render plate-tectonic layouts (plates, provinces, coastlines) as contact sheets + metrics.
     TectonicsPreview(tectonics_preview::TectonicsPreviewArgs),
+    /// Generate regional maps and render them beside the world they were made from.
+    RegionPreview(region_preview::RegionPreviewArgs),
 }
 
 #[derive(Debug, Args)]
@@ -408,6 +411,7 @@ fn main() -> Result<()> {
             edit_height,
         } => run_erode_preview(&out, edit_width, edit_height),
         Command::TectonicsPreview(args) => tectonics_preview::run(&args),
+        Command::RegionPreview(args) => region_preview::run(&args),
     }
 }
 
