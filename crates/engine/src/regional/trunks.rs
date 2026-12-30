@@ -1,6 +1,6 @@
 //! The world's main rivers, which every region has to reproduce.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::d8::{D8_OFFSETS, d8_neighbor};
 use crate::erosion::local_relief;
@@ -30,15 +30,28 @@ const SMOOTHING_ROUNDS: u32 = 2;
 const NOWHERE: u32 = u32::MAX;
 
 /// What a main river runs through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(super) enum Course {
     Valley,
     Lake,
     Sea,
 }
 
+impl Course {
+    const ALL: [Self; 3] = [Self::Valley, Self::Lake, Self::Sea];
+
+    /// Number of this course in project files.
+    const fn id(self) -> u8 {
+        match self {
+            Self::Valley => 0,
+            Self::Lake => 1,
+            Self::Sea => 2,
+        }
+    }
+}
+
 /// One world cell on the way of a main river.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub(super) struct RiverPoint {
     /// Place on the smooth world, before it is bent.
     pub(super) source: Vec3,
@@ -51,11 +64,73 @@ pub(super) struct RiverPoint {
 
 /// A river from its first main cell to the sea, a lake without outlet, or a larger river. The last
 /// point is where it ends.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(super) struct MainRiver {
     pub(super) points: Vec<RiverPoint>,
     /// Whether the water stays at the last point instead of flowing on.
     pub(super) ends_inland: bool,
+}
+
+/// Bytes of a river in a project file before its points: `(u32 points, u8 ends inland)`.
+const RIVER_HEAD_BYTES: usize = 5;
+/// Bytes of a point in a project file: `(3 × f64 place, f64 bed, f64 discharge, u8 course)`.
+const RIVER_POINT_BYTES: usize = 5 * 8 + 1;
+/// Most bytes that rivers take per world cell. Each cell lies within one river at most, and may be
+/// the start of one, which then has a head and an end point on top.
+pub(super) const MAX_RIVER_BYTES_PER_WORLD_CELL: usize = RIVER_HEAD_BYTES + 2 * RIVER_POINT_BYTES;
+
+/// Encodes rivers as exact little-endian bytes.
+pub(super) fn encode_rivers(rivers: &[MainRiver]) -> Vec<u8> {
+    let points: usize = rivers.iter().map(|river| river.points.len()).sum();
+    let mut out = Vec::with_capacity(rivers.len() * RIVER_HEAD_BYTES + points * RIVER_POINT_BYTES);
+    for river in rivers {
+        out.extend_from_slice(&cell_u32(river.points.len()).to_le_bytes());
+        out.push(u8::from(river.ends_inland));
+        for point in &river.points {
+            let [x, y, z] = point.source;
+            for value in [x, y, z, point.bed_m, point.discharge_m3ps] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.push(point.course.id());
+        }
+    }
+    out
+}
+
+/// Reads what [`encode_rivers`] wrote; `None` if the bytes are damaged.
+pub(super) fn decode_rivers(mut bytes: &[u8]) -> Option<Vec<MainRiver>> {
+    let mut rivers = Vec::new();
+    while !bytes.is_empty() {
+        let (&[a, b, c, d, inland], rest) = bytes.split_first_chunk::<RIVER_HEAD_BYTES>()?;
+        let count = usize::try_from(u32::from_le_bytes([a, b, c, d])).ok()?;
+        let (points, rest) = rest.split_at_checked(count.checked_mul(RIVER_POINT_BYTES)?)?;
+        let (points, _) = points.as_chunks::<RIVER_POINT_BYTES>();
+        rivers.push(MainRiver {
+            points: points.iter().map(decode_point).collect::<Option<_>>()?,
+            ends_inland: match inland {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        });
+        bytes = rest;
+    }
+    Some(rivers)
+}
+
+fn decode_point(bytes: &[u8; RIVER_POINT_BYTES]) -> Option<RiverPoint> {
+    let (values, course) = bytes.as_chunks::<8>();
+    let mut numbers = [0.0; 5];
+    for (number, &value) in numbers.iter_mut().zip(values) {
+        *number = f64::from_le_bytes(value);
+    }
+    let [x, y, z, bed_m, discharge_m3ps] = numbers;
+    numbers.iter().all(|n| n.is_finite()).then_some(RiverPoint {
+        source: [x, y, z],
+        bed_m,
+        discharge_m3ps,
+        course: Course::ALL.into_iter().find(|c| [c.id()] == *course)?,
+    })
 }
 
 /// The world's rivers as a graph over its cells.

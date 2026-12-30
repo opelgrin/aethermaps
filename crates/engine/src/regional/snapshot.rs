@@ -10,7 +10,9 @@ use crate::hydrology::{HydrologyConfig, HydrologyMaps, LakeKind};
 use super::climate::{ClimatePatch, WorldClimate};
 use super::frame::{MapGrid, Projection, RegionDetail, RegionFrame, border_cells, dot};
 use super::patch::PatchLayout;
-use super::trunks::{MainRiver, MainRivers};
+use super::trunks::{
+    MAX_RIVER_BYTES_PER_WORLD_CELL, MainRiver, MainRivers, decode_rivers, encode_rivers,
+};
 
 /// Largest cells of the first level, relative to a world cell.
 const COARSEST_CELL: f64 = 0.6;
@@ -187,8 +189,15 @@ impl RegionSnapshot {
         self.levels.finest.w * self.levels.finest.h
     }
 
+    /// Encodes the main rivers for Zstd storage.
     #[must_use]
-    pub(crate) fn encode_header(&self) -> SnapshotHeader {
+    pub(crate) fn encode_rivers(&self) -> Vec<u8> {
+        encode_rivers(&self.rivers)
+    }
+
+    /// `river_bytes` is the length of [`Self::encode_rivers`].
+    #[must_use]
+    pub(crate) const fn encode_header(&self, river_bytes: usize) -> SnapshotHeader {
         SnapshotHeader {
             frame: self.frame,
             projection: self.projection,
@@ -196,7 +205,8 @@ impl RegionSnapshot {
             world_cell_rad: self.world_cell_rad,
             layout: self.layout,
             lapse_rate_c_per_m: self.climate.lapse_rate_c_per_m,
-            rivers: self.rivers.clone(),
+            river_bytes: Some(river_bytes),
+            rivers: Vec::new(),
         }
     }
 
@@ -227,10 +237,12 @@ impl RegionSnapshot {
         out
     }
 
-    /// Reconstructs and validates a [`RegionSnapshot`] from its archived header and raster bytes.
+    /// Reconstructs and validates a [`RegionSnapshot`] from its archived header, raster bytes, and
+    /// river bytes. `rivers` is `None` for files that keep them in the header.
     pub(crate) fn from_archive(
         header: SnapshotHeader,
         rasters: &[u8],
+        rivers: Option<&[u8]>,
     ) -> Result<Self, EngineError> {
         let expected_bytes = header.expected_raster_bytes()?;
         header.expected_working_cells()?;
@@ -240,6 +252,12 @@ impl RegionSnapshot {
                 actual: rasters.len(),
             });
         }
+        let rivers = match rivers {
+            Some(bytes) => decode_rivers(bytes).ok_or_else(|| EngineError::InvalidProject {
+                detail: "damaged region snapshot rivers".to_string(),
+            })?,
+            None => header.rivers,
+        };
         let patch_len = header.layout.len();
         let mut cursor = rasters;
         let mut take_f32s = |count: usize| -> Vec<f32> {
@@ -285,7 +303,7 @@ impl RegionSnapshot {
                 lapse_rate_c_per_m: header.lapse_rate_c_per_m,
             },
             lakes,
-            rivers: header.rivers,
+            rivers,
         })
     }
 }
@@ -299,6 +317,11 @@ pub(crate) struct SnapshotHeader {
     world_cell_rad: f64,
     layout: PatchLayout,
     lapse_rate_c_per_m: f32,
+    /// Length of `rivers.bin.zst`, if the file has one.
+    #[serde(default)]
+    river_bytes: Option<usize>,
+    /// Rivers of files without `rivers.bin.zst`. Large worlds have too many of them for JSON.
+    #[serde(default, skip_serializing)]
     rivers: Vec<MainRiver>,
 }
 
@@ -331,6 +354,21 @@ impl SnapshotHeader {
             .ok_or_else(|| EngineError::InvalidProject {
                 detail: "region snapshot raster size overflow".to_string(),
             })
+    }
+
+    /// Returns the exact byte length of `rivers.bin.zst`, or `None` if the file has none.
+    pub(crate) fn expected_river_bytes(&self) -> Result<Option<usize>, EngineError> {
+        let l = self.layout;
+        let most = l
+            .world_w
+            .saturating_mul(l.world_h)
+            .saturating_mul(MAX_RIVER_BYTES_PER_WORLD_CELL);
+        if self.river_bytes.is_some_and(|bytes| bytes > most) {
+            return Err(EngineError::InvalidProject {
+                detail: "region snapshot has more rivers than its world can hold".to_string(),
+            });
+        }
+        Ok(self.river_bytes)
     }
 
     /// Validates working-grid metadata and returns `finest.w * finest.h`.

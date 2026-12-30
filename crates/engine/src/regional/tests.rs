@@ -483,3 +483,96 @@ fn reopen_region_rejects_bad_terrain() {
         Err(EngineError::InvalidProject { .. })
     ));
 }
+
+#[test]
+fn regions_with_very_long_rivers_survive_saving() {
+    use crate::project::{decode_project_archive, encode_project_archive};
+    use crate::world_state::{RegionMeta, RegionSpec, SavedRegion, WorldState};
+
+    /// Points of all rivers near a region of a large, wet world.
+    const POINTS: usize = 40_000;
+
+    let mut snap = snapshot(frame(3.0, 179.0, 420.0));
+    let (_, terrain) =
+        build_region(&snap, RegionSettings::default(), |_| Ok(())).expect("build region");
+    (snap.layout.world_w, snap.layout.world_h) = (8_192, 4_096);
+    let points: usize = snap.rivers.iter().map(|river| river.points.len()).sum();
+    snap.rivers = vec![snap.rivers; POINTS.div_ceil(points)].concat();
+
+    let (cell_m, width, height) = snap.frame_meta();
+    let meta = RegionMeta {
+        id: "region-1".to_string(),
+        spec: RegionSpec {
+            name: "Delta".to_string(),
+            frame: snap.frame,
+            detail: RegionDetail::default(),
+            settings: RegionSettings::default(),
+        },
+        revision: 1,
+        cell_m,
+        width,
+        height,
+        outdated: false,
+    };
+    let saved = SavedRegion::from_archive(meta, snap, terrain).expect("saved region");
+    let world = WorldState::new_procedural("Wet", 32, 16, 1).expect("world");
+    let elevation = WorldElevation::new(Grid::from_par_fn(32, 16, |_, _| 1.0).expect("grid"));
+    let bytes = encode_project_archive(
+        &world.project_manifest(),
+        &elevation.expect("elevation"),
+        None,
+        std::slice::from_ref(&saved),
+    )
+    .expect("save");
+    let loaded = decode_project_archive(&bytes).expect("a saved project opens again");
+    assert_eq!(loaded.regions, [saved]);
+}
+
+#[test]
+fn snapshots_with_rivers_in_their_header_still_open() {
+    let snap = snapshot(frame(3.0, 179.0, 420.0));
+    let rivers: Vec<_> = snap
+        .rivers
+        .iter()
+        .map(|river| {
+            let points: Vec<_> = river
+                .points
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "source": p.source,
+                        "bed_m": p.bed_m,
+                        "discharge_m3ps": p.discharge_m3ps,
+                        "course": format!("{:?}", p.course),
+                    })
+                })
+                .collect();
+            serde_json::json!({ "points": points, "ends_inland": river.ends_inland })
+        })
+        .collect();
+    assert_ne!(rivers.len(), 0);
+    let mut json = serde_json::to_value(snap.encode_header(0)).expect("header");
+    let header = json.as_object_mut().expect("object");
+    header.remove("river_bytes");
+    header.insert("rivers".to_string(), rivers.into());
+    let header: SnapshotHeader = serde_json::from_value(json).expect("old header");
+    assert_eq!(header.expected_river_bytes().expect("size"), None);
+    let opened = RegionSnapshot::from_archive(header, &snap.encode_rasters(), None);
+    assert_eq!(opened.expect("snapshot"), snap);
+}
+
+#[test]
+fn damaged_rivers_are_reported() {
+    let snap = snapshot(frame(3.0, 179.0, 420.0));
+    let (rasters, rivers) = (snap.encode_rasters(), snap.encode_rivers());
+    let open = |rivers: &[u8]| {
+        RegionSnapshot::from_archive(snap.encode_header(rivers.len()), &rasters, Some(rivers))
+    };
+    assert_eq!(open(&rivers).expect("snapshot"), snap);
+    let mut not_a_number = rivers.clone();
+    not_a_number[5..13].copy_from_slice(&f64::NAN.to_le_bytes());
+    for damaged in [&rivers[..rivers.len() - 1], &not_a_number] {
+        let result = open(damaged);
+        assert!(matches!(result, Err(EngineError::InvalidProject { .. })));
+    }
+}

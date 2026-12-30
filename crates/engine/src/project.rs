@@ -7,7 +7,8 @@
 //!   heightfield (`m`, `y = 0` North `+90°`, `x = 0` West `-180°`).
 //! - `plates.json`, only for worlds with plates: their [`PlateLayout`] and whether the terrain
 //!   was changed since it was built from them. Versions that do not know this entry skip it.
-//! - `regions/index.json` and `regions/<id>/{snapshot.json,snapshot.bin.zst,elevation.f32.zst,cover.u8.zst}`,
+//! - `regions/index.json` and
+//!   `regions/<id>/{snapshot.json,snapshot.bin.zst,rivers.bin.zst,elevation.f32.zst,cover.u8.zst}`,
 //!   only for worlds with saved regional maps. Versions that do not know these entries skip them.
 //!
 //! Climate and hydrology outputs are intentionally excluded so project files stay compact
@@ -418,10 +419,12 @@ fn write_regions<W: Write + Seek>(
     write_json_entry(writer, REGIONS_INDEX_ENTRY, &metas)?;
     for region in regions {
         let prefix = format!("regions/{}", region.id());
-        let header = region.snapshot().encode_header();
+        let rivers = region.snapshot().encode_rivers();
+        let header = region.snapshot().encode_header(rivers.len());
         write_json_entry(writer, &format!("{prefix}/snapshot.json"), &header)?;
         let rasters = region.snapshot().encode_rasters();
         write_zstd_bytes_entry(writer, &format!("{prefix}/snapshot.bin.zst"), &rasters)?;
+        write_zstd_bytes_entry(writer, &format!("{prefix}/rivers.bin.zst"), &rivers)?;
         write_zstd_f32_entry(
             writer,
             &format!("{prefix}/elevation.f32.zst"),
@@ -464,7 +467,11 @@ fn read_regions<R: Read + Seek>(
                 })?;
         let rasters =
             read_zstd_bytes_entry(archive, &format!("{prefix}/snapshot.bin.zst"), raster_bytes)?;
-        let snapshot = RegionSnapshot::from_archive(header, &rasters)?;
+        let rivers = header
+            .expected_river_bytes()?
+            .map(|bytes| read_zstd_bytes_entry(archive, &format!("{prefix}/rivers.bin.zst"), bytes))
+            .transpose()?;
+        let snapshot = RegionSnapshot::from_archive(header, &rasters, rivers.as_deref())?;
         let elevation_m = read_zstd_f32_entry(
             archive,
             &format!("{prefix}/elevation.f32.zst"),
