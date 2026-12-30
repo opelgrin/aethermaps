@@ -13,14 +13,15 @@ use std::fs;
 use std::path::Path;
 
 use aether_engine::regional::{
-    BORDER_WORLD_CELLS, Cover, MAX_REGION_CELLS, MIN_REGION_CELL_M, RegionDetail, WIDEST_BORDER,
+    BORDER_WORLD_CELLS, Cover, FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, MAX_REGION_CELLS,
+    MIN_REGION_CELL_M, RegionDetail, RegionFrame, WIDEST_BORDER,
 };
 use aether_engine::tectonics::{
     Archetype, BoundaryKind, BoundarySetting, ContinentGeology, PlateEdit, Province, TectonicParams,
 };
 use aether_engine::{
-    Biome, BoundedParam, CustomTerrainParams, ErosionPreset, GlobalErosionConfig, KoppenClass,
-    PlanetParams, RegionSpec,
+    Biome, BoundedParam, CustomTerrainParams, EARTH_RADIUS_M, ErosionPreset, GlobalErosionConfig,
+    KoppenClass, PlanetParams, RegionMap, RegionSpec,
 };
 
 use aether_engine::palette::{
@@ -279,33 +280,78 @@ fn push_regions(out: &mut String) {
          export const MIN_REGION_CELL_M = {MIN_REGION_CELL_M};\n\
          export const REGION_BORDER_WORLD_CELLS = {BORDER_WORLD_CELLS};\n\
          export const REGION_WIDEST_BORDER = {WIDEST_BORDER};\n\
-         export const REGION_DETAIL_TIERS = ["
+         export const REGION_DETAIL_TIERS = {{"
     );
     for detail in RegionDetail::ALL {
         let _ = writeln!(
             out,
-            "  {{ id: \"{}\", label: \"{}\", maxWorkingCells: {} }},",
+            "  {}: {{ label: \"{}\", maxWorkingCells: {} }},",
             detail.as_str(),
             detail.display_name(),
             detail.max_working_cells()
         );
+    }
+    let _ = writeln!(
+        out,
+        "}} as const;\n\
+         export const DEFAULT_REGION_DETAIL = \"{}\";\n\n\
+         /** Discharge (`m³/s`) of the smallest rivers on pixels of 1 km, and how fast it grows with their size. */\n\
+         export const FAINTEST_RIVER_M3PS = {FAINTEST_RIVER_M3PS};\n\
+         export const FAINTEST_RIVER_POWER = {FAINTEST_RIVER_POWER};\n\n\
+         /** Layers that regional maps have; the others only make sense for the whole world. */\n\
+         export const REGION_LAYERS = [",
+        RegionDetail::default().as_str(),
+    );
+    for layer in RegionMap::LAYERS {
+        let _ = writeln!(out, "  \"{}\",", layer.as_str());
     }
     out.push_str(
         "] as const;\n\n\
          /** Ids of what covers a cell of a regional map. */\n\
          export const REGION_COVER = {\n",
     );
-    for (name, cover) in [
-        ("land", Cover::Land),
-        ("sea", Cover::Sea),
-        ("lake", Cover::Lake),
-        ("closed_lake", Cover::ClosedLake),
-        ("pan", Cover::Pan),
-        ("marsh", Cover::Marsh),
-    ] {
-        let _ = writeln!(out, "  {name}: {},", cover as u8);
+    for cover in Cover::ALL {
+        let _ = writeln!(out, "  {}: {},", cover.as_str(), cover.id());
     }
     out.push_str("} as const;\n");
+    push_region_grids(out);
+}
+
+/// Appends grids that the engine chooses for some frames. A test of the user interface, which works
+/// them out while a frame is dragged, compares its own with them.
+fn push_region_grids(out: &mut String) {
+    out.push_str(
+        "\n/** Grids that the engine chooses for some frames; `lib/regions.ts` has to agree. */\n\
+         export const REGION_GRID_SAMPLES = [\n",
+    );
+    for (width_km, height_km) in [
+        (20.0, 20.0),
+        (150.0, 90.0),
+        (400.0, 300.0),
+        (1_000.0, 800.0),
+        (2_000.0, 200.0),
+        (2_000.0, 2_000.0),
+    ] {
+        let frame = RegionFrame {
+            center_lat_deg: 0.0,
+            center_lon_deg: 0.0,
+            width_km,
+            height_km,
+        };
+        for detail in RegionDetail::ALL {
+            for edit_height in [64_u32, 512, 2_048] {
+                let world_cell_m = EARTH_RADIUS_M * std::f64::consts::PI / f64::from(edit_height);
+                let cell_m = frame.cell_m_for(detail, world_cell_m);
+                let (columns, rows) = frame.cells_for(cell_m);
+                let _ = writeln!(
+                    out,
+                    "  {{ width_km: {width_km}, height_km: {height_km}, detail: \"{}\", editHeight: {edit_height}, cellM: {cell_m}, cells: [{columns}, {rows}] }},",
+                    detail.as_str(),
+                );
+            }
+        }
+    }
+    out.push_str("] as const;\n");
 }
 
 /// Appends what the plate editor says about each boundary setting.

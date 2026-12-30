@@ -167,7 +167,7 @@ fn region_in(pet_mm: f32, runoff_mm: f32, lake_loss_mm: f32) -> Region {
 
 fn share(region: &Region, cover: Cover) -> f64 {
     let cells = region.cover.as_slice();
-    let covered: u32 = cells.iter().map(|&c| u32::from(c == cover as u8)).sum();
+    let covered: u32 = cells.iter().map(|&c| u32::from(c == cover.id())).sum();
     f64::from(covered) / cells.len() as f64
 }
 
@@ -278,7 +278,7 @@ fn rivers_water_the_desert() {
     let region = generate_region(&snapshot, RegionSettings::default(), |_| Ok(())).expect("region");
     let is = |i: usize, biome: Biome| region.biome.as_slice()[i] == biome.id();
     let land: Vec<usize> = (0..region.cover.as_slice().len())
-        .filter(|&i| region.cover.as_slice()[i] == Cover::Land as u8)
+        .filter(|&i| region.cover.as_slice()[i] == Cover::Land.id())
         .collect();
     assert!(
         land.iter()
@@ -301,7 +301,7 @@ fn all_land_drains() {
     let height = |x: usize, y: usize| *region.elevation_m.get(x, y);
     let trapped = (1..h - 1)
         .flat_map(|y| (1..w - 1).map(move |x| (x, y)))
-        .filter(|&(x, y)| Cover::has_rivers(*region.cover.get(x, y)))
+        .filter(|&(x, y)| region.cover_at(x, y).has_rivers())
         .filter(|&(x, y)| {
             (0..9).all(|k| k == 4 || height(x + k % 3 - 1, y + k / 3 - 1) > height(x, y))
         })
@@ -318,7 +318,7 @@ fn covers_match_heights() {
         .iter()
         .zip(region.elevation_m.as_slice())
     {
-        assert_eq!(cover == Cover::Sea as u8, e < 0.0, "cover {cover} at {e} m");
+        assert_eq!(cover == Cover::Sea.id(), e < 0.0, "cover {cover} at {e} m");
     }
 }
 
@@ -403,7 +403,7 @@ fn river_lines_run_downstream_and_meet() {
             let (x, y) = region.nearest_cell(lat, lon);
             let (w, h) = (region.cover.width(), region.cover.height());
             let edge = x < 2 || y < 2 || x + 2 >= w || y + 2 >= h;
-            edge || !Cover::has_rivers(*region.cover.get(x, y))
+            edge || !region.cover_at(x, y).has_rivers()
         };
         loose_ends += usize::from(!ends_well);
     }

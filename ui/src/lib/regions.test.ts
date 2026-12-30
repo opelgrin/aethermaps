@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { REGION_BOUNDS, type RegionFrame } from "../bridge";
-import { MAX_REGION_CELLS, MIN_REGION_CELL_M } from "./engine.generated";
+import { MAX_REGION_CELLS, MIN_REGION_CELL_M, REGION_GRID_SAMPLES } from "./engine.generated";
 import type { LatLon } from "./globe";
 import {
   FRAME_GRIPS,
@@ -12,6 +12,7 @@ import {
   isInFrame,
   moveFrame,
   regionCellM,
+  regionCells,
   RegionProjection,
   resizeFrame,
   surroundsPole,
@@ -150,6 +151,14 @@ describe("frames", () => {
     expect(strip).toBeLessThan(square);
     expect(2000_000 / strip).toBeLessThanOrEqual(MAX_REGION_CELLS);
   });
+
+  it.each(REGION_GRID_SAMPLES)(
+    "$width_km × $height_km km at $detail detail of a $editHeight-row world get the cells of the engine",
+    ({ detail, editHeight, cellM, cells, ...frame }) => {
+      expect(regionCellM(frame, detail, editHeight)).toBe(cellM);
+      expect(regionCells(frame, cellM)).toEqual(cells);
+    },
+  );
 
   it("give finer cells at higher detail tiers", () => {
     const frame = { width_km: 400, height_km: 300 };

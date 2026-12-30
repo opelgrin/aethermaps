@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use crate::erosion::NO_RECEIVER;
 use crate::grid::to_f32;
 
 use super::discharge::Flow;
@@ -11,11 +10,19 @@ use super::water::Cover;
 
 /// Discharge (`m³/s`) of the smallest rivers on cells of 1 km. A river needs a catchment many cells
 /// wide to be told apart from its neighbours, so the limit grows with the size of the cells.
-const FAINTEST_M3PS: f64 = 6.0;
+pub const FAINTEST_RIVER_M3PS: f64 = 6.0;
+/// Exponent of that growth.
+pub const FAINTEST_RIVER_POWER: f64 = 1.5;
 /// Rounds of smoothing, which take the steps of the grid out of the lines.
 const SMOOTHING_ROUNDS: u32 = 3;
 /// Every how many cells a line keeps a point.
 const POINT_SPACING: usize = 2;
+
+/// Discharge (`m³/s`) of the smallest rivers shown on cells or pixels of `cell_m`.
+#[must_use]
+pub fn faintest_river_m3ps(cell_m: f64) -> f64 {
+    FAINTEST_RIVER_M3PS * (cell_m * 1.0e-3).powf(FAINTEST_RIVER_POWER)
+}
 
 /// A stretch of river from its source, or from where it enters the map, to its mouth.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +44,7 @@ pub(super) struct RiverMap<'a> {
 impl RiverMap<'_> {
     /// All rivers. Where two meet, the larger one goes on and the other ends on its line.
     pub(super) fn lines(&self) -> Vec<RiverLine> {
-        let faintest = self.faintest_m3ps();
+        let faintest = faintest_river_m3ps(self.surface.grid.cell_m);
         let rivers: Vec<usize> = self
             .flow
             .network
@@ -114,22 +121,16 @@ impl RiverMap<'_> {
         RiverLine { points }
     }
 
-    fn faintest_m3ps(&self) -> f64 {
-        FAINTEST_M3PS * (self.surface.grid.cell_m * 1.0e-3).powf(1.5)
-    }
-
     fn discharge(&self, cell: usize) -> f64 {
         self.flow.discharge_m3ps[cell]
     }
 
     fn downstream(&self, cell: usize) -> Option<usize> {
-        let next = self.flow.network.receiver[cell];
-        (next != NO_RECEIVER).then_some(next as usize)
+        self.flow.network.downstream(cell)
     }
 
     fn center_m(&self, cell: usize) -> [f64; 2] {
-        let grid = &self.surface.grid;
-        let (east_m, north_m) = grid.center_m(cell % grid.w, cell / grid.w);
+        let (east_m, north_m) = self.surface.grid.center_of(cell);
         [east_m, north_m]
     }
 
@@ -139,7 +140,7 @@ impl RiverMap<'_> {
         let near = |i: usize, border: usize, n: usize| i + 1 >= border && i <= border + n;
         near(cell % w, self.border.0, self.size.0)
             && near(cell / w, self.border.1, self.size.1)
-            && Cover::has_rivers(self.surface.waters.cover[cell] as u8)
+            && self.surface.waters.cover[cell].has_rivers()
     }
 
     /// Lake whose outlet is `cell`.

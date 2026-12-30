@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aether_engine::regional::{
-    OverlapCheck, Region, RegionChecks, RegionDetail, RegionFrame, RegionSettings, RegionSnapshot,
-    WorldClimate, generate_region,
+    MAX_REGION_KM, OverlapCheck, Region, RegionChecks, RegionDetail, RegionFrame, RegionSettings,
+    RegionSnapshot, WorldClimate, generate_region,
 };
 use aether_engine::tectonics::{TectonicParams, generate_tectonic_world};
 use aether_engine::world_build::NoopWorldBuildObserver;
@@ -16,6 +16,7 @@ use aether_engine::{
     generate_procedural_world, generate_synthetic_world,
 };
 use anyhow::{Context, Result};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
@@ -45,8 +46,8 @@ pub(crate) struct RegionPreviewArgs {
     #[arg(long, default_value_t = 1.0)]
     ruggedness: f32,
     /// Working-cell budget that determines the cell size.
-    #[arg(long, value_enum, default_value_t = PreviewDetail::Standard)]
-    detail: PreviewDetail,
+    #[arg(long, value_parser = detail_parser(), default_value = RegionDetail::default().as_str())]
+    detail: RegionDetail,
     /// Edit grid width of the world.
     #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
     edit_width: usize,
@@ -68,21 +69,14 @@ pub(crate) struct RegionPreviewArgs {
     gallery: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum PreviewDetail {
-    Draft,
-    Standard,
-    Detailed,
-}
-
-impl From<PreviewDetail> for RegionDetail {
-    fn from(value: PreviewDetail) -> Self {
-        match value {
-            PreviewDetail::Draft => Self::Draft,
-            PreviewDetail::Standard => Self::Standard,
-            PreviewDetail::Detailed => Self::Detailed,
-        }
-    }
+/// Accepts the ids of [`RegionDetail`].
+fn detail_parser() -> impl TypedValueParser<Value = RegionDetail> {
+    PossibleValuesParser::new(RegionDetail::ALL.map(RegionDetail::as_str)).map(|id| {
+        RegionDetail::ALL
+            .into_iter()
+            .find(|detail| detail.as_str() == id)
+            .unwrap_or_default()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -192,14 +186,12 @@ fn preview(
     frame: RegionFrame,
     source: &Source,
 ) -> Result<RegionReport> {
-    let detail = args.detail.into();
     let settings = RegionSettings {
         variation: args.variation,
         ruggedness: args.ruggedness,
-        detail,
     };
     let start = Instant::now();
-    let snapshot = source.snapshot(frame, detail)?;
+    let snapshot = source.snapshot(frame, args.detail)?;
     let region = generate_region(&snapshot, settings, |_| Ok(()))?;
     let build_ms = start.elapsed().as_secs_f64() * 1.0e3;
     let checks = region.check(&snapshot);
@@ -243,7 +235,7 @@ fn preview(
         }
     }
     let overlap = if args.overlap {
-        Some(check_overlap(&region, settings, source)?)
+        Some(check_overlap(&region, args.detail, settings, source)?)
     } else {
         None
     };
@@ -323,6 +315,7 @@ impl Source {
 /// compares the two where they overlap.
 fn check_overlap(
     region: &Region,
+    detail: RegionDetail,
     settings: RegionSettings,
     source: &Source,
 ) -> Result<OverlapCheck> {
@@ -335,14 +328,14 @@ fn check_overlap(
     let frame = RegionFrame {
         center_lat_deg,
         center_lon_deg,
-        width_km: (1.5 * region.frame.width_km).min(2_000.0),
-        height_km: (1.5 * region.frame.height_km).min(2_000.0),
+        width_km: (1.5 * region.frame.width_km).min(f64::from(MAX_REGION_KM)),
+        height_km: (1.5 * region.frame.height_km).min(f64::from(MAX_REGION_KM)),
     };
     let other_settings = RegionSettings {
         variation: settings.variation + 1,
         ..settings
     };
-    let snapshot = source.snapshot(frame, other_settings.detail)?;
+    let snapshot = source.snapshot(frame, detail)?;
     let other = generate_region(&snapshot, other_settings, |_| Ok(()))?;
     let overlap = region.check_overlap(&other, RIVER_M3PS, REACH_M);
     println!(

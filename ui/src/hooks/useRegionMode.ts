@@ -2,8 +2,8 @@ import { useCallback, useMemo, useState } from "react";
 
 import type { EngineBridge, RegionDetail, RegionFrame, RegionMeta, RegionProgress } from "../bridge";
 import type { RegionCanvasView } from "../components/regions/RegionFrames";
-import { parseSeed, randomSeed } from "../components/new-world/seed";
-import { DEFAULT_REGION } from "../lib/engine.generated";
+import { parseSeed, randomSeed } from "../lib/seed";
+import { DEFAULT_REGION, DEFAULT_REGION_DETAIL } from "../lib/engine.generated";
 import { regionCellM } from "../lib/regions";
 import type { WorldSession } from "./useWorldSession";
 
@@ -20,6 +20,15 @@ export interface RegionDraft {
   detail: RegionDetail;
 }
 
+/** Why the last simulation of the world cannot serve a new map, if so. */
+export type SimulationIssue = "missing" | "outdated" | "running" | null;
+
+function simulationIssue({ meta, simStale, simRunning }: WorldSession): SimulationIssue {
+  if (meta?.has_simulation && !simStale) return null;
+  if (simRunning) return "running";
+  return meta?.has_simulation ? "outdated" : "missing";
+}
+
 interface UseRegionModeArgs {
   bridge: EngineBridge;
   session: WorldSession;
@@ -33,7 +42,7 @@ function newDraft(): RegionDraft {
     name: "",
     ruggedness: DEFAULT_REGION.ruggedness,
     variation: String(randomSeed()),
-    detail: "standard",
+    detail: DEFAULT_REGION_DETAIL,
   };
 }
 
@@ -108,7 +117,9 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   }, [onLeaveTools, setPhase]);
 
   const variation = parseSeed(draft.variation);
-  const canCreate = frame !== null && variation !== null && !building;
+  const issue = simulationIssue(session);
+  const worldIsBusy = building || session.simRunning || session.eroding;
+  const canCreate = issue === null && !worldIsBusy && frame !== null && variation !== null;
   const editHeight = session.meta?.edit_height ?? 512;
   const cellM = frame ? regionCellM(frame, draft.detail, editHeight) : null;
   const create = useCallback(async () => {
@@ -143,6 +154,8 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   );
 
   return {
+    /** Whether `toggle` has anything to do: maps need a world that was simulated before. */
+    available: picking || Boolean(session.meta?.has_simulation),
     picking,
     /** The regional map that takes the place of the world map. */
     viewed,
@@ -150,10 +163,10 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     frame,
     setFrame,
     cellM,
-    editHeight,
     draft,
     changeDraft,
     defaultName,
+    simulationIssue: issue,
     canCreate,
     create,
     /** Progress of the map being made. */

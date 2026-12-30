@@ -2,6 +2,7 @@
 
 use rayon::prelude::*;
 
+use crate::hydrology::LakeKind;
 use crate::math::cell_u32;
 
 use super::frame::{MapGrid, Vec3, normalized};
@@ -35,10 +36,55 @@ pub enum Cover {
 }
 
 impl Cover {
-    /// Whether rivers run over a cell with this number, which is neither a lake nor the sea.
+    /// All kinds in the order of their ids.
+    pub const ALL: [Self; 6] = [
+        Self::Land,
+        Self::Sea,
+        Self::Lake,
+        Self::ClosedLake,
+        Self::Pan,
+        Self::Marsh,
+    ];
+
+    /// Number of this kind in rasters.
     #[must_use]
-    pub const fn has_rivers(cover: u8) -> bool {
-        cover == Self::Land as u8 || cover == Self::Marsh as u8
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    /// Kind with a number in rasters.
+    #[must_use]
+    pub fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(id)).copied()
+    }
+
+    /// Stable identifier used in the user interface.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Land => "land",
+            Self::Sea => "sea",
+            Self::Lake => "lake",
+            Self::ClosedLake => "closed_lake",
+            Self::Pan => "pan",
+            Self::Marsh => "marsh",
+        }
+    }
+
+    /// Whether rivers run over it: it is neither a lake nor the sea.
+    #[must_use]
+    pub const fn has_rivers(self) -> bool {
+        matches!(self, Self::Land | Self::Marsh)
+    }
+
+    /// The same kind of lake on the world map.
+    #[must_use]
+    pub const fn lake_kind(self) -> LakeKind {
+        match self {
+            Self::Lake => LakeKind::Freshwater,
+            Self::ClosedLake => LakeKind::Endorheic,
+            Self::Land | Self::Sea | Self::Pan | Self::Marsh => LakeKind::None,
+        }
     }
 }
 
@@ -129,11 +175,17 @@ impl Waters {
             }
             let length_m = 1.0e3 * super::frame::distance_km(from.source, to.source);
             let steps = super::frame::cell_count(STEPS_PER_CELL * length_m / grid.cell_m);
-            for step in 0..=steps {
-                let t = step as f64 / steps as f64;
-                let place = bends.ragged(curve(&river.points, segment, t), octaves);
-                let (east_m, north_m) = world.projection.to_map(place);
-                let Some(cell) = grid.cell_at(east_m, north_m, EDGE_CELLS) else {
+            let along = |step: usize| step as f64 / steps as f64;
+            let cells: Vec<Option<usize>> = (0..=steps)
+                .into_par_iter()
+                .map(|step| {
+                    let place = bends.ragged(curve(&river.points, segment, along(step)), octaves);
+                    let (east_m, north_m) = world.projection.to_map(place);
+                    grid.cell_at(east_m, north_m, EDGE_CELLS)
+                })
+                .collect();
+            for (step, cell) in cells.into_iter().enumerate() {
+                let Some(cell) = cell else {
                     inside = false;
                     continue;
                 };
@@ -148,7 +200,7 @@ impl Waters {
                     last_cell = self.enter(grid, last_cell, cell, inflow_m3ps);
                 }
                 // Bends stretch a river, so that a step can be longer than a cell.
-                let bed_m = bed_between(from, to, t);
+                let bed_m = bed_between(from, to, along(step));
                 for between in grid.line(last_cell.unwrap_or(cell), cell) {
                     self.lay_bed(between, bed_m);
                 }

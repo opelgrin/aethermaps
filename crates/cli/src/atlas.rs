@@ -1278,3 +1278,8 @@ fn blend(dst: Rgba<u8>, src: Rgba<u8>, alpha: f32) -> Rgba<u8> {
         255,
     ])
 }
+
+fn save(img: &RgbaImage, out: &Path) -> Result<()> {
+    img.save(out)
+        .with_context(|| format!("failed to write {}", out.display()))
+}

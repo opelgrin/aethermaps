@@ -6,11 +6,15 @@ use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
+use super::budget::OrographicBudget;
 use super::forcing::{
     budyko_recycle_fraction, local_condensation_rate, relative_humidity_condensation_factor,
     split_recycling_rates,
 };
-use super::orography::{OrographicFields, downscale_orographic_precip_month_mm};
+use super::orography::{
+    OrographicColumn, OrographicContext, OrographicFields, OrographicRow,
+    downscale_orographic_precip_month_mm, orographic_factor,
+};
 
 /// Annual rain (`mm/yr`) as the editor shows it.
 fn annual_precip_on_edit_grid_mm(sim: &SimClimate, effective_elev_m: &Grid<f32>) -> Grid<f32> {
@@ -779,5 +783,55 @@ fn rain_shadow_continues_over_the_sea() {
         if east_km(x) > 500.0 {
             assert!((here - 100.0).abs() < 1.0e-3, "open sea got {here:.1} mm");
         }
+    }
+}
+
+#[test]
+fn no_wind_brings_mountain_air_to_the_open_sea() {
+    // Peaks at many latitudes. Near a pole, a short way crosses many columns.
+    let (w, h) = (512, 256);
+    let peaks = [
+        (100, 2),
+        (300, 12),
+        (420, 40),
+        (60, 128),
+        (200, 200),
+        (350, 250),
+    ];
+    let edit = Grid::from_fn(w, h, |x, y| {
+        if peaks.contains(&(x, y)) {
+            6_000.0
+        } else {
+            -3_000.0
+        }
+    })
+    .unwrap();
+    let params = OrographicDownscaleParams::default();
+    let ctx = OrographicContext::for_edit_grid(&edit, params);
+    let uniform = |value: f64| Grid::new(90, 45, to_f32(value)).unwrap();
+    let rain = uniform(100.0);
+    for direction in 0..16 {
+        let (v, u) = (f64::from(direction) * std::f64::consts::PI / 8.0).sin_cos();
+        // Strong enough for the longest drift of clouds.
+        let (wind_u, wind_v) = (uniform(60.0 * u), uniform(60.0 * v));
+        let fields = |_| OrographicFields {
+            precip_synoptic_mm: &rain,
+            wind_u_mps: &wind_u,
+            wind_v_mps: &wind_v,
+            edit_effective_elev_m: &edit,
+        };
+        let budget = OrographicBudget::new(fields, &params).unwrap();
+        let mut open_sea = 0;
+        for y in 0..h {
+            let row = OrographicRow::new(&rain, budget.month(0), edit.lat_deg(y));
+            for x in (0..w).filter(|&x| budget.is_open_sea(x, y)) {
+                let column = OrographicColumn::new(&rain, budget.month(0), edit.lon_deg(x));
+                let cell = row.cell(column, f64::from(*edit.get(x, y)));
+                let factor = orographic_factor(&fields(0), cell, &ctx);
+                assert_eq!(factor, 1.0, "at ({x}, {y}) in wind {direction}");
+                open_sea += 1;
+            }
+        }
+        assert!(2 * open_sea > w * h, "only {open_sea} cells of open sea");
     }
 }

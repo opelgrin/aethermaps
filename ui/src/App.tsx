@@ -210,6 +210,14 @@ export function App() {
     [plateEditsBlock, regionBlocks],
   );
 
+  /** Holds back work on the world while it is out of sight or something is being made from it. */
+  const worldBlocked = useCallback(
+    () => plateEditsBlock() || regionBlocksWorld(),
+    [plateEditsBlock, regionBlocksWorld],
+  );
+  /** Something at work keeps the plates from being edited. */
+  const platesBusy = plates.busy || regions.build !== null;
+
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);
     try {
@@ -283,8 +291,8 @@ export function App() {
     [bridge],
   );
   const openExport = useCallback(() => {
-    if (!projectBlocked() && !regionBlocksWorld()) setExportOpen(true);
-  }, [projectBlocked, regionBlocksWorld]);
+    if (!worldBlocked()) setExportOpen(true);
+  }, [worldBlocked]);
   const openWelcome = useCallback(() => {
     if (!projectBlocked()) setWelcomeOpen(true);
   }, [projectBlocked]);
@@ -306,8 +314,8 @@ export function App() {
     [handleDeleteBookmark],
   );
   const simulate = useCallback(() => {
-    if (!plateEditsBlock() && !regionBlocksWorld()) void handleSimulate();
-  }, [handleSimulate, plateEditsBlock, regionBlocksWorld]);
+    if (!worldBlocked()) void handleSimulate();
+  }, [handleSimulate, worldBlocked]);
   const runGlobalErosion = useCallback(
     (cfg: GlobalErosionConfig) => void handleRunGlobalErosion(cfg),
     [handleRunGlobalErosion],
@@ -347,8 +355,8 @@ export function App() {
 
   const terrainHotkeys: ToolHotkeys = {
     selectTool,
-    editPlates: plates.available && !plates.busy && !regions.build ? () => void plates.start() : undefined,
-    toggleRegionTool: session.meta && (hasSimulation || pickingRegion) ? regions.toggle : undefined,
+    editPlates: plates.available && !platesBusy ? () => void plates.start() : undefined,
+    toggleRegionTool: regions.available ? regions.toggle : undefined,
     toggleLastBrush: () => {
       if (leaveRegions()) setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
     },
@@ -671,11 +679,11 @@ export function App() {
                   onToggleLayersPopover={handleToggleLayersPopover}
                   onToggleRightPanel={toggleInspector}
                   pickingRegion={pickingRegion}
-                  regionDisabled={!hasSimulation}
+                  regionDisabled={!regions.available}
                   onToggleRegionTool={regions.toggle}
                   onOpenShortcuts={openShortcuts}
                   onEditPlates={plates.available ? plates.start : undefined}
-                  editPlatesDisabled={plates.busy || regions.build !== null}
+                  editPlatesDisabled={platesBusy}
                 />
               )}
               {erosionPopoverOpen && (
@@ -737,16 +745,7 @@ export function App() {
               />
             )}
             {pickingRegion && (
-              <RegionSetupPanel
-                mode={regions}
-                simulation={{
-                  has: hasSimulation,
-                  stale: session.simStale,
-                  running: session.simRunning,
-                  blocked: session.eroding,
-                }}
-                onShowFrame={showFrame}
-              />
+              <RegionSetupPanel mode={regions} onShowFrame={showFrame} />
             )}
             {layout.rightPanelOpen && !editingPlates && !pickingRegion && (
               <CellInspectorPanel

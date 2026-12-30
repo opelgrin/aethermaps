@@ -7,16 +7,17 @@ import { RegionSetupPanel } from "./RegionSetupPanel";
 
 function makeMode(overrides: Partial<RegionMode> = {}): RegionMode {
   return {
+    available: true,
     picking: true,
     viewed: null,
     existing: null,
     frame: { center_lat_deg: 0, center_lon_deg: 0, width_km: 400, height_km: 300 },
     setFrame: vi.fn(),
     cellM: 250,
-    editHeight: 512,
     draft: { name: "", ruggedness: 1, variation: "1", detail: "standard" },
     changeDraft: vi.fn(),
     defaultName: "Region 1",
+    simulationIssue: null,
     canCreate: true,
     create: vi.fn(async () => {}),
     build: null,
@@ -64,7 +65,6 @@ describe("RegionSetupPanel", () => {
       root.render(
         <RegionSetupPanel
           mode={makeMode()}
-          simulation={{ has: true, stale: false, running: false, blocked: false }}
           onShowFrame={vi.fn()}
         />,
       ),
@@ -78,8 +78,7 @@ describe("RegionSetupPanel", () => {
     await act(async () =>
       root.render(
         <RegionSetupPanel
-          mode={makeMode()}
-          simulation={{ has: true, stale: true, running: false, blocked: false }}
+          mode={makeMode({ simulationIssue: "outdated", canCreate: false })}
           onShowFrame={vi.fn()}
         />,
       ),
@@ -93,8 +92,7 @@ describe("RegionSetupPanel", () => {
     await act(async () =>
       root.render(
         <RegionSetupPanel
-          mode={makeMode()}
-          simulation={{ has: true, stale: true, running: true, blocked: false }}
+          mode={makeMode({ simulationIssue: "running", canCreate: false })}
           onShowFrame={vi.fn()}
         />,
       ),
@@ -110,7 +108,6 @@ describe("RegionSetupPanel", () => {
       root.render(
         <RegionSetupPanel
           mode={makeMode({ changeDraft })}
-          simulation={{ has: true, stale: false, running: false, blocked: false }}
           onShowFrame={vi.fn()}
         />,
       ),

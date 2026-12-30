@@ -6,14 +6,14 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::{DrainageNetwork, NO_RECEIVER};
-use crate::grid::to_f32;
+use crate::climate::MM_YR_M2_TO_M3PS;
+use crate::erosion::DrainageNetwork;
 use crate::math::cell_u32;
 
 use super::frame::MapGrid;
 use super::snapshot::RegionSnapshot;
 use super::terrain::Surface;
-use super::trunks::{Course, mm_yr_m2_to_m3ps};
+use super::trunks::Course;
 use super::warp::Bends;
 use super::water::{Cover, curve};
 
@@ -58,7 +58,7 @@ pub(super) fn gauges(world: &RegionSnapshot, grid: &MapGrid, inset: usize) -> Ve
 
 /// Runoff of every cell of the working area (`m³/s`).
 pub(super) fn own_runoff(world: &RegionSnapshot, surface: &Surface) -> Vec<f64> {
-    let to_m3ps = mm_yr_m2_to_m3ps() * surface.grid.cell_m.powi(2);
+    let to_m3ps = MM_YR_M2_TO_M3PS * surface.grid.cell_m.powi(2);
     surface
         .sites
         .par_iter()
@@ -76,10 +76,7 @@ pub(super) struct Flow {
 /// Finds the way and discharge of all rivers.
 pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
     let mut runoff = own_runoff(world, surface);
-    let heights: Vec<f32> = surface.height_m.par_iter().map(|&e| to_f32(e)).collect();
-    let mut network = DrainageNetwork::new(heights.len());
-    network.sinks.clone_from(&surface.waters.sinks);
-    network.route(&heights, &surface.geom, &vec![1.0; heights.len()]);
+    let (_, network) = surface.drainage();
 
     let mut inflow = vec![0.0; runoff.len()];
     for entry in &surface.waters.inflows {
@@ -97,15 +94,10 @@ pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
     }
 }
 
-fn downstream(network: &DrainageNetwork, cell: usize) -> Option<usize> {
-    let next = network.receiver[cell];
-    (next != NO_RECEIVER).then_some(next as usize)
-}
-
 /// Adds up a quantity along rivers.
 fn downstream_sums(network: &DrainageNetwork, mut amount: Vec<f64>) -> Vec<f64> {
     for &cell in &network.order {
-        if let Some(next) = downstream(network, cell as usize) {
+        if let Some(next) = network.downstream(cell as usize) {
             amount[next] += amount[cell as usize];
         }
     }
@@ -129,7 +121,7 @@ fn match_gauges(
     for &cell in network.order.iter().rev() {
         let cell = cell as usize;
         if below[cell] == NO_GAUGE
-            && let Some(next) = downstream(network, cell)
+            && let Some(next) = network.downstream(cell)
         {
             below[cell] = below[next];
         }
@@ -158,7 +150,7 @@ fn match_gauges(
         let excess = (change[i] * land - wanted).max(0.0);
         inflow[cell as usize] -= excess;
         let shown = change[i] * land + rivers - excess;
-        if let Some(next) = downstream(network, cell as usize)
+        if let Some(next) = network.downstream(cell as usize)
             && below[next] != NO_GAUGE
         {
             between[below[next] as usize].1 += shown;

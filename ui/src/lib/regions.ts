@@ -73,7 +73,8 @@ export function frameCenter(frame: RegionFrame): LatLon {
   return { lat: frame.center_lat_deg, lon: frame.center_lon_deg };
 }
 
-function clampSide(km: number, side: "width_km" | "height_km"): number {
+/** Length of a side within the limits of the engine. */
+export function clampSide(km: number, side: "width_km" | "height_km"): number {
   const { min, max } = REGION_BOUNDS[side];
   return Math.max(min, Math.min(max, km));
 }
@@ -235,7 +236,7 @@ export function surroundsPole(frame: RegionFrame): boolean {
 }
 
 /** Meridional spacing (`m`) of a world grid of height `editHeight`. */
-export function worldCellM(editHeight: number): number {
+function worldCellM(editHeight: number): number {
   return (EARTH_RADIUS_KM * 1000 * Math.PI) / Math.max(1, editHeight);
 }
 
@@ -264,10 +265,7 @@ export function regionCellM(
 ): number {
   const widthM = 1000 * frame.width_km;
   const heightM = 1000 * frame.height_km;
-  const budget =
-    REGION_DETAIL_TIERS.find((tier) => tier.id === detail)?.maxWorkingCells ??
-    REGION_DETAIL_TIERS[1]?.maxWorkingCells ??
-    4_000_000;
+  const budget = REGION_DETAIL_TIERS[detail].maxWorkingCells;
   const minForSide = Math.max(widthM, heightM) / MAX_REGION_CELLS;
   const minForBudget = cellMForBudget(widthM, heightM, worldCellM(editHeight), budget);
   return snapCellM(Math.max(MIN_REGION_CELL_M, minForSide, minForBudget));

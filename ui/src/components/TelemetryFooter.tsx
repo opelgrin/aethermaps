@@ -9,6 +9,7 @@ import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
   formatDischarge,
   formatElevation,
+  formatLatLon,
   formatPrecip,
   formatTemp,
   formatWindSpeed,
@@ -80,8 +81,6 @@ export const TelemetryFooter = memo(function TelemetryFooter({
 
   useImperativeHandle(ref, () => ({ setHoverSample }), []);
 
-  // Cells of a regional map are as small as a thousandth of a degree.
-  const decimals = region === "view" ? 3 : 1;
   const renderedSpec = LAYER_SPECS[renderedLayer];
 
   return (
@@ -91,7 +90,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
         <Compass className="h-3.5 w-3.5 text-brass" />
         {hoverSample ? (
           <span className="text-ink">
-            {hoverSample.lat.toFixed(decimals)}°, {hoverSample.lon.toFixed(decimals)}°
+            {formatLatLon(hoverSample.lat, hoverSample.lon, region === "view")}
             {hoverSample.elevationM !== null && (
               <span className="text-ink-muted">
                 {" "}

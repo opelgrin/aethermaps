@@ -130,6 +130,11 @@ impl RegionFrame {
     }
 }
 
+/// Cells of hidden land along each side of a frame.
+pub(super) fn border_cells(world_cell_m: f64, cell_m: f64) -> usize {
+    cell_count(BORDER_WORLD_CELLS * world_cell_m / cell_m).min(WIDEST_BORDER)
+}
+
 /// Smallest cell size (`m`) whose working grid (frame plus hidden border) fits in `budget`.
 fn cell_m_for_budget(width_m: f64, height_m: f64, world_cell_m: f64, budget: f64) -> f64 {
     let border_m = BORDER_WORLD_CELLS * world_cell_m;
@@ -259,6 +264,11 @@ impl MapGrid {
         )
     }
 
+    /// [`Self::center_m`] of a cell given by its index.
+    pub(super) fn center_of(&self, cell: usize) -> (f64, f64) {
+        self.center_m(cell % self.w, cell / self.w)
+    }
+
     /// Fractional column and row of a map position, whole numbers at the middle of cells.
     pub(super) fn frac(&self, east_m: f64, north_m: f64) -> (f64, f64) {
         (
@@ -360,7 +370,7 @@ mod tests {
         };
         let working_cells = |f: RegionFrame, cell_m: f64| {
             let (w, h) = f.cells_for(cell_m);
-            let border = cell_count(BORDER_WORLD_CELLS * world_cell_m / cell_m).min(WIDEST_BORDER);
+            let border = border_cells(world_cell_m, cell_m);
             (w + 2 * border) * (h + 2 * border)
         };
         for detail in RegionDetail::ALL {

@@ -68,6 +68,16 @@ impl LakeKind {
         }
     }
 
+    /// Stable identifier used in cell reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Freshwater => "freshwater",
+            Self::Endorheic => "endorheic",
+        }
+    }
+
     /// Returns the numeric `u8` mask ID (`0..=2`).
     #[must_use]
     pub const fn id(self) -> u8 {

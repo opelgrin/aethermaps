@@ -10,6 +10,7 @@ import type {
 } from "../bridge";
 import { LAYER_SPECS, rasterAsFloat32 } from "../bridge";
 import type { ActiveTool } from "../lib/hotkeys";
+import { CLICK_SLOP_PX, wheelZoomFactor, ZOOM_STEP } from "../lib/mapGestures";
 import { mapResolution, type RenderPreferences } from "../lib/renderQuality";
 import { useCanvasSize, useGlRenderer, useRedrawFrame } from "../hooks/useMapCanvas";
 import { useMapInteraction } from "../hooks/useMapInteraction";
@@ -50,6 +51,7 @@ import type {
 } from "../webgl/types";
 import { BrushRing, type BrushRingHandle } from "./BrushRing";
 import { MapHudOverlay } from "./MapHudOverlay";
+import { MapPin } from "./MapPin";
 import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
 import { frameCursor, startFrameDrag, type FrameDrag } from "./regions/frameDrag";
 import { RegionFrames, type RegionCanvasView } from "./regions/RegionFrames";
@@ -171,8 +173,6 @@ interface DragState {
   movedPx: number;
 }
 
-/** A press that moves less than this is a click (`px`). */
-const CLICK_SLOP_PX = 5;
 /** Distance between the stamps of a stroke, as a share of the brush radius. */
 const STAMP_STEP = 0.22;
 const MIN_STAMP_STEP_PX = 4;
@@ -306,8 +306,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     [viewMode, markZoom],
   );
 
-  const handleZoomIn = useCallback(() => zoomStep(1.45), [zoomStep]);
-  const handleZoomOut = useCallback(() => zoomStep(1 / 1.45), [zoomStep]);
+  const handleZoomIn = useCallback(() => zoomStep(ZOOM_STEP), [zoomStep]);
+  const handleZoomOut = useCallback(() => zoomStep(1 / ZOOM_STEP), [zoomStep]);
 
   const resetCamera = useCallback(() => {
     if (viewMode === "2d") {
@@ -449,7 +449,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       canvasRectRef.current = rect;
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const factor = Math.exp(-event.deltaY * 0.0014);
+      const factor = wheelZoomFactor(event.deltaY);
       markZoom();
       if (viewMode === "2d") {
         const nx = (event.clientX - rect.left) / rect.width;
@@ -896,16 +896,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       {regionView && <RegionFrames view={mapView} regions={regionView} />}
 
       {markerScreen?.visible && (
-        <div
-          data-testid="pinned-marker"
-          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
-          style={{
-            left: `${markerScreen.nx * 100}%`,
-            top: `${markerScreen.ny * 100}%`,
-          }}
-        >
-          <div className="h-3.5 w-3.5 rounded-full border-2 border-pin-ring bg-brass shadow-[0_0_8px_rgba(0,0,0,0.75)]" />
-        </div>
+        <MapPin
+          testId="pinned-marker"
+          left={`${markerScreen.nx * 100}%`}
+          top={`${markerScreen.ny * 100}%`}
+        />
       )}
 
       {plateView && (

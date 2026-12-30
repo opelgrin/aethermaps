@@ -93,6 +93,8 @@ function isCancelledError(err: unknown): boolean {
 }
 
 /** Default river-network extraction threshold (mirrors engine `DEFAULT_RIVER_MIN_DISCHARGE_M3PS`). */
+/** Time each month stays on show while the year plays (`ms`). */
+export const MONTH_ON_SHOW_MS = 650;
 const DEFAULT_RIVER_MIN_DISCHARGE_M3PS = 600;
 
 /** Stamps that one pass through the brush queue sends to the engine, in order. */
@@ -520,7 +522,7 @@ export function useWorldSession({
             tick();
           }
         });
-      }, 650);
+      }, MONTH_ON_SHOW_MS);
     };
     tick();
 

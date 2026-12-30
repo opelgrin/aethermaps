@@ -90,7 +90,6 @@ export class SurfaceTextures {
   private dataFloatAlloc: [number, number] = [1, 1];
   private dataUintAlloc: [number, number] = [1, 1];
   private lakeSize: [number, number] = [1, 1];
-  private lakeAlloc: [number, number] = [1, 1];
   private hasElevationData = false;
   private hasLakes = false;
   private layerParams: LayerShaderParams;
@@ -267,10 +266,9 @@ export class SurfaceTextures {
       : bytes;
     const reuse =
       this.hasLakes &&
-      this.lakeAlloc[0] === scale.texWidth &&
-      this.lakeAlloc[1] === scale.texHeight;
+      this.lakeSize[0] === scale.texWidth &&
+      this.lakeSize[1] === scale.texHeight;
     uploadUint8(this.gl, this.lakeTex, upload, scale.texWidth, scale.texHeight, reuse);
-    this.lakeAlloc = [scale.texWidth, scale.texHeight];
     this.lakeSize = [scale.texWidth, scale.texHeight];
     this.hasLakes = true;
   }

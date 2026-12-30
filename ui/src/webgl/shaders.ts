@@ -488,31 +488,29 @@ vec3 evaluateSurface(vec2 uv, vec2 dx, vec2 dy) {
 
   // Emergent freshwater & endorheic lake overlay from R8UI lake mask texture
   uint lakeId = 0u;
+  if (u_showLakes == 1 && u_hasLakes == 1 && isLand) {
 #ifdef FLAT_MAP
-  if (u_hasLakes == 1 && isLand) {
     uint cover = coverAt(uv);
-    if (cover == ${REGION_COVER.lake}u && u_showLakes == 1) {
+    if (cover == ${REGION_COVER.lake}u) {
       lakeId = 1u;
       color = ${FRESHWATER_GLSL};
-    } else if (cover == ${REGION_COVER.closed_lake}u && u_showLakes == 1) {
+    } else if (cover == ${REGION_COVER.closed_lake}u) {
       lakeId = 2u;
       color = ${SALT_LAKE_GLSL};
-    } else if (cover == ${REGION_COVER.pan}u && u_showLakes == 1) {
+    } else if (cover == ${REGION_COVER.pan}u) {
       color = ${glslRgb(PAN_RGB)};
-    } else if (u_showLakes == 1 && marshMark(uv)) {
+    } else if (marshMark(uv)) {
       color = ${glslRgb(MARSH_RGB)};
     }
-  }
 #else
-  if (u_showLakes == 1 && u_hasLakes == 1 && isLand) {
     lakeId = sampleR8UINearest(u_lakeTex, uv, u_lakeSize);
     if (lakeId == 1u) {
       color = ${FRESHWATER_GLSL}; // Freshwater exorheic lake
     } else if (lakeId == 2u) {
       color = ${SALT_LAKE_GLSL}; // Endorheic salt/inland lake
     }
-  }
 #endif
+  }
 
   // GPU hillshading from R32F elevation gradient (skip standing lake water surface)
   if (u_showHillshade == 1 && lakeId == 0u) {

@@ -2,8 +2,8 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::NO_RECEIVER;
 use crate::grid::{EARTH_RADIUS_M, to_f32};
+use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 
 use super::discharge::Flow;
@@ -28,10 +28,15 @@ const MARSH_RUNOFF: f64 = 0.6;
 const SILTED_WETNESS: f64 = 0.8;
 /// Wetness from 0 to 1 above which ground is marsh, and how much this varies from place to place.
 const MARSH_WETNESS: (f64, f64) = (0.45, 0.9);
+/// Least wetness of marsh, wherever noise would allow for less.
+const DRIEST_MARSH: f64 = 0.05;
 /// Width of the largest patches of marsh (`km`).
 const MARSH_KM: f64 = 12.0;
 /// Seed salt of the marshes.
 const MARSH_SALT: u64 = 0x6d61_7273;
+
+/// Cells without water that may flood them.
+const NO_WATER: u32 = u32::MAX;
 
 /// Water that may flood a cell.
 #[derive(Debug, Clone, Copy)]
@@ -72,7 +77,9 @@ pub(super) fn wetness(surface: &Surface, flow: &Flow) -> Vec<f32> {
         );
         to_f32((dx as f64).hypot(dy as f64) * grid.cell_m)
     };
-    let mut near: Vec<Option<NearWater>> = vec![None; surface.height_m.len()];
+    // Few cells hold water, but most have some near them.
+    let mut waters: Vec<NearWater> = Vec::new();
+    let mut near = vec![NO_WATER; surface.height_m.len()];
     let mut wetness = vec![0.0_f32; near.len()];
     // Downstream first, so that the water below is known.
     for &cell in flow.network.order.iter().rev() {
@@ -83,22 +90,22 @@ pub(super) fn wetness(surface: &Surface, flow: &Flow) -> Vec<f32> {
             _ => continue,
         };
         let height_m = to_f32(surface.height_m[cell]);
-        let next = flow.network.receiver[cell];
-        let below = if next == NO_RECEIVER {
-            None
-        } else {
-            near[next as usize]
-        };
+        let near_below = flow
+            .network
+            .downstream(cell)
+            .map_or(NO_WATER, |next| near[next]);
+        let below = waters.get(near_below as usize).copied();
         let far_m = below.map_or(0.0, |water| distance_m(cell, water.cell));
         let from_below = below.map_or(0.0, |water| water.wetness(far_m, height_m));
-        near[cell] = below;
+        near[cell] = near_below;
         wetness[cell] = from_below;
         if discharge_m3ps >= SMALLEST_RIVER_M3PS {
             let own = NearWater::new(cell, height_m, discharge_m3ps);
             // Streams on the floodplain of a larger river do not hold back its floods.
             let left_m = below.map_or(0.0, |water| water.reach_m - far_m);
             if from_below <= 0.0 || own.reach_m >= left_m {
-                near[cell] = Some(own);
+                near[cell] = cell_u32(waters.len());
+                waters.push(own);
             }
             wetness[cell] = 1.0;
         }
@@ -133,7 +140,7 @@ pub(super) fn add_marshes(
             let p = world.point(&grid, i).map(|c| c / patch_rad);
             let rough = noise.fbm_sphere(p, 1.0, 5, 2.1, 0.55);
             let needed = MARSH_WETNESS.1.mul_add(rough, MARSH_WETNESS.0);
-            if climate * wetness[i] > needed.max(0.05) {
+            if climate * wetness[i] > needed.max(DRIEST_MARSH) {
                 *cover = Cover::Marsh;
             }
         });

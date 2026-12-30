@@ -11,6 +11,11 @@ use super::patch::whole;
 use super::snapshot::RegionSnapshot;
 use super::water::Cover;
 
+/// Least discharge of a river in another region, relative to this one, to count as the same river.
+const SAME_RIVER_SHARE: f64 = 0.8;
+/// Share of a world cell that has to be in the frame for its average height to be compared.
+const COVERED_SHARE: f64 = 0.97;
+
 /// Discharge of one main river where it passes a world cell.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RiverCheck {
@@ -84,19 +89,18 @@ impl Region {
         let other_grid = other.grid();
         let (here, there) = (self.projection(), other.projection());
         let reach = super::frame::cell_count(reach_m / other.cell_m);
-        let is_sea = |cover: u8| cover == Cover::Sea as u8;
         let (mut cells, mut coast, mut rivers, mut strays) = (0_usize, 0_u32, 0_u32, 0_u32);
         let mut differences = Vec::new();
         for i in 0..self.cover.len() {
-            let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+            let (east_m, north_m) = grid.center_of(i);
             let (east_m, north_m) = there.to_map(here.to_globe(east_m, north_m));
             let Some(j) = other_grid.cell_at(east_m, north_m, reach) else {
                 continue;
             };
             cells += 1;
-            let covers = (self.cover.as_slice()[i], other.cover.as_slice()[j]);
-            coast += u32::from(is_sea(covers.0) != is_sea(covers.1));
-            if !(Cover::has_rivers(covers.0) && Cover::has_rivers(covers.1)) {
+            let covers = (self.cover_of(i), other.cover_of(j));
+            coast += u32::from((covers.0 == Cover::Sea) != (covers.1 == Cover::Sea));
+            if !(covers.0.has_rivers() && covers.1.has_rivers()) {
                 continue;
             }
             let heights = (
@@ -109,7 +113,7 @@ impl Region {
                 let (x, y) = (j % other_grid.w, j / other_grid.w);
                 let found = wettest(&other.discharge_m3ps, x, y, reach);
                 rivers += 1;
-                strays += u32::from(found < 0.8 * f64::from(discharge));
+                strays += u32::from(found < SAME_RIVER_SHARE * f64::from(discharge));
             }
         }
         OverlapCheck {
@@ -118,6 +122,16 @@ impl Region {
             river_mismatch_share: f64::from(strays) / f64::from(rivers.max(1)),
             height_difference_p50_m: percentile(differences, 0.5),
         }
+    }
+
+    /// What covers a cell.
+    #[must_use]
+    pub fn cover_at(&self, x: usize, y: usize) -> Cover {
+        self.cover_of(y * self.cover.width() + x)
+    }
+
+    fn cover_of(&self, cell: usize) -> Cover {
+        Cover::from_id(self.cover.as_slice()[cell]).unwrap_or(Cover::Land)
     }
 
     fn grid(&self) -> MapGrid {
@@ -157,25 +171,20 @@ impl Region {
     }
 
     fn elevation_errors(&self, world: &RegionSnapshot, grid: &MapGrid) -> Vec<f64> {
-        let groups = world.square_cells();
-        let count = groups.last().map_or(0, |&g| g as usize + 1);
-        let mut sums = vec![(0.0_f64, 0_u32, false); count];
+        let square = world.square_cells();
+        let mut sums = vec![(0.0_f64, 0_u32, false); square.area_m2.len()];
         for i in 0..self.elevation_m.len() {
             let cell = world.layout.nearest(place(world, grid, i));
-            let slot = &mut sums[groups[cell] as usize];
+            let slot = &mut sums[square.of[cell] as usize];
             slot.0 += f64::from(self.elevation_m.as_slice()[i] - world.elevation_m[cell]);
             slot.1 += 1;
             // Local lakes and pans stand about as high as the land that they replace.
-            slot.2 |= self.cover.as_slice()[i] == Cover::Sea as u8 || world.lakes[cell].is_some();
-        }
-        let mut area_m2 = vec![0.0; count];
-        for (cell, &group) in groups.iter().enumerate() {
-            area_m2[group as usize] += world.cell_area_m2(cell);
+            slot.2 |= self.cover_of(i) == Cover::Sea || world.lakes[cell].is_some();
         }
         sums.iter()
-            .zip(area_m2)
+            .zip(&square.area_m2)
             .filter(|((_, cells, wet), area_m2)| {
-                !wet && f64::from(*cells) * self.cell_m.powi(2) >= 0.97 * area_m2
+                !wet && f64::from(*cells) * self.cell_m.powi(2) >= COVERED_SHARE * *area_m2
             })
             .map(|((sum, cells, _), _)| (sum / f64::from(*cells)).abs())
             .collect()
@@ -197,8 +206,8 @@ impl Region {
         let half_m = 0.5 * world.world_cell_rad * EARTH_RADIUS_M;
         let (mut world_land, mut region_land, mut misplaced) = (0_u32, 0_u32, 0_u32);
         for i in 0..self.cover.len() {
-            let sea = self.cover.as_slice()[i] == Cover::Sea as u8;
-            let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+            let sea = self.cover_of(i) == Cover::Sea;
+            let (east_m, north_m) = grid.center_of(i);
             let world_sea = |(dx, dy): (f64, f64)| {
                 let (lat, lon) = world
                     .projection
@@ -226,7 +235,7 @@ impl Region {
                 let cell = gauge.cell as usize;
                 (gauge, cell % grid.w, cell / grid.w)
             })
-            .filter(|&(_, x, y)| Cover::has_rivers(*self.cover.get(x, y)))
+            .filter(|&(_, x, y)| self.cover_at(x, y).has_rivers())
             .map(|(gauge, x, y)| RiverCheck {
                 cell: (x, y),
                 bed_m: gauge.bed_m,
@@ -258,7 +267,7 @@ impl Region {
 
 /// Column and row of the patch at the middle of a cell.
 fn place(world: &RegionSnapshot, grid: &MapGrid, i: usize) -> (f64, f64) {
-    let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+    let (east_m, north_m) = grid.center_of(i);
     let (lat, lon) = world.projection.map_to_lat_lon(east_m, north_m);
     world.layout.frac(lat, lon)
 }

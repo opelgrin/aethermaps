@@ -1,6 +1,6 @@
 import { Dices } from "lucide-react";
 
-import { parseSeed, randomSeed } from "./seed";
+import { parseSeed, randomSeed } from "../../lib/seed";
 
 interface SeedFieldProps {
   /** Element id, also used as test id. */

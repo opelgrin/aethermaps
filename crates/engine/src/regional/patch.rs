@@ -2,15 +2,6 @@
 
 use crate::grid::{Grid, to_f32};
 
-/// Ways to read a value between cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Sampling {
-    /// Straight between the four cells around a point.
-    Linear,
-    /// Smooth through the sixteen cells around a point.
-    Smooth,
-}
-
 /// Which world cells a patch holds. Columns count eastwards from `x0`, across the date line if need
 /// be; a patch around a pole holds all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,29 +118,14 @@ impl PatchLayout {
             .collect()
     }
 
-    /// Value of `field` at a point given by [`Self::frac`].
-    pub(super) fn sample(&self, field: &[f32], (fx, fy): (f64, f64), how: Sampling) -> f32 {
+    /// Value of `field` at a point given by [`Self::frac`], straight between the four cells around it.
+    pub(super) fn sample(&self, field: &[f32], (fx, fy): (f64, f64)) -> f32 {
         let (x0, y0) = (fx.floor(), fy.floor());
         let (tx, ty) = (fx - x0, fy - y0);
         let (x0, y0) = (whole(x0), whole(y0));
         let at = |dx: isize, dy: isize| f64::from(field[self.index(x0 + dx, y0 + dy)]);
-        to_f32(match how {
-            Sampling::Linear => {
-                let row = |dy| at(0, dy) * (1.0 - tx) + at(1, dy) * tx;
-                row(0) * (1.0 - ty) + row(1) * ty
-            }
-            Sampling::Smooth => {
-                let (wx, wy) = (catmull_rom_weights(tx), catmull_rom_weights(ty));
-                (0..4)
-                    .map(|j: usize| {
-                        let row: f64 = (0..4)
-                            .map(|i: usize| wx[i] * at(i.cast_signed() - 1, j.cast_signed() - 1))
-                            .sum();
-                        wy[j] * row
-                    })
-                    .sum()
-            }
-        })
+        let row = |dy| at(0, dy) * (1.0 - tx) + at(1, dy) * tx;
+        to_f32(row(0) * (1.0 - ty) + row(1) * ty)
     }
 }
 
@@ -158,7 +134,7 @@ impl PatchLayout {
     /// slopes; between cells that are all land they stay above the lowest one, and between sea cells
     /// below the highest, so that no seas or islands appear that the world does not have.
     pub(super) fn sample_height(&self, field: &[f32], at: (f64, f64)) -> f32 {
-        let height = self.sample(field, at, Sampling::Smooth);
+        let height = to_f32(bicubic(at, |x, y| f64::from(field[self.index(x, y)])));
         let (x, y) = (whole(at.0), whole(at.1));
         let around =
             [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| field[self.index(x + dx, y + dy)]);
@@ -172,6 +148,21 @@ impl PatchLayout {
             height
         }
     }
+}
+
+/// Smooth value at a fractional column and row, from the sixteen cells around it.
+pub(super) fn bicubic((fx, fy): (f64, f64), at: impl Fn(isize, isize) -> f64) -> f64 {
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (wx, wy) = (catmull_rom_weights(fx - x0), catmull_rom_weights(fy - y0));
+    let (x0, y0) = (whole(x0) - 1, whole(y0) - 1);
+    (0..4)
+        .map(|j: usize| {
+            let across: f64 = (0..4)
+                .map(|i: usize| wx[i] * at(x0 + i.cast_signed(), y0 + j.cast_signed()))
+                .sum();
+            wy[j] * across
+        })
+        .sum()
 }
 
 /// Weights of the four points around a gap, `t` of the way from the second to the third.

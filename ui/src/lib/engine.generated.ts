@@ -377,10 +377,25 @@ export const MAX_REGION_CELLS = 4096;
 export const MIN_REGION_CELL_M = 100;
 export const REGION_BORDER_WORLD_CELLS = 1.5;
 export const REGION_WIDEST_BORDER = 600;
-export const REGION_DETAIL_TIERS = [
-  { id: "draft", label: "Draft", maxWorkingCells: 1000000 },
-  { id: "standard", label: "Standard", maxWorkingCells: 4000000 },
-  { id: "detailed", label: "Detailed", maxWorkingCells: 16000000 },
+export const REGION_DETAIL_TIERS = {
+  draft: { label: "Draft", maxWorkingCells: 1000000 },
+  standard: { label: "Standard", maxWorkingCells: 4000000 },
+  detailed: { label: "Detailed", maxWorkingCells: 16000000 },
+} as const;
+export const DEFAULT_REGION_DETAIL = "standard";
+
+/** Discharge (`m³/s`) of the smallest rivers on pixels of 1 km, and how fast it grows with their size. */
+export const FAINTEST_RIVER_M3PS = 6;
+export const FAINTEST_RIVER_POWER = 1.5;
+
+/** Layers that regional maps have; the others only make sense for the whole world. */
+export const REGION_LAYERS = [
+  "elevation",
+  "biome",
+  "koppen",
+  "temperature",
+  "precipitation",
+  "discharge",
 ] as const;
 
 /** Ids of what covers a cell of a regional map. */
@@ -392,6 +407,64 @@ export const REGION_COVER = {
   pan: 4,
   marsh: 5,
 } as const;
+
+/** Grids that the engine chooses for some frames; `lib/regions.ts` has to agree. */
+export const REGION_GRID_SAMPLES = [
+  { width_km: 20, height_km: 20, detail: "draft", editHeight: 64, cellM: 1000, cells: [20, 20] },
+  { width_km: 20, height_km: 20, detail: "draft", editHeight: 512, cellM: 140, cells: [142, 142] },
+  { width_km: 20, height_km: 20, detail: "draft", editHeight: 2048, cellM: 100, cells: [200, 200] },
+  { width_km: 20, height_km: 20, detail: "standard", editHeight: 64, cellM: 100, cells: [200, 200] },
+  { width_km: 20, height_km: 20, detail: "standard", editHeight: 512, cellM: 100, cells: [200, 200] },
+  { width_km: 20, height_km: 20, detail: "standard", editHeight: 2048, cellM: 100, cells: [200, 200] },
+  { width_km: 20, height_km: 20, detail: "detailed", editHeight: 64, cellM: 100, cells: [200, 200] },
+  { width_km: 20, height_km: 20, detail: "detailed", editHeight: 512, cellM: 100, cells: [200, 200] },
+  { width_km: 20, height_km: 20, detail: "detailed", editHeight: 2048, cellM: 100, cells: [200, 200] },
+  { width_km: 150, height_km: 90, detail: "draft", editHeight: 64, cellM: 1100, cells: [136, 82] },
+  { width_km: 150, height_km: 90, detail: "draft", editHeight: 512, cellM: 250, cells: [600, 360] },
+  { width_km: 150, height_km: 90, detail: "draft", editHeight: 2048, cellM: 150, cells: [1000, 600] },
+  { width_km: 150, height_km: 90, detail: "standard", editHeight: 64, cellM: 150, cells: [1000, 600] },
+  { width_km: 150, height_km: 90, detail: "standard", editHeight: 512, cellM: 120, cells: [1250, 750] },
+  { width_km: 150, height_km: 90, detail: "standard", editHeight: 2048, cellM: 100, cells: [1500, 900] },
+  { width_km: 150, height_km: 90, detail: "detailed", editHeight: 64, cellM: 100, cells: [1500, 900] },
+  { width_km: 150, height_km: 90, detail: "detailed", editHeight: 512, cellM: 100, cells: [1500, 900] },
+  { width_km: 150, height_km: 90, detail: "detailed", editHeight: 2048, cellM: 100, cells: [1500, 900] },
+  { width_km: 400, height_km: 300, detail: "draft", editHeight: 64, cellM: 1300, cells: [308, 230] },
+  { width_km: 400, height_km: 300, detail: "draft", editHeight: 512, cellM: 475, cells: [842, 632] },
+  { width_km: 400, height_km: 300, detail: "draft", editHeight: 2048, cellM: 400, cells: [1000, 750] },
+  { width_km: 400, height_km: 300, detail: "standard", editHeight: 64, cellM: 450, cells: [888, 666] },
+  { width_km: 400, height_km: 300, detail: "standard", editHeight: 512, cellM: 250, cells: [1600, 1200] },
+  { width_km: 400, height_km: 300, detail: "standard", editHeight: 2048, cellM: 190, cells: [2106, 1578] },
+  { width_km: 400, height_km: 300, detail: "detailed", editHeight: 64, cellM: 130, cells: [3076, 2308] },
+  { width_km: 400, height_km: 300, detail: "detailed", editHeight: 512, cellM: 120, cells: [3334, 2500] },
+  { width_km: 400, height_km: 300, detail: "detailed", editHeight: 2048, cellM: 100, cells: [4000, 3000] },
+  { width_km: 1000, height_km: 800, detail: "draft", editHeight: 64, cellM: 1900, cells: [526, 422] },
+  { width_km: 1000, height_km: 800, detail: "draft", editHeight: 512, cellM: 1100, cells: [910, 728] },
+  { width_km: 1000, height_km: 800, detail: "draft", editHeight: 2048, cellM: 950, cells: [1052, 842] },
+  { width_km: 1000, height_km: 800, detail: "standard", editHeight: 64, cellM: 950, cells: [1052, 842] },
+  { width_km: 1000, height_km: 800, detail: "standard", editHeight: 512, cellM: 550, cells: [1818, 1454] },
+  { width_km: 1000, height_km: 800, detail: "standard", editHeight: 2048, cellM: 475, cells: [2106, 1684] },
+  { width_km: 1000, height_km: 800, detail: "detailed", editHeight: 64, cellM: 325, cells: [3076, 2462] },
+  { width_km: 1000, height_km: 800, detail: "detailed", editHeight: 512, cellM: 275, cells: [3636, 2910] },
+  { width_km: 1000, height_km: 800, detail: "detailed", editHeight: 2048, cellM: 250, cells: [4000, 3200] },
+  { width_km: 2000, height_km: 200, detail: "draft", editHeight: 64, cellM: 1900, cells: [1052, 106] },
+  { width_km: 2000, height_km: 200, detail: "draft", editHeight: 512, cellM: 850, cells: [2352, 236] },
+  { width_km: 2000, height_km: 200, detail: "draft", editHeight: 2048, cellM: 700, cells: [2858, 286] },
+  { width_km: 2000, height_km: 200, detail: "standard", editHeight: 64, cellM: 950, cells: [2106, 210] },
+  { width_km: 2000, height_km: 200, detail: "standard", editHeight: 512, cellM: 500, cells: [4000, 400] },
+  { width_km: 2000, height_km: 200, detail: "standard", editHeight: 2048, cellM: 500, cells: [4000, 400] },
+  { width_km: 2000, height_km: 200, detail: "detailed", editHeight: 64, cellM: 500, cells: [4000, 400] },
+  { width_km: 2000, height_km: 200, detail: "detailed", editHeight: 512, cellM: 500, cells: [4000, 400] },
+  { width_km: 2000, height_km: 200, detail: "detailed", editHeight: 2048, cellM: 500, cells: [4000, 400] },
+  { width_km: 2000, height_km: 2000, detail: "draft", editHeight: 64, cellM: 3000, cells: [666, 666] },
+  { width_km: 2000, height_km: 2000, detail: "draft", editHeight: 512, cellM: 2200, cells: [910, 910] },
+  { width_km: 2000, height_km: 2000, detail: "draft", editHeight: 2048, cellM: 2100, cells: [952, 952] },
+  { width_km: 2000, height_km: 2000, detail: "standard", editHeight: 64, cellM: 1500, cells: [1334, 1334] },
+  { width_km: 2000, height_km: 2000, detail: "standard", editHeight: 512, cellM: 1100, cells: [1818, 1818] },
+  { width_km: 2000, height_km: 2000, detail: "standard", editHeight: 2048, cellM: 1100, cells: [1818, 1818] },
+  { width_km: 2000, height_km: 2000, detail: "detailed", editHeight: 64, cellM: 750, cells: [2666, 2666] },
+  { width_km: 2000, height_km: 2000, detail: "detailed", editHeight: 512, cellM: 550, cells: [3636, 3636] },
+  { width_km: 2000, height_km: 2000, detail: "detailed", editHeight: 2048, cellM: 550, cells: [3636, 3636] },
+] as const;
 
 export const DEFAULT_EROSION_PARAMS = {
   iterations: 16,

@@ -1,8 +1,7 @@
 import { memo } from "react";
-import * as Tooltip from "@radix-ui/react-tooltip";
-import { ArrowLeft, HelpCircle, Layers, PanelRight } from "lucide-react";
+import { ArrowLeft, Layers, PanelRight } from "lucide-react";
 
-import { RailButton } from "../ToolRail";
+import { RailButton, RailDivider, RailShell, ShortcutsRailButton } from "../ToolRail";
 
 interface RegionToolRailProps {
   layersOpen: boolean;
@@ -23,56 +22,41 @@ export const RegionToolRail = memo(function RegionToolRail({
   onOpenShortcuts,
 }: RegionToolRailProps) {
   return (
-    <Tooltip.Provider delayDuration={250}>
-      <nav
-        aria-label="Regional map tools"
-        data-testid="region-tool-rail"
-        className="pointer-events-auto flex flex-col items-center gap-1 rounded-md border border-line-strong/80 bg-panel/92 p-1.5 shadow-atlas backdrop-blur-md"
+    <RailShell label="Regional map tools" testId="region-tool-rail">
+      <RailButton
+        testId="region-leave-btn"
+        active={false}
+        label="Back to World"
+        hotkey="R"
+        description="Return to the world map. This map stays open until you make another"
+        onClick={onLeave}
       >
-        <RailButton
-          testId="region-leave-btn"
-          active={false}
-          label="Back to World"
-          hotkey="R"
-          description="Return to the world map. This map stays open until you make another"
-          onClick={onLeave}
-        >
-          <ArrowLeft className="h-4 w-4" />
-        </RailButton>
-        <div className="my-1 h-px w-5 bg-line" />
-        <RailButton
-          testId="region-layers-btn"
-          active={layersOpen}
-          subtleActive
-          label="Layers & Overlays"
-          hotkey="L"
-          description="Switch data layer and map overlays"
-          onClick={onToggleLayers}
-        >
-          <Layers className="h-4 w-4" />
-        </RailButton>
-        <RailButton
-          testId="region-inspector-btn"
-          active={inspectorOpen}
-          subtleActive
-          label="Inspector"
-          hotkey="I"
-          description="Show or hide the climate of the cell you clicked"
-          onClick={onToggleInspector}
-        >
-          <PanelRight className="h-4 w-4" />
-        </RailButton>
-        <RailButton
-          testId="region-shortcuts-btn"
-          active={false}
-          label="Keyboard Shortcuts"
-          hotkey="?"
-          description="View all editor hotkeys"
-          onClick={onOpenShortcuts}
-        >
-          <HelpCircle className="h-4 w-4" />
-        </RailButton>
-      </nav>
-    </Tooltip.Provider>
+        <ArrowLeft className="h-4 w-4" />
+      </RailButton>
+      <RailDivider />
+      <RailButton
+        testId="region-layers-btn"
+        active={layersOpen}
+        subtleActive
+        label="Layers & Overlays"
+        hotkey="L"
+        description="Switch data layer and map overlays"
+        onClick={onToggleLayers}
+      >
+        <Layers className="h-4 w-4" />
+      </RailButton>
+      <RailButton
+        testId="region-inspector-btn"
+        active={inspectorOpen}
+        subtleActive
+        label="Inspector"
+        hotkey="I"
+        description="Show or hide the climate of the cell you clicked"
+        onClick={onToggleInspector}
+      >
+        <PanelRight className="h-4 w-4" />
+      </RailButton>
+      <ShortcutsRailButton testId="region-shortcuts-btn" onClick={onOpenShortcuts} />
+    </RailShell>
   );
 });

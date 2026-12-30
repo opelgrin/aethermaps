@@ -8,13 +8,13 @@ use aether_engine::palette::{
 };
 use aether_engine::tectonics::{BoundaryKind, LayoutMaps, Province, TectonicWorld, lat_lon_deg};
 use aether_engine::{EARTH_RADIUS_M, Grid, wrap_lon_deg};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use image::{Rgba, RgbaImage};
 
 use super::{
     BG_COLOR, GUTTER, HEADER_H, MAP_H, MAP_W, MARGIN, PANEL_H, PANEL_W, TEXT_MUTED, TEXT_PRIMARY,
     blend, central_gradient, draw_caption, elevation_color, fill_rect, is_edge, opaque, open_panel,
-    overlay_coast_graticule, render_map,
+    overlay_coast_graticule, render_map, save,
 };
 use crate::font::draw_text;
 use crate::palette::apply_shade;
@@ -60,11 +60,6 @@ fn new_sheet_cols(columns: u32, rows: u32, title: &str, subtitle: &str) -> RgbaI
 
 fn new_sheet(rows: u32, title: &str, subtitle: &str) -> RgbaImage {
     new_sheet_cols(COLUMNS, rows, title, subtitle)
-}
-
-fn save(img: &RgbaImage, out: &Path) -> Result<()> {
-    img.save(out)
-        .with_context(|| format!("failed to write {}", out.display()))
 }
 
 fn grid_slot(i: usize) -> (u32, u32) {

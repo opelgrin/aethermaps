@@ -11,6 +11,7 @@ import {
   type RegionRivers,
 } from "../bridge";
 import type { LatLon } from "../lib/globe";
+import { MONTH_ON_SHOW_MS } from "./useWorldSession";
 
 /** What a region shows whatever the layer. */
 export interface RegionSurface {
@@ -34,9 +35,6 @@ interface Of<T> {
 function dataOf<T>(region: RegionMeta | null, held: Of<T> | null): T | null {
   return held && held.revision === region?.revision ? held.data : null;
 }
-
-/** Time each month stays on show while the year plays. */
-const MONTH_MS = 650;
 
 interface UseRegionMapArgs {
   bridge: EngineBridge;
@@ -72,11 +70,28 @@ export function useRegionMap({
   const surface = dataOf(region, heldSurface);
   const raster = dataOf(region, heldRaster);
 
+  // The surface of every region needs its heights, so the layer that shows them can share them.
+  const heights = useRef<Of<Promise<LayerRaster>> | null>(null);
+  const fetchHeights = useCallback(
+    (revision: number) => {
+      if (heights.current?.revision !== revision) {
+        const data = bridge.fetchRegionLayer("elevation");
+        heights.current = { revision, data };
+        // Another try may succeed.
+        data.catch(() => {
+          if (heights.current?.data === data) heights.current = null;
+        });
+      }
+      return heights.current.data;
+    },
+    [bridge],
+  );
+
   useEffect(() => {
     if (revision === null) return;
     let current = true;
     Promise.all([
-      bridge.fetchRegionLayer("elevation"),
+      fetchHeights(revision),
       bridge.fetchRegionCover(),
       bridge.fetchRegionRivers(),
     ])
@@ -89,14 +104,17 @@ export function useRegionMap({
     return () => {
       current = false;
     };
-  }, [bridge, onError, revision]);
+  }, [bridge, fetchHeights, onError, revision]);
 
   // The last layer stays on show until the next one has arrived.
   useEffect(() => {
     if (revision === null) return;
     let current = true;
-    bridge
-      .fetchRegionLayer(layer, layerMonth ?? undefined)
+    const request =
+      layer === "elevation"
+        ? fetchHeights(revision)
+        : bridge.fetchRegionLayer(layer, layerMonth ?? undefined);
+    request
       .then((data) => {
         if (current) setRaster({ revision, data: { ...data, layer, month: layerMonth } });
       })
@@ -106,7 +124,7 @@ export function useRegionMap({
     return () => {
       current = false;
     };
-  }, [bridge, layer, layerMonth, onError, revision]);
+  }, [bridge, fetchHeights, layer, layerMonth, onError, revision]);
 
   const selectMonth = useCallback((next: number | null) => {
     setMonth(next);
@@ -119,7 +137,7 @@ export function useRegionMap({
   useEffect(() => {
     if (!isPlaying || shownMonth !== month) return;
     const next = month === null ? 0 : (month + 1) % 12;
-    const timer = window.setTimeout(() => selectMonth(next), MONTH_MS);
+    const timer = window.setTimeout(() => selectMonth(next), MONTH_ON_SHOW_MS);
     return () => window.clearTimeout(timer);
   }, [isPlaying, month, selectMonth, shownMonth]);
 

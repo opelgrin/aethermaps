@@ -8,16 +8,17 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::erosion::{D8Geometry, ErosionStep, GROUND_PER_MYR, Rivers};
+use crate::climate::MM_YR_M2_TO_M3PS;
+use crate::erosion::{D8Geometry, DrainageNetwork, ErosionStep, GROUND_PER_MYR, Rivers};
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, to_f32};
+use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 use crate::params::BoundedParam;
 
-use super::frame::{MapGrid, RegionDetail, Vec3};
-use super::patch::{Sampling, catmull_rom_weights, whole};
+use super::frame::{MapGrid, Vec3};
+use super::patch::bicubic;
 use super::snapshot::RegionSnapshot;
-use super::trunks::mm_yr_m2_to_m3ps;
 use super::warp::{Bends, Octaves};
 use super::water::{Cover, Waters, base_heights};
 use super::{lakes, plains};
@@ -56,16 +57,13 @@ const COVERED_SHARE: f64 = 0.9;
 const MIN_RUGGEDNESS: f32 = 0.25;
 const MAX_RUGGEDNESS: f32 = 2.5;
 
-/// Choices that change a region's relief and detail but not its main rivers, lakes, and coasts.
+/// Choices that change a region's relief but not its main rivers, lakes, and coasts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RegionSettings {
     /// Seed of the small-scale relief.
     pub variation: u64,
     /// Height of the added relief, `1.0` as usual.
     pub ruggedness: f32,
-    /// Working-cell budget that determines the cell size.
-    #[serde(default)]
-    pub detail: RegionDetail,
 }
 
 impl RegionSettings {
@@ -93,7 +91,6 @@ impl Default for RegionSettings {
         Self {
             variation: 0,
             ruggedness: 1.0,
-            detail: RegionDetail::default(),
         }
     }
 }
@@ -144,12 +141,12 @@ struct Builder<'a> {
     rock: SphericalNoise,
 }
 
-/// Builds the terrain of a region. `level_done` receives the share of the work that is finished and
-/// may stop it.
+/// Builds the terrain of a region. `progress` receives the share of the work that is finished and may
+/// stop it.
 pub(super) fn build(
     world: &RegionSnapshot,
     settings: RegionSettings,
-    mut level_done: impl FnMut(f64) -> Result<(), EngineError>,
+    mut progress: impl FnMut(f64) -> Result<(), EngineError>,
 ) -> Result<Surface, EngineError> {
     let builder = Builder {
         world,
@@ -159,20 +156,29 @@ pub(super) fn build(
         rock: SphericalNoise::new(settings.variation.wrapping_add(ROCK_SALT)),
     };
     let last = world.levels.doublings;
-    let mut surface = builder.level(0, None);
+    // Each level has four times as many cells as the one before.
+    let share_after = |level: u32| 0.25_f64.powi((last - level).cast_signed());
+    let mut surface = builder.level(0, None, |carved| progress(share_after(0) * carved))?;
     for level in 1..=last {
-        // Each level has four times as many cells as the one before.
-        level_done(0.25_f64.powi((last - level + 1).cast_signed()))?;
-        surface = builder.level(level, Some(&surface));
+        let (from, to) = (share_after(level - 1), share_after(level));
+        surface = builder.level(level, Some(&surface), |carved| {
+            progress(from + (to - from) * carved)
+        })?;
     }
     lakes::add_lakes(world, settings.variation, &mut surface);
     plains::level_out(world, settings.variation, &mut surface);
-    level_done(1.0)?;
+    progress(1.0)?;
     Ok(surface)
 }
 
 impl Builder<'_> {
-    fn level(&self, level: u32, coarse: Option<&Surface>) -> Surface {
+    /// Terrain on the grid of `level`. `carving` receives the share of its carving that is done.
+    fn level(
+        &self,
+        level: u32,
+        coarse: Option<&Surface>,
+        carving: impl FnMut(f64) -> Result<(), EngineError>,
+    ) -> Result<Surface, EngineError> {
         let grid = self.world.levels.grid(level);
         let octaves = self.bends.octaves(grid.cell_m / EARTH_RADIUS_M);
         let sites = self.sites(&grid, octaves);
@@ -195,8 +201,8 @@ impl Builder<'_> {
                 .collect(),
             silted: Vec::new(),
         };
-        self.carve(&mut surface);
-        surface
+        self.carve(&mut surface, carving)?;
+        Ok(surface)
     }
 
     fn point(&self, grid: &MapGrid, i: usize) -> Vec3 {
@@ -265,7 +271,7 @@ impl Builder<'_> {
                         self.bumps.sample_3d(q[0], q[1], q[2])
                     })
                     .sum();
-                let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+                let (east_m, north_m) = grid.center_of(i);
                 let around_m = sample_map(&relief_grid, &relief, relief_grid.frac(east_m, north_m));
                 f64::from(self.settings.ruggedness)
                     * noise
@@ -289,7 +295,11 @@ impl Builder<'_> {
         end
     }
 
-    fn carve(&self, surface: &mut Surface) {
+    fn carve(
+        &self,
+        surface: &mut Surface,
+        mut progress: impl FnMut(f64) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let geom = D8Geometry::planar(surface.grid.w, surface.grid.h, surface.grid.cell_m);
         let mut rivers = Rivers::new(
             geom,
@@ -308,15 +318,18 @@ impl Builder<'_> {
         surface.raise_banks(&banks);
         // Streams would cut straight trenches across hollows.
         plains::level_out(self.world, self.settings.variation, surface);
-        for _ in 0..ROUNDS {
+        let averages = WorldAverages::new(self.world, surface);
+        for round in 0..ROUNDS {
+            progress(f64::from(round) / f64::from(ROUNDS))?;
             rivers.carve(&mut surface.height_m, &step);
             rivers.slide(&mut surface.height_m, step.sea_level_m);
             for _ in 0..RAISE_PASSES {
-                surface.raise_to_world(self.world);
+                surface.raise_to_world(self.world, &averages);
             }
             surface.hold_waters();
             surface.raise_banks(&banks);
         }
+        Ok(())
     }
 
     /// How fast rivers cut every cell (`1/Myr`).
@@ -344,7 +357,7 @@ impl Builder<'_> {
                 to_f32(relative.clamp(RAIN_RANGE.0, RAIN_RANGE.1))
             })
             .collect();
-        let usual_m3ps = USUAL_RUNOFF_MM * surface.grid.cell_m.powi(2) * mm_yr_m2_to_m3ps();
+        let usual_m3ps = USUAL_RUNOFF_MM * surface.grid.cell_m.powi(2) * MM_YR_M2_TO_M3PS;
         for inflow in &surface.waters.inflows {
             rain[inflow.cell as usize] += to_f32(inflow.discharge_m3ps / usual_m3ps);
         }
@@ -355,7 +368,7 @@ impl Builder<'_> {
 impl RegionSnapshot {
     /// Place on the globe at the middle of a map cell.
     pub(super) fn point(&self, grid: &MapGrid, i: usize) -> Vec3 {
-        let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
+        let (east_m, north_m) = grid.center_of(i);
         self.projection.to_globe(east_m, north_m)
     }
 
@@ -381,11 +394,20 @@ impl RegionSnapshot {
 
     /// Value of a field of the world at a column and row of the patch.
     pub(super) fn sample_at(&self, field: &[f32], source: (f64, f64)) -> f64 {
-        f64::from(self.layout.sample(field, source, Sampling::Linear))
+        f64::from(self.layout.sample(field, source))
     }
 }
 
 impl Surface {
+    /// Ways of the water over the ground, and the heights (`m`) that they follow.
+    pub(super) fn drainage(&self) -> (Vec<f32>, DrainageNetwork) {
+        let heights: Vec<f32> = self.height_m.par_iter().map(|&e| to_f32(e)).collect();
+        let mut network = DrainageNetwork::new(heights.len());
+        network.sinks.clone_from(&self.waters.sinks);
+        network.find_ways(&heights, &self.geom);
+        (heights, network)
+    }
+
     /// Puts the sea floor, lakes, and beds of main rivers back to their level.
     fn hold_waters(&mut self) {
         self.height_m
@@ -422,7 +444,7 @@ impl Surface {
                     }
                 });
                 water_m.is_finite().then(|| Bank {
-                    cell: crate::math::cell_u32(i),
+                    cell: cell_u32(i),
                     lowest_m: water_m + BANK_M,
                 })
             })
@@ -431,8 +453,8 @@ impl Surface {
 
     /// Shifts land smoothly towards the world's average over every world cell. Cells with water in
     /// them are left alone, because their coast fixes their height.
-    fn raise_to_world(&mut self, world: &RegionSnapshot) {
-        let missing_m = world.missing_heights(self);
+    fn raise_to_world(&mut self, world: &RegionSnapshot, averages: &WorldAverages) {
+        let missing_m = averages.missing_heights(world, &self.height_m);
         let cover = &self.waters.cover;
         self.height_m
             .par_iter_mut()
@@ -440,51 +462,77 @@ impl Surface {
             .enumerate()
             .for_each(|(i, (e, site))| {
                 if cover[i] == Cover::Land {
-                    let shift = world
-                        .layout
-                        .sample(&missing_m, site.here(), Sampling::Linear);
+                    let shift = world.layout.sample(&missing_m, site.here());
                     *e = (*e + f64::from(shift)).max(LOWEST_LAND_M.min(*e));
                 }
             });
     }
 }
 
-impl RegionSnapshot {
-    /// Average height that land in every world cell lacks (`m`), zero where a cell holds water or is
-    /// not fully on the grid.
-    fn missing_heights(&self, surface: &Surface) -> Vec<f32> {
-        let groups = self.square_cells();
-        let count = groups.last().map_or(0, |&g| g as usize + 1);
-        let (mut sum, mut cells) = (vec![0.0_f64; count], vec![0_u32; count]);
-        let mut wet = vec![false; count];
-        for (i, site) in surface.sites.iter().enumerate() {
-            let cell = self.layout.nearest(site.here());
-            let group = groups[cell] as usize;
+/// Cells of the patch, with slivers near a pole merged into square ones.
+pub(super) struct SquareCells {
+    /// Number of the square cell that each cell of the patch belongs to.
+    pub(super) of: Vec<u32>,
+    /// Area of every square cell (`m²`).
+    pub(super) area_m2: Vec<f64>,
+}
+
+/// How a grid covers the world cells under it, whatever the heights on it.
+struct WorldAverages {
+    square: SquareCells,
+    /// Cell of the patch under every cell of the grid.
+    patch_cell: Vec<u32>,
+    /// Number of cells of the grid in every square cell; zero where that holds water or is not fully
+    /// on the grid.
+    cells: Vec<u32>,
+}
+
+impl WorldAverages {
+    fn new(world: &RegionSnapshot, surface: &Surface) -> Self {
+        let square = world.square_cells();
+        let patch_cell: Vec<u32> = surface
+            .sites
+            .par_iter()
+            .map(|site| cell_u32(world.layout.nearest(site.here())))
+            .collect();
+        let mut cells = vec![0_u32; square.area_m2.len()];
+        let mut wet = vec![false; cells.len()];
+        for (&cell, &cover) in patch_cell.iter().zip(&surface.waters.cover) {
+            let group = square.of[cell as usize] as usize;
             cells[group] += 1;
-            sum[group] += f64::from(self.elevation_m[cell]) - surface.height_m[i];
-            wet[group] |= surface.waters.cover[i] != Cover::Land;
-        }
-        let mut area_m2 = vec![0.0_f64; count];
-        for (cell, &group) in groups.iter().enumerate() {
-            area_m2[group as usize] += self.cell_area_m2(cell);
+            wet[group] |= cover != Cover::Land;
         }
         let cell_m2 = surface.grid.cell_m.powi(2);
-        groups
-            .iter()
-            .map(|&group| {
-                let g = group as usize;
-                let covered = f64::from(cells[g]) * cell_m2 >= COVERED_SHARE * area_m2[g];
-                if covered && !wet[g] && cells[g] > 0 {
-                    to_f32(sum[g] / f64::from(cells[g]))
-                } else {
-                    0.0
-                }
-            })
-            .collect()
+        for ((cells, wet), area_m2) in cells.iter_mut().zip(wet).zip(&square.area_m2) {
+            if wet || f64::from(*cells) * cell_m2 < COVERED_SHARE * area_m2 {
+                *cells = 0;
+            }
+        }
+        Self {
+            square,
+            patch_cell,
+            cells,
+        }
     }
 
+    /// Average height that land in every world cell lacks (`m`), zero where it does not count.
+    fn missing_heights(&self, world: &RegionSnapshot, height_m: &[f64]) -> Vec<f32> {
+        let mut sum_m = vec![0.0_f64; self.cells.len()];
+        for (&cell, &height_m) in self.patch_cell.iter().zip(height_m) {
+            let cell = cell as usize;
+            sum_m[self.square.of[cell] as usize] += f64::from(world.elevation_m[cell]) - height_m;
+        }
+        let of_group = |&group: &u32| match self.cells[group as usize] {
+            0 => 0.0,
+            cells => to_f32(sum_m[group as usize] / f64::from(cells)),
+        };
+        self.square.of.iter().map(of_group).collect()
+    }
+}
+
+impl RegionSnapshot {
     /// Area of a cell of the patch (`m²`).
-    pub(super) fn cell_area_m2(&self, cell: usize) -> f64 {
+    fn cell_area_m2(&self, cell: usize) -> f64 {
         let height_m = self.world_cell_rad * EARTH_RADIUS_M;
         height_m * height_m * self.narrowing(cell / self.layout.w)
     }
@@ -496,37 +544,30 @@ impl RegionSnapshot {
         square * (row * self.world_cell_rad).sin()
     }
 
-    /// Number of the square cell that each cell of the patch belongs to: near a pole, neighbours on
-    /// a row share one.
-    pub(super) fn square_cells(&self) -> Vec<u32> {
-        let mut groups = Vec::with_capacity(self.layout.len());
-        let mut next = 0;
+    /// Merges neighbours on a row near a pole until their cells are about square.
+    pub(super) fn square_cells(&self) -> SquareCells {
+        let mut of = Vec::with_capacity(self.layout.len());
+        let mut area_m2 = Vec::new();
         for y in 0..self.layout.h {
             let across = super::frame::cell_count(1.0 / self.narrowing(y));
+            let first = area_m2.len();
+            area_m2.resize(first + self.layout.w.div_ceil(across), 0.0);
             for x in 0..self.layout.w {
-                groups.push(next + crate::math::cell_u32(x / across));
+                let group = first + x / across;
+                area_m2[group] += self.cell_area_m2(of.len());
+                of.push(cell_u32(group));
             }
-            next += crate::math::cell_u32(self.layout.w.div_ceil(across));
         }
-        groups
+        SquareCells { of, area_m2 }
     }
 }
 
 /// Smooth height at a fractional column and row of a map.
-pub(super) fn sample_map(grid: &MapGrid, field: &[f64], (fx, fy): (f64, f64)) -> f64 {
-    let (x0, y0) = (fx.floor(), fy.floor());
-    let (wx, wy) = (catmull_rom_weights(fx - x0), catmull_rom_weights(fy - y0));
-    let (x0, y0) = (whole(x0), whole(y0));
+pub(super) fn sample_map(grid: &MapGrid, field: &[f64], place: (f64, f64)) -> f64 {
     let clamped = |i: isize, n: usize| i.clamp(0, n.cast_signed() - 1).cast_unsigned();
-    (0..4)
-        .map(|j: usize| {
-            let row = clamped(y0 + j.cast_signed() - 1, grid.h) * grid.w;
-            let across: f64 = (0..4)
-                .map(|i: usize| wx[i] * field[row + clamped(x0 + i.cast_signed() - 1, grid.w)])
-                .sum();
-            wy[j] * across
-        })
-        .sum()
+    bicubic(place, |x, y| {
+        field[clamped(y, grid.h) * grid.w + clamped(x, grid.w)]
+    })
 }
 
 /// Difference between the highest and lowest cell around each cell (`m`); the sea is level ground.

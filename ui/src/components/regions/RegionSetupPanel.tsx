@@ -1,14 +1,20 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState } from "react";
 import { ArrowRight, LoaderCircle, Map as MapIcon, X } from "lucide-react";
 
-import { REGION_BOUNDS, type RegionFrame } from "../../bridge";
-import type { RegionMode } from "../../hooks/useRegionMode";
+import { REGION_BOUNDS, type RegionDetail, type RegionFrame } from "../../bridge";
+import type { RegionMode, SimulationIssue } from "../../hooks/useRegionMode";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { DEFAULT_REGION, REGION_DETAIL_TIERS } from "../../lib/engine.generated";
-import { regionCellM, regionCells } from "../../lib/regions";
+import { clampSide, regionCells } from "../../lib/regions";
 import { shortcutLabel } from "../../lib/shortcuts";
-import { formatCellSize, formatFrameSize, kmToMi, type UnitSystem } from "../../lib/units";
-import { SeedField } from "../new-world/SeedField";
+import {
+  distanceFromDisplay,
+  distanceToDisplay,
+  distanceUnit,
+  formatCellSize,
+  formatFrameSize,
+} from "../../lib/units";
+import { SeedField } from "../ui/SeedField";
 import { ProgressBar } from "../ui/ProgressBar";
 import { StudioSlider } from "../ui/StudioSlider";
 
@@ -21,11 +27,9 @@ const SECONDARY_BUTTON =
 const PRIMARY_BUTTON =
   "inline-flex items-center justify-center gap-1.5 rounded-sm bg-ink px-2.5 py-1.5 font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50";
 
-type Side = "width_km" | "height_km";
+const DETAILS = Object.keys(REGION_DETAIL_TIERS) as RegionDetail[];
 
-function sideText(km: number, units: UnitSystem): string {
-  return String(Math.round(units === "imperial" ? kmToMi(km) : km));
-}
+type Side = "width_km" | "height_km";
 
 /** Length of one side. Takes effect when the user leaves the field, so that they can type freely. */
 function SideField({
@@ -43,20 +47,18 @@ function SideField({
 }) {
   const id = useId();
   const units = useUnitSystem();
-  const shown = sideText(frame[side], units);
+  const shown = String(Math.round(distanceToDisplay(frame[side], units)));
   const [typed, setTyped] = useState<string | null>(null);
   const commit = () => {
     setTyped(null);
     const value = Number(typed);
     if (typed === null || typed.trim() === "" || !Number.isFinite(value) || typed === shown) return;
-    const km = units === "imperial" ? value / kmToMi(1) : value;
-    const { min, max } = REGION_BOUNDS[side];
-    onChange({ ...frame, [side]: Math.round(Math.max(min, Math.min(max, km))) });
+    onChange({ ...frame, [side]: Math.round(clampSide(distanceFromDisplay(value, units), side)) });
   };
   return (
     <div className="min-w-0 flex-1">
       <label htmlFor={id} className="mb-1 block text-[11px] text-ink-muted">
-        {label} ({units === "imperial" ? "mi" : "km"})
+        {label} ({distanceUnit(units)})
       </label>
       <input
         id={id}
@@ -108,33 +110,25 @@ function BuildProgress({ fraction, onCancel }: { fraction: number; onCancel: () 
   );
 }
 
-interface SimulationState {
-  has: boolean;
-  stale: boolean;
-  running: boolean;
-  /** Whether something else keeps the map from being made. */
-  blocked: boolean;
-}
+const SIMULATION_NOTES: Record<NonNullable<SimulationIssue>, string> = {
+  running: "Wait for the simulation to finish before making the map.",
+  outdated: `The world has changed since its last simulation. Run Simulate (${shortcutLabel("world.simulate")}) in the top bar first.`,
+  missing: `A regional map takes its climate and rivers from the world. Run Simulate (${shortcutLabel("world.simulate")}) in the top bar first.`,
+};
 
 /** Starts the map, or explains why the world must be simulated first. */
-function CreateButton({ mode, simulation }: { mode: RegionMode; simulation: SimulationState }) {
-  const ready = simulation.has && !simulation.stale;
-  const note = simulation.running
-    ? "Wait for the simulation to finish before making the map."
-    : simulation.has
-      ? `The world has changed since its last simulation. Run Simulate (${shortcutLabel("world.simulate")}) in the top bar first.`
-      : `A regional map takes its climate and rivers from the world. Run Simulate (${shortcutLabel("world.simulate")}) in the top bar first.`;
+function CreateButton({ mode }: { mode: RegionMode }) {
   return (
     <div className="flex flex-col gap-2">
-      {!ready && (
+      {mode.simulationIssue && (
         <p data-testid="region-needs-simulation" className="leading-relaxed text-ink-muted">
-          {note}
+          {SIMULATION_NOTES[mode.simulationIssue]}
         </p>
       )}
       <button
         type="button"
         data-testid="region-create"
-        disabled={!ready || !mode.canCreate || simulation.running || simulation.blocked}
+        disabled={!mode.canCreate}
         onClick={() => void mode.create()}
         className={PRIMARY_BUTTON}
       >
@@ -149,17 +143,18 @@ function CreateButton({ mode, simulation }: { mode: RegionMode; simulation: Simu
 function FrameSettings({
   mode,
   frame,
+  cellM,
   onShowFrame,
 }: {
   mode: RegionMode;
   frame: RegionFrame;
+  cellM: number;
   onShowFrame: (frame: RegionFrame) => void;
 }) {
   const nameId = useId();
   const units = useUnitSystem();
-  const { draft, changeDraft, setFrame, editHeight } = mode;
+  const { draft, changeDraft, setFrame } = mode;
   const locked = mode.build !== null;
-  const cellM = regionCellM(frame, draft.detail, editHeight);
   const [cols, rows] = regionCells(frame, cellM);
   return (
     <>
@@ -211,24 +206,24 @@ function FrameSettings({
           aria-label="Region detail"
           className="grid grid-cols-3 gap-0.5 rounded-sm border border-line-strong bg-sunken p-0.5"
         >
-          {REGION_DETAIL_TIERS.map((tier) => {
-            const active = draft.detail === tier.id;
+          {DETAILS.map((detail) => {
+            const active = draft.detail === detail;
             return (
               <button
-                key={tier.id}
+                key={detail}
                 type="button"
                 role="radio"
                 aria-checked={active}
-                data-testid={`region-detail-${tier.id}`}
+                data-testid={`region-detail-${detail}`}
                 disabled={locked}
-                onClick={() => changeDraft({ detail: tier.id })}
+                onClick={() => changeDraft({ detail })}
                 className={`rounded-xs px-1.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
                   active
                     ? "bg-panel-raised text-ink shadow-xs"
                     : "text-ink-muted hover:text-ink"
                 }`}
               >
-                {tier.label}
+                {REGION_DETAIL_TIERS[detail].label}
               </button>
             );
           })}
@@ -264,18 +259,13 @@ function FrameSettings({
 
 interface RegionSetupPanelProps {
   mode: RegionMode;
-  simulation: SimulationState;
   onShowFrame: (frame: RegionFrame) => void;
 }
 
-function PanelNote({ children }: { children: ReactNode }) {
-  return <p className="leading-relaxed text-ink-muted">{children}</p>;
-}
-
 /** Guides the user from drawing a frame to the finished regional map. */
-export function RegionSetupPanel({ mode, simulation, onShowFrame }: RegionSetupPanelProps) {
+export function RegionSetupPanel({ mode, onShowFrame }: RegionSetupPanelProps) {
   const units = useUnitSystem();
-  const { frame, existing, build } = mode;
+  const { frame, cellM, existing, build } = mode;
   return (
     <aside
       aria-label="New regional map"
@@ -296,20 +286,20 @@ export function RegionSetupPanel({ mode, simulation, onShowFrame }: RegionSetupP
         </button>
       </div>
 
-      {frame ? (
+      {frame && cellM !== null ? (
         <>
-          <FrameSettings mode={mode} frame={frame} onShowFrame={onShowFrame} />
+          <FrameSettings mode={mode} frame={frame} cellM={cellM} onShowFrame={onShowFrame} />
           {build ? (
             <BuildProgress fraction={build.fraction} onCancel={mode.cancelBuild} />
           ) : (
-            <CreateButton mode={mode} simulation={simulation} />
+            <CreateButton mode={mode} />
           )}
         </>
       ) : (
-        <PanelNote>
+        <p className="leading-relaxed text-ink-muted">
           Drag a frame over the part of the world you want in detail, or click to place one of{" "}
           {formatFrameSize(DEFAULT_REGION.width_km, DEFAULT_REGION.height_km, units)}. Hold Space to move the map.
-        </PanelNote>
+        </p>
       )}
 
       <div className="flex flex-col gap-2 border-t border-line pt-2.5">

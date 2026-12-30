@@ -643,11 +643,6 @@ impl WorldState {
             .unwrap_or(Biome::Ocean);
         let lake = LakeKind::from_id(*cache.edit_products.hydrology.lake_mask.get(ex, ey))
             .unwrap_or(LakeKind::None);
-        let lake_label = match lake {
-            LakeKind::None => "none",
-            LakeKind::Freshwater => "freshwater",
-            LakeKind::Endorheic => "endorheic",
-        };
 
         let discharge_m3ps = *cache.edit_products.hydrology.discharge_m3ps.get(ex, ey);
         let annual_precip_mm = *cache.edit_products.hydrology.annual_precip_mm.get(ex, ey);
@@ -696,7 +691,7 @@ impl WorldState {
             koppen_code: Some(koppen.code().to_string()),
             zone_code: Some(zone.code().to_string()),
             biome_code: Some(biome.code().to_string()),
-            lake_kind: Some(lake_label.to_string()),
+            lake_kind: Some(lake.as_str().to_string()),
             ground_kind: None,
             discharge_m3ps: Some(discharge_m3ps),
             annual_precip_mm: Some(annual_precip_mm),

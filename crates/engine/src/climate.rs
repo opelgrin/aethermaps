@@ -24,6 +24,10 @@ pub(crate) const DAYS_PER_YEAR: f64 = 365.0;
 pub(crate) const DAYS_PER_MONTH: f64 = DAYS_PER_YEAR / MONTHS_PER_YEAR as f64;
 /// Seconds per day.
 pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
+/// Seconds per year (`365 × 86,400`).
+pub(crate) const SECONDS_PER_YEAR: f64 = DAYS_PER_YEAR * SECONDS_PER_DAY;
+/// Flow (`m³/s`) of `1 mm` per year over `1 m²`.
+pub(crate) const MM_YR_M2_TO_M3PS: f64 = 1.0e-3 / SECONDS_PER_YEAR;
 
 /// Converts a per-month `Vec` (e.g. collected from a parallel month loop) into a fixed
 /// `[T; MONTHS_PER_YEAR]` array.

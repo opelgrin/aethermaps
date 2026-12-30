@@ -8,7 +8,7 @@ import { formatElevation } from "../../lib/units";
 import { StudioSlider } from "../ui/StudioSlider";
 import { labelRuggedness, labelShelfWidth } from "./labels";
 import type { ProceduralArchetype, ProceduralForm } from "./procedural";
-import { SeedField } from "./SeedField";
+import { SeedField } from "../ui/SeedField";
 
 const ARCHETYPES: readonly {
   id: Exclude<ProceduralArchetype, "custom">;

@@ -9,6 +9,7 @@ import { shortcutLabel } from "../lib/shortcuts";
 import {
   formatDischarge,
   formatElevation,
+  formatLatLon,
   formatPrecip,
   formatTemp,
   formatTempDelta,
@@ -41,7 +42,6 @@ export const CellReport = memo(function CellReport({
   onSelectMonth,
 }: CellReportProps) {
   const unitSystem = useUnitSystem();
-  const decimals = regional ? 3 : 1;
   const seasonalMetrics = useMemo(() => {
     const temps = inspection.monthly_temp_c;
     const precips = inspection.monthly_precip_mm;
@@ -82,7 +82,7 @@ export const CellReport = memo(function CellReport({
             Coordinates
           </div>
           <div className="mt-0.5 font-mono text-ink">
-            {inspection.lat_deg.toFixed(decimals)}°, {inspection.lon_deg.toFixed(decimals)}°
+            {formatLatLon(inspection.lat_deg, inspection.lon_deg, regional)}
           </div>
         </div>
         <div>

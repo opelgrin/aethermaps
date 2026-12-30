@@ -1,13 +1,14 @@
 //! Lakes too small for the world map.
 //!
-//! Ice dug hollows into cold land, and wind digs them into deserts. Rivers fill hollows with sediment, and those that are young or
-//! deep enough to survive hold a lake, a salt lake, or a dry pan, depending on how much water flows
-//! in and evaporates. See `docs/design/regional-maps.md`.
+//! Ice dug hollows into cold land, and wind digs them into deserts. Rivers fill hollows with
+//! sediment, and those that are young or deep enough to survive hold a lake, a salt lake, or a dry
+//! pan, depending on how much water flows in and evaporates. See `docs/design/regional-maps.md`.
 
 use rayon::prelude::*;
 
+use crate::climate::MM_YR_M2_TO_M3PS;
 use crate::erosion::DrainageNetwork;
-use crate::grid::{EARTH_RADIUS_M, to_f32};
+use crate::grid::EARTH_RADIUS_M;
 use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 
@@ -15,7 +16,6 @@ use super::discharge::own_runoff;
 use super::frame::MapGrid;
 use super::snapshot::RegionSnapshot;
 use super::terrain::{Surface, USUAL_RUNOFF_MM, sample_map};
-use super::trunks::mm_yr_m2_to_m3ps;
 use super::water::Cover;
 
 /// Potential evaporation (`mm/yr`) below which land was fully under ice, and above which it never
@@ -104,10 +104,7 @@ pub(super) fn add_lakes(world: &RegionSnapshot, variation: u64, surface: &mut Su
     for inflow in &surface.waters.inflows {
         own_m3ps[inflow.cell as usize] += inflow.discharge_m3ps;
     }
-    let heights: Vec<f32> = surface.height_m.par_iter().map(|&e| to_f32(e)).collect();
-    let mut network = DrainageNetwork::new(heights.len());
-    network.sinks.clone_from(&surface.waters.sinks);
-    network.route(&heights, &surface.geom, &vec![1.0; heights.len()]);
+    let (heights, network) = surface.drainage();
     let (mut hollows, hollow_of) = find_hollows(surface, &network, &heights);
     let fates = decide(
         world,
@@ -233,7 +230,7 @@ impl LandForm {
 
     /// Relief (`m`) and nearness to the valley floor at a fine cell.
     fn at(&self, fine: &MapGrid, i: usize) -> (f64, f64) {
-        let (east_m, north_m) = fine.center_m(i % fine.w, i / fine.w);
+        let (east_m, north_m) = fine.center_of(i);
         let place = self.grid.frac(east_m, north_m);
         let relief_m = sample_map(&self.grid, &self.relief_m, place).max(0.0);
         let valley = sample_map(&self.grid, &self.valley, place).clamp(0.0, 1.0);
@@ -330,7 +327,7 @@ impl Hollow {
     fn fate(&self, climate: HollowClimate) -> Fate {
         let count = self.cells.len();
         let area_m2 = count as f64 * climate.cell_m2;
-        let usual_m3ps_per_m2 = USUAL_RUNOFF_MM * mm_yr_m2_to_m3ps();
+        let usual_m3ps_per_m2 = USUAL_RUNOFF_MM * MM_YR_M2_TO_M3PS;
         // Sediment comes with the water, so that the inflow stands for the land upstream.
         let layers = self.inflow_m3ps / usual_m3ps_per_m2 / area_m2;
         let (young, old) = HOLLOW_AGE_MYR;
@@ -376,7 +373,7 @@ impl RegionSnapshot {
         let cell_m2 = surface.grid.cell_m.powi(2);
         HollowClimate {
             ice: self.ice(site),
-            loss_m3ps: self.lake_loss_mm(site) * cell_m2 * mm_yr_m2_to_m3ps(),
+            loss_m3ps: self.lake_loss_mm(site) * cell_m2 * MM_YR_M2_TO_M3PS,
             cell_m2,
         }
     }
@@ -443,7 +440,7 @@ mod tests {
     /// Fate of a hollow of 100 cells of `200 m` that loses 500 mm a year and gets `inflow` times that.
     fn fate(deepest_m: f64, ice: f64, inflow: f64) -> Fate {
         let cell_m2 = 200.0 * 200.0;
-        let loss_m3ps = 500.0 * mm_yr_m2_to_m3ps() * cell_m2;
+        let loss_m3ps = 500.0 * MM_YR_M2_TO_M3PS * cell_m2;
         let hollow = Hollow {
             cells: (0..100).collect(),
             level_m: 50.0,

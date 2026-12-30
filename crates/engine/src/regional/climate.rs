@@ -78,6 +78,7 @@ impl ClimatePatch {
         let precip_mm = (0..MONTHS_PER_YEAR)
             .map(|month| {
                 (0..layout.len())
+                    .into_par_iter()
                     .map(|i| {
                         world.climate.moisture.sample_precip_point_mm(
                             month,

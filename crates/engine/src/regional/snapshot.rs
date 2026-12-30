@@ -5,9 +5,7 @@ use crate::grid::{Grid, to_f32};
 use crate::hydrology::{HydrologyConfig, HydrologyMaps, LakeKind};
 
 use super::climate::{ClimatePatch, WorldClimate};
-use super::frame::{
-    BORDER_WORLD_CELLS, MapGrid, Projection, RegionDetail, RegionFrame, WIDEST_BORDER, dot,
-};
+use super::frame::{MapGrid, Projection, RegionDetail, RegionFrame, border_cells, dot};
 use super::patch::PatchLayout;
 use super::trunks::{MainRiver, main_rivers};
 
@@ -42,8 +40,7 @@ impl Levels {
         }
         // Even at the coarsest level, the working area is centred on the frame.
         let block = 2_usize << doublings;
-        let border =
-            super::frame::cell_count(BORDER_WORLD_CELLS * world_cell_m / cell_m).min(WIDEST_BORDER);
+        let border = border_cells(world_cell_m, cell_m);
         let frame_cells = frame.cells_for(cell_m);
         let (w, h) = frame_cells;
         let [work_w, work_h] = [w, h].map(|n| (n + 2 * border).next_multiple_of(block));
@@ -151,18 +148,6 @@ impl RegionSnapshot {
             elevation_m: patch_elevation_m,
             rivers,
         })
-    }
-
-    /// Frame of the region.
-    #[must_use]
-    pub const fn frame(&self) -> &RegionFrame {
-        &self.frame
-    }
-
-    /// Projection of the region.
-    #[must_use]
-    pub const fn projection(&self) -> Projection {
-        self.projection
     }
 }
 

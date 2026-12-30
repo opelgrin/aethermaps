@@ -26,7 +26,7 @@ pub use frame::{
     BORDER_WORLD_CELLS, DEFAULT_REGION_KM, MAX_REGION_CELLS, MAX_REGION_KM, MIN_REGION_CELL_M,
     MIN_REGION_KM, Projection, RegionDetail, RegionFrame, WIDEST_BORDER,
 };
-pub use rivers::RiverLine;
+pub use rivers::{FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RiverLine, faintest_river_m3ps};
 pub use snapshot::RegionSnapshot;
 pub use terrain::RegionSettings;
 pub use trunks::MAIN_RIVER_M3PS;
@@ -108,7 +108,7 @@ pub fn generate_region(
         frame: world.frame,
         cell_m: surface.grid.cell_m,
         elevation_m: Grid::from_par_fn(w, h, |x, y| to_f32(surface.height_m[index(x, y)]))?,
-        cover: Grid::from_par_fn(w, h, |x, y| surface.waters.cover[index(x, y)] as u8)?,
+        cover: Grid::from_par_fn(w, h, |x, y| surface.waters.cover[index(x, y)].id())?,
         discharge_m3ps: Grid::from_par_fn(w, h, |x, y| {
             to_f32(flow.discharge_m3ps[index(x, y)].max(0.0))
         })?,

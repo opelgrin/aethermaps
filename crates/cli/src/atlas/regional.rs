@@ -3,25 +3,21 @@
 use std::path::Path;
 
 use aether_engine::palette::{MARSH_RGB, PAN_RGB};
-use aether_engine::regional::{Cover, Region};
+use aether_engine::regional::{Cover, Region, faintest_river_m3ps};
 use aether_engine::{Grid, HydrologyMaps};
-use anyhow::{Context, Result};
-use image::RgbaImage;
+use anyhow::Result;
+use image::{Rgba, RgbaImage};
 
 use super::tectonics::{light, shade};
 use super::{
     BG_COLOR, ENDORHEIC_LAKE_COLOR, FRESHWATER_LAKE_COLOR, GUTTER, HEADER_H, MARGIN, RIVER_COLOR,
-    TEXT_MUTED, TEXT_PRIMARY, blend, opaque,
+    TEXT_MUTED, TEXT_PRIMARY, blend, opaque, save,
 };
 use crate::font::draw_text;
 use crate::palette::{apply_shade, biome_color};
 
 /// Longest side of each map in the sheet (`px`).
 const SHEET_PX: usize = 1_000;
-/// Discharge (`m³/s`) of the smallest rivers drawn on pixels of 1 km. Rivers need a catchment many
-/// pixels wide to be told apart, so the limit grows with the area of a pixel.
-const FAINTEST_RIVER_M3PS: f32 = 6.0;
-
 /// Discharge (`m³/s`) of the smallest rivers drawn in world cells.
 const FAINTEST_WORLD_RIVER_M3PS: f32 = 100.0;
 
@@ -72,15 +68,27 @@ pub(crate) fn render_region_full(region: &Region, layer: Layer, out: &Path) -> R
     save(&render_region(region, layer, 1)?, out)
 }
 
-fn save(img: &RgbaImage, out: &Path) -> Result<()> {
-    img.save(out)
-        .with_context(|| format!("failed to write {}", out.display()))
-}
-
-fn faintest_river_m3ps(region: &Region, block: usize) -> f32 {
-    #[expect(clippy::cast_possible_truncation, reason = "a few km")]
-    let pixel_km = (region.cell_m * 1.0e-3 * block as f64) as f32;
-    FAINTEST_RIVER_M3PS * pixel_km.powf(1.5)
+/// Shaded color of land or sea at a cell, from its height (`m`) and the slopes east and south.
+fn ground_color(
+    region: &Region,
+    layer: Layer,
+    cover: Cover,
+    (x, y): (usize, usize),
+    (elev_m, right, down): (f32, f64, f64),
+) -> Rgba<u8> {
+    let elev_m = if cover == Cover::Sea {
+        elev_m.min(-1.0)
+    } else {
+        elev_m.max(0.0)
+    };
+    if layer == Layer::Biome && cover != Cover::Sea {
+        apply_shade(
+            biome_color(*region.biome.get(x, y)),
+            light(elev_m, right, down),
+        )
+    } else {
+        shade(elev_m, right, down)
+    }
 }
 
 /// Shaded relief with rivers and lakes, one pixel per `block x block` cells.
@@ -105,38 +113,26 @@ fn render_region(region: &Region, layer: Layer, block: usize) -> Result<RgbaImag
         let right = (at(x + 1, y) - at(x.saturating_sub(1), y)) / (2.0 * step_m);
         let down = (at(x, y + 1) - at(x, y.saturating_sub(1))) / (2.0 * step_m);
         let middle = (x * block + block / 2, y * block + block / 2);
-        let cover = *region.cover.get(middle.0, middle.1);
-        let color = if cover == Cover::Lake as u8 {
-            opaque(FRESHWATER_LAKE_COLOR)
-        } else if cover == Cover::ClosedLake as u8 {
-            opaque(ENDORHEIC_LAKE_COLOR)
-        } else if cover == Cover::Pan as u8 {
-            opaque(PAN_RGB)
-        } else if cover == Cover::Marsh as u8 && marsh_mark(x, y) {
-            opaque(MARSH_RGB)
-        } else {
-            // Slopes steepen as cells shrink, so finer maps need less exaggeration.
-            let soften = (step_m / 20_000.0).powf(0.45);
-            let elev_m = *elevation.get(x, y);
-            let elev_m = if cover == Cover::Sea as u8 {
-                elev_m.min(-1.0)
-            } else {
-                elev_m.max(0.0)
-            };
-            let (right, down) = (right * soften, down * soften);
-            if layer == Layer::Biome && cover != Cover::Sea as u8 {
-                let biome = *region.biome.get(middle.0, middle.1);
-                apply_shade(biome_color(biome), light(elev_m, right, down))
-            } else {
-                shade(elev_m, right, down)
+        let cover = region.cover_at(middle.0, middle.1);
+        let color = match cover {
+            Cover::Lake => opaque(FRESHWATER_LAKE_COLOR),
+            Cover::ClosedLake => opaque(ENDORHEIC_LAKE_COLOR),
+            Cover::Pan => opaque(PAN_RGB),
+            Cover::Marsh if marsh_mark(x, y) => opaque(MARSH_RGB),
+            Cover::Land | Cover::Sea | Cover::Marsh => {
+                // Slopes steepen as cells shrink, so finer maps need less exaggeration.
+                let soften = (step_m / 20_000.0).powf(0.45);
+                let slopes = (*elevation.get(x, y), right * soften, down * soften);
+                ground_color(region, layer, cover, middle, slopes)
             }
         };
         img.put_pixel(px(x), px(y), color);
     }
-    let faintest = faintest_river_m3ps(region, block);
+    #[expect(clippy::cast_possible_truncation, reason = "far below f32::MAX")]
+    let faintest = faintest_river_m3ps(step_m) as f32;
     for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
         let strongest = cells(x, y)
-            .filter(|&(x, y)| Cover::has_rivers(*region.cover.get(x, y)))
+            .filter(|&(x, y)| region.cover_at(x, y).has_rivers())
             .map(|(x, y)| *region.discharge_m3ps.get(x, y))
             .fold(0.0, f32::max);
         if strongest >= faintest {
@@ -210,8 +206,6 @@ fn px(cells: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use image::Rgba;
-
     use super::*;
 
     #[test]

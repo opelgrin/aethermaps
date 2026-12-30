@@ -33,7 +33,7 @@ pub use config::{
     ErosionBrushMode, ErosionObserver, ErosionPreset, ErosionProgress, ErosionWeather,
     GlobalErosionConfig, GlobalErosionSummary, NoopErosionObserver,
 };
-pub(crate) use config::{ErosionBrushParams, FLEXURE_M, GROUND_PER_MYR, NO_RECEIVER};
+pub(crate) use config::{ErosionBrushParams, FLEXURE_M, GROUND_PER_MYR};
 pub(crate) use diffusion::Sphere;
 pub(crate) use drainage::{D8Geometry, DrainageNetwork};
 pub use global::erode_global;

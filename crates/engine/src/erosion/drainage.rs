@@ -442,10 +442,21 @@ impl DrainageNetwork {
     /// Routes water over `eff_m`. Rivers end in the sea (cells below `0.0`), in [`Self::sinks`], and at
     /// the open edges of a flat map. Without any of these, everything drains to the lowest cell.
     pub(crate) fn route(&mut self, eff_m: &[f32], geom: &D8Geometry, rain_weights: &[f32]) {
+        self.find_ways(eff_m, geom);
+        accumulate_drainage_area(geom, rain_weights, self);
+    }
+
+    /// [`Self::route`] for callers that add up water themselves: leaves [`Self::drainage_m2`] alone.
+    pub(crate) fn find_ways(&mut self, eff_m: &[f32], geom: &D8Geometry) {
         priority_flood_order(eff_m, geom, self);
         assign_d8_receivers(geom, self);
         build_topological_order(self);
-        accumulate_drainage_area(geom, rain_weights, self);
+    }
+
+    /// Cell that `cell` drains into; `None` where rivers end.
+    pub(crate) fn downstream(&self, cell: usize) -> Option<usize> {
+        let next = self.receiver[cell];
+        (next != NO_RECEIVER).then_some(next as usize)
     }
 }
 

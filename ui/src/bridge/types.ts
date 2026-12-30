@@ -8,6 +8,8 @@ import {
   EROSION_PRESETS as ENGINE_EROSION_PRESETS,
   PLANET_PARAM_LIMITS,
   PLATE_EDIT_LIMITS,
+  REGION_DETAIL_TIERS,
+  REGION_LAYERS,
   REGION_LIMITS,
   TECTONIC_ARCHETYPES as ENGINE_TECTONIC_ARCHETYPES,
   TECTONIC_LIMITS,
@@ -210,18 +212,8 @@ export const LAYER_GROUPS: readonly { label: string; layers: readonly LayerSpec[
   { label: "Ocean", layers: [LAYER_SPECS.sst] },
 ];
 
-/** Layers that regional maps have; the others only make sense for the whole world. */
-const REGION_LAYERS: ReadonlySet<LayerId> = new Set([
-  "elevation",
-  "biome",
-  "koppen",
-  "temperature",
-  "precipitation",
-  "discharge",
-]);
-
 export function isRegionLayer(layer: LayerId): boolean {
-  return REGION_LAYERS.has(layer);
+  return (REGION_LAYERS as readonly LayerId[]).includes(layer);
 }
 
 export const REGION_LAYER_GROUPS = LAYER_GROUPS.map((group) => ({
@@ -320,7 +312,7 @@ export interface RegionFrame {
 }
 
 /** Working-cell budget that determines a regional map's cell size. */
-export type RegionDetail = "draft" | "standard" | "detailed";
+export type RegionDetail = keyof typeof REGION_DETAIL_TIERS;
 
 /** A regional map to be made; mirrors `RegionSpec` in the engine. */
 export interface RegionSpec extends RegionFrame {

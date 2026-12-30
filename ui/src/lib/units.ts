@@ -90,6 +90,22 @@ export function parseElevationInput(
   return anchor ?? elevationFromDisplay(value, system);
 }
 
+/** Coordinates of a cell. Those of regional maps are as small as a thousandth of a degree. */
+export function formatLatLon(latDeg: number, lonDeg: number, regional: boolean): string {
+  const decimals = regional ? 3 : 1;
+  return `${latDeg.toFixed(decimals)}°, ${lonDeg.toFixed(decimals)}°`;
+}
+
+/** Converts a distance to the active display unit (unrounded). */
+export function distanceToDisplay(km: number, system: UnitSystem): number {
+  return system === "imperial" ? kmToMi(km) : km;
+}
+
+/** Converts a distance entered in the active display unit back to kilometres. */
+export function distanceFromDisplay(value: number, system: UnitSystem): number {
+  return system === "imperial" ? value / MI_PER_KM : value;
+}
+
 export function tempToDisplay(tempC: number, system: UnitSystem): number {
   return system === "imperial" ? cToF(tempC) : tempC;
 }
@@ -110,7 +126,7 @@ export function precipUnit(system: UnitSystem): "mm" | "in" {
   return system === "imperial" ? "in" : "mm";
 }
 
-function distanceUnit(system: UnitSystem): "km" | "mi" {
+export function distanceUnit(system: UnitSystem): "km" | "mi" {
   return system === "imperial" ? "mi" : "km";
 }
 
@@ -214,14 +230,13 @@ export function formatPrecip(
 }
 
 export function formatDistanceKm(km: number, system: UnitSystem): string {
-  const val = system === "imperial" ? kmToMi(km) : km;
-  return `${Math.round(val)}${distanceUnit(system)}`;
+  return `${Math.round(distanceToDisplay(km, system))}${distanceUnit(system)}`;
 }
 
 /** Width and height of a map: `820 × 610 km`. */
 export function formatFrameSize(widthKm: number, heightKm: number, system: UnitSystem): string {
   const [width, height] = [widthKm, heightKm].map((km) =>
-    Math.round(system === "imperial" ? kmToMi(km) : km),
+    Math.round(distanceToDisplay(km, system)),
   );
   return `${width} × ${height} ${distanceUnit(system)}`;
 }

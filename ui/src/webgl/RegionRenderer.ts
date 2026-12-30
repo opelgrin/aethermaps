@@ -1,4 +1,5 @@
 import type { RegionMeta, RegionRivers } from "../bridge";
+import { FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER } from "../lib/engine.generated";
 import { KM_PER_DEG } from "../lib/globe";
 import type { ResolvedTheme } from "../lib/theme";
 import {
@@ -35,12 +36,6 @@ const SURFACE_UNIFORMS = [
 ] as const;
 
 const RIVER_UNIFORMS = ["u_viewCenterKm", "u_viewHalfKm", "u_kmPerPx", "u_faintestM3ps"] as const;
-
-/**
- * Discharge (`m³/s`) of the smallest rivers drawn where a pixel covers 1 km. Rivers need a catchment
- * many pixels wide to be told apart, so the limit grows with the area of a pixel.
- */
-const FAINTEST_RIVER_M3PS = 6;
 
 const GRATICULE_STEPS_DEG = [10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05] as const;
 /** Lines of the graticule that should cross the longer side of the map. */
@@ -195,7 +190,7 @@ export class RegionRenderer {
       (view.heightPx / 2) * scale,
     );
     gl.uniform1f(this.riverLocs.u_kmPerPx, scale);
-    gl.uniform1f(this.riverLocs.u_faintestM3ps, FAINTEST_RIVER_M3PS * scale ** 1.5);
+    gl.uniform1f(this.riverLocs.u_faintestM3ps, FAINTEST_RIVER_M3PS * scale ** FAINTEST_RIVER_POWER);
     gl.bindVertexArray(this.riverVao);
     gl.drawElements(gl.TRIANGLES, this.riverIndexCount, gl.UNSIGNED_INT, 0);
     gl.disable(gl.SCISSOR_TEST);

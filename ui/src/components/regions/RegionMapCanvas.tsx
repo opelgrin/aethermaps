@@ -18,6 +18,7 @@ import type { RegionLayer, RegionSurface } from "../../hooks/useRegionMap";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { presentClassIds } from "../../lib/climateClasses";
 import type { LatLon } from "../../lib/globe";
+import { CLICK_SLOP_PX, wheelZoomFactor, ZOOM_STEP } from "../../lib/mapGestures";
 import { mapResolution, type RenderPreferences } from "../../lib/renderQuality";
 import type { ResolvedTheme } from "../../lib/theme";
 import { buildLayerLut, getLayerLegendLabels } from "../../webgl/luts";
@@ -35,12 +36,9 @@ import {
 import { RegionRenderer } from "../../webgl/RegionRenderer";
 import type { OverlayOptions } from "../../webgl/types";
 import { MapHudOverlay } from "../MapHudOverlay";
+import { MapPin } from "../MapPin";
 import type { HoverSample } from "../WebGLMapCanvas";
 import { RegionScale } from "./RegionScale";
-
-/** A press that moves less than this is a click (`px`). */
-const CLICK_SLOP_PX = 5;
-const ZOOM_STEP = 1.45;
 
 export interface RegionCanvasHandle {
   zoomIn: () => void;
@@ -189,7 +187,7 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
       const at = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      zoomAt(Math.exp(-event.deltaY * 0.0014), at);
+      zoomAt(wheelZoomFactor(event.deltaY), at);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
@@ -295,13 +293,7 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
           {glError ? `The map cannot be drawn: ${glError}` : "Loading the map…"}
         </div>
       )}
-      {pinned && (
-        <div
-          data-testid="region-pin"
-          style={{ left: pinned.x, top: pinned.y }}
-          className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-pin-ring bg-brass shadow-[0_0_8px_rgba(0,0,0,0.75)]"
-        />
-      )}
+      {pinned && <MapPin testId="region-pin" left={pinned.x} top={pinned.y} />}
       <div
         style={{ right: hudInsetRightPx }}
         className={`pointer-events-none absolute bottom-14 ${

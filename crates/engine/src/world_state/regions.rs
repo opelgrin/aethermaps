@@ -9,8 +9,8 @@ use crate::error::EngineError;
 use crate::grid::{Grid, extend_f32_slice_le_bytes, wrap_lon_deg};
 use crate::params::BoundedParam;
 use crate::regional::{
-    Cover, DEFAULT_REGION_KM, MAX_REGION_KM, MIN_REGION_KM, Region, RegionFrame, RegionSettings,
-    RegionSnapshot, WorldClimate,
+    Cover, DEFAULT_REGION_KM, MAX_REGION_KM, MIN_REGION_KM, Region, RegionDetail, RegionFrame,
+    RegionSettings, RegionSnapshot, WorldClimate,
 };
 
 use super::WorldState;
@@ -27,6 +27,9 @@ pub struct RegionSpec {
     pub name: String,
     #[serde(flatten)]
     pub frame: RegionFrame,
+    /// Working-cell budget that determines the cell size.
+    #[serde(default)]
+    pub detail: RegionDetail,
     #[serde(flatten)]
     pub settings: RegionSettings,
 }
@@ -80,6 +83,16 @@ pub struct RegionMap {
 }
 
 impl RegionMap {
+    /// Layers that regions have.
+    pub const LAYERS: [LayerId; 6] = [
+        LayerId::Elevation,
+        LayerId::Biome,
+        LayerId::Koppen,
+        LayerId::Temperature,
+        LayerId::Precipitation,
+        LayerId::Discharge,
+    ];
+
     pub(crate) fn new(mut spec: RegionSpec, region: Region, revision: u64) -> Self {
         spec.name = match spec.name.trim() {
             "" => DEFAULT_NAME.to_string(),
@@ -172,32 +185,23 @@ impl RegionMap {
         let at = |grid: &Grid<f32>| *grid.get(x, y);
         let koppen = KoppenClass::from_id(*region.koppen.get(x, y)).unwrap_or(KoppenClass::Ocean);
         let biome = Biome::from_id(*region.biome.get(x, y)).unwrap_or(Biome::Ocean);
-        let cover = *region.cover.get(x, y);
+        let cover = region.cover_at(x, y);
         let (monthly_temp_c, monthly_precip_mm) = region.months_at(x, y);
-        let lake_kind = if cover == Cover::Lake as u8 {
-            "freshwater"
-        } else if cover == Cover::ClosedLake as u8 {
-            "endorheic"
-        } else {
-            "none"
-        };
-        let ground_kind = if cover == Cover::Marsh as u8 {
-            Some("marsh")
-        } else if cover == Cover::Pan as u8 {
-            Some("dry_pan")
-        } else {
-            None
+        let ground_kind = match cover {
+            Cover::Marsh => Some("marsh"),
+            Cover::Pan => Some("dry_pan"),
+            Cover::Land | Cover::Sea | Cover::Lake | Cover::ClosedLake => None,
         };
         Ok(CellClimateReport {
             lat_deg,
             lon_deg: wrap_lon_deg(lon_deg),
             elevation_m: at(&region.elevation_m),
-            is_land: cover != Cover::Sea as u8,
+            is_land: cover != Cover::Sea,
             has_simulation: true,
             koppen_code: Some(koppen.code().to_string()),
             zone_code: Some(koppen.zone().code().to_string()),
             biome_code: Some(biome.code().to_string()),
-            lake_kind: Some(lake_kind.to_string()),
+            lake_kind: Some(cover.lake_kind().as_str().to_string()),
             ground_kind: ground_kind.map(str::to_string),
             discharge_m3ps: Some(at(&region.discharge_m3ps)),
             annual_precip_mm: Some(at(&region.annual_precip_mm)),
@@ -221,7 +225,7 @@ impl WorldState {
         }
         RegionSnapshot::take(
             spec.frame,
-            spec.settings.detail,
+            spec.detail,
             &cache.effective_edit,
             &cache.edit_products.hydrology,
             &WorldClimate {

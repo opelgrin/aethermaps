@@ -311,7 +311,7 @@ impl<F: FnMut(SimProgressEvent)> SimObserver for SessionObserver<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regional::{RegionFrame, RegionSettings};
+    use crate::regional::{RegionDetail, RegionFrame, RegionSettings};
     use crate::tectonics::TectonicParams;
     use crate::world_state::{LayerId, NewWorldTerrain};
 
@@ -544,6 +544,7 @@ mod tests {
                 width_km: 1_600.0,
                 height_km: 1_200.0,
             },
+            detail: RegionDetail::default(),
             settings: RegionSettings::default(),
         }
     }
@@ -567,7 +568,7 @@ mod tests {
         simulate();
         let spec = region_spec(20.0);
         let world_cell_m = crate::grid::EARTH_RADIUS_M * std::f64::consts::PI / 16.0;
-        let expected_cell_m = spec.frame.cell_m_for(spec.settings.detail, world_cell_m);
+        let expected_cell_m = spec.frame.cell_m_for(spec.detail, world_cell_m);
         let meta = create().expect("region").region.expect("open region");
         assert_eq!(meta.spec.name, "Test Region");
         assert!((meta.cell_m - expected_cell_m).abs() < f64::EPSILON);
@@ -581,6 +582,14 @@ mod tests {
                 .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
                 .expect("heights")
         };
+        for layer in LayerId::ALL {
+            let served = session.with_region(|r| r.layer_wire_bytes(layer, None));
+            assert_eq!(
+                served.is_ok(),
+                RegionMap::LAYERS.contains(&layer),
+                "{layer:?}"
+            );
+        }
         let before = heights();
         session
             .mutate_terrain(|w| {

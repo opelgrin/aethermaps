@@ -45,8 +45,6 @@ pub(super) struct RiverPoint {
     /// Discharge leaving the cell (`m³/s`).
     pub(super) discharge_m3ps: f64,
     pub(super) course: Course,
-    /// World cell.
-    pub(super) cell: u32,
 }
 
 /// A river from its first main cell to the sea, a lake without outlet, or a larger river. The last
@@ -272,7 +270,6 @@ impl<'a> WorldRivers<'a> {
             } else {
                 Course::Valley
             },
-            cell: cell_u32(c),
         };
         let starts = self
             .order
@@ -305,9 +302,4 @@ impl<'a> WorldRivers<'a> {
             })
             .collect()
     }
-}
-
-/// Flow (`m³/s`) of `1 mm` per year over `1 m²`.
-pub(super) fn mm_yr_m2_to_m3ps() -> f64 {
-    1.0e-3 / (crate::climate::DAYS_PER_YEAR * crate::climate::SECONDS_PER_DAY)
 }

@@ -31,6 +31,7 @@ use super::orography::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrographicBudget {
     monthly_scale: [Grid<f32>; MONTHS_PER_YEAR],
+    blocks: SampleBlocks,
 }
 
 impl OrographicBudget {
@@ -45,7 +46,15 @@ impl OrographicBudget {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             monthly_scale: into_monthly(scales)?,
+            blocks: pass.blocks,
         })
+    }
+
+    /// Whether an edit-grid cell lies at sea, out of reach of any land, where the modulation leaves
+    /// the synoptic rain as it is.
+    #[inline]
+    pub(crate) fn is_open_sea(&self, x: usize, y: usize) -> bool {
+        self.blocks.at(x, y) == BlockSampling::Skip
     }
 
     /// Scale grid of `month` (`0..12`).
@@ -220,7 +229,7 @@ fn widened_row_scale(row: &[NodeRain], lat_deg: f64) -> Vec<f32> {
 }
 
 /// How the cells of one square block of the edit grid are sampled.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockSampling {
     /// Open sea out of reach of any mountain.
     Skip,
@@ -233,6 +242,7 @@ enum BlockSampling {
 /// Edit-grid cells sampled for the budget: one per [`OROG_BUDGET_SAMPLE_SPACING_M`] inland, and
 /// every cell near coasts and in rain shadows at sea, so that small islands are neither missed nor
 /// judged by a single slope.
+#[derive(Debug, Clone, PartialEq)]
 struct SampleBlocks {
     /// Block edge length (cells).
     size: usize,
@@ -287,6 +297,11 @@ impl SampleBlocks {
         }
     }
 
+    /// Sampling of the block that holds an edit-grid cell.
+    fn at(&self, x: usize, y: usize) -> BlockSampling {
+        self.sampling[y / self.size * self.width.div_ceil(self.size) + x / self.size]
+    }
+
     /// Calls `visit(x, cells)` for each sampled cell of edit row `y`, where `cells` is the number
     /// of cells it stands for.
     fn for_each_sample(&self, y: usize, mut visit: impl FnMut(usize, f64)) {
@@ -320,9 +335,11 @@ fn blocks_near_land(land_cells: &[usize], elev: &Grid<f32>, size: usize) -> Vec<
     let along_rows: Vec<bool> = (0..blocks_h)
         .into_par_iter()
         .flat_map_iter(|by| {
-            // Cells are narrowest on the side of the block that is nearer to the pole.
-            let last = ((by + 1) * size).min(elev.height()) - 1;
-            let narrowest_m = elev.dx_m(by * size).min(elev.dx_m(last)) * size as f64;
+            // The wind keeps its step in longitude on the way from any row that this one can reach.
+            // Cells are narrowest in the first or last of these rows, whichever is nearer to a pole.
+            let first = by.saturating_sub(reach) * size;
+            let last = ((by + reach + 1) * size).min(elev.height()) - 1;
+            let narrowest_m = elev.dx_m(first).min(elev.dx_m(last)) * size as f64;
             let reach = blocks_across(OROG_SHADOW_TAPER_END_M, narrowest_m).min(blocks_w / 2);
             let row = &land_cells[by * blocks_w..][..blocks_w];
             (0..blocks_w).map(move |bx| {

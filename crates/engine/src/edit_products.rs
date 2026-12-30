@@ -378,7 +378,7 @@ impl CellEvaluator<'_> {
             let elev_m = *self.edit_effective_elev_m.get(x, y);
             let cell = geo.cell(column, f64::from(elev_m));
             if elev_m < 0.0 {
-                self.eval_ocean_cell(x, cell, elev_m, row);
+                self.eval_ocean_cell((x, y), cell, elev_m, row);
             } else {
                 self.eval_land_cell((x, y), cell, elev_m, row);
             }
@@ -389,14 +389,20 @@ impl CellEvaluator<'_> {
     #[inline]
     fn eval_ocean_cell(
         &self,
-        x: usize,
+        (x, y): (usize, usize),
         cell: OrographicCellGeo,
         elev_m: f32,
         row: &mut PassRow<'_>,
     ) {
+        let synoptic_mm = &self.climate.moisture.precip_synoptic_monthly_mm;
+        let open_sea = self.orographic_budget.is_open_sea(x, y);
         let mut sum_precip_mm = 0.0_f64;
-        for m in 0..MONTHS_PER_YEAR {
-            let precip_mm = self.precip_mm(m, cell);
+        for (m, synoptic_mm) in synoptic_mm.iter().enumerate() {
+            let precip_mm = if open_sea {
+                synoptic_mm.sample_stencil(cell.sim_stencil).max(0.0)
+            } else {
+                self.precip_mm(m, cell)
+            };
             sum_precip_mm += f64::from(precip_mm);
             if !row.months.is_empty() {
                 let temp_c =
