@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Regional Maps:** Turn any part of a simulated world into a detailed map with the new **Regional map** tool (`R`), with local relief, rivers, lakes, climate, and biomes. Regional maps are not saved with the project yet.
+- **Regional Maps:** Turn any part of a simulated world into a detailed map with the new **Regional map** tool (`R`), with local relief, rivers, lakes, climate, and biomes. Regional maps are saved with the project, marked when the world has changed since they were made, and can be exported.
 
 ### Changed
 - **Views:** Map bookmarks are now called views.

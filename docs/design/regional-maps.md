@@ -116,8 +116,6 @@ Bookmarks of the world map are called **Views**, to keep them apart from regions
 - **The inspector** shows the climate of a single cell. Terrain tools, simulation, and undo are hidden.
 - **Leaving and returning** keeps the region. The panel of the tool offers to open it again.
 
-Until saving is built, the app holds one region at a time, and only while the project is open. The panel says so.
-
 ## Saving and world changes
 
 A project stores each region's permanent ID, settings, snapshot, and finished terrain with its lakes and marshes. Rivers, climate, and biomes are recalculated from these when the region is opened. Storing the terrain makes the file larger, but keeps an app update from altering a map that is already in use.
@@ -204,7 +202,7 @@ Tried in the app on mountains, a lake district, a desert coast, and open sea, in
 - Relief shading keeps maps readable, even with one biome all over. Slopes under the sea are shaded more gently, or continental slopes turn nearly black.
 - Smaller rivers appear while zooming in, and marshes are drawn as rows of short dashes.
 
-Known limits: the world map shows no hint that a region has become outdated, and regions are gone once the project is closed. Both come with the next step.
+Known limit: regions are marked as outdated too often. World data is compared exactly, so an edit in one place can mark regions far away, where the climate changes by an amount too small to notice.
 
 ## Open questions
 
