@@ -9,6 +9,7 @@ import {
   decodeLayerWire,
   decodeLayoutPreviewWire,
   decodePlatePreviewWire,
+  decodeRegionRiversWire,
   ERROR_CODES,
   slugifyFilename,
   toBridgeError,
@@ -36,6 +37,10 @@ import type {
   PlatePreview,
   PlatePreviewRequest,
   ProgressCb,
+  RegionProgress,
+  RegionProgressCb,
+  RegionRivers,
+  RegionSpec,
   RiverNetwork,
   SaveProjectOutcome,
   SimProgress,
@@ -50,6 +55,7 @@ import type {
 const SIM_PROGRESS_EVENT = "sim-progress";
 const EROSION_PROGRESS_EVENT = "erosion-progress";
 const WORLD_BUILD_PROGRESS_EVENT = "world-build-progress";
+const REGION_PROGRESS_EVENT = "region-progress";
 const MENU_ACTION_EVENT = "menu-action";
 const OPEN_FILE_EVENT = "open-file-requested";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
@@ -152,6 +158,37 @@ export class TauriBridge implements EngineBridge {
       "rebuild_plates",
       { req },
     );
+  }
+
+  createRegion(spec: RegionSpec, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RegionProgress, WorldMeta>(
+      REGION_PROGRESS_EVENT,
+      onProgress,
+      "create_region",
+      { spec },
+    );
+  }
+
+  async cancelCreateRegion(): Promise<void> {
+    await invoke("cancel_create_region");
+  }
+
+  async fetchRegionLayer(layer: LayerId, month?: number): Promise<LayerRaster> {
+    const raw = await invoke<BinaryIpcResult>("fetch_region_layer", { layer, month: month ?? null });
+    return decodeLayerWire(toArrayBuffer(raw));
+  }
+
+  async fetchRegionCover(): Promise<LayerRaster> {
+    return decodeLayerWire(toArrayBuffer(await invoke<BinaryIpcResult>("fetch_region_cover")));
+  }
+
+  async fetchRegionRivers(): Promise<RegionRivers> {
+    const raw = await invoke<BinaryIpcResult>("fetch_region_rivers");
+    return decodeRegionRiversWire(toArrayBuffer(raw));
+  }
+
+  inspectRegionPoint(lat: number, lon: number): Promise<CellClimateReport> {
+    return invoke<CellClimateReport>("inspect_region_point", { lat, lon });
   }
 
   async cancelCreateWorld(): Promise<void> {

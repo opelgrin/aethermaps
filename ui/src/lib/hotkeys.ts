@@ -41,6 +41,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "E", label: "Toggle Global Erosion popover", category: "Tools" },
   { keys: "T", label: "Edit plates (worlds built from plates and blank oceans)", category: "Tools" },
   { keys: "A / C / S / J", label: "Add a plate, paint a continent, split or join plates while editing plates", category: "Tools" },
+  { keys: "R", label: "New regional map: draw a frame on the map or globe", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush width", category: "Tools" },
   { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
@@ -156,6 +157,8 @@ export interface HotkeyHandlers {
   toggleErosionPopover?: () => void;
   /** Starts the plate editor; absent where it cannot start. */
   editPlates?: () => void;
+  /** Starts or ends picking the place of a regional map; absent where there is none to make. */
+  toggleRegionTool?: () => void;
   /** Only present while plates are being edited. */
   selectPlateTool?: (tool: PlateTool) => void;
   toggleLayersPopover: () => void;
@@ -188,6 +191,7 @@ export type ToolHotkeys = Pick<
   | "toggleZenMode"
   | "toggleErosionPopover"
   | "editPlates"
+  | "toggleRegionTool"
   | "selectPlateTool"
   | "toggleLayersPopover"
   | "toggleRightPanel"
@@ -285,7 +289,7 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
   }
 
   // These take something up or put it down again, which must not flicker while a key is held.
-  if (event.repeat && /^[1-7abcegijlstv]$/.test(lower)) return true;
+  if (event.repeat && /^[1-7abcegijlrstv]$/.test(lower)) return true;
 
   switch (lower) {
     case "v":
@@ -324,6 +328,9 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case "t":
       handlers.editPlates?.();
       return handlers.editPlates !== undefined;
+    case "r":
+      handlers.toggleRegionTool?.();
+      return handlers.toggleRegionTool !== undefined;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;

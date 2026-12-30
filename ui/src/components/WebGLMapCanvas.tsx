@@ -4,6 +4,7 @@ import type {
   DirtyPatch,
   GeoCropBounds,
   LayerId,
+  RegionFrame,
   RiverNetwork,
   ViewportBookmark,
 } from "../bridge";
@@ -29,6 +30,7 @@ import {
 } from "../webgl/camera";
 import { courseTo, KM_PER_DEG, type LatLon } from "../lib/globe";
 import type { DrawPhase } from "../lib/plates";
+import { defaultFrame } from "../lib/regions";
 import { presentClassIds } from "../lib/climateClasses";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import type { LayerShaderParams } from "../webgl/luts";
@@ -36,7 +38,8 @@ import { buildLayerLut, getLayerLegendLabels } from "../webgl/luts";
 import { MapRenderer } from "../webgl/MapRenderer";
 import type { GpuCapabilities } from "../webgl/SurfaceTextures";
 import { clampTextureDims } from "../webgl/textureScale";
-import { fromScreen } from "../webgl/mapView";
+import { frameCameraZoom } from "../webgl/regionCamera";
+import { fromScreen, type MapView, type ScreenPoint } from "../webgl/mapView";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
 import type {
   Camera2D,
@@ -48,6 +51,8 @@ import type {
 import { BrushRing, type BrushRingHandle } from "./BrushRing";
 import { MapHudOverlay } from "./MapHudOverlay";
 import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
+import { frameCursor, startFrameDrag, type FrameDrag } from "./regions/frameDrag";
+import { RegionFrames, type RegionCanvasView } from "./regions/RegionFrames";
 
 export interface HoverSample {
   lat: number;
@@ -70,6 +75,9 @@ export interface ViewportCameraSnapshot {
   cropBounds: GeoCropBounds;
 }
 
+/** Where the map looks, and how closely. */
+type MapPlace = Pick<ViewportBookmark, "center_lat_deg" | "center_lon_deg" | "zoom">;
+
 export interface GraphicsInfo extends GpuCapabilities {
   width: number;
   height: number;
@@ -83,7 +91,9 @@ export interface WebGLMapCanvasHandle {
   resetCamera: () => void;
   applyElevationPatch: (patch: DirtyPatch) => void;
   captureCameraSnapshot: () => ViewportCameraSnapshot;
-  jumpToBookmark: (bm: ViewportBookmark) => void;
+  jumpToBookmark: (bm: MapPlace) => void;
+  /** Brings a frame on the ground into view. */
+  showFrame: (frame: RegionFrame) => void;
 }
 
 /** Plates shown for editing in place of a data layer; the raster props then hold their preview. */
@@ -137,6 +147,8 @@ interface WebGLMapCanvasProps {
   bottomCenterSlot?: React.ReactNode;
   /** Set while plates are being edited. */
   plateView?: PlateCanvasView | null;
+  /** Set while the user picks the place of a regional map. */
+  regionView?: RegionCanvasView | null;
   onHover: (sample: HoverSample | null) => void;
   onSelectPoint: (lat: number, lon: number) => void;
   onBrushStamp?: (stamp: BrushStampEvent) => void;
@@ -144,7 +156,8 @@ interface WebGLMapCanvasProps {
 
 interface DragState {
   pointerId: number;
-  mode: "pan" | "brush" | "line";
+  mode: "pan" | "brush" | "line" | "frame";
+  frame: FrameDrag | null;
   /** Where a line starts and where it was last seen on the globe. */
   line: readonly [LatLon, LatLon] | null;
   strokeId: number;
@@ -167,6 +180,10 @@ const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 /** Distance from a plate boundary at which a click still selects it. */
 const BOUNDARY_REACH_PX = 9;
+
+function pointerIn(event: { clientX: number; clientY: number }, rect: DOMRect): ScreenPoint {
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
 
 export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   ref,
@@ -201,6 +218,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   onCloseLayerPopover,
   bottomCenterSlot,
   plateView = null,
+  regionView = null,
   onHover,
   onSelectPoint,
   onBrushStamp,
@@ -377,7 +395,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     viewport.width,
   ]);
 
-  const jumpToBookmark = useCallback((bm: ViewportBookmark) => {
+  const jumpToBookmark = useCallback((bm: MapPlace) => {
     const centerLat = clampLatDeg(bm.center_lat_deg, 85);
     const centerLon = wrapLonDeg(bm.center_lon_deg);
     const zoom = clampZoom2D(bm.zoom);
@@ -389,6 +407,15 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     });
   }, []);
 
+  const showFrame = useCallback(
+    (frame: RegionFrame) => {
+      const zoom = clampZoom2D(frameCameraZoom(frame, viewport.width / viewport.height));
+      const center = { center_lat_deg: frame.center_lat_deg, center_lon_deg: frame.center_lon_deg };
+      jumpToBookmark({ ...center, zoom });
+    },
+    [jumpToBookmark, viewport.height, viewport.width],
+  );
+
   useImperativeHandle(
     ref,
     () => ({
@@ -398,6 +425,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       applyElevationPatch,
       captureCameraSnapshot,
       jumpToBookmark,
+      showFrame,
     }),
     [
       applyElevationPatch,
@@ -406,6 +434,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       handleZoomOut,
       jumpToBookmark,
       resetCamera,
+      showFrame,
     ],
   );
 
@@ -563,7 +592,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         return null;
       }
       const view = { viewMode, widthPx: rect.width, heightPx: rect.height, cam2d, cam3d };
-      const point = fromScreen(view, { x: clientX - rect.left, y: clientY - rect.top });
+      const point = fromScreen(view, pointerIn({ clientX, clientY }, rect));
       if (!point) return null;
       const value = dataView[cellIndexAt(dataWidth, dataHeight, point)] ?? 0;
       const elevationM =
@@ -575,6 +604,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     [canvasRectRef, cam2d, cam3d, dataHeight, dataView, dataWidth, editHeight, editWidth, elevView, viewMode],
   );
 
+  const mapView = useMemo<MapView>(
+    () => ({ viewMode, widthPx: viewport.width, heightPx: viewport.height, cam2d, cam3d }),
+    [viewMode, viewport.width, viewport.height, cam2d, cam3d],
+  );
   const brushRadiusDeg = brushRadiusKm / KM_PER_DEG;
   const ringRadiusDeg = placedRadiusKm === null ? brushRadiusDeg : placedRadiusKm / KM_PER_DEG;
 
@@ -594,10 +627,15 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     const flattenAnchorM = brushStart?.elevationM ?? null;
     const drawsLine = event.button === 0 && !spacePanActive && Boolean(plateView?.onDraw);
     const lineStart = drawsLine ? sampleAtClientPos(event.clientX, event.clientY) : null;
+    const frameDrag =
+      event.button === 0 && !spacePanActive && regionView?.onChange && canvasRectRef.current
+        ? startFrameDrag(mapView, regionView.frame, pointerIn(event, canvasRectRef.current))
+        : null;
 
     dragRef.current = {
       pointerId: event.pointerId,
-      mode: brushStart ? "brush" : lineStart ? "line" : "pan",
+      mode: brushStart ? "brush" : lineStart ? "line" : frameDrag ? "frame" : "pan",
+      frame: frameDrag,
       line: lineStart && [lineStart, lineStart],
       strokeId,
       flattenAnchorM,
@@ -609,7 +647,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       movedPx: 0,
     };
 
-    if (lineStart) return;
+    if (lineStart || frameDrag) return;
     if (!brushStart) {
       setIsPanning(true);
     } else if (onBrushStamp) {
@@ -625,8 +663,18 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
   /** Places the brush ring and picks the cursor that goes with it. */
   const followPointer = (event: React.PointerEvent<HTMLCanvasElement>, rect: DOMRect) => {
-    const pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const pointer = pointerIn(event, rect);
     const mode = dragRef.current?.mode;
+    if (regionView && !spacePanActive) {
+      // While something is dragged, its cursor stays.
+      if (mode === "pan") event.currentTarget.style.cursor = "";
+      else if (mode !== "frame") {
+        event.currentTarget.style.cursor = regionView.onChange
+          ? frameCursor(mapView, regionView.frame, pointer)
+          : "grab";
+      }
+      return;
+    }
     // What is being drawn shows its own outline.
     const isOnGround = brushRingRef.current?.follow(mode === "line" ? null : pointer) ?? true;
     // The ring stands in for the cursor, but only where there is ground to draw it on.
@@ -674,6 +722,12 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     plateView?.onDraw?.(...drag.line, "drawing");
   };
 
+  const dragFrame = (drag: DragState, event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (drag.movedPx < CLICK_SLOP_PX) return;
+    const to = sampleAtClientPos(event.clientX, event.clientY);
+    if (to && drag.frame) regionView?.onChange?.(drag.frame.follow(to));
+  };
+
   const panBy = (rect: DOMRect, dx: number, dy: number) => {
     if (rect.width <= 0 || rect.height <= 0) return;
     if (viewMode === "2d") {
@@ -712,6 +766,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
     if (drag.mode === "brush") stampAlong(drag, event, dx, dy);
     else if (drag.mode === "line") extendLine(drag, event);
+    else if (drag.mode === "frame") dragFrame(drag, event);
     else panBy(rect, dx, dy);
   };
 
@@ -742,11 +797,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     if (drag.line && !wasInspectClick) {
       plateView?.onDraw?.(...drag.line, event.type === "pointerup" ? "done" : "cancelled");
     }
+    if (drag.frame && event.type !== "pointerup") regionView?.onChange?.(drag.frame.before);
     if (wasInspectClick) {
       const sample = sampleAtClientPos(event.clientX, event.clientY);
       if (sample && plateView) {
         const degPerPx = degreesPerPixel(viewMode, viewport.width, viewport.height, cam2d, cam3d);
         plateView.onClickMap({ lat: sample.lat, lon: sample.lon }, BOUNDARY_REACH_PX * degPerPx);
+      } else if (sample && regionView) {
+        if (!regionView.frame) regionView.onChange?.(defaultFrame(sample));
       } else if (sample) {
         onSelectPoint(sample.lat, sample.lon);
       }
@@ -834,6 +892,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           cam3d={cam3d}
         />
       )}
+
+      {regionView && <RegionFrames view={mapView} regions={regionView} />}
 
       {markerScreen?.visible && (
         <div

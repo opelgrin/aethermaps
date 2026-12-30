@@ -16,6 +16,8 @@ import type {
   NewWorldSpec,
   PlanetParams,
   PlateEditRequest,
+  RegionProgressCb,
+  RegionSpec,
   RiverNetwork,
   RuntimeMode,
   SimProgress,
@@ -995,7 +997,7 @@ export function useWorldSession({
       if (!curMeta) return;
       const snap = canvasHandleRef.current?.captureCameraSnapshot();
       if (!snap) return;
-      const label = draftName.trim() || `Region ${(curMeta.bookmarks?.length ?? 0) + 1}`;
+      const label = draftName.trim() || `View ${(curMeta.bookmarks?.length ?? 0) + 1}`;
       const nextBm: ViewportBookmark = {
         id: `bm-${Date.now()}`,
         name: label,
@@ -1008,7 +1010,7 @@ export function useWorldSession({
         const updated = await bridge.setBookmarks([...(curMeta.bookmarks ?? []), nextBm]);
         setMeta(updated);
         setProjectDirty(true);
-        onShowToast(`Saved bookmark "${label}"`);
+        onShowToast(`Saved view "${label}"`);
       } catch (err) {
         reportError(err);
       }
@@ -1115,6 +1117,30 @@ export function useWorldSession({
     [applyMeta, bridge, clearSimulatedViews, flushPendingParams, onShowToast, reloadElevation, reportError],
   );
 
+  /** Makes a regional map of the open world; resolves with whether the world now holds it. */
+  const handleCreateRegion = useCallback(
+    async (spec: RegionSpec, onProgress: RegionProgressCb): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        await flushPendingParams();
+        if (!(await settleTerrain())) return false;
+        const newMeta = await bridge.createRegion(spec, (progress) => {
+          if (session === worldSessionRef.current) onProgress(progress);
+        });
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        return true;
+      } catch (err) {
+        if (!isCancelledError(err) && session === worldSessionRef.current) {
+          reportError(err);
+        }
+        return false;
+      }
+    },
+    [applyMeta, bridge, flushPendingParams, reportError, settleTerrain],
+  );
+
   const handleRunExport = useCallback(
     async (req: ExportRequest) => {
       await flushPendingParams();
@@ -1201,7 +1227,9 @@ export function useWorldSession({
     handleCreateWorld,
     handleCancelCreateWorld,
     handleRebuildPlates,
+    handleCreateRegion,
     settleTerrain,
+    reportError,
     handleImportHeightmap,
     handleSaveProject,
     handleOpenProject,

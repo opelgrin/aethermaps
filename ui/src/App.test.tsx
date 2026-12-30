@@ -79,6 +79,8 @@ function makeSession(state: Partial<Session> = {}): Partial<Session> {
     handleSaveProject: vi.fn(async () => {}),
     handleRebuildPlates: vi.fn(async () => true),
     settleTerrain: vi.fn(async () => true),
+    handleCreateRegion: vi.fn(async () => true),
+    reportError: vi.fn(),
     ...state,
   };
 }
@@ -342,6 +344,29 @@ describe("App", () => {
       expect(session.handleRebuildPlates).toHaveBeenCalledOnce();
       expect(dialog()).toBeNull();
       expect(editor.stop).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("regional maps", () => {
+    it("shows the settings of a new map in place of the inspector", async () => {
+      await show();
+      await press("r");
+      expect(find("region-setup-panel")).not.toBeNull();
+      expect(find("region-tool-btn")).not.toBeNull();
+      await press("Escape");
+      expect(find("region-setup-panel")).toBeNull();
+      expect(find("region-tool-btn")).not.toBeNull();
+    });
+
+    it("gives way to a brush and to plate editing", async () => {
+      await show();
+      await press("r");
+      await press("b");
+      expect(find("region-setup-panel")).toBeNull();
+      await press("r");
+      await press("t");
+      expect(find("region-setup-panel")).toBeNull();
+      expect(editor.start).toHaveBeenCalled();
     });
   });
 });

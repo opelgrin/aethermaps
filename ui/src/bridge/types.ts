@@ -8,6 +8,7 @@ import {
   EROSION_PRESETS as ENGINE_EROSION_PRESETS,
   PLANET_PARAM_LIMITS,
   PLATE_EDIT_LIMITS,
+  REGION_LIMITS,
   TECTONIC_ARCHETYPES as ENGINE_TECTONIC_ARCHETYPES,
   TECTONIC_LIMITS,
 } from "../lib/engine.generated";
@@ -209,6 +210,25 @@ export const LAYER_GROUPS: readonly { label: string; layers: readonly LayerSpec[
   { label: "Ocean", layers: [LAYER_SPECS.sst] },
 ];
 
+/** Layers that regional maps have; the others only make sense for the whole world. */
+const REGION_LAYERS: ReadonlySet<LayerId> = new Set([
+  "elevation",
+  "biome",
+  "koppen",
+  "temperature",
+  "precipitation",
+  "discharge",
+]);
+
+export function isRegionLayer(layer: LayerId): boolean {
+  return REGION_LAYERS.has(layer);
+}
+
+export const REGION_LAYER_GROUPS = LAYER_GROUPS.map((group) => ({
+  ...group,
+  layers: group.layers.filter((layer) => isRegionLayer(layer.id)),
+})).filter((group) => group.layers.length > 0);
+
 export const DISPLAY_LAYERS: readonly LayerSpec[] = LAYER_GROUPS.flatMap((group) => group.layers);
 
 export interface PlanetParams {
@@ -287,6 +307,55 @@ export interface WorldMeta {
   undo_depth: number;
   redo_depth: number;
   bookmarks: ViewportBookmark[];
+  /** The regional map made last from this world. */
+  region: RegionMeta | null;
+}
+
+/** Part of the world that a regional map covers: a rectangle in its own map projection. */
+export interface RegionFrame {
+  center_lat_deg: number;
+  center_lon_deg: number;
+  width_km: number;
+  height_km: number;
+}
+
+/** A regional map to be made; mirrors `RegionSpec` in the engine. */
+export interface RegionSpec extends RegionFrame {
+  name: string;
+  /** Seed of the detail that the world does not have. */
+  variation: number;
+  /** Strength of that detail, `1` as the climate and relief suggest. */
+  ruggedness: number;
+}
+
+export interface RegionMeta extends RegionSpec {
+  /** Counts finished regions, to tell them apart. */
+  revision: number;
+  cell_m: number;
+  /** Columns and rows of its rasters, which are flat maps with open edges. */
+  width: number;
+  height: number;
+}
+
+/** Engine-enforced limits plus the slider step each control uses. */
+export const REGION_BOUNDS = {
+  width_km: { ...REGION_LIMITS.width_km, step: 10 },
+  height_km: { ...REGION_LIMITS.height_km, step: 10 },
+  ruggedness: { ...REGION_LIMITS.ruggedness, step: 0.05 },
+} as const;
+
+export interface RegionProgress {
+  fraction: number;
+}
+
+export type RegionProgressCb = (progress: RegionProgress) => void;
+
+/** Rivers of a region as lines that go downstream. */
+export interface RegionRivers {
+  /** Number of points of each line. */
+  counts: Uint32Array;
+  /** Position (`m` east and north of the middle) and discharge (`m³/s`) of all points, line by line. */
+  points: Float32Array;
 }
 
 export type SimStage =
@@ -657,6 +726,8 @@ export interface CellClimateReport {
   zone_code: string | null;
   biome_code: string | null;
   lake_kind: string | null;
+  /** Special ground that only regional maps show. */
+  ground_kind: "marsh" | "dry_pan" | null;
   discharge_m3ps: number | null;
   annual_precip_mm: number | null;
   annual_runoff_mm: number | null;
@@ -756,6 +827,8 @@ export const ERROR_CODES = {
   cancelled: "cancelled",
   sessionPoisoned: "session_poisoned",
   simulationRequired: "simulation_required",
+  simulationOutdated: "simulation_outdated",
+  noRegion: "no_region",
   unknownLayer: "unknown_layer",
   invalidImage: "invalid_image",
   invalidProject: "invalid_project",
@@ -839,6 +912,15 @@ export interface EngineBridge {
   /** Stops a running `createWorld` or `rebuildPlates`, which then rejects as cancelled and changes
    * nothing. */
   cancelCreateWorld(): Promise<void>;
+  /** Makes a regional map of the open world, which then holds it as `WorldMeta.region`. */
+  createRegion(spec: RegionSpec, onProgress: RegionProgressCb): Promise<WorldMeta>;
+  /** Stops a running `createRegion`, which then rejects as cancelled and changes nothing. */
+  cancelCreateRegion(): Promise<void>;
+  fetchRegionLayer(layer: LayerId, month?: number): Promise<LayerRaster>;
+  /** Ids of `REGION_COVER`. */
+  fetchRegionCover(): Promise<LayerRaster>;
+  fetchRegionRivers(): Promise<RegionRivers>;
+  inspectRegionPoint(lat: number, lon: number): Promise<CellClimateReport>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   renameWorld(name: string): Promise<WorldMeta>;
   setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta>;
@@ -910,6 +992,24 @@ export function decodeLayerWire(frame: ArrayBuffer): LayerRaster {
     bytes: new Uint8Array(frame, LAYER_WIRE_HEADER_BYTES, payloadBytes),
     width,
     height,
+  };
+}
+
+/** Decodes the frame of `RegionMap::rivers_wire_bytes()` in Rust zero-copy. */
+export function decodeRegionRiversWire(frame: ArrayBuffer): RegionRivers {
+  const headerBytes = 8;
+  if (frame.byteLength < headerBytes) {
+    throw new Error(`River payload too small (${frame.byteLength} bytes)`);
+  }
+  const view = new DataView(frame);
+  const [lines, points] = [view.getUint32(0, true), view.getUint32(4, true)];
+  const pointsAt = headerBytes + 4 * lines;
+  if (frame.byteLength !== pointsAt + 12 * points) {
+    throw new Error(`River payload length mismatch: ${frame.byteLength} bytes for ${lines} rivers`);
+  }
+  return {
+    counts: new Uint32Array(frame, headerBytes, lines),
+    points: new Float32Array(frame, pointsAt, 3 * points),
   };
 }
 

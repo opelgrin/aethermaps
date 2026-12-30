@@ -6,6 +6,7 @@ import type {
   GlobalErosionConfig,
   LayoutPreviewRequest,
   LayerId,
+  RegionFrame,
   TerrainPreviewRequest,
   ViewportBookmark,
 } from "./bridge";
@@ -21,6 +22,9 @@ import { PlateModeDialog } from "./components/plates/PlateModeDialog";
 import { PlateToolRail } from "./components/plates/PlateToolRail";
 import { platesOverlays, usePlateCanvasView } from "./components/plates/usePlateCanvasView";
 import { PreferencesModal } from "./components/PreferencesModal";
+import type { RegionCanvasHandle } from "./components/regions/RegionMapCanvas";
+import { REGION_PANEL_WIDTH_PX, RegionSetupPanel } from "./components/regions/RegionSetupPanel";
+import { RegionView } from "./components/regions/RegionView";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TelemetryFooter } from "./components/TelemetryFooter";
 import type { TelemetryFooterHandle } from "./components/TelemetryFooter";
@@ -33,6 +37,8 @@ import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./componen
 import { WelcomeModal } from "./components/WelcomeModal";
 import { useActiveHistory, usePlateMode } from "./hooks/usePlateMode";
 import { usePanelLayout } from "./hooks/usePanelLayout";
+import { useRegionMap } from "./hooks/useRegionMap";
+import { useRegionMode } from "./hooks/useRegionMode";
 import { useTheme } from "./hooks/useTheme";
 import { UnitSystemContext, useUnitSystemState } from "./hooks/useUnitSystem";
 import { useUnsavedChangesWarning } from "./hooks/useUnsavedChangesWarning";
@@ -78,6 +84,7 @@ export function App() {
   const bridge = useMemo(() => createEngineBridge(), []);
   const runtimeMode = useMemo(() => getRuntimeMode(), []);
   const canvasHandleRef = useRef<WebGLMapCanvasHandle | null>(null);
+  const regionCanvasRef = useRef<RegionCanvasHandle | null>(null);
   const telemetryFooterRef = useRef<TelemetryFooterHandle | null>(null);
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -162,12 +169,31 @@ export function App() {
   const { creatingWorld, selectedMonth, timelinePlaying } = session;
 
   const putDownBrush = useCallback(() => setActiveTool("inspect"), []);
-  const leaveTerrain = useCallback(() => {
+  const putDownTools = useCallback(() => {
     setErosionPopoverOpen(false);
     closeLayersPopover();
     setTimelinePlaying(false);
     putDownBrush();
   }, [closeLayersPopover, putDownBrush, setTimelinePlaying]);
+  const regions = useRegionMode({
+    bridge,
+    session,
+    onShowToast: showToast,
+    onLeaveTools: putDownTools,
+  });
+  const { viewed: viewedRegion, picking: pickingRegion, leave: leaveRegions } = regions;
+  const { blocks: regionBlocks, blocksWorld: regionBlocksWorld } = regions;
+  const regionMap = useRegionMap({
+    bridge,
+    region: viewedRegion,
+    worldLayer: session.activeLayer,
+    onOpenInspector: openInspectorPanel,
+    onError: session.reportError,
+  });
+  const leaveTerrain = useCallback(() => {
+    leaveRegions();
+    putDownTools();
+  }, [leaveRegions, putDownTools]);
   const plates = usePlateMode({
     bridge,
     session,
@@ -178,6 +204,11 @@ export function App() {
   const { active: editingPlates, blocks: plateEditsBlock, editor: plateEditor } = plates;
   const plateMap = usePlateCanvasView(plateEditor, plates.rebuilding);
   const history = useActiveHistory(plates, session);
+  /** Holds back actions on the whole project while something is being made from it. */
+  const projectBlocked = useCallback(
+    () => plateEditsBlock() || regionBlocks(),
+    [plateEditsBlock, regionBlocks],
+  );
 
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);
@@ -190,24 +221,28 @@ export function App() {
 
   const handleOpenProject = useCallback(() => {
     setAppMenuOpen(false);
-    if (plateEditsBlock()) return;
+    if (projectBlocked()) return;
     void openProjectInSession(() => projectFileInputRef.current?.click());
-  }, [openProjectInSession, plateEditsBlock]);
+  }, [openProjectInSession, projectBlocked]);
 
   const handleSaveProject = useCallback(
     (forceSaveAs = false) => {
       setAppMenuOpen(false);
-      if (plateEditsBlock()) return;
+      if (projectBlocked()) return;
       void saveProjectInSession(forceSaveAs);
     },
-    [plateEditsBlock, saveProjectInSession],
+    [projectBlocked, saveProjectInSession],
   );
 
   /** Takes up a tool, or puts it down if it is already in hand. */
-  const selectTool = useCallback((tool: ActiveTool) => {
-    setActiveTool((current) => (current === tool ? "inspect" : tool));
-    if (tool !== "inspect") setLastBrush(tool);
-  }, []);
+  const selectTool = useCallback(
+    (tool: ActiveTool) => {
+      if (!leaveRegions()) return;
+      setActiveTool((current) => (current === tool ? "inspect" : tool));
+      if (tool !== "inspect") setLastBrush(tool);
+    },
+    [leaveRegions],
+  );
 
   const handleSelectMonthStopped = useCallback(
     (month: number | null) => {
@@ -235,10 +270,10 @@ export function App() {
 
   // Stable handlers for memoized chrome (inline arrows would defeat their React.memo)
   const openNewProject = useCallback(() => {
-    if (plateEditsBlock()) return;
+    if (projectBlocked()) return;
     setNewWorldInitialTab("tectonic");
     setNewWorldOpen(true);
-  }, [plateEditsBlock]);
+  }, [projectBlocked]);
   const previewTerrain = useCallback(
     (req: TerrainPreviewRequest) => bridge.previewTerrain(req),
     [bridge],
@@ -248,11 +283,11 @@ export function App() {
     [bridge],
   );
   const openExport = useCallback(() => {
-    if (!plateEditsBlock()) setExportOpen(true);
-  }, [plateEditsBlock]);
+    if (!projectBlocked() && !regionBlocksWorld()) setExportOpen(true);
+  }, [projectBlocked, regionBlocksWorld]);
   const openWelcome = useCallback(() => {
-    if (!plateEditsBlock()) setWelcomeOpen(true);
-  }, [plateEditsBlock]);
+    if (!projectBlocked()) setWelcomeOpen(true);
+  }, [projectBlocked]);
   const openPreferences = useCallback(() => {
     setAppMenuOpen(false);
     setBookmarksMenuOpen(false);
@@ -271,19 +306,20 @@ export function App() {
     [handleDeleteBookmark],
   );
   const simulate = useCallback(() => {
-    if (!plateEditsBlock()) void handleSimulate();
-  }, [handleSimulate, plateEditsBlock]);
+    if (!plateEditsBlock() && !regionBlocksWorld()) void handleSimulate();
+  }, [handleSimulate, plateEditsBlock, regionBlocksWorld]);
   const runGlobalErosion = useCallback(
     (cfg: GlobalErosionConfig) => void handleRunGlobalErosion(cfg),
     [handleRunGlobalErosion],
   );
   const toggleErosionPopover = useCallback(() => {
+    if (!leaveRegions()) return;
     setErosionPopoverOpen((open) => {
       const next = !open;
       if (next) closeLayersPopover();
       return next;
     });
-  }, [closeLayersPopover]);
+  }, [closeLayersPopover, leaveRegions]);
   const closeErosionPopover = useCallback(() => setErosionPopoverOpen(false), []);
   const handleToggleLayersPopover = useCallback(() => {
     setErosionPopoverOpen(false);
@@ -299,10 +335,23 @@ export function App() {
     canvasHandleRef.current?.jumpToBookmark(bm);
   }, []);
 
+  const showFrame = useCallback(
+    (frame: RegionFrame) => canvasHandleRef.current?.showFrame(frame),
+    [],
+  );
+  /** The inspector and the settings of a new regional map share a place. */
+  const toggleInspector = useCallback(() => {
+    if (!pickingRegion) toggleRightPanel();
+    else if (leaveRegions()) openInspectorPanel();
+  }, [leaveRegions, openInspectorPanel, pickingRegion, toggleRightPanel]);
+
   const terrainHotkeys: ToolHotkeys = {
     selectTool,
-    editPlates: plates.available && !plates.busy ? () => void plates.start() : undefined,
-    toggleLastBrush: () => setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect")),
+    editPlates: plates.available && !plates.busy && !regions.build ? () => void plates.start() : undefined,
+    toggleRegionTool: session.meta ? regions.toggle : undefined,
+    toggleLastBrush: () => {
+      if (leaveRegions()) setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
+    },
     adjustBrushRadius: (scale) =>
       setBrushSettings((prev) => ({
         ...prev,
@@ -314,7 +363,7 @@ export function App() {
     toggleZenMode,
     toggleErosionPopover,
     toggleLayersPopover: handleToggleLayersPopover,
-    toggleRightPanel,
+    toggleRightPanel: toggleInspector,
     togglePlayTimeline: () => {
       if (hasSimulation) toggleTimelinePlaying();
     },
@@ -322,7 +371,19 @@ export function App() {
       if (hasSimulation) handleSelectMonthStopped(((selectedMonth ?? 0) + delta + 12) % 12);
     },
   };
-  const toolHotkeys = plates.hotkeys ?? terrainHotkeys;
+  const regionHotkeys: ToolHotkeys = {
+    selectTool: noop,
+    toggleRegionTool: leaveRegions,
+    toggleLastBrush: noop,
+    adjustBrushRadius: noop,
+    toggleZenMode,
+    toggleErosionPopover: noop,
+    toggleLayersPopover,
+    toggleRightPanel,
+    togglePlayTimeline: regionMap.togglePlaying,
+    stepMonth: (delta) => regionMap.pickMonth(((regionMap.month ?? 0) + delta + 12) % 12),
+  };
+  const toolHotkeys = plates.hotkeys ?? (viewedRegion ? regionHotkeys : terrainHotkeys);
 
   /** Closes the topmost of whatever is open, or puts down what is in hand. */
   const stepBack = () => {
@@ -337,6 +398,7 @@ export function App() {
     else if (plates.escape()) return;
     else if (erosionPopoverOpen) setErosionPopoverOpen(false);
     else if (layersPopoverOpen) closeLayersPopover();
+    else if (regions.escape()) return;
     else putDownBrush();
   };
 
@@ -347,20 +409,23 @@ export function App() {
     saveProject: () => handleSaveProject(false),
     saveProjectAs: () => handleSaveProject(true),
     exportPack: openExport,
-    undo: history.undo,
-    redo: history.redo,
+    undo: viewedRegion ? noop : history.undo,
+    redo: viewedRegion ? noop : history.redo,
     simulate,
-    toggleViewMode: () => setViewMode((m) => (m === "2d" ? "3d" : "2d")),
+    toggleViewMode: () => {
+      if (!viewedRegion) setViewMode((m) => (m === "2d" ? "3d" : "2d"));
+    },
   };
+  const shownCanvas = () => (viewedRegion ? regionCanvasRef.current : canvasHandleRef.current);
   const spacePanActive = useGlobalHotkeys(
     {
       ...commands,
       // On the desktop, the accelerators of the native menu handle every `shortcuts.json` entry.
       ...(runtimeMode === "tauri" ? MENU_ONLY_COMMANDS : {}),
       ...toolHotkeys,
-      zoomIn: () => canvasHandleRef.current?.zoomIn(),
-      zoomOut: () => canvasHandleRef.current?.zoomOut(),
-      resetView: () => canvasHandleRef.current?.resetCamera(),
+      zoomIn: () => shownCanvas()?.zoomIn(),
+      zoomOut: () => shownCanvas()?.zoomOut(),
+      resetView: () => shownCanvas()?.resetCamera(),
       toggleShortcutsHelp: () => setShortcutsOpen((o) => !o),
       closeModals: stepBack,
     },
@@ -385,19 +450,19 @@ export function App() {
     [bridge, confirmDiscardIfDirty, hasPlateChanges],
   );
 
-  // The listener below must not start over when plate editing begins or ends: it would open the last
+  // The listener below must not start over when such work begins or ends: it would open the last
   // file the OS asked for once more.
-  const plateEditsBlockRef = useRef(plateEditsBlock);
+  const projectBlockedRef = useRef(projectBlocked);
   useEffect(() => {
-    plateEditsBlockRef.current = plateEditsBlock;
-  }, [plateEditsBlock]);
+    projectBlockedRef.current = projectBlocked;
+  }, [projectBlocked]);
 
   // Handle `.aether` OS file-association opens (cold-launch CLI arg + warm macOS open-with).
   useEffect(
     () =>
       listenUntilCleanup((isActive) => {
         const openOsPath = (path: string) => {
-          if (!isActive() || plateEditsBlockRef.current()) return;
+          if (!isActive() || projectBlockedRef.current()) return;
           setWelcomeOpen(false);
           void openProjectPathInSession(path);
         };
@@ -409,12 +474,13 @@ export function App() {
     [bridge, openProjectPathInSession],
   );
 
-  const renderedLayer = session.loadedRaster?.layer ?? session.activeLayer;
+  const worldLayer = session.loadedRaster?.layer ?? session.activeLayer;
+  const renderedLayer = viewedRegion ? (regionMap.raster?.layer ?? regionMap.layer) : worldLayer;
   const showBrushBar = activeTool !== "inspect";
 
   const timelineElement = useMemo(
     () =>
-      hasSimulation && !editingPlates ? (
+      hasSimulation && !editingPlates && !viewedRegion ? (
         <TimelineBar
           selectedMonth={selectedMonth}
           playing={timelinePlaying}
@@ -422,7 +488,7 @@ export function App() {
           onTogglePlay={toggleTimelinePlaying}
         />
       ) : null,
-    [editingPlates, handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying],
+    [editingPlates, handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying, viewedRegion],
   );
 
   const layerPopoverElement = useMemo(
@@ -447,7 +513,9 @@ export function App() {
   );
   const topInsetRightPx = editingPlates
     ? PLATE_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
-    : layout.hudInsetRightPx;
+    : pickingRegion
+      ? REGION_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
+      : layout.hudInsetRightPx;
 
   return (
     <UnitSystemContext value={unitSystem}>
@@ -483,6 +551,8 @@ export function App() {
         simRunning={session.simRunning}
         eroding={session.eroding}
         editingPlates={editingPlates}
+        regionName={viewedRegion?.name ?? null}
+        onLeaveRegion={leaveRegions}
         simStale={session.simStale}
         isZen={layout.isZen}
         onOpenPreferences={openPreferences}
@@ -520,150 +590,187 @@ export function App() {
 
       {/* Full-Bleed WebGL2 Canvas with Floating Glassmorphic Studio Panels */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <WebGLMapCanvas
-          ref={canvasHandleRef}
-          viewMode={viewMode}
-          theme={theme}
-          rendering={rendering}
-          timelinePlaying={timelinePlaying}
-          onGraphicsInfo={preferencesOpen ? setGraphicsInfo : undefined}
-          activeTool={activeTool}
-          brushRadiusKm={brushSettings.radiusKm}
-          spacePanActive={spacePanActive}
-          layer={renderedLayer}
-          month={session.loadedRaster?.month ?? null}
-          editWidth={plateMap?.width ?? session.elevation?.width ?? 0}
-          editHeight={plateMap?.height ?? session.elevation?.height ?? 0}
-          dataWidth={plateMap?.width ?? session.loadedRaster?.width ?? 0}
-          dataHeight={plateMap?.height ?? session.loadedRaster?.height ?? 0}
-          elevationBuffer={plateMap?.elevation ?? session.elevation?.bytes ?? null}
-          dataBuffer={plateMap?.classIds ?? session.loadedRaster?.bytes ?? null}
-          lakeMaskBuffer={plateMap ? null : (session.lakeMask?.bytes ?? null)}
-          plateView={plateMap?.view}
-          rivers={session.rivers}
-          windField={session.windField}
-          oceanCurrentField={session.oceanCurrentField}
-          overlays={mapOverlays}
-          pinnedPoint={editingPlates ? null : session.pinnedPoint}
-          hudInsetLeftPx={layout.hudInsetLeftPx}
-          hudInsetRightPx={editingPlates ? PANEL_GAP_PX : layout.hudInsetRightPx}
-          hudTransitionDisabled={layout.resizing}
-          layerPopoverOpen={layersPopoverOpen}
-          layerPopoverContent={layerPopoverElement}
-          onToggleLayerPopover={handleToggleLayersPopover}
-          onCloseLayerPopover={closeLayersPopover}
-          bottomCenterSlot={timelineElement}
-          onHover={handleHover}
-          onSelectPoint={handleSelectPoint}
-          onBrushStamp={session.handleBrushStamp}
-        />
+        {/* The world map stays loaded while a regional map takes its place. */}
+        <div className={`h-full w-full ${viewedRegion ? "invisible" : ""}`}>
+          <WebGLMapCanvas
+            ref={canvasHandleRef}
+            viewMode={viewMode}
+            theme={theme}
+            rendering={rendering}
+            timelinePlaying={timelinePlaying}
+            onGraphicsInfo={preferencesOpen ? setGraphicsInfo : undefined}
+            activeTool={activeTool}
+            brushRadiusKm={brushSettings.radiusKm}
+            spacePanActive={spacePanActive}
+            layer={worldLayer}
+            month={session.loadedRaster?.month ?? null}
+            editWidth={plateMap?.width ?? session.elevation?.width ?? 0}
+            editHeight={plateMap?.height ?? session.elevation?.height ?? 0}
+            dataWidth={plateMap?.width ?? session.loadedRaster?.width ?? 0}
+            dataHeight={plateMap?.height ?? session.loadedRaster?.height ?? 0}
+            elevationBuffer={plateMap?.elevation ?? session.elevation?.bytes ?? null}
+            dataBuffer={plateMap?.classIds ?? session.loadedRaster?.bytes ?? null}
+            lakeMaskBuffer={plateMap ? null : (session.lakeMask?.bytes ?? null)}
+            plateView={plateMap?.view}
+            regionView={regions.canvasView}
+            rivers={session.rivers}
+            windField={session.windField}
+            oceanCurrentField={session.oceanCurrentField}
+            overlays={mapOverlays}
+            pinnedPoint={editingPlates || pickingRegion ? null : session.pinnedPoint}
+            hudInsetLeftPx={layout.hudInsetLeftPx}
+            hudInsetRightPx={editingPlates || pickingRegion ? PANEL_GAP_PX : layout.hudInsetRightPx}
+            hudTransitionDisabled={layout.resizing}
+            layerPopoverOpen={layersPopoverOpen && !viewedRegion}
+            layerPopoverContent={layerPopoverElement}
+            onToggleLayerPopover={handleToggleLayersPopover}
+            onCloseLayerPopover={closeLayersPopover}
+            bottomCenterSlot={timelineElement}
+            onHover={handleHover}
+            onSelectPoint={handleSelectPoint}
+            onBrushStamp={session.handleBrushStamp}
+          />
+        </div>
+
+        {viewedRegion && (
+          <RegionView
+            canvasRef={regionCanvasRef}
+            region={viewedRegion}
+            map={regionMap}
+            layout={layout}
+            overlays={session.overlays}
+            theme={theme}
+            rendering={rendering}
+            onToggleOverlay={session.toggleOverlay}
+            onHover={handleHover}
+            onLeave={leaveRegions}
+            onOpenShortcuts={openShortcuts}
+          />
+        )}
 
         {/* Floating Overlay Chrome Layer */}
-        <div className="pointer-events-none absolute inset-0">
-          <div className="absolute top-3 left-3 z-20 flex items-start gap-2">
-            {editingPlates ? (
-              <PlateToolRail
-                tool={plateEditor.tool}
-                disabled={plates.rebuilding}
-                onToggleTool={plateEditor.toggleTool}
-                onOpenShortcuts={openShortcuts}
-              />
-            ) : (
-              <ToolRail
-                viewMode={viewMode}
-                activeTool={activeTool}
-                erosionPopoverOpen={erosionPopoverOpen}
-                layersPopoverOpen={layersPopoverOpen}
-                rightPanelOpen={layout.rightPanelOpen}
-                onSelectTool={selectTool}
-                onToggleErosionPopover={toggleErosionPopover}
-                onToggleLayersPopover={handleToggleLayersPopover}
-                onToggleRightPanel={toggleRightPanel}
-                onOpenShortcuts={openShortcuts}
-                onEditPlates={plates.available ? plates.start : undefined}
-                editPlatesDisabled={plates.busy}
-              />
-            )}
-            {erosionPopoverOpen && (
-              <ErosionPopover
-                config={erosionConfig}
-                hasSimulation={hasSimulation}
-                simStale={session.simStale}
-                simRunning={session.simRunning}
-                eroding={session.eroding}
-                progress={session.erosionProgress}
-                lastSummary={session.lastErosionSummary}
-                onChangeConfig={setErosionConfig}
-                onRunErosion={runGlobalErosion}
-                onResimulate={simulate}
-                onClose={closeErosionPopover}
-              />
-            )}
-          </div>
+        {!viewedRegion && (
+          <div className="pointer-events-none absolute inset-0">
+            <div className="absolute top-3 left-3 z-20 flex items-start gap-2">
+              {editingPlates ? (
+                <PlateToolRail
+                  tool={plateEditor.tool}
+                  disabled={plates.rebuilding}
+                  onToggleTool={plateEditor.toggleTool}
+                  onOpenShortcuts={openShortcuts}
+                />
+              ) : (
+                <ToolRail
+                  viewMode={viewMode}
+                  activeTool={activeTool}
+                  erosionPopoverOpen={erosionPopoverOpen}
+                  layersPopoverOpen={layersPopoverOpen}
+                  rightPanelOpen={layout.rightPanelOpen && !pickingRegion}
+                  onSelectTool={selectTool}
+                  onToggleErosionPopover={toggleErosionPopover}
+                  onToggleLayersPopover={handleToggleLayersPopover}
+                  onToggleRightPanel={toggleInspector}
+                  pickingRegion={pickingRegion}
+                  onToggleRegionTool={regions.toggle}
+                  onOpenShortcuts={openShortcuts}
+                  onEditPlates={plates.available ? plates.start : undefined}
+                  editPlatesDisabled={plates.busy || regions.build !== null}
+                />
+              )}
+              {erosionPopoverOpen && (
+                <ErosionPopover
+                  config={erosionConfig}
+                  hasSimulation={hasSimulation}
+                  simStale={session.simStale}
+                  simRunning={session.simRunning}
+                  eroding={session.eroding}
+                  progress={session.erosionProgress}
+                  lastSummary={session.lastErosionSummary}
+                  onChangeConfig={setErosionConfig}
+                  onRunErosion={runGlobalErosion}
+                  onResimulate={simulate}
+                  onClose={closeErosionPopover}
+                />
+              )}
+            </div>
 
-          <div
-            style={{
-              left: `${layout.hudInsetLeftPx + (erosionPopoverOpen ? 296 : 0)}px`,
-              right: `${topInsetRightPx}px`,
-            }}
-            className={`@container pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
-              layout.resizing ? "" : "transition-[left,right] duration-150"
-            }`}
-          >
-            {showBrushBar && (
-              <BrushOptionsBar
-                brushKind={activeTool}
-                settings={brushSettings}
-                onChange={setBrushSettings}
-                onExitBrush={putDownBrush}
-              />
-            )}
+            <div
+              style={{
+                left: `${layout.hudInsetLeftPx + (erosionPopoverOpen ? 296 : 0)}px`,
+                right: `${topInsetRightPx}px`,
+              }}
+              className={`@container pointer-events-none absolute top-3 flex flex-col items-center gap-2 ${
+                layout.resizing ? "" : "transition-[left,right] duration-150"
+              }`}
+            >
+              {showBrushBar && (
+                <BrushOptionsBar
+                  brushKind={activeTool}
+                  settings={brushSettings}
+                  onChange={setBrushSettings}
+                  onExitBrush={putDownBrush}
+                />
+              )}
+              {editingPlates && (
+                <PlateModeBar
+                  mode={plates}
+                  buildProgress={session.worldBuildProgress}
+                  onCancelBuild={session.handleCancelCreateWorld}
+                />
+              )}
+              {session.simRunning && <SimProgressCard progress={session.simProgress} />}
+            </div>
+
             {editingPlates && (
-              <PlateModeBar
-                mode={plates}
-                buildProgress={session.worldBuildProgress}
-                onCancelBuild={session.handleCancelCreateWorld}
+              <PlateInfoPanel
+                painting={
+                  plateEditor.tool === "continent" && !plates.rebuilding ? plateEditor.geology : null
+                }
+                selected={plateEditor.selected}
+                boundary={plateEditor.boundary}
+                isBlank={plateEditor.isBlank}
+                onJoin={plateEditor.joinPlates}
+                editable={!plates.rebuilding}
+                onEdit={plateEditor.apply}
+                onRemoveContinent={plateEditor.removeContinent}
               />
             )}
-            {session.simRunning && <SimProgressCard progress={session.simProgress} />}
+            {pickingRegion && (
+              <RegionSetupPanel
+                mode={regions}
+                simulation={{
+                  has: hasSimulation,
+                  stale: session.simStale,
+                  running: session.simRunning,
+                  blocked: session.eroding,
+                  onRun: simulate,
+                }}
+                onShowFrame={showFrame}
+              />
+            )}
+            {layout.rightPanelOpen && !editingPlates && !pickingRegion && (
+              <CellInspectorPanel
+                widthPx={layout.rightPanelWidth}
+                resizing={layout.resizing}
+                tab={layout.rightTab}
+                inspection={session.inspection}
+                selectedMonth={selectedMonth}
+                lastSelectedMonth={session.lastSelectedMonth}
+                params={session.params}
+                simSummary={session.simSummary}
+                rivers={session.rivers}
+                onTabChange={layout.setRightTab}
+                onClose={closeRightPanel}
+                onSelectMonth={handleSelectMonthStopped}
+                onUpdateParam={session.updateParam}
+                onStartResize={startRightResize}
+                onMoveResize={layout.movePanelResize}
+                onEndResize={layout.endPanelResize}
+                onResetWidth={resetRightWidth}
+              />
+            )}
           </div>
-
-          {editingPlates && (
-            <PlateInfoPanel
-              painting={
-                plateEditor.tool === "continent" && !plates.rebuilding ? plateEditor.geology : null
-              }
-              selected={plateEditor.selected}
-              boundary={plateEditor.boundary}
-              isBlank={plateEditor.isBlank}
-              onJoin={plateEditor.joinPlates}
-              editable={!plates.rebuilding}
-              onEdit={plateEditor.apply}
-              onRemoveContinent={plateEditor.removeContinent}
-            />
-          )}
-          {layout.rightPanelOpen && !editingPlates && (
-            <CellInspectorPanel
-              widthPx={layout.rightPanelWidth}
-              resizing={layout.resizing}
-              tab={layout.rightTab}
-              inspection={session.inspection}
-              selectedMonth={selectedMonth}
-              lastSelectedMonth={session.lastSelectedMonth}
-              params={session.params}
-              simSummary={session.simSummary}
-              rivers={session.rivers}
-              onTabChange={layout.setRightTab}
-              onClose={closeRightPanel}
-              onSelectMonth={handleSelectMonthStopped}
-              onUpdateParam={session.updateParam}
-              onStartResize={startRightResize}
-              onMoveResize={layout.movePanelResize}
-              onEndResize={layout.endPanelResize}
-              onResetWidth={resetRightWidth}
-            />
-          )}
-        </div>
+        )}
       </div>
 
       {toastMessage && (
@@ -677,6 +784,7 @@ export function App() {
         renderedLayer={renderedLayer}
         showBrushBar={showBrushBar}
         editingPlates={showsPlates}
+        region={viewedRegion ? "view" : pickingRegion ? "pick" : null}
         meta={session.meta}
         runtimeMode={runtimeMode}
       />

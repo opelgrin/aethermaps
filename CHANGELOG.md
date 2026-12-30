@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Regional Maps (Beta):** Turn part of the world into a detailed map of its own with the new **Regional map** tool (`R`). Draw a frame on the 2D map or the globe, or click to place one, then move and resize it. Regions measure `20` to `2000 km` a side, with cells of `100 m` to `1 km`. The new map keeps the coasts, mountains, main rivers, and climate of the world and adds local relief, tributaries, lakes, salt pans, and marshes. Look at its terrain, rivers, climate, and biomes, zoom in, and click any place for its climate over the year. Regional maps need a simulated world. They are not saved with the project yet, and one is kept at a time.
+
+### Changed
+- **Views:** Bookmarks of the map are now called views, to tell them from regional maps. Saved ones stay as they are.
+
 ### Fixed
 - **Rain at Coasts behind Mountains:** The dry side of a mountain range now continues over the sea and fades out there. Before, rain could jump to several times as much from the last land cell to the first sea cell.
 

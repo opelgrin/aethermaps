@@ -249,12 +249,12 @@ export function ExportModal({
           })}
         </div>
 
-        {/* Regional Crop Selector (Full Globe or Saved Viewport Bookmark) */}
+        {/* Regional Crop Selector (full globe or a saved view) */}
         <div className="flex items-center justify-between gap-3 rounded-sm border border-line bg-sunken/60 px-3 py-2">
           <div>
             <div className="font-medium text-ink">Geographic Extent</div>
             <div className="text-[10px] text-ink-muted">
-              Export the full globe or crop to any saved Viewport Bookmark.
+              Export the full globe or crop it to one of your saved views.
             </div>
           </div>
           <select
@@ -266,7 +266,7 @@ export function ExportModal({
             <option value="__full__">Full Globe (−90°..90°)</option>
             {cropBookmarks.map((bm) => (
               <option key={bm.id} value={bm.id}>
-                Bookmark: {bm.name}
+                View: {bm.name}
               </option>
             ))}
           </select>

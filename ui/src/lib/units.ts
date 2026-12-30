@@ -218,6 +218,37 @@ export function formatDistanceKm(km: number, system: UnitSystem): string {
   return `${Math.round(val)}${distanceUnit(system)}`;
 }
 
+/** Width and height of a map: `820 × 610 km`. */
+export function formatFrameSize(widthKm: number, heightKm: number, system: UnitSystem): string {
+  const [width, height] = [widthKm, heightKm].map((km) =>
+    Math.round(system === "imperial" ? kmToMi(km) : km),
+  );
+  return `${width} × ${height} ${distanceUnit(system)}`;
+}
+
+/** Side of a map cell: `500 m`. */
+export function formatCellSize(cellM: number, system: UnitSystem): string {
+  if (system === "imperial") return formatElevation(cellM, system, { grouped: true });
+  return cellM < 1000 ? `${cellM} m` : `${cellM / 1000} km`;
+}
+
+/** Longest round length that fits into `maxM`, for a scale bar. */
+export function scaleBarLength(maxM: number, system: UnitSystem): { lengthM: number; label: string } {
+  const imperial = system === "imperial";
+  const mileM = 1000 / MI_PER_KM;
+  const [unitM, unit] = imperial
+    ? maxM >= mileM
+      ? [mileM, "mi"]
+      : [1 / FT_PER_M, "ft"]
+    : maxM >= 1000
+      ? [1000, "km"]
+      : [1, "m"];
+  const most = maxM / unitM;
+  const decade = 10 ** Math.floor(Math.log10(most));
+  const count = decade * ([5, 2, 1].find((step) => step * decade <= most) ?? 1);
+  return { lengthM: count * unitM, label: `${count} ${unit}` };
+}
+
 /** Speed of a tectonic plate. */
 export function formatPlateSpeed(cmPerYr: number, system: UnitSystem): string {
   const val = system === "imperial" ? cmPerYr * 10 * IN_PER_MM : cmPerYr;

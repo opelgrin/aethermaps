@@ -2,6 +2,7 @@ import { memo, useState, type ComponentType } from "react";
 import {
   Bookmark,
   ChevronDown,
+  ChevronRight,
   Download,
   FilePlus2,
   FolderOpen,
@@ -37,6 +38,9 @@ interface TopBarProps {
   eroding: boolean;
   /** While plates are being edited, the climate of the old terrain is not worth simulating. */
   editingPlates: boolean;
+  /** Name of the regional map on show, in place of the world. */
+  regionName: string | null;
+  onLeaveRegion: () => void;
   simStale: boolean;
   isZen: boolean;
   appMenuOpen: boolean;
@@ -119,6 +123,8 @@ export const TopBar = memo(function TopBar({
   simRunning,
   eroding,
   editingPlates,
+  regionName,
+  onLeaveRegion,
   simStale,
   isZen,
   appMenuOpen,
@@ -270,7 +276,31 @@ export const TopBar = memo(function TopBar({
           )}
         </div>
 
-        {meta && (
+        {meta && regionName !== null && (
+          <nav
+            aria-label="Map"
+            className="flex min-w-0 items-center gap-1 border-l border-line pl-2 text-xs"
+          >
+            <button
+              type="button"
+              data-testid="region-back-btn"
+              title="Back to the world map"
+              onClick={onLeaveRegion}
+              className="max-w-44 truncate rounded-sm px-1.5 py-0.5 text-ink-muted transition hover:bg-hover hover:text-ink"
+            >
+              {meta.name}
+            </button>
+            <ChevronRight aria-hidden="true" className="h-3 w-3 shrink-0 text-ink-subtle" />
+            <span
+              data-testid="region-title"
+              aria-current="page"
+              className="max-w-56 truncate px-1 font-medium text-ink"
+            >
+              {regionName}
+            </span>
+          </nav>
+        )}
+        {meta && regionName === null && (
           <div className="hidden items-center gap-1.5 border-l border-line pl-2 lg:flex">
             {editingTitle ? (
               <input
@@ -308,226 +338,236 @@ export const TopBar = memo(function TopBar({
           </div>
         )}
 
-        <div className="flex items-center gap-0.5 border-l border-line pl-2">
-          <button
-            type="button"
-            data-testid="undo-btn"
-            disabled={!canUndo}
-            title={`Undo terrain edit (${shortcutLabel("edit.undo")})`}
-            onClick={onUndo}
-            className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            data-testid="redo-btn"
-            disabled={!canRedo}
-            title={`Redo terrain edit (${shortcutLabel("edit.redo")})`}
-            onClick={onRedo}
-            className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
-          >
-            <Redo2 className="h-3.5 w-3.5" />
-          </button>
-        </div>
+        {regionName === null && (
+          <div className="flex items-center gap-0.5 border-l border-line pl-2">
+            <button
+              type="button"
+              data-testid="undo-btn"
+              disabled={!canUndo}
+              title={`Undo terrain edit (${shortcutLabel("edit.undo")})`}
+              onClick={onUndo}
+              className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="redo-btn"
+              disabled={!canRedo}
+              title={`Redo terrain edit (${shortcutLabel("edit.redo")})`}
+              onClick={onRedo}
+              className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Center: 2D / 3D Globe Toggle + Viewport Bookmarks Popover */}
-      <div className="flex items-center gap-2">
-        <div className="flex items-center gap-0.5 rounded-sm border border-line-strong bg-sunken p-0.5 text-xs">
-          <button
-            type="button"
-            data-testid="view-mode-2d"
-            title="2D Equirectangular Map (G)"
-            onClick={() => onSetViewMode("2d")}
-            className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-0.5 font-medium transition ${
-              viewMode === "2d"
-                ? "bg-panel-raised text-ink shadow-xs"
-                : "text-ink-muted hover:text-ink"
-            }`}
-          >
-            <MapIcon className={`h-3.5 w-3.5 ${viewMode === "2d" ? "text-brass" : ""}`} />
-            <span>2D Map</span>
-          </button>
-          <button
-            type="button"
-            data-testid="view-mode-3d"
-            title="3D Globe Preview (G)"
-            onClick={() => onSetViewMode("3d")}
-            className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-0.5 font-medium transition ${
-              viewMode === "3d"
-                ? "bg-panel-raised text-ink shadow-xs"
-                : "text-ink-muted hover:text-ink"
-            }`}
-          >
-            <Globe2 className={`h-3.5 w-3.5 ${viewMode === "3d" ? "text-brass" : ""}`} />
-            <span>3D Globe</span>
-          </button>
-        </div>
+      {/* Center: 2D / 3D Globe Toggle + Views Popover */}
+      {regionName === null && (
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-0.5 rounded-sm border border-line-strong bg-sunken p-0.5 text-xs">
+            <button
+              type="button"
+              data-testid="view-mode-2d"
+              title="2D Equirectangular Map (G)"
+              onClick={() => onSetViewMode("2d")}
+              className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-0.5 font-medium transition ${
+                viewMode === "2d"
+                  ? "bg-panel-raised text-ink shadow-xs"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              <MapIcon className={`h-3.5 w-3.5 ${viewMode === "2d" ? "text-brass" : ""}`} />
+              <span>2D Map</span>
+            </button>
+            <button
+              type="button"
+              data-testid="view-mode-3d"
+              title="3D Globe Preview (G)"
+              onClick={() => onSetViewMode("3d")}
+              className={`inline-flex items-center gap-1.5 rounded-xs px-2.5 py-0.5 font-medium transition ${
+                viewMode === "3d"
+                  ? "bg-panel-raised text-ink shadow-xs"
+                  : "text-ink-muted hover:text-ink"
+              }`}
+            >
+              <Globe2 className={`h-3.5 w-3.5 ${viewMode === "3d" ? "text-brass" : ""}`} />
+              <span>3D Globe</span>
+            </button>
+          </div>
 
-        {/* Viewport Bookmarks Popover */}
-        <div className="relative">
-          <button
-            type="button"
-            data-testid="bookmarks-menu-btn"
-            title="Viewport Bookmarks & Regional Crops"
-            onClick={() => {
-              onSetBookmarksMenuOpen((o) => !o);
-              onSetAppMenuOpen(false);
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-sm border px-2 py-1 text-xs font-medium transition ${
-              bookmarksMenuOpen
-                ? "border-brass-line bg-brass-soft text-ink"
-                : "border-line-strong bg-panel-raised text-ink-muted hover:bg-hover hover:text-ink"
-            }`}
-          >
-            <Bookmark className="h-3 w-3 text-brass" />
-            <span className="hidden xl:inline">Bookmarks</span>
-            {(meta?.bookmarks?.length ?? 0) > 0 && (
-              <span className="rounded-xs border border-line bg-sunken px-1 font-mono text-[10px] text-brass">
-                {meta?.bookmarks.length}
-              </span>
-            )}
-          </button>
+          {/* Saved views of the world map */}
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="bookmarks-menu-btn"
+              title="Saved views of the map"
+              onClick={() => {
+                onSetBookmarksMenuOpen((o) => !o);
+                onSetAppMenuOpen(false);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-sm border px-2 py-1 text-xs font-medium transition ${
+                bookmarksMenuOpen
+                  ? "border-brass-line bg-brass-soft text-ink"
+                  : "border-line-strong bg-panel-raised text-ink-muted hover:bg-hover hover:text-ink"
+              }`}
+            >
+              <Bookmark className="h-3 w-3 text-brass" />
+              <span className="hidden xl:inline">Views</span>
+              {(meta?.bookmarks?.length ?? 0) > 0 && (
+                <span className="rounded-xs border border-line bg-sunken px-1 font-mono text-[10px] text-brass">
+                  {meta?.bookmarks.length}
+                </span>
+              )}
+            </button>
 
-          {bookmarksMenuOpen && (
-            <>
-              <div className="fixed inset-0 z-30" onClick={() => onSetBookmarksMenuOpen(false)} />
-              <div
-                data-testid="bookmarks-popover"
-                className="absolute top-full left-1/2 z-40 mt-1.5 w-68 -translate-x-1/2 rounded-md border border-line-strong bg-panel-raised p-2.5 text-xs shadow-atlas"
-              >
-                <div className="mb-2 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
-                  Viewport Bookmarks &amp; Regional Crops
-                </div>
-                <div className="mb-2 flex gap-1.5">
-                  <input
-                    type="text"
-                    data-testid="bookmark-name-input"
-                    placeholder="Save current view as…"
-                    value={bookmarkDraftName}
-                    onChange={(e) => setBookmarkDraftName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleSaveBm();
-                    }}
-                    className="min-w-0 flex-1 rounded-sm border border-line-strong bg-sunken px-2 py-1 text-xs text-ink placeholder:text-ink-subtle focus:border-brass focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    data-testid="bookmark-save-btn"
-                    onClick={() => void handleSaveBm()}
-                    className="inline-flex items-center gap-1 rounded-sm bg-ink px-2 py-1 font-semibold text-ink-on-solid transition hover:bg-ink/90"
-                  >
-                    <Plus className="h-3 w-3 text-brass" />
-                    Save
-                  </button>
-                </div>
-
-                {(meta?.bookmarks?.length ?? 0) === 0 ? (
-                  <p className="py-2 text-center text-[11px] text-ink-subtle">
-                    Zoom to any region and save a bookmark to jump back or export regional crops.
-                  </p>
-                ) : (
-                  <div className="flex max-h-48 flex-col gap-1 overflow-y-auto">
-                    {meta?.bookmarks.map((bm) => (
-                      <div
-                        key={bm.id}
-                        data-testid={`bookmark-item-${bm.name}`}
-                        className="flex items-center justify-between gap-1 rounded-sm border border-line bg-sunken/70 px-2 py-1.5"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onJumpToBookmark(bm);
-                            onSetBookmarksMenuOpen(false);
-                          }}
-                          className="min-w-0 flex-1 text-left"
-                        >
-                          <div className="truncate font-medium text-ink hover:text-brass">
-                            {bm.name}
-                          </div>
-                          <div className="font-mono text-[10px] text-ink-subtle">
-                            {bm.center_lat_deg.toFixed(0)}°, {bm.center_lon_deg.toFixed(0)}° ·{" "}
-                            {bm.zoom.toFixed(1)}×
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          title="Delete bookmark"
-                          onClick={() => onDeleteBookmark(bm.id)}
-                          className="rounded-xs p-1 text-ink-subtle transition hover:bg-hover hover:text-danger"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
+            {bookmarksMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-30" onClick={() => onSetBookmarksMenuOpen(false)} />
+                <div
+                  data-testid="bookmarks-popover"
+                  className="absolute top-full left-1/2 z-40 mt-1.5 w-68 -translate-x-1/2 rounded-md border border-line-strong bg-panel-raised p-2.5 text-xs shadow-atlas"
+                >
+                  <div className="mb-2 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
+                    Views
                   </div>
-                )}
-              </div>
-            </>
-          )}
+                  <div className="mb-2 flex gap-1.5">
+                    <input
+                      type="text"
+                      data-testid="bookmark-name-input"
+                      placeholder="Save current view as…"
+                      value={bookmarkDraftName}
+                      onChange={(e) => setBookmarkDraftName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleSaveBm();
+                      }}
+                      className="min-w-0 flex-1 rounded-sm border border-line-strong bg-sunken px-2 py-1 text-xs text-ink placeholder:text-ink-subtle focus:border-brass focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="bookmark-save-btn"
+                      onClick={() => void handleSaveBm()}
+                      className="inline-flex items-center gap-1 rounded-sm bg-ink px-2 py-1 font-semibold text-ink-on-solid transition hover:bg-ink/90"
+                    >
+                      <Plus className="h-3 w-3 text-brass" />
+                      Save
+                    </button>
+                  </div>
+
+                  {(meta?.bookmarks?.length ?? 0) === 0 ? (
+                    <p className="py-2 text-center text-[11px] text-ink-subtle">
+                      Zoom in anywhere and save the view, to come back to it or export that part of the map.
+                    </p>
+                  ) : (
+                    <div className="flex max-h-48 flex-col gap-1 overflow-y-auto">
+                      {meta?.bookmarks.map((bm) => (
+                        <div
+                          key={bm.id}
+                          data-testid={`bookmark-item-${bm.name}`}
+                          className="flex items-center justify-between gap-1 rounded-sm border border-line bg-sunken/70 px-2 py-1.5"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onJumpToBookmark(bm);
+                              onSetBookmarksMenuOpen(false);
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate font-medium text-ink hover:text-brass">
+                              {bm.name}
+                            </div>
+                            <div className="font-mono text-[10px] text-ink-subtle">
+                              {bm.center_lat_deg.toFixed(0)}°, {bm.center_lon_deg.toFixed(0)}° ·{" "}
+                              {bm.zoom.toFixed(1)}×
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete view"
+                            onClick={() => onDeleteBookmark(bm.id)}
+                            className="rounded-xs p-1 text-ink-subtle transition hover:bg-hover hover:text-danger"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
-      </div>
+
+      )}
 
       {/* Right Actions: Export + Split Sim-Res / Simulate + Zen */}
       <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          data-testid="export-btn"
-          title={`Creator & Game-Dev Export Pack (${shortcutLabel("file.export")})`}
-          onClick={onOpenExport}
-          className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
-        >
-          <Download className="h-3 w-3 text-brass" />
-          <span className="hidden xl:inline">Export</span>
-        </button>
+        {regionName === null && (
+          <>
+            <button
+              type="button"
+              data-testid="export-btn"
+              title={`Creator & Game-Dev Export Pack (${shortcutLabel("file.export")})`}
+              onClick={onOpenExport}
+              className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-panel-raised px-2 py-1 text-xs font-medium text-ink transition hover:bg-hover"
+            >
+              <Download className="h-3 w-3 text-brass" />
+              <span className="hidden xl:inline">Export</span>
+            </button>
 
-        <div className="flex items-center overflow-hidden rounded-sm border border-line-strong bg-sunken">
-          <select
-            aria-label="Simulation grid resolution"
-            data-testid="sim-res-select"
-            disabled={simRunning}
-            value={`${simGrid.width}x${simGrid.height}`}
-            onChange={(e) => {
-              const [wRaw, hRaw] = e.target.value.split("x");
-              const w = Number(wRaw);
-              const h = Number(hRaw);
-              if (w > 0 && h > 0) {
-                onChangeSimGrid({ width: w, height: h });
-              }
-            }}
-            className="h-6.5 border-r border-line bg-panel-raised px-1.5 font-mono text-[10px] text-ink-muted focus:outline-none disabled:opacity-50"
-          >
-            {SIM_GRID_PRESETS.map((preset) => (
-              <option key={preset.id} value={`${preset.width}x${preset.height}`}>
-                {preset.width}×{preset.height}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            data-testid="simulate-button"
-            title={`Run climate & hydrology simulation (${shortcutLabel("world.simulate")})`}
-            disabled={simRunning || eroding || editingPlates || !meta}
-            onClick={onSimulate}
-            className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {/* Dot and both labels always take space, so the button never changes width. */}
-            <span
-              title={simStale ? "Parameters or terrain changed since last simulation" : undefined}
-              className={`h-1.5 w-1.5 rounded-full bg-brass ${simStale ? "" : "invisible"}`}
-            />
-            <Play className="h-3 w-3 fill-brass text-brass" />
-            <span className="grid">
-              <span className={`col-start-1 row-start-1 ${simRunning ? "invisible" : ""}`}>
-                Simulate
-              </span>
-              <span className={`col-start-1 row-start-1 ${simRunning ? "" : "invisible"}`}>
-                Simulating...
-              </span>
-            </span>
-          </button>
-        </div>
+            <div className="flex items-center overflow-hidden rounded-sm border border-line-strong bg-sunken">
+              <select
+                aria-label="Simulation grid resolution"
+                data-testid="sim-res-select"
+                disabled={simRunning}
+                value={`${simGrid.width}x${simGrid.height}`}
+                onChange={(e) => {
+                  const [wRaw, hRaw] = e.target.value.split("x");
+                  const w = Number(wRaw);
+                  const h = Number(hRaw);
+                  if (w > 0 && h > 0) {
+                    onChangeSimGrid({ width: w, height: h });
+                  }
+                }}
+                className="h-6.5 border-r border-line bg-panel-raised px-1.5 font-mono text-[10px] text-ink-muted focus:outline-none disabled:opacity-50"
+              >
+                {SIM_GRID_PRESETS.map((preset) => (
+                  <option key={preset.id} value={`${preset.width}x${preset.height}`}>
+                    {preset.width}×{preset.height}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="simulate-button"
+                title={`Run climate & hydrology simulation (${shortcutLabel("world.simulate")})`}
+                disabled={simRunning || eroding || editingPlates || !meta}
+                onClick={onSimulate}
+                className="relative inline-flex h-6.5 items-center gap-1.5 bg-ink px-2.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {/* Dot and both labels always take space, so the button never changes width. */}
+                <span
+                  title={simStale ? "Parameters or terrain changed since last simulation" : undefined}
+                  className={`h-1.5 w-1.5 rounded-full bg-brass ${simStale ? "" : "invisible"}`}
+                />
+                <Play className="h-3 w-3 fill-brass text-brass" />
+                <span className="grid">
+                  <span className={`col-start-1 row-start-1 ${simRunning ? "invisible" : ""}`}>
+                    Simulate
+                  </span>
+                  <span className={`col-start-1 row-start-1 ${simRunning ? "" : "invisible"}`}>
+                    Simulating...
+                  </span>
+                </span>
+              </button>
+            </div>
+
+          </>
+        )}
 
         <button
           type="button"

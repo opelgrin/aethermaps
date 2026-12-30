@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { Eye, Layers, X } from "lucide-react";
 
-import { LAYER_GROUPS } from "../bridge";
+import { LAYER_GROUPS, REGION_LAYER_GROUPS } from "../bridge";
 import type { LayerId } from "../bridge";
 import { shortcutLabel } from "../lib/shortcuts";
 import type { OverlayOptions } from "../webgl/types";
@@ -12,6 +12,7 @@ const OVERLAY_TOGGLES: readonly {
   key: keyof OverlayOptions;
   label: string;
   requiresSimulation: boolean;
+  worldOnly?: boolean;
 }[] = [
   { key: "hillshade", label: "Hillshade", requiresSimulation: false },
   { key: "coastlines", label: "Coastlines", requiresSimulation: false },
@@ -19,11 +20,13 @@ const OVERLAY_TOGGLES: readonly {
   { key: "graticule", label: "Graticule", requiresSimulation: false },
   { key: "lakes", label: "Lakes", requiresSimulation: true },
   { key: "rivers", label: "Rivers", requiresSimulation: true },
-  { key: "winds", label: "Wind Flow", requiresSimulation: true },
-  { key: "oceanCurrents", label: "Ocean Gyres", requiresSimulation: true },
+  { key: "winds", label: "Wind Flow", requiresSimulation: true, worldOnly: true },
+  { key: "oceanCurrents", label: "Ocean Gyres", requiresSimulation: true, worldOnly: true },
 ];
 
 interface LayerSwitcherPopoverProps {
+  /** Offers only what regional maps show. */
+  regional?: boolean;
   hasSimulation: boolean;
   activeLayer: LayerId;
   overlays: OverlayOptions;
@@ -33,6 +36,7 @@ interface LayerSwitcherPopoverProps {
 }
 
 export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
+  regional = false,
   hasSimulation,
   activeLayer,
   overlays,
@@ -40,6 +44,8 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
   onToggleOverlay,
   onClose,
 }: LayerSwitcherPopoverProps) {
+  const groups = regional ? REGION_LAYER_GROUPS : LAYER_GROUPS;
+  const toggles = OVERLAY_TOGGLES.filter((item) => !(regional && item.worldOnly));
   return (
     <div
       role="dialog"
@@ -69,7 +75,7 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
         <section aria-label="Data Layer" className="flex flex-col gap-1.5">
-          {LAYER_GROUPS.map((group) => (
+          {groups.map((group) => (
             <div key={group.label} className="flex flex-col gap-0.5">
               <div className="px-1.5 pb-0.5 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
                 {group.label}
@@ -111,7 +117,7 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
             <span>Overlays</span>
           </div>
           <div className="grid grid-cols-2 gap-1">
-            {OVERLAY_TOGGLES.map((item) => {
+            {toggles.map((item) => {
               const disabled = item.requiresSimulation && !hasSimulation;
               const enabled = overlays[item.key] && !disabled;
               return (

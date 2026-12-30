@@ -11,6 +11,7 @@ import {
   Minus,
   Mountain,
   PanelRight,
+  Scan,
   Waves,
 } from "lucide-react";
 
@@ -32,6 +33,9 @@ interface ToolRailProps {
   /** Starts editing plates; absent for worlds without plates. */
   onEditPlates?: () => void;
   editPlatesDisabled: boolean;
+  /** Whether the user is picking the place of a regional map. */
+  pickingRegion: boolean;
+  onToggleRegionTool: () => void;
   onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
   onOpenShortcuts: () => void;
@@ -57,6 +61,8 @@ export const ToolRail = memo(function ToolRail({
   onToggleErosionPopover,
   onEditPlates,
   editPlatesDisabled,
+  pickingRegion,
+  onToggleRegionTool,
   onToggleLayersPopover,
   onToggleRightPanel,
   onOpenShortcuts,
@@ -72,7 +78,7 @@ export const ToolRail = memo(function ToolRail({
       >
         <RailButton
           testId="tool-btn-inspect"
-          active={activeTool === "inspect"}
+          active={activeTool === "inspect" && !pickingRegion}
           label="Inspect & Pan"
           hotkey="V"
           description={is3D ? "Orbit 3D globe & click to inspect" : "Drag to pan, click to inspect"}
@@ -125,7 +131,20 @@ export const ToolRail = memo(function ToolRail({
           </RailButton>
         )}
 
-        {onEditPlates && <div className="my-1 h-px w-5 bg-line" />}
+        <div className="my-1 h-px w-5 bg-line" />
+
+        <RailButton
+          testId="region-tool-btn"
+          active={pickingRegion}
+          label="New Regional Map"
+          hotkey="R"
+          description="Frame part of the world and make a detailed map of it"
+          onClick={onToggleRegionTool}
+        >
+          <Scan className="h-4 w-4" />
+        </RailButton>
+
+        <div className="my-1 h-px w-5 bg-line" />
 
         <RailButton
           testId="toggle-layers-btn"

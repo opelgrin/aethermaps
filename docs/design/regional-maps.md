@@ -91,14 +91,25 @@ Overlapping regions should agree on main rivers and coasts, because those do not
 
 ## Using it
 
-1. **Select.** A **New Regional Map** tool lets the user drag a frame on the 2D map or the globe, then move or resize it. The frame is drawn in its true shape on the ground, with a readout such as `820 × 610 km · 500 m cells`.
-2. **Set up.** The right panel holds the name, ruggedness, and variation (seed). If the simulation is outdated, it offers to run it first.
+1. **Select.** A **New Regional Map** tool (`R`) lets the user drag a frame on the 2D map or the globe, then move it or resize it by its corners and sides. A click places a frame of `400 × 300 km`. The frame is drawn in its true shape on the ground, with a readout such as `820 × 610 km · 500 m cells`.
+2. **Set up.** The right panel holds the name, size, ruggedness, and variation (seed). If the simulation is missing or outdated, it offers to run it first. The variation starts at random, so that two maps of one place differ.
 3. **Create.** Generation runs in the background with progress and can be cancelled.
-4. **View.** The region opens in the same canvas, with the same months, inspector, and layers, except those that only make sense for the whole world. It is 2D only and has a scale bar. Terrain tools are hidden. A `World › Region name` breadcrumb leads back.
+4. **View.** The region takes the place of the world map ([below](#region-view)). A `World › Region name` breadcrumb leads back.
 5. **Manage.** Saved regions appear as outlines on the world map and in a list, where they can be opened, renamed, updated, and deleted.
 6. **Export.** PNG, heightmap, and Game Data Bundle, with the projection, centre, and cell size described in the bundle.
 
-The bookmarks menu is currently titled "Viewport Bookmarks & Regional Crops", and unnamed bookmarks are called "Region 1". These become "Views", to keep the two apart.
+Bookmarks of the world map are called **Views**, to keep them apart from regions.
+
+### Region view
+
+- **Layers:** elevation, biomes, Köppen classes, temperature, rain, and river discharge. Temperature and rain have months. Layers of the whole world are left out: soil moisture, runoff, sea temperature, winds, and ocean currents.
+- **Same colours as the world**, so that the two can be compared. Relief shading is stronger, because a small region may have a single biome.
+- **Rivers are drawn as lines**, as wide as they are on the ground and never thinner than a hair. Zooming in reveals smaller ones.
+- **2D only,** with a scale bar and a north arrow. The edges of the frame are the edges of the map.
+- **The inspector** shows the climate of a single cell. Terrain tools, simulation, and undo are hidden.
+- **Leaving and returning** keeps the region. The panel of the tool offers to open it again.
+
+Until saving is built, the app holds one region at a time, and only while the project is open. The panel says so.
 
 ## Saving and world changes
 
@@ -177,6 +188,16 @@ Known limits:
 
 - Rain has no dry and wet sides on ridges within a world cell.
 - A small region in the middle of one biome has a single colour. The view needs relief shading to stay readable.
+
+### Selection and region view results
+
+Tried in the app on mountains, a lake district, a desert coast, and open sea, in both themes:
+
+- Frames can be drawn, moved, and resized on the map and on the globe, also across the date line. Around a pole, the frame spans the whole width of the world map, so the globe is the better place to draw it.
+- Relief shading keeps maps readable, even with one biome all over. Slopes under the sea are shaded more gently, or continental slopes turn nearly black.
+- Smaller rivers appear while zooming in, and marshes are drawn as rows of short dashes.
+
+Known limits: the world map shows no hint that a region has become outdated, and regions are gone once the project is closed. Both come with the next step.
 
 ## Open questions
 
