@@ -332,3 +332,79 @@ fn progress_can_stop_the_work() {
     assert!(result.is_err());
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn months_add_up_to_the_year() {
+    let region = region(frame(3.0, 179.0, 420.0), 0);
+    let (w, h) = (region.elevation_m.width(), region.elevation_m.height());
+    let sum = |month_raster: &dyn Fn(usize) -> Grid<f32>| {
+        (0..12).fold(vec![0.0_f32; w * h], |mut sum, month| {
+            for (total, value) in sum.iter_mut().zip(month_raster(month).as_slice()) {
+                *total += value;
+            }
+            sum
+        })
+    };
+    let rain_mm = sum(&|month| region.month_precip_mm(month).expect("rain"));
+    let temp_c = sum(&|month| region.month_temp_c(month).expect("temperature"));
+    for cell in 0..w * h {
+        let annual_mm = region.annual_precip_mm.as_slice()[cell];
+        assert!((rain_mm[cell] - annual_mm).abs() < 1.0e-3 * annual_mm.max(1.0));
+        assert!((temp_c[cell] / 12.0 - region.annual_temp_c.as_slice()[cell]).abs() < 1.0e-2);
+    }
+    let (x, y) = (w / 3, h / 2);
+    let (temps_c, rains_mm) = region.months_at(x, y);
+    assert_eq!(temps_c[6], *region.month_temp_c(6).expect("July").get(x, y));
+    assert_eq!(
+        rains_mm[6],
+        *region.month_precip_mm(6).expect("July").get(x, y)
+    );
+    assert!(region.month_temp_c(12).is_err());
+}
+
+#[test]
+fn cells_are_found_by_place() {
+    let region = region(frame(88.0, 20.0, 420.0), 0);
+    let (w, h) = (region.elevation_m.width(), region.elevation_m.height());
+    for (x, y) in [(0, 0), (w - 1, h - 1), (w / 2, 10), (7, h / 2)] {
+        let (lat, lon) = region.lat_lon_deg(x, y);
+        assert_eq!(region.nearest_cell(lat, lon), (x, y));
+    }
+    let (_, y) = region.nearest_cell(-10.0, 20.0);
+    assert_eq!(y, h - 1, "places outside are at the edge");
+}
+
+#[test]
+fn river_lines_run_downstream_and_meet() {
+    let region = region(frame(3.0, 179.0, 420.0), 0);
+    assert!(region.rivers.len() > 20, "{} rivers", region.rivers.len());
+    let near = |a: [f32; 3], b: [f32; 3]| f64::from((a[0] - b[0]).hypot(a[1] - b[1]));
+    let mut loose_ends = 0;
+    for (i, river) in region.rivers.iter().enumerate() {
+        assert!(river.points.len() >= 2);
+        for pair in river.points.windows(2) {
+            assert!(near(pair[0], pair[1]) < 5.0 * region.cell_m);
+            assert!(pair[1][2] >= 0.98 * pair[0][2], "a river lost its water");
+        }
+        // Rivers end in one another, in a lake or the sea, or at the edge of the map.
+        let mouth = river.points[river.points.len() - 1];
+        let in_river = region.rivers.iter().enumerate().any(|(k, other)| {
+            k != i
+                && other
+                    .points
+                    .iter()
+                    .any(|&p| near(p, mouth) < 2.0 * region.cell_m)
+        });
+        let ends_well = in_river || {
+            let projection = Projection::new(region.frame.center_lat_deg, 179.0);
+            let (east_m, north_m) = (f64::from(mouth[0]), f64::from(mouth[1]));
+            let (lat, lon) = projection.map_to_lat_lon(east_m, north_m);
+            let (x, y) = region.nearest_cell(lat, lon);
+            let (w, h) = (region.cover.width(), region.cover.height());
+            let edge = x < 2 || y < 2 || x + 2 >= w || y + 2 >= h;
+            edge || !Cover::has_rivers(*region.cover.get(x, y))
+        };
+        loose_ends += usize::from(!ends_well);
+    }
+    assert_eq!(loose_ends, 0, "of {} rivers", region.rivers.len());
+}

@@ -7,6 +7,7 @@ use crate::grid::{EARTH_RADIUS_M, Grid};
 use super::Region;
 use super::discharge::gauges;
 use super::frame::{MapGrid, Projection, lat_lon_deg};
+use super::patch::whole;
 use super::snapshot::RegionSnapshot;
 use super::water::Cover;
 
@@ -241,6 +242,17 @@ impl Region {
     pub fn lat_lon_deg(&self, x: usize, y: usize) -> (f64, f64) {
         let (east_m, north_m) = self.grid().center_m(x, y);
         lat_lon_deg(self.projection().to_globe(east_m, north_m))
+    }
+
+    /// Column and row of the cell nearest to a point (`deg`).
+    #[must_use]
+    pub fn nearest_cell(&self, lat_deg: f64, lon_deg: f64) -> (usize, usize) {
+        let grid = self.grid();
+        let (east_m, north_m) = self.projection().lat_lon_to_map(lat_deg, lon_deg);
+        let (fx, fy) = grid.frac(east_m, north_m);
+        let within =
+            |f: f64, n: usize| whole(f + 0.5).clamp(0, n.cast_signed() - 1).cast_unsigned();
+        (within(fx, grid.w), within(fy, grid.h))
     }
 }
 

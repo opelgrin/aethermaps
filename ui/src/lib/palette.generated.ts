@@ -16,6 +16,9 @@ export const PLATE_SEA_RGB: Rgb = [14, 24, 44];
 export const PLATE_SEA_BLEND = 0.55;
 export const PLATE_SELECTED_BLEND = 0.35;
 export const LAYOUT_COAST_BLEND = 0.6;
+/** Ground that only regional maps show: floors of dried-out lakes, and marshes. */
+export const PAN_RGB: Rgb = [226, 218, 200];
+export const MARSH_RGB: Rgb = [64, 132, 150];
 
 export const OCEAN_TINT_STOPS: readonly Stop[] = [
   [-6000, [11, 27, 56]],

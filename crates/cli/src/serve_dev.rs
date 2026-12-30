@@ -15,9 +15,9 @@ use aether_engine::{
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
     ErrorPayload, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
     LayoutPreviewRequest, NewWorldSpec, NoopObserver, PlanetParams, PlateEditRequest,
-    PlatePreviewRequest, SimConfig, SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark,
-    WorldSession, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
-    sanitize_filename,
+    PlatePreviewRequest, RegionSpec, SimConfig, SyntheticWorldKind, TerrainPreviewRequest,
+    ViewportBookmark, WorldSession, WorldState, generate_layout_preview_wire,
+    generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -276,6 +276,11 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         return;
     }
 
+    if method == Method::Post && path == "/api/region/new" {
+        handle_create_region(request, session);
+        return;
+    }
+
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
     } else {
@@ -326,6 +331,9 @@ fn route(
         }
         (Method::Get, p) if p.starts_with("/api/world/layer/") => {
             handle_layer(&p["/api/world/layer/".len()..], query, session)
+        }
+        (_, p) if p.starts_with("/api/region/") => {
+            route_region(method, &p["/api/region/".len()..], query, session)
         }
         (Method::Post, "/api/world/params") => {
             let req: ParamsRequest = read_json_body(request)?;
@@ -387,6 +395,43 @@ fn route(
         }
         (Method::Post, "/api/world/export-download") => handle_export_download(request, session),
         _ => Err(HttpError::NotFound(format!("route not found: {path}"))),
+    }
+}
+
+/// Endpoints of the open regional map.
+fn route_region(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    session: &WorldSession,
+) -> HandlerResult {
+    match (method, path) {
+        (Method::Get, "inspect") => {
+            let lat = parse_required_query::<f64>(query, "lat")?;
+            let lon = parse_required_query::<f64>(query, "lon")?;
+            let report = session.with_region(|r| r.inspect_point(lat, lon))?;
+            Ok(json_response(200, &report))
+        }
+        (Method::Get, "cover") => Ok(binary_octet_response(
+            session.with_region(|r| Ok(r.cover_wire_bytes()))?,
+        )),
+        (Method::Get, "rivers") => Ok(binary_octet_response(
+            session.with_region(|r| Ok(r.rivers_wire_bytes()))?,
+        )),
+        (Method::Get, p) if p.starts_with("layer/") => {
+            let layer = LayerId::from_str(&p["layer/".len()..])?;
+            let month = parse_optional_query::<usize>(query, "month")?;
+            Ok(binary_octet_response(
+                session.with_region(|r| r.layer_wire_bytes(layer, month))?,
+            ))
+        }
+        (Method::Post, "new/cancel") => {
+            session.cancel_region();
+            Ok(Response::empty(StatusCode(204)).boxed())
+        }
+        _ => Err(HttpError::NotFound(format!(
+            "route not found: /api/region/{path}"
+        ))),
     }
 }
 
@@ -490,6 +535,16 @@ fn handle_rebuild_plates(mut request: Request, session: &WorldSession) {
     match read_json_body::<PlateEditRequest>(&mut request) {
         Ok(edits) => stream_run(request, "meta", |on_progress| {
             session.rebuild_plates(&edits, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
+/// Makes a regional map, streaming progress like [`handle_create_world`].
+fn handle_create_region(mut request: Request, session: &WorldSession) {
+    match read_json_body::<RegionSpec>(&mut request) {
+        Ok(spec) => stream_run(request, "meta", |on_progress| {
+            session.create_region(spec, on_progress)
         }),
         Err(err) => respond(request, error_response(&err)),
     }
@@ -687,7 +742,10 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> ResponseBox {
 const fn engine_error_status(err: &EngineError) -> u16 {
     match err {
         EngineError::RejectedEdit { source, .. } => engine_error_status(source),
-        EngineError::SimulationRequired | EngineError::NoPlates => 409,
+        EngineError::SimulationRequired
+        | EngineError::SimulationOutdated
+        | EngineError::NoRegion
+        | EngineError::NoPlates => 409,
         EngineError::UnknownLayer { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,

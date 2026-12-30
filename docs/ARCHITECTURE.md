@@ -55,6 +55,7 @@ Every 2D raster in the entire codebase (Rust, fixtures, WebGL textures, exports)
 - **Storage:** Row-major `Vec<f32>` (or `Vec<u8>`), length `width * height`, indexed as `y * width + x`.
 - **Latitude (`y`):** Row `0` is **North (`+90°`)**, row `height - 1` is **South (`-90°`)**. Cell centers: `lat(y) = 90.0 - (y + 0.5) * (180.0 / height)`.
 - **Longitude (`x`):** Col `0` is **West (`-180°`)**, col `width - 1` is **East (`+180°`)**, wrapping seamlessly modulo `width`. Cell centers: `lon(x) = -180.0 + (x + 0.5) * (360.0 / width)`.
+- **Regional maps are the exception:** their rasters are row-major with north at the top and west on the left, but they are flat maps in metres (Lambert azimuthal equal-area) whose edges do not wrap. North is exactly up only on the central meridian. See [Regional Maps](design/regional-maps.md#frame-and-projection).
 - **Elevation:** Single continuous `f32` heightfield in **meters** (`-6000 m` to `+8848 m` typical; `fixtures/earth_elevation_512x256.png` is encoded to `[-6000, +6000] m`). **Sea level is `0.0 m`**: `effective_elevation_m = sculpted_elevation_m - sea_level_offset_m`, where `>= 0.0` is land and `< 0.0` is ocean (bathymetry).
 
 ### Two-Grid Separation

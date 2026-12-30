@@ -13,7 +13,11 @@ pub const MAX_REGION_CELLS: usize = 2_000;
 /// Cell sizes of regions (`m`), finest first.
 pub const REGION_CELL_SIZES_M: [f64; 4] = [100.0, 200.0, 500.0, 1_000.0];
 /// Shortest side of a region (`km`).
-pub const MIN_REGION_KM: f64 = 20.0;
+pub const MIN_REGION_KM: f32 = 20.0;
+/// Longest side of a region (`km`): [`MAX_REGION_CELLS`] of the largest cells.
+pub const MAX_REGION_KM: f32 = 2_000.0;
+/// Width and height of a region that the user did not size (`km`).
+pub const DEFAULT_REGION_KM: (f32, f32) = (400.0, 300.0);
 
 /// Rectangle on the ground, with north up at its centre.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -31,12 +35,12 @@ pub struct RegionFrame {
 impl RegionFrame {
     /// Rejects frames that no region can cover.
     pub fn validate(&self) -> Result<(), EngineError> {
-        let longest_km = MAX_REGION_CELLS as f64 * REGION_CELL_SIZES_M[3] * 1.0e-3;
+        let sides_km = (f64::from(MIN_REGION_KM), f64::from(MAX_REGION_KM));
         for (name, value, min, max) in [
             ("center_lat_deg", self.center_lat_deg, -90.0, 90.0),
             ("center_lon_deg", self.center_lon_deg, -180.0, 180.0),
-            ("width_km", self.width_km, MIN_REGION_KM, longest_km),
-            ("height_km", self.height_km, MIN_REGION_KM, longest_km),
+            ("width_km", self.width_km, sides_km.0, sides_km.1),
+            ("height_km", self.height_km, sides_km.0, sides_km.1),
         ] {
             if !(min..=max).contains(&value) {
                 return Err(EngineError::InvalidParameter {
@@ -272,6 +276,9 @@ mod tests {
             let (w, h) = frame(40.0, km).cells();
             assert!(w <= MAX_REGION_CELLS && h <= MAX_REGION_CELLS);
         }
+        let largest = frame(f64::from(MAX_REGION_KM), 100.0);
+        assert!(largest.validate().is_ok());
+        assert_eq!(largest.cells().0, MAX_REGION_CELLS);
         assert!(frame(2_001.0, 100.0).validate().is_err());
         assert!(frame(f64::NAN, 100.0).validate().is_err());
     }

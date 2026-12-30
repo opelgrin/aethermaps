@@ -296,6 +296,11 @@ pub const PLATE_SELECTED_BLEND: f32 = 0.35;
 /// Share of black along the coasts of a plate layout.
 pub const LAYOUT_COAST_BLEND: f32 = 0.6;
 
+/// Salt and clay of dried-out lakes on regional maps.
+pub const PAN_RGB: [u8; 3] = [226, 218, 200];
+/// Reeds and open water of marshes on regional maps, drawn as short dashes.
+pub const MARSH_RGB: [u8; 3] = [64, 132, 150];
+
 /// Tables of the plate layout preview, by the name used in the generated UI module.
 pub const LAYOUT_TABLES: [(&str, &[[u8; 3]]); 3] = [
     ("PROVINCE_COLORS", &PROVINCE_COLORS),

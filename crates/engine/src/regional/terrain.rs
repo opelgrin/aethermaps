@@ -6,11 +6,13 @@
 //! until its average over every world cell is that of the world again, as if uplift kept pace.
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::erosion::{D8Geometry, ErosionStep, GROUND_PER_MYR, Rivers};
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, to_f32};
 use crate::noise::SphericalNoise;
+use crate::params::BoundedParam;
 
 use super::frame::{MapGrid, Vec3};
 use super::patch::{Sampling, catmull_rom_weights, whole};
@@ -50,13 +52,37 @@ const RAISE_PASSES: u32 = 2;
 /// Share of a world cell that has to be on the grid for its average to count.
 const COVERED_SHARE: f64 = 0.9;
 
+/// Least and greatest ruggedness. At zero, all land would be as smooth as on the world map.
+const MIN_RUGGEDNESS: f32 = 0.25;
+const MAX_RUGGEDNESS: f32 = 2.5;
+
 /// Choices that change a region's relief but not its main rivers, lakes, and coasts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RegionSettings {
     /// Seed of the small-scale relief.
     pub variation: u64,
     /// Height of the added relief, `1.0` as usual.
-    pub ruggedness: f64,
+    pub ruggedness: f32,
+}
+
+impl RegionSettings {
+    /// Every control with its engine-enforced bounds.
+    #[must_use]
+    pub const fn bounded_fields(&self) -> [BoundedParam; 1] {
+        [BoundedParam {
+            name: "ruggedness",
+            value: self.ruggedness,
+            min: MIN_RUGGEDNESS,
+            max: MAX_RUGGEDNESS,
+        }]
+    }
+
+    /// Rejects settings outside their bounds.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        self.bounded_fields()
+            .into_iter()
+            .try_for_each(BoundedParam::check)
+    }
 }
 
 impl Default for RegionSettings {
@@ -237,7 +263,9 @@ impl Builder<'_> {
                     .sum();
                 let (east_m, north_m) = grid.center_m(i % grid.w, i / grid.w);
                 let around_m = sample_map(&relief_grid, &relief, relief_grid.frac(east_m, north_m));
-                self.settings.ruggedness * noise * (ROUGHNESS * around_m.max(0.0) + level_ground_m)
+                f64::from(self.settings.ruggedness)
+                    * noise
+                    * (ROUGHNESS * around_m.max(0.0) + level_ground_m)
             })
             .collect()
     }
@@ -344,7 +372,12 @@ impl RegionSnapshot {
 
     /// Value of a field of the world at a site.
     pub(super) fn sample(&self, field: &[f32], site: &Site) -> f64 {
-        f64::from(self.layout.sample(field, site.source(), Sampling::Linear))
+        self.sample_at(field, site.source())
+    }
+
+    /// Value of a field of the world at a column and row of the patch.
+    pub(super) fn sample_at(&self, field: &[f32], source: (f64, f64)) -> f64 {
+        f64::from(self.layout.sample(field, source, Sampling::Linear))
     }
 }
 

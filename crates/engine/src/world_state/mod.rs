@@ -7,6 +7,7 @@
 
 mod cache;
 mod plates;
+mod regions;
 mod runner;
 mod types;
 mod wire;
@@ -15,7 +16,7 @@ mod wire;
 mod tests;
 
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::classification::{Biome, ClimateZone, KoppenClass};
 use crate::climate::{
@@ -50,6 +51,7 @@ use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
 pub use plates::{PlateEditRequest, PlatePreviewRequest};
 pub(crate) use plates::{build_from_plates, preview_plates_wire};
+pub use regions::{RegionMap, RegionMeta, RegionProgress, RegionSpec};
 pub use runner::ErosionRunResult;
 pub(crate) use runner::{
     BuiltWorld, ErosionOutput, ErosionSnapshot, SimulationOutput, SimulationSnapshot, build_world,
@@ -81,6 +83,8 @@ pub struct WorldState {
     /// Plates the terrain was built from, or the single one of a blank ocean; `None` for worlds made
     /// in other ways.
     plates: Option<WorldPlates>,
+    /// The region made last. It keeps showing the world as it was then.
+    region: Option<Arc<RegionMap>>,
     /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
     /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a
     /// simulation can adopt new params without a terrain revision bump.
@@ -109,6 +113,7 @@ impl WorldState {
             history: TileUndoStack::default(),
             bookmarks: Vec::new(),
             plates: None,
+            region: None,
             elevation_stats_cache: Mutex::new(None),
         }
     }
@@ -177,6 +182,7 @@ impl WorldState {
             redo_depth: self.history.redo_depth(),
             bookmarks: self.bookmarks.clone(),
             has_plates: self.plates.is_some(),
+            region: self.region.as_ref().map(|map| map.meta().clone()),
         }
     }
 
@@ -335,6 +341,7 @@ impl WorldState {
         self.sim_config = SimConfig::new(manifest.sim_width, manifest.sim_height);
         self.bookmarks = manifest.bookmarks;
         self.plates = plates;
+        self.region = None;
         self.terrain_revision = self.terrain_revision.saturating_add(1);
         self.simulation_stale = true;
         self.cache = None;
@@ -351,6 +358,7 @@ impl WorldState {
         self.history.clear();
         self.bookmarks.clear();
         self.plates = None;
+        self.region = None;
     }
 
     /// Records that the newest undo step changed the terrain apart from its plates.
@@ -616,6 +624,7 @@ impl WorldState {
                 zone_code: None,
                 biome_code: None,
                 lake_kind: None,
+                ground_kind: None,
                 discharge_m3ps: None,
                 annual_precip_mm: None,
                 annual_runoff_mm: None,
@@ -688,6 +697,7 @@ impl WorldState {
             zone_code: Some(zone.code().to_string()),
             biome_code: Some(biome.code().to_string()),
             lake_kind: Some(lake_label.to_string()),
+            ground_kind: None,
             discharge_m3ps: Some(discharge_m3ps),
             annual_precip_mm: Some(annual_precip_mm),
             annual_runoff_mm: Some(annual_runoff_mm),

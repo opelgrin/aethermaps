@@ -15,7 +15,7 @@ use aether_engine::{
     OrographicBudget, PlanetParams, SimConfig, SyntheticWorldKind, WorldElevation, WorldSimOptions,
     generate_procedural_world, generate_synthetic_world,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
@@ -43,7 +43,7 @@ pub(crate) struct RegionPreviewArgs {
     variation: u64,
     /// Height of the added relief (1 = usual).
     #[arg(long, default_value_t = 1.0)]
-    ruggedness: f64,
+    ruggedness: f32,
     /// Edit grid width of the world.
     #[arg(long, default_value_t = DEFAULT_EDIT_WIDTH)]
     edit_width: usize,
@@ -109,7 +109,6 @@ fn parse_frame(text: &str) -> Result<RegionFrame, String> {
 }
 
 pub(crate) fn run(args: &RegionPreviewArgs) -> Result<()> {
-    ensure!(args.ruggedness >= 0.0, "ruggedness must not be negative");
     fs::create_dir_all(&args.out)
         .with_context(|| format!("failed to create {}", args.out.display()))?;
     let world = load_world(args)?;

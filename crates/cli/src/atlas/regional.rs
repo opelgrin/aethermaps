@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use aether_engine::palette::{MARSH_RGB, PAN_RGB};
 use aether_engine::regional::{Cover, Region};
 use aether_engine::{Grid, HydrologyMaps};
 use anyhow::{Context, Result};
@@ -15,10 +16,6 @@ use super::{
 use crate::font::draw_text;
 use crate::palette::{apply_shade, biome_color};
 
-/// Pale salt and clay.
-const PAN_COLOR: [u8; 3] = [226, 218, 200];
-/// Reeds and open water, drawn as short dashes.
-const MARSH_COLOR: [u8; 3] = [64, 132, 150];
 /// Longest side of each map in the sheet (`px`).
 const SHEET_PX: usize = 1_000;
 /// Discharge (`m³/s`) of the smallest rivers drawn on pixels of 1 km. Rivers need a catchment many
@@ -114,9 +111,9 @@ fn render_region(region: &Region, layer: Layer, block: usize) -> Result<RgbaImag
         } else if cover == Cover::ClosedLake as u8 {
             opaque(ENDORHEIC_LAKE_COLOR)
         } else if cover == Cover::Pan as u8 {
-            opaque(PAN_COLOR)
+            opaque(PAN_RGB)
         } else if cover == Cover::Marsh as u8 && marsh_mark(x, y) {
-            opaque(MARSH_COLOR)
+            opaque(MARSH_RGB)
         } else {
             // Slopes steepen as cells shrink, so finer maps need less exaggeration.
             let soften = (step_m / 20_000.0).powf(0.45);

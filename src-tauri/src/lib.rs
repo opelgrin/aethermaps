@@ -11,9 +11,9 @@ use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErosionRunResult,
     ErrorPayload, ExportReport, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
     LayoutPreviewRequest, NewWorldSpec, PlanetParams, PlateEditRequest, PlatePreviewRequest,
-    RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest, ViewportBookmark, WorldMeta,
-    WorldSession, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
-    has_extension,
+    RegionMap, RegionSpec, RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest,
+    ViewportBookmark, WorldMeta, WorldSession, WorldState, generate_layout_preview_wire,
+    generate_terrain_preview_wire, has_extension,
 };
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -30,6 +30,8 @@ pub const SIM_PROGRESS_EVENT: &str = "sim-progress";
 pub const EROSION_PROGRESS_EVENT: &str = "erosion-progress";
 /// Event name emitted to the frontend with [`aether_engine::WorldBuildProgress`] payloads.
 pub const WORLD_BUILD_PROGRESS_EVENT: &str = "world-build-progress";
+/// Event name emitted to the frontend with [`aether_engine::RegionProgress`] payloads.
+pub const REGION_PROGRESS_EVENT: &str = "region-progress";
 /// Event name emitted to the frontend when a native OS menu bar item is triggered.
 pub const MENU_ACTION_EVENT: &str = "menu-action";
 /// Event name emitted when the OS asks an already-running app to open a `.aether` file.
@@ -307,6 +309,72 @@ async fn rebuild_plates(
 )]
 fn cancel_create_world(state: SessionState<'_>) {
     state.cancel_world_build();
+}
+
+/// Makes a regional map of the open world and opens it.
+#[tauri::command]
+async fn create_region(
+    app: AppHandle,
+    state: SessionState<'_>,
+    spec: RegionSpec,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.create_region(spec, |progress| {
+            let _ = app.emit(REGION_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+/// Stops the regional map being made, if any; the open one stays as it is.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri extracts `State<'_, T>` by value for commands"
+)]
+fn cancel_create_region(state: SessionState<'_>) {
+    state.cancel_region();
+}
+
+/// Reads bytes from the open regional map.
+async fn region_bytes<F>(state: &SessionState<'_>, f: F) -> CommandResult<Response>
+where
+    F: FnOnce(&RegionMap) -> Result<Vec<u8>, EngineError> + Send + 'static,
+{
+    let bytes = run_session_task(state, move |session| session.with_region(f)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn fetch_region_layer(
+    state: SessionState<'_>,
+    layer: String,
+    month: Option<usize>,
+) -> CommandResult<Response> {
+    let layer_id = LayerId::from_str(&layer)?;
+    region_bytes(&state, move |r| r.layer_wire_bytes(layer_id, month)).await
+}
+
+#[tauri::command]
+async fn fetch_region_cover(state: SessionState<'_>) -> CommandResult<Response> {
+    region_bytes(&state, |r| Ok(r.cover_wire_bytes())).await
+}
+
+#[tauri::command]
+async fn fetch_region_rivers(state: SessionState<'_>) -> CommandResult<Response> {
+    region_bytes(&state, |r| Ok(r.rivers_wire_bytes())).await
+}
+
+#[tauri::command]
+async fn inspect_region_point(
+    state: SessionState<'_>,
+    lat: f64,
+    lon: f64,
+) -> CommandResult<CellClimateReport> {
+    run_session_task(&state, move |session| {
+        session.with_region(|r| r.inspect_point(lat, lon))
+    })
+    .await
 }
 
 /// Imports an 8-bit or 16-bit PNG heightmap sent as raw binary IPC bytes (`InvokeBody::Raw`)
@@ -625,6 +693,12 @@ pub fn run() {
             cancel_create_world,
             preview_plates,
             rebuild_plates,
+            create_region,
+            cancel_create_region,
+            fetch_region_layer,
+            fetch_region_cover,
+            fetch_region_rivers,
+            inspect_region_point,
             import_heightmap,
             rename_world,
             set_bookmarks,

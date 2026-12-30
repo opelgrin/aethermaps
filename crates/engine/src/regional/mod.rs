@@ -10,6 +10,7 @@ mod frame;
 mod lakes;
 mod patch;
 mod plains;
+mod rivers;
 mod riverside;
 mod snapshot;
 mod terrain;
@@ -21,7 +22,11 @@ mod water;
 
 pub use checks::{OverlapCheck, RegionChecks, RiverCheck};
 pub use climate::WorldClimate;
-pub use frame::{MAX_REGION_CELLS, MIN_REGION_KM, Projection, REGION_CELL_SIZES_M, RegionFrame};
+pub use frame::{
+    DEFAULT_REGION_KM, MAX_REGION_CELLS, MAX_REGION_KM, MIN_REGION_KM, Projection,
+    REGION_CELL_SIZES_M, RegionFrame,
+};
+pub use rivers::RiverLine;
 pub use snapshot::RegionSnapshot;
 pub use terrain::RegionSettings;
 pub use trunks::MAIN_RIVER_M3PS;
@@ -55,6 +60,9 @@ pub struct Region {
     pub annual_temp_c: Grid<f32>,
     /// Annual rain and snow (`mm`).
     pub annual_precip_mm: Grid<f32>,
+    /// Rivers as lines.
+    pub rivers: Vec<RiverLine>,
+    monthly: climate::MonthlyClimate,
 }
 
 /// Builds a region. `progress` receives the finished share of the work and may stop it.
@@ -65,6 +73,7 @@ pub fn generate_region(
 ) -> Result<Region, EngineError> {
     /// Share of the work before rivers are routed for the last time.
     const TERRAIN_SHARE: f64 = 0.95;
+    settings.validate()?;
     let mut surface = terrain::build(world, settings, |share| progress(TERRAIN_SHARE * share))?;
     let flow = discharge::route(world, &surface);
     let wetness = riverside::wetness(&surface, &flow);
@@ -84,8 +93,17 @@ pub fn generate_region(
             )
         })
         .collect();
+    let rivers = rivers::RiverMap {
+        surface: &surface,
+        flow: &flow,
+        border: (west, north),
+        size: (w, h),
+    };
+    let sites = (0..w * h)
+        .into_par_iter()
+        .map(|cell| &surface.sites[index(cell % w, cell / w)]);
     progress(1.0)?;
-    let climate = |x: usize, y: usize| &climates[y * w + x];
+    let at = |x: usize, y: usize| &climates[y * w + x];
     Ok(Region {
         frame: world.frame,
         cell_m: surface.grid.cell_m,
@@ -94,9 +112,11 @@ pub fn generate_region(
         discharge_m3ps: Grid::from_par_fn(w, h, |x, y| {
             to_f32(flow.discharge_m3ps[index(x, y)].max(0.0))
         })?,
-        koppen: Grid::from_par_fn(w, h, |x, y| climate(x, y).koppen)?,
-        biome: Grid::from_par_fn(w, h, |x, y| climate(x, y).biome)?,
-        annual_temp_c: Grid::from_par_fn(w, h, |x, y| climate(x, y).temp_c)?,
-        annual_precip_mm: Grid::from_par_fn(w, h, |x, y| climate(x, y).precip_mm)?,
+        koppen: Grid::from_par_fn(w, h, |x, y| at(x, y).koppen)?,
+        biome: Grid::from_par_fn(w, h, |x, y| at(x, y).biome)?,
+        annual_temp_c: Grid::from_par_fn(w, h, |x, y| at(x, y).temp_c)?,
+        annual_precip_mm: Grid::from_par_fn(w, h, |x, y| at(x, y).precip_mm)?,
+        rivers: rivers.lines(),
+        monthly: climate::MonthlyClimate::new(world, sites),
     })
 }

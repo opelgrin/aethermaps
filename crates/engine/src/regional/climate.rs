@@ -3,14 +3,17 @@
 //! Every month's temperature and rain come from the world. Temperature then follows the fine
 //! relief, and so does rain within each world cell. Classes follow by the rules of the world.
 
+use rayon::prelude::*;
+
 use crate::classification::{
     Biome, SeasonalStats, classify_biome_from_stats, classify_koppen_from_stats,
 };
-use crate::climate::{MONTHS_PER_YEAR, SimClimate, apply_lapse_rate_c};
+use crate::climate::{MONTHS_PER_YEAR, SimClimate, apply_lapse_rate_c, check_month};
 use crate::climate_25d::moisture::OrographicBudget;
 use crate::error::EngineError;
 use crate::grid::{Grid, to_f32};
 
+use super::Region;
 use super::patch::PatchLayout;
 use super::snapshot::RegionSnapshot;
 use super::terrain::Site;
@@ -109,22 +112,13 @@ impl RegionSnapshot {
     /// Climate at a site whose ground is `elev_m` high. `by_river` says whether a river waters it.
     /// The sea has a climate but no classes.
     pub(super) fn climate_at(&self, site: &Site, elev_m: f32, by_river: bool) -> CellClimate {
-        let patch = &self.climate;
-        let change = self.rain_change(site, elev_m);
+        let source = site.source();
+        let change = self.rain_change(source, elev_m);
         let mut stats = SeasonalStats::default();
         let (mut temp_sum_c, mut precip_sum_mm) = (0.0_f32, 0.0_f32);
-        for (month, (sealevel_c, rain_mm)) in patch
-            .sealevel_temp_c
-            .iter()
-            .zip(&patch.precip_mm)
-            .enumerate()
-        {
-            let temp_c = apply_lapse_rate_c(
-                to_f32(self.sample(sealevel_c, site)),
-                elev_m,
-                patch.lapse_rate_c_per_m,
-            );
-            let precip_mm = to_f32(change * self.sample(rain_mm, site));
+        for month in 0..MONTHS_PER_YEAR {
+            let temp_c = self.temp_c(month, source, elev_m);
+            let precip_mm = to_f32(change * self.rain_mm(month, source));
             stats.push_month(month, temp_c, precip_mm);
             temp_sum_c += temp_c;
             precip_sum_mm += precip_mm;
@@ -145,13 +139,101 @@ impl RegionSnapshot {
         }
     }
 
+    /// Temperature of a month (`°C`) at `elev_m`, with the weather of a place in the patch.
+    fn temp_c(&self, month: usize, source: (f64, f64), elev_m: f32) -> f32 {
+        let sealevel_c = self.sample_at(&self.climate.sealevel_temp_c[month], source);
+        apply_lapse_rate_c(to_f32(sealevel_c), elev_m, self.climate.lapse_rate_c_per_m)
+    }
+
+    /// Rain of a month (`mm`) at the average height around a place in the patch.
+    fn rain_mm(&self, month: usize, source: (f64, f64)) -> f64 {
+        self.sample_at(&self.climate.precip_mm[month], source)
+    }
+
     /// Rain at a height relative to rain at the average height around it. The change is
     /// proportional to the difference, so that it cancels out over a world cell.
-    fn rain_change(&self, site: &Site, elev_m: f32) -> f64 {
-        let around_m = self.sample(&self.smooth_elevation_m, site).max(0.0);
+    fn rain_change(&self, source: (f64, f64), elev_m: f32) -> f64 {
+        let around_m = self.sample_at(&self.smooth_elevation_m, source).max(0.0);
         let above_m = f64::from(elev_m).max(0.0) - around_m;
         above_m
             .mul_add(RAIN_PER_M, 1.0)
             .clamp(RAIN_CHANGE.0, RAIN_CHANGE.1)
+    }
+}
+
+/// What the climate of single months is calculated from. Twelve rasters of each kind would take
+/// about ten times as much memory.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct MonthlyClimate {
+    world: RegionSnapshot,
+    /// Column and row of the patch whose weather every cell has.
+    sources: Vec<[f32; 2]>,
+}
+
+impl MonthlyClimate {
+    /// `sites` holds the cells of the finished map, row by row.
+    pub(super) fn new<'a>(
+        world: &RegionSnapshot,
+        sites: impl IndexedParallelIterator<Item = &'a Site>,
+    ) -> Self {
+        Self {
+            world: world.clone(),
+            sources: sites
+                .map(|site| [to_f32(site.source().0), to_f32(site.source().1)])
+                .collect(),
+        }
+    }
+
+    fn source(&self, cell: usize) -> (f64, f64) {
+        let [x, y] = self.sources[cell];
+        (f64::from(x), f64::from(y))
+    }
+}
+
+impl Region {
+    /// Mean temperature of a month (`°C`), counted from `0`.
+    pub fn month_temp_c(&self, month: usize) -> Result<Grid<f32>, EngineError> {
+        self.month_raster(month, |cell| self.temp_at_c(month, cell))
+    }
+
+    /// Rain and snow of a month (`mm`), counted from `0`.
+    pub fn month_precip_mm(&self, month: usize) -> Result<Grid<f32>, EngineError> {
+        self.month_raster(month, |cell| self.precip_at_mm(month, cell))
+    }
+
+    /// Temperature (`°C`) and rain (`mm`) of every month in one cell.
+    #[must_use]
+    pub fn months_at(
+        &self,
+        x: usize,
+        y: usize,
+    ) -> ([f32; MONTHS_PER_YEAR], [f32; MONTHS_PER_YEAR]) {
+        let cell = y * self.elevation_m.width() + x;
+        (
+            std::array::from_fn(|month| self.temp_at_c(month, cell)),
+            std::array::from_fn(|month| self.precip_at_mm(month, cell)),
+        )
+    }
+
+    fn month_raster(
+        &self,
+        month: usize,
+        value: impl Fn(usize) -> f32 + Sync,
+    ) -> Result<Grid<f32>, EngineError> {
+        check_month(month)?;
+        let (w, h) = (self.elevation_m.width(), self.elevation_m.height());
+        Grid::from_par_fn(w, h, |x, y| value(y * w + x))
+    }
+
+    fn temp_at_c(&self, month: usize, cell: usize) -> f32 {
+        let elev_m = self.elevation_m.as_slice()[cell];
+        let monthly = &self.monthly;
+        monthly.world.temp_c(month, monthly.source(cell), elev_m)
+    }
+
+    fn precip_at_mm(&self, month: usize, cell: usize) -> f32 {
+        let elev_m = self.elevation_m.as_slice()[cell];
+        let (world, source) = (&self.monthly.world, self.monthly.source(cell));
+        to_f32(world.rain_change(source, elev_m) * world.rain_mm(month, source))
     }
 }
