@@ -68,8 +68,9 @@ pub use grid::{
     EARTH_RADIUS_M, Grid, f32_to_le_bytes, lat_deg_for_row, lon_deg_for_col, wrap_lon_deg,
 };
 pub use hydrology::{
-    DEFAULT_RIVER_MIN_DISCHARGE_M3PS, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
-    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline,
+    FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
+    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, equatorial_cell_m, faintest_river_m3ps,
+    world_river_min_discharge_m3ps,
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use lakes::SimLakes;

@@ -20,6 +20,7 @@ mod trunks;
 mod warp;
 mod water;
 
+pub use crate::hydrology::{FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, faintest_river_m3ps};
 pub use checks::{OverlapCheck, RegionChecks, RiverCheck};
 pub use climate::WorldClimate;
 #[cfg(test)]
@@ -28,7 +29,7 @@ pub use frame::{
     BORDER_WORLD_CELLS, DEFAULT_REGION_KM, MAX_REGION_CELLS, MAX_REGION_KM, MIN_REGION_CELL_M,
     MIN_REGION_KM, Projection, RegionDetail, RegionFrame, WIDEST_BORDER,
 };
-pub use rivers::{FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RiverLine, faintest_river_m3ps};
+pub use rivers::RiverLine;
 pub use snapshot::RegionSnapshot;
 pub(crate) use snapshot::SnapshotHeader;
 pub use terrain::RegionSettings;

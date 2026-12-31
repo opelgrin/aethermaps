@@ -971,6 +971,8 @@ fn render_shaded_biome_with_lakes(
 /// Overlays D8 rivers scaled smoothly by `log10(discharge_m3ps)` onto a panel, except on land that
 /// stays frozen all year.
 fn draw_river_network(img: &mut RgbaImage, ox: u32, oy: u32, run: &WorldRun) {
+    // Fixed overview threshold matched to WebGL zoom=1 legibility (~1,100–1,500 m³/s) so 512×256
+    // diagnostic panels keep major continental rivers visible.
     const MIN_DRAW_Q_M3PS: f32 = 1_200.0;
     let hydrology = &run.hydro;
     let w = hydrology.discharge_m3ps.width();

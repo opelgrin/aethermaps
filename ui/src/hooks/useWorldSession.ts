@@ -93,10 +93,8 @@ function isCancelledError(err: unknown): boolean {
   return hasErrorCode(err, ERROR_CODES.cancelled);
 }
 
-/** Default river-network extraction threshold (mirrors engine `DEFAULT_RIVER_MIN_DISCHARGE_M3PS`). */
 /** Time each month stays on show while the year plays (`ms`). */
 export const MONTH_ON_SHOW_MS = 650;
-const DEFAULT_RIVER_MIN_DISCHARGE_M3PS = 600;
 
 /** Stamps that one pass through the brush queue sends to the engine, in order. */
 interface StampBatch {
@@ -327,7 +325,7 @@ export function useWorldSession({
             setLakeMask(lakeRaster);
           }
         }),
-        bridge.fetchRiverNetwork(DEFAULT_RIVER_MIN_DISCHARGE_M3PS).then((riverNet) => {
+        bridge.fetchRiverNetwork().then((riverNet) => {
           if (session === worldSessionRef.current) {
             setRivers(riverNet);
           }

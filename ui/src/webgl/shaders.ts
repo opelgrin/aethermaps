@@ -652,16 +652,11 @@ void main() {
 `;
 
 /**
- * Rivers of a regional map: as wide as on the ground, but never too thin to see. Those that are
- * small for the zoom fade out.
+ * Shared sizing, fade, and anti-aliasing math for river ribbons on regional and world maps.
+ * Rivers draw at physical width where resolved, never thinner than a readable pixel stroke, and
+ * fade out below `u_faintestM3ps`.
  */
-export const REGION_RIVER_VERT = /* glsl */ `#version 300 es
-layout(location = 0) in vec2 a_atKm;
-layout(location = 1) in vec2 a_across;      // unit vector to one bank
-layout(location = 2) in float a_dischargeM3ps;
-
-uniform vec2 u_viewCenterKm;
-uniform vec2 u_viewHalfKm;
+const RIVER_RIBBON_GLSL = /* glsl */ `
 uniform float u_kmPerPx;
 uniform float u_faintestM3ps;
 
@@ -671,17 +666,84 @@ out float v_alpha;
 
 // Width of a river in metres for a discharge of 1 m³/s; it grows with the square root.
 const float WIDTH_M = 8.0;
+const float EARTH_RADIUS_KM = 6371.0;
+const float KM_PER_DEG = EARTH_RADIUS_KM * 0.01745329252;
 
-void main() {
-  float strength = log(max(a_dischargeM3ps, 1e-3) / u_faintestM3ps) / log(10.0);
+float riverBankOffsetPx(float dischargeM3ps, float bank) {
+  float strength = log(max(dischargeM3ps, 1e-3) / u_faintestM3ps) / log(10.0);
   v_alpha = smoothstep(-0.12, 0.12, strength);
-  float groundPx = WIDTH_M * 0.001 * sqrt(max(a_dischargeM3ps, 0.0)) / u_kmPerPx;
+  float groundPx = WIDTH_M * 0.001 * sqrt(max(dischargeM3ps, 0.0)) / u_kmPerPx;
   v_halfWidthPx = 0.5 * max(groundPx, 0.9 + 0.7 * clamp(strength, 0.0, 3.0));
   float reachPx = v_alpha > 0.0 ? v_halfWidthPx + 0.75 : 0.0;
-  float bank = gl_VertexID % 2 == 0 ? 1.0 : -1.0;
   v_acrossPx = bank * reachPx;
-  vec2 atKm = a_atKm + a_across * bank * reachPx * u_kmPerPx;
+  return bank * reachPx;
+}
+`;
+
+export const REGION_RIVER_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec2 a_atKm;
+layout(location = 1) in vec2 a_across;      // unit vector to one bank
+layout(location = 2) in float a_dischargeM3ps;
+
+uniform vec2 u_viewCenterKm;
+uniform vec2 u_viewHalfKm;
+${RIVER_RIBBON_GLSL}
+
+void main() {
+  float bank = gl_VertexID % 2 == 0 ? 1.0 : -1.0;
+  float offsetPx = riverBankOffsetPx(a_dischargeM3ps, bank);
+  vec2 atKm = a_atKm + a_across * offsetPx * u_kmPerPx;
   gl_Position = vec4((atKm - u_viewCenterKm) / u_viewHalfKm, 0.0, 1.0);
+}
+`;
+
+export const WORLD_RIVER_2D_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec2 a_lonLat;      // (lonDeg, latDeg)
+layout(location = 1) in vec2 a_perpDeg;     // unit ground-space bank normal in degrees
+layout(location = 2) in float a_dischargeM3ps;
+
+uniform vec2 u_centerDeg;
+uniform vec2 u_halfSpanDeg;
+uniform float u_lonShift;
+${RIVER_RIBBON_GLSL}
+
+void main() {
+  float bank = gl_VertexID % 2 == 0 ? 1.0 : -1.0;
+  float offsetPx = riverBankOffsetPx(a_dischargeM3ps, bank);
+  // Convert the spherical bank normal into a uniform equirectangular degree-space normal so
+  // high-latitude north-south rivers do not flare wider on screen.
+  float cosLat = max(cos(radians(a_lonLat.y)), 0.25);
+  vec2 eqPerp = normalize(vec2(a_perpDeg.x * cosLat, a_perpDeg.y / cosLat));
+  float offsetDeg = offsetPx * u_kmPerPx / KM_PER_DEG;
+  vec2 shifted = vec2(a_lonLat.x + u_lonShift, a_lonLat.y) + eqPerp * offsetDeg;
+  gl_Position = vec4((shifted - u_centerDeg) / u_halfSpanDeg, 0.0, 1.0);
+}
+`;
+
+export const WORLD_RIVER_3D_VERT = /* glsl */ `#version 300 es
+layout(location = 0) in vec2 a_lonLat;      // (lonDeg, latDeg)
+layout(location = 1) in vec2 a_perpDeg;     // unit ground-space bank normal in degrees
+layout(location = 2) in float a_dischargeM3ps;
+
+uniform mat4 u_viewProj;
+uniform float u_radius;
+${RIVER_RIBBON_GLSL}
+
+const float DEG_TO_RAD = 0.01745329252;
+
+vec3 spherePos(vec2 lonLat, float r) {
+  float lon = lonLat.x * DEG_TO_RAD;
+  float lat = clamp(lonLat.y, -89.5, 89.5) * DEG_TO_RAD;
+  float c = cos(lat);
+  return vec3(r * c * sin(lon), r * sin(lat), r * c * cos(lon));
+}
+
+void main() {
+  float bank = gl_VertexID % 2 == 0 ? 1.0 : -1.0;
+  float offsetPx = riverBankOffsetPx(a_dischargeM3ps, bank);
+  float offsetDeg = offsetPx * u_kmPerPx / KM_PER_DEG;
+  vec2 p = a_lonLat + a_perpDeg * offsetDeg;
+  gl_Position = u_viewProj * vec4(spherePos(p, u_radius), 1.0);
 }
 `;
 

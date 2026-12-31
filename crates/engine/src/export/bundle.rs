@@ -12,8 +12,8 @@ use crate::climate_25d::ocean::is_sea_ice;
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, BilinearX, Grid, lat_deg_for_row, to_f32};
 use crate::hydrology::{
-    DEFAULT_RIVER_MIN_DISCHARGE_M3PS, HydrologyConfig, RiverNetwork, RiverPolyline,
-    WaterBalanceSpinup,
+    HydrologyConfig, RiverNetwork, RiverPolyline, WaterBalanceSpinup,
+    world_river_min_discharge_m3ps,
 };
 use crate::palette::{
     CLOSED_LAKE_RGB, LAKE_RGB, MASK_LAND_RGB, MASK_SEA_RGB, biome_color, koppen_color, zone_color,
@@ -308,7 +308,7 @@ pub(super) fn write_categorical_masks(
                 &products.hydrology.discharge_m3ps,
                 &products.classification.koppen,
                 crop,
-                DEFAULT_RIVER_MIN_DISCHARGE_M3PS,
+                world_river_min_discharge_m3ps(products.hydrology.discharge_m3ps.width()),
             )),
         ),
     ];
@@ -454,7 +454,7 @@ fn write_bundle_rivers_json(
 ) -> Result<(), EngineError> {
     let raw_network = products.hydrology.extract_river_polylines(
         &products.classification.koppen,
-        DEFAULT_RIVER_MIN_DISCHARGE_M3PS,
+        world_river_min_discharge_m3ps(products.hydrology.discharge_m3ps.width()),
     );
     let network = if has_crop {
         clip_river_network_to_crop(&raw_network, bounds)

@@ -178,6 +178,12 @@ function orbitBasis3D(cam: Camera3D): OrbitBasis3D {
   return { eye, right, up, forward };
 }
 
+/** Length on the globe covered by one pixel in the middle of a 3D view (`deg`). */
+export function degreesPerPixel3D(heightPx: number, distance: number): number {
+  const spanRad = 2 * Math.tan(FOV_Y_RAD * 0.5) * (distance - 1);
+  return (spanRad * RAD_TO_DEG) / Math.max(heightPx, 1);
+}
+
 /** Length on the globe covered by one CSS pixel in the middle of the view (`deg`). */
 export function degreesPerPixel(
   viewMode: ViewMode,
@@ -189,8 +195,7 @@ export function degreesPerPixel(
   if (viewMode === "2d") {
     return (2 * worldHalfSpan2D(widthPx / heightPx, cam2d.zoom).halfLatDeg) / heightPx;
   }
-  const spanRad = 2 * Math.tan(FOV_Y_RAD * 0.5) * (cam3d.distance - 1);
-  return (spanRad * RAD_TO_DEG) / heightPx;
+  return degreesPerPixel3D(heightPx, cam3d.distance);
 }
 
 /**

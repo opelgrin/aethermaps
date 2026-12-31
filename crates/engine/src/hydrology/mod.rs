@@ -27,7 +27,10 @@ mod routing;
 mod water_balance;
 
 pub(crate) use outlets::OutletCut;
-pub use rivers::{RiverNetwork, RiverPolyline};
+pub use rivers::{
+    FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RiverNetwork, RiverPolyline, equatorial_cell_m,
+    faintest_river_m3ps, world_river_min_discharge_m3ps,
+};
 pub(crate) use water_balance::{OpenWaterClimate, WaterBalanceGrids, WaterBalanceSpinup};
 
 use lakes::{LakeClimate, LakeState, identify_depression_basins, resolve_depression_lakes};
@@ -37,9 +40,6 @@ use routing::{
     accumulate_discharge_dag, compute_flow_directions, compute_local_runoff_m3ps,
     priority_flood_fill,
 };
-
-/// Default minimum river discharge (`m³/s`) for extracted river networks, masks, and renders.
-pub const DEFAULT_RIVER_MIN_DISCHARGE_M3PS: f32 = 600.0;
 
 /// Sentinel value in `flow_dir` marking an ocean cell or a terminal endorheic lake sink.
 pub const FLOW_DIR_SINK: u8 = 255;

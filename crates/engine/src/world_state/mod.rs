@@ -31,7 +31,7 @@ use crate::export::{
     export_download_to_file, export_to_bytes, export_to_path,
 };
 use crate::grid::{Grid, wrap_lon_deg};
-use crate::hydrology::{DEFAULT_RIVER_MIN_DISCHARGE_M3PS, LakeKind, RiverNetwork};
+use crate::hydrology::{LakeKind, RiverNetwork, world_river_min_discharge_m3ps};
 use crate::import::{HeightmapImportConfig, import_heightmap_png};
 use crate::params::PlanetParams;
 use crate::project::{
@@ -602,13 +602,17 @@ impl WorldState {
         Ok(bytes)
     }
 
-    /// Extracts vector river polylines above `min_discharge_m3ps` (`m³/s`, default [`DEFAULT_RIVER_MIN_DISCHARGE_M3PS`]).
+    /// Extracts vector river polylines above `min_discharge_m3ps` (`m³/s`, default
+    /// [`world_river_min_discharge_m3ps`] for the edit grid width).
     pub fn river_network(
         &self,
         min_discharge_m3ps: Option<f32>,
     ) -> Result<RiverNetwork, EngineError> {
         let cache = self.cache.as_ref().ok_or(EngineError::SimulationRequired)?;
-        let threshold = min_discharge_m3ps.unwrap_or(DEFAULT_RIVER_MIN_DISCHARGE_M3PS);
+        let products = &cache.edit_products;
+        let threshold = min_discharge_m3ps.unwrap_or_else(|| {
+            world_river_min_discharge_m3ps(products.hydrology.discharge_m3ps.width())
+        });
         if !threshold.is_finite() || threshold < 0.0 {
             return Err(EngineError::InvalidParameter {
                 name: "min_discharge_m3ps",
@@ -617,7 +621,6 @@ impl WorldState {
                 max: f32::MAX,
             });
         }
-        let products = &cache.edit_products;
         Ok(products
             .hydrology
             .extract_river_polylines(&products.classification.koppen, threshold))
