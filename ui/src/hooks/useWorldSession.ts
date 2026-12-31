@@ -1139,6 +1139,19 @@ export function useWorldSession({
     [applyMeta, reportError],
   );
 
+  /** Whether the user cancelled the region build that is under way. */
+  const regionCancelledRef = useRef(false);
+
+  /** Stops the region build that is under way, whether or not the engine has begun it. */
+  const handleCancelRegion = useCallback(async (): Promise<void> => {
+    regionCancelledRef.current = true;
+    try {
+      await bridge.cancelCreateRegion();
+    } catch (err) {
+      reportError(err);
+    }
+  }, [bridge, reportError]);
+
   /** Runs a cancellable build of a region from the world as the user sees it. */
   const buildRegion = useCallback(
     async (
@@ -1146,11 +1159,15 @@ export function useWorldSession({
       onProgress: RegionProgressCb,
     ): Promise<boolean> => {
       const session = worldSessionRef.current;
+      regionCancelledRef.current = false;
       setErrorMessage(null);
       try {
         await flushPendingParams();
-        if (!(await settleTerrain())) return false;
+        if (!(await settleTerrain()) || regionCancelledRef.current) return false;
         const newMeta = await build((progress) => {
+          // A cancellation sent along with the build can reach the engine first, which has nothing
+          // to stop by then. Progress shows that the build has begun, so ask again.
+          if (regionCancelledRef.current) void handleCancelRegion();
           if (session === worldSessionRef.current) onProgress(progress);
         });
         if (session !== worldSessionRef.current) return false;
@@ -1164,7 +1181,7 @@ export function useWorldSession({
         return false;
       }
     },
-    [applyMeta, flushPendingParams, reportError, settleTerrain],
+    [applyMeta, flushPendingParams, handleCancelRegion, reportError, settleTerrain],
   );
 
   /** Makes a regional map of the open world; resolves with whether the world now holds it. */
@@ -1297,6 +1314,7 @@ export function useWorldSession({
     handleCancelCreateWorld,
     handleRebuildPlates,
     handleCreateRegion,
+    handleCancelRegion,
     handleOpenRegion,
     handleUpdateRegion,
     handleRenameRegion,

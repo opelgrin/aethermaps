@@ -168,6 +168,17 @@ test.describe("Regional maps", () => {
     await expect(canvas).toHaveAttribute("data-rendered-month", "0");
     await shot(page, "11_january");
 
+    // An open map is exported in place of the world.
+    await page.getByTestId("export-btn").click();
+    await expect(page.getByTestId("export-modal")).toContainText("Export Westmark");
+    const download = page.waitForEvent("download");
+    await page.getByTestId("export-submit-btn").click();
+    expect((await download).suggestedFilename()).toMatch(/^westmark.*\.png$/i);
+    await expect(page.getByTestId("export-success-banner")).toBeVisible();
+    await shot(page, "13_export");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("export-modal")).toHaveCount(0);
+
     // The map is still there after a look at the world.
     await page.getByTestId("region-back-btn").click();
     await expect(page.getByTestId("region-view")).toHaveCount(0);

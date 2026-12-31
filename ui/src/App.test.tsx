@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./hooks/usePlateEditor", () => ({ usePlateEditor: () => mocks.editor }));
 vi.mock("./hooks/useWorldSession", () => ({ useWorldSession: () => mocks.session }));
 vi.mock("./components/WebGLMapCanvas", () => ({ WebGLMapCanvas: () => null }));
+vi.mock("./components/regions/RegionMapCanvas", () => ({ RegionMapCanvas: () => null }));
 vi.mock("./bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./bridge")>()),
   getRuntimeMode: () => mocks.runtime,
@@ -27,6 +28,10 @@ vi.mock("./bridge", async (importOriginal) => ({
       mocks.menu = listener;
       return () => {};
     },
+    // What a region holds is up to `useRegionMap`, which has its own tests.
+    fetchRegionLayer: () => new Promise(() => {}),
+    fetchRegionCover: () => new Promise(() => {}),
+    fetchRegionRivers: () => new Promise(() => {}),
   }),
 }));
 
@@ -348,6 +353,14 @@ describe("App", () => {
   });
 
   describe("regional maps", () => {
+    const region = {
+      ...{ id: "region-1", name: "Westmark", revision: 1, outdated: true },
+      ...{ center_lat_deg: 10, center_lon_deg: 20, width_km: 800, height_km: 600 },
+      ...{ ruggedness: 1, variation: 1, detail: "standard", cell_m: 500, width: 1600, height: 1200 },
+    };
+    const withRegions = (open: typeof region | null, regions = [region]) =>
+      ({ ...makeSession().meta, region: open, regions }) as unknown as Session["meta"];
+
     it("is unavailable before a simulation has run", async () => {
       await show({}, {
         meta: { name: "World", bookmarks: [], has_plates: true, has_simulation: false } as unknown as Session["meta"],
@@ -376,15 +389,9 @@ describe("App", () => {
     });
 
     it("keeps plates from being edited while a saved map is updated", async () => {
-      const region = {
-        ...{ id: "region-1", name: "Westmark", revision: 1, outdated: true },
-        ...{ center_lat_deg: 10, center_lon_deg: 20, width_km: 800, height_km: 600 },
-        ...{ ruggedness: 1, variation: 1, detail: "standard", cell_m: 500, width: 1600, height: 1200 },
-      };
       let finish: (updated: boolean) => void = () => {};
       const handleUpdateRegion = vi.fn(() => new Promise<boolean>((resolve) => (finish = resolve)));
-      const meta = { ...makeSession().meta, regions: [region] } as unknown as Session["meta"];
-      await show({}, { meta, handleUpdateRegion });
+      await show({}, { meta: withRegions(null), handleUpdateRegion });
       const editPlates = () => find("edit-plates-btn") as HTMLButtonElement | null;
       await press("r");
       expect(editPlates()?.disabled).toBe(false);
@@ -397,6 +404,59 @@ describe("App", () => {
 
       await act(async () => finish(true));
       expect(editPlates()?.disabled).toBe(false);
+    });
+
+    it("exports the open map in place of the world", async () => {
+      const exported = { label: "Westmark", bytes: 1 };
+      const handleRunRegionExport = vi.fn(async () => exported);
+      const handleRunExport = vi.fn(async () => exported);
+      await show({}, {
+        meta: withRegions(region),
+        handleRunRegionExport: handleRunRegionExport as unknown as Session["handleRunRegionExport"],
+        handleRunExport: handleRunExport as unknown as Session["handleRunExport"],
+      });
+      await press("r");
+      await click(find("region-open"));
+      expect(find("region-view")).not.toBeNull();
+
+      await click(find("export-btn"));
+      expect(find("export-modal")?.textContent).toContain("Export Westmark");
+      await click(find("export-submit-btn"));
+      expect(handleRunRegionExport).toHaveBeenCalledOnce();
+      expect(handleRunExport).not.toHaveBeenCalled();
+    });
+
+    it("holds back other tools and maps until a saved map has opened", async () => {
+      let finish: (opened: boolean) => void = () => {};
+      const handleOpenRegion = vi.fn(() => new Promise<boolean>((resolve) => (finish = resolve)));
+      const other = { ...region, id: "region-2", name: "Eastmark", revision: 2 };
+      await show({}, { meta: withRegions(null, [region, other]), handleOpenRegion });
+      await press("r");
+      await click(find("region-open"));
+      expect(find("region-opening")).not.toBeNull();
+      const openButtons = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="region-open"]')];
+      expect(openButtons.map((b) => b.disabled)).toEqual([true, true]);
+      expect((find("edit-plates-btn") as HTMLButtonElement | null)?.disabled).toBe(true);
+      await press("b");
+      await press("t");
+      expect(find("region-setup-panel")).not.toBeNull();
+      expect(editor.start).not.toHaveBeenCalled();
+
+      // The engine now has it open.
+      Object.assign(session, { meta: withRegions(region, [region, other]) });
+      await act(async () => finish(true));
+      expect(find("region-title")?.textContent).toBe("Westmark");
+      expect(handleOpenRegion).toHaveBeenCalledOnce();
+    });
+
+    it("stays with the list when a saved map cannot be opened", async () => {
+      const handleOpenRegion = vi.fn(async () => false);
+      await show({}, { meta: withRegions(null), handleOpenRegion });
+      await press("r");
+      await click(find("region-open"));
+      expect(find("region-view")).toBeNull();
+      expect(find("region-opening")).toBeNull();
+      expect((find("region-open") as HTMLButtonElement | null)?.disabled).toBe(false);
     });
 
     it("gives way to a brush and to plate editing", async () => {

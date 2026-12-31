@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 
-import type { EngineBridge, RegionDetail, RegionFrame, RegionMeta, RegionProgress } from "../bridge";
+import type { RegionDetail, RegionFrame, RegionMeta, RegionProgress } from "../bridge";
 import type { RegionCanvasView } from "../components/regions/RegionFrames";
 import { parseSeed, randomSeed } from "../lib/seed";
 import { DEFAULT_REGION, DEFAULT_REGION_DETAIL } from "../lib/engine.generated";
@@ -36,7 +36,6 @@ interface RegionJob {
 }
 
 interface UseRegionModeArgs {
-  bridge: EngineBridge;
   session: WorldSession;
   onShowToast: (message: string) => void;
   /** Clears away the tools and panels of the world map. */
@@ -65,10 +64,11 @@ function nextName(regions: readonly RegionMeta[]): string {
  * Regional maps within the app: picking the place of a new one, making it, and managing saved
  * ones. What the open map shows is up to `useRegionMap`.
  */
-export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: UseRegionModeArgs) {
+export function useRegionMode({ session, onShowToast, onLeaveTools }: UseRegionModeArgs) {
   const {
     worldCount,
     handleCreateRegion,
+    handleCancelRegion,
     handleOpenRegion,
     handleUpdateRegion,
     handleRenameRegion,
@@ -87,6 +87,8 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   const [frame, setFrame] = useState<RegionFrame | null>(null);
   const [draft, setDraft] = useState(newDraft);
   const [job, setJob] = useState<RegionJob | null>(null);
+  /** Saved region that is being recalculated before it can be shown. */
+  const [opening, setOpening] = useState<string | null>(null);
 
   const savedRegions = useMemo<readonly RegionMeta[]>(
     () => session.meta?.regions ?? [],
@@ -94,7 +96,7 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   );
   const picking = phase === "pick";
   const viewed = phase === "view" ? (session.meta?.region ?? null) : null;
-  const busy = job !== null;
+  const busy = job !== null || opening !== null;
   const defaultName = nextName(savedRegions);
 
   const start = useCallback(() => {
@@ -104,12 +106,18 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     setPhase("pick");
   }, [onLeaveTools, setPhase]);
 
-  /** Holds back what would get in the way of the map being made or updated. */
+  /** Holds back what would get in the way of the map being made, updated, or opened. */
   const blocks = useCallback((): boolean => {
     const waits = picking && busy;
-    if (waits) onShowToast("Wait for the regional map, or cancel it first");
+    if (waits) {
+      onShowToast(
+        opening === null
+          ? "Wait for the regional map, or cancel it first"
+          : "Wait for the regional map to open",
+      );
+    }
     return waits;
-  }, [busy, onShowToast, picking]);
+  }, [busy, onShowToast, opening, picking]);
 
   /** Holds back work on the world while it is out of sight, too. */
   const blocksWorld = useCallback((): boolean => {
@@ -138,10 +146,16 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
 
   const open = useCallback(
     async (id: string) => {
-      const isOpen = session.meta?.region?.id === id;
-      if (isOpen || (await handleOpenRegion(id))) enterView();
+      if (busy) return;
+      if (session.meta?.region?.id !== id) {
+        setOpening(id);
+        const opened = await handleOpenRegion(id);
+        setOpening(null);
+        if (!opened) return;
+      }
+      enterView();
     },
-    [enterView, handleOpenRegion, session.meta?.region?.id],
+    [busy, enterView, handleOpenRegion, session.meta?.region?.id],
   );
 
   const variation = parseSeed(draft.variation);
@@ -173,7 +187,7 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     [canUpdate, handleUpdateRegion],
   );
 
-  const cancelBuild = useCallback(() => void bridge.cancelCreateRegion(), [bridge]);
+  const cancelBuild = useCallback(() => void handleCancelRegion(), [handleCancelRegion]);
   const changeDraft = useCallback(
     (change: Partial<RegionDraft>) => setDraft((before) => ({ ...before, ...change })),
     [],
@@ -182,7 +196,8 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
   /** Takes one step back; `false` when Escape is not for the regions. */
   const escape = useCallback((): boolean => {
     if (!picking) return viewed !== null;
-    // A map being made is cancelled with its own button, not by accident.
+    // A map being made is cancelled with its own button, not by accident, and one being opened is
+    // about to show.
     if (busy) return true;
     if (frame) setFrame(null);
     else leave();
@@ -215,12 +230,14 @@ export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: Us
     update,
     rename: handleRenameRegion,
     remove: handleDeleteRegion,
-    /** Whether a map is being made or updated. */
+    /** Whether a map is being made, updated, or opened. */
     busy,
     /** Progress of the map being made. */
     build: picking && job?.id === null ? { fraction: job.fraction } : null,
     /** Region currently being updated, and its progress. */
     updating: picking && job?.id ? { id: job.id, fraction: job.fraction } : null,
+    /** Saved region that is being opened. */
+    opening: picking ? opening : null,
     cancelBuild,
     toggle,
     open,

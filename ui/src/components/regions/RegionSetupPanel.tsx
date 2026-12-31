@@ -383,6 +383,7 @@ function RegionActions({
 function SavedRegionRow({ region, mode, disabled }: SavedRegionProps) {
   const units = useUnitSystem();
   const [editing, setEditing] = useState(false);
+  const opening = mode.opening === region.id;
   if (mode.updating?.id === region.id) {
     return (
       <div
@@ -416,7 +417,11 @@ function SavedRegionRow({ region, mode, disabled }: SavedRegionProps) {
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-brass disabled:opacity-50"
           >
             <span className="truncate font-medium text-ink">{region.name}</span>
-            <ArrowRight className="h-3 w-3 shrink-0 text-ink-subtle" />
+            {opening ? (
+              <LoaderCircle aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin text-brass" />
+            ) : (
+              <ArrowRight className="h-3 w-3 shrink-0 text-ink-subtle" />
+            )}
           </button>
         )}
         {region.outdated && (
@@ -429,9 +434,15 @@ function SavedRegionRow({ region, mode, disabled }: SavedRegionProps) {
         )}
       </div>
       <div className="flex items-center justify-between gap-1">
-        <span className="truncate font-mono text-[10px] text-ink-muted tabular-nums">
-          {formatFrameSize(region.width_km, region.height_km, units)} · {formatCellSize(region.cell_m, units)}
-        </span>
+        {opening ? (
+          <span role="status" data-testid="region-opening" className="text-[10px] text-ink-muted">
+            Opening the map…
+          </span>
+        ) : (
+          <span className="truncate font-mono text-[10px] text-ink-muted tabular-nums">
+            {formatFrameSize(region.width_km, region.height_km, units)} · {formatCellSize(region.cell_m, units)}
+          </span>
+        )}
         <div className="flex shrink-0 items-center gap-0.5">
           <RegionActions
             region={region}

@@ -176,7 +176,6 @@ export function App() {
     putDownBrush();
   }, [closeLayersPopover, putDownBrush, setTimelinePlaying]);
   const regions = useRegionMode({
-    bridge,
     session,
     onShowToast: showToast,
     onLeaveTools: putDownTools,
@@ -186,6 +185,7 @@ export function App() {
   const regionMap = useRegionMap({
     bridge,
     region: viewedRegion,
+    worldCount: session.worldCount,
     worldLayer: session.activeLayer,
     onOpenInspector: openInspectorPanel,
     onError: session.reportError,
@@ -291,8 +291,9 @@ export function App() {
     [bridge],
   );
   const openExport = useCallback(() => {
-    if (!worldBlocked()) setExportOpen(true);
-  }, [worldBlocked]);
+    // An open regional map is exported in place of the world.
+    if (!projectBlocked()) setExportOpen(true);
+  }, [projectBlocked]);
   const openWelcome = useCallback(() => {
     if (!projectBlocked()) setWelcomeOpen(true);
   }, [projectBlocked]);

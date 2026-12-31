@@ -45,6 +45,7 @@ function makeMode(overrides: Partial<RegionMode> = {}): RegionMode {
     busy: false,
     build: null,
     updating: null,
+    opening: null,
     cancelBuild: vi.fn(),
     toggle: vi.fn(),
     open: vi.fn(async () => {}),

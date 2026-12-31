@@ -26,20 +26,22 @@ export interface RegionLayer extends LayerRaster {
   month: number | null;
 }
 
-/** Data of a region, marked with its revision: it must never show up in another one. */
+/** Data of a region, marked with the `key` of its build: it must never show up in another one. */
 interface Of<T> {
-  revision: number;
+  key: string;
   data: T;
 }
 
-function dataOf<T>(region: RegionMeta | null, held: Of<T> | null): T | null {
-  return held && held.revision === region?.revision ? held.data : null;
+function dataOf<T>(key: string | null, held: Of<T> | null): T | null {
+  return held && held.key === key ? held.data : null;
 }
 
 interface UseRegionMapArgs {
   bridge: EngineBridge;
   /** The region on show; `null` while the world is. */
   region: RegionMeta | null;
+  /** Number of worlds opened so far, to tell their regions apart. */
+  worldCount: number;
   /** Layer of the world map, which the region starts with if it has it. */
   worldLayer: LayerId;
   onOpenInspector: () => void;
@@ -50,11 +52,13 @@ interface UseRegionMapArgs {
 export function useRegionMap({
   bridge,
   region,
+  worldCount,
   worldLayer,
   onOpenInspector,
   onError,
 }: UseRegionMapArgs) {
-  const revision = region?.revision ?? null;
+  // Tells every build of every region apart. IDs and revisions start over in each world.
+  const key = region ? `${worldCount}/${region.id}/${region.revision}` : null;
   const [chosen, setChosen] = useState<Of<LayerId> | null>(null);
   const [month, setMonth] = useState<number | null>(null);
   const [lastMonth, setLastMonth] = useState(0);
@@ -64,19 +68,19 @@ export function useRegionMap({
   const [heldPin, setPin] = useState<Of<LatLon> | null>(null);
   const [heldReport, setReport] = useState<Of<CellClimateReport> | null>(null);
 
-  const layer = dataOf(region, chosen) ?? (isRegionLayer(worldLayer) ? worldLayer : "elevation");
+  const layer = dataOf(key, chosen) ?? (isRegionLayer(worldLayer) ? worldLayer : "elevation");
   const hasMonths = LAYER_SPECS[layer].supportsMonth;
   const layerMonth = hasMonths ? month : null;
-  const surface = dataOf(region, heldSurface);
-  const raster = dataOf(region, heldRaster);
+  const surface = dataOf(key, heldSurface);
+  const raster = dataOf(key, heldRaster);
 
   // The surface of every region needs its heights, so the layer that shows them can share them.
   const heights = useRef<Of<Promise<LayerRaster>> | null>(null);
   const fetchHeights = useCallback(
-    (revision: number) => {
-      if (heights.current?.revision !== revision) {
+    (key: string) => {
+      if (heights.current?.key !== key) {
         const data = bridge.fetchRegionLayer("elevation");
-        heights.current = { revision, data };
+        heights.current = { key, data };
         // Another try may succeed.
         data.catch(() => {
           if (heights.current?.data === data) heights.current = null;
@@ -88,15 +92,15 @@ export function useRegionMap({
   );
 
   useEffect(() => {
-    if (revision === null) return;
+    if (key === null) return;
     let current = true;
     Promise.all([
-      fetchHeights(revision),
+      fetchHeights(key),
       bridge.fetchRegionCover(),
       bridge.fetchRegionRivers(),
     ])
       .then(([elevation, cover, rivers]) => {
-        if (current) setSurface({ revision, data: { elevation, cover, rivers } });
+        if (current) setSurface({ key, data: { elevation, cover, rivers } });
       })
       .catch((err: unknown) => {
         if (current) onError(err);
@@ -104,19 +108,19 @@ export function useRegionMap({
     return () => {
       current = false;
     };
-  }, [bridge, fetchHeights, onError, revision]);
+  }, [bridge, fetchHeights, onError, key]);
 
   // The last layer stays on show until the next one has arrived.
   useEffect(() => {
-    if (revision === null) return;
+    if (key === null) return;
     let current = true;
     const request =
       layer === "elevation"
-        ? fetchHeights(revision)
+        ? fetchHeights(key)
         : bridge.fetchRegionLayer(layer, layerMonth ?? undefined);
     request
       .then((data) => {
-        if (current) setRaster({ revision, data: { ...data, layer, month: layerMonth } });
+        if (current) setRaster({ key, data: { ...data, layer, month: layerMonth } });
       })
       .catch((err: unknown) => {
         if (current) onError(err);
@@ -124,7 +128,7 @@ export function useRegionMap({
     return () => {
       current = false;
     };
-  }, [bridge, fetchHeights, layer, layerMonth, onError, revision]);
+  }, [bridge, fetchHeights, layer, layerMonth, onError, key]);
 
   const selectMonth = useCallback((next: number | null) => {
     setMonth(next);
@@ -143,9 +147,9 @@ export function useRegionMap({
 
   const selectLayer = useCallback(
     (next: LayerId) => {
-      if (revision !== null) setChosen({ revision, data: next });
+      if (key !== null) setChosen({ key, data: next });
     },
-    [revision],
+    [key],
   );
   const pickMonth = useCallback(
     (next: number | null) => {
@@ -159,19 +163,19 @@ export function useRegionMap({
   const inspections = useRef(0);
   const inspect = useCallback(
     async (point: LatLon) => {
-      if (revision === null) return;
+      if (key === null) return;
       const inspection = ++inspections.current;
-      setPin({ revision, data: point });
+      setPin({ key, data: point });
       onOpenInspector();
       try {
         const data = await bridge.inspectRegionPoint(point.lat, point.lon);
         // A later click may have been answered first.
-        if (inspection === inspections.current) setReport({ revision, data });
+        if (inspection === inspections.current) setReport({ key, data });
       } catch (err) {
         onError(err);
       }
     },
-    [bridge, onError, onOpenInspector, revision],
+    [bridge, onError, onOpenInspector, key],
   );
 
   return {
@@ -182,8 +186,8 @@ export function useRegionMap({
     playing: isPlaying,
     surface,
     raster,
-    pin: dataOf(region, heldPin),
-    report: dataOf(region, heldReport),
+    pin: dataOf(key, heldPin),
+    report: dataOf(key, heldReport),
     selectLayer,
     pickMonth,
     togglePlaying,

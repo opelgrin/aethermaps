@@ -11,6 +11,7 @@ import type {
   ErosionRunResult,
   LayerRaster,
   NewWorldSpec,
+  RegionSpec,
   SimSummary,
   WorldMeta,
 } from "../bridge";
@@ -86,6 +87,8 @@ function createBridge() {
     runGlobalErosion: vi.fn(() => deferred<ErosionRunResult>().promise),
     applyBrush: vi.fn<EngineBridge["applyBrush"]>(() => deferred<DirtyPatch>().promise),
     undoTerrain: vi.fn(() => Promise.resolve(PATCH)),
+    createRegion: vi.fn<EngineBridge["createRegion"]>(() => deferred<WorldMeta>().promise),
+    cancelCreateRegion: vi.fn(() => Promise.resolve()),
   };
 }
 
@@ -376,5 +379,47 @@ describe("useWorldSession brush queue", () => {
     expect(settled).toBeNull();
     await finishOne();
     expect(settled).toBe(true);
+  });
+
+  describe("cancelling a regional map", () => {
+    const create = () => {
+      const state: { created: boolean | null } = { created: null };
+      void session.handleCreateRegion({} as RegionSpec, noop).then((created) => {
+        state.created = created;
+      });
+      return state;
+    };
+
+    it("does not begin a map that was cancelled while terrain edits were still applied", async () => {
+      await stamp(1);
+      let build!: ReturnType<typeof create>;
+      await act(async () => {
+        build = create();
+      });
+      await act(async () => session.handleCancelRegion());
+      await finishOne();
+      expect(build.created).toBe(false);
+      expect(bridge.createRegion).not.toHaveBeenCalled();
+      expect(session.errorMessage).toBeNull();
+
+      // The next map is not affected.
+      await act(async () => {
+        build = create();
+      });
+      expect(bridge.createRegion).toHaveBeenCalledOnce();
+      expect(build.created).toBeNull();
+    });
+
+    it("asks again if the engine begins the map only after the first request", async () => {
+      await act(async () => {
+        create();
+      });
+      await act(async () => session.handleCancelRegion());
+      expect(bridge.cancelCreateRegion).toHaveBeenCalledOnce();
+
+      const onProgress = bridge.createRegion.mock.calls[0]?.[1];
+      await act(async () => onProgress?.({ fraction: 0.1 }));
+      expect(bridge.cancelCreateRegion).toHaveBeenCalledTimes(2);
+    });
   });
 });
