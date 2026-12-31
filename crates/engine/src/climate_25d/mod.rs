@@ -58,7 +58,7 @@ pub(crate) fn zonal_ocean_mean(w: usize, mask: &[u8], field: &[f32]) -> Vec<Opti
                 .fold((0.0_f64, 0_usize), |(sum, count), (_, &v)| {
                     (sum + f64::from(v), count + 1)
                 });
-            (count > 0).then(|| sum / count as f64)
+            (count > 0).then_some(sum / count as f64)
         })
         .collect()
 }

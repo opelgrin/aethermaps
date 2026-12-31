@@ -1090,7 +1090,7 @@ mod tests {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).expect("entry");
-            let name = entry.name().to_string();
+            let name = entry.name().expect("entry name").into_owned();
             let mut content = Vec::new();
             entry.read_to_end(&mut content).expect("read");
             if name.ends_with("/snapshot.json") {
