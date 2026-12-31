@@ -1,6 +1,6 @@
 import { TECTONIC_ARCHETYPES } from "../../bridge";
 import type { TectonicArchetype, TectonicControls, TectonicParams } from "../../bridge";
-import { parseSeed } from "./seed";
+import { parseSeed } from "../../lib/seed";
 
 export const ARCHETYPE_INFO: readonly { id: TectonicArchetype; label: string; desc: string }[] = [
   { id: "earth_like", label: "Earth-like", desc: "Separate continents, a few of them colliding" },

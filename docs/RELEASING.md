@@ -46,6 +46,12 @@ The [release workflow](../.github/workflows/release.yml) publishes only if CI an
   ```
 - **Already published:** leave that release alone and ship a new patch version. People may already have the old files.
 
+## Changelog style
+
+- Keep each bullet to one or two short sentences focused on user-visible changes.
+- Lead with a bold topic (`**Topic:** ...`), avoid internal refactors/CI noise, and leave control walkthroughs for docs or tooltips.
+- Call out breaking behavior, seed changes, or compatibility caveats plainly.
+
 ## Signing
 
 macOS builds use a free ad-hoc signature (`"signingIdentity": "-"` in `src-tauri/tauri.conf.json`), so users must allow the app once. Removing that step requires a paid Apple Developer ID certificate and notarization. Windows installers are unsigned.

@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use rayon::prelude::*;
 
-use crate::climate::{DAYS_PER_YEAR, SECONDS_PER_DAY};
+use crate::climate::SECONDS_PER_YEAR;
 use crate::d8::{
     FloodQueue, d8_dir_code, d8_neighbor_indices, d8_neighbor_indices_xy,
     precompute_row_d8_distances,
@@ -14,9 +14,6 @@ use crate::grid::{Grid, to_f32};
 use crate::math::cell_u32;
 
 use super::{FLOW_DIR_SINK, LakeKind};
-
-/// Seconds per year (`365 × 86,400`).
-pub(super) const SECONDS_PER_YEAR: f64 = DAYS_PER_YEAR * SECONDS_PER_DAY;
 
 /// Sentinel value in `downstream_idx` marking an ocean cell or a terminal endorheic lake sink.
 pub(super) const NO_DOWNSTREAM: u32 = u32::MAX;

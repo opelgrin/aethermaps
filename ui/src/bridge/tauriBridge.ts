@@ -9,6 +9,7 @@ import {
   decodeLayerWire,
   decodeLayoutPreviewWire,
   decodePlatePreviewWire,
+  decodeRegionRiversWire,
   ERROR_CODES,
   slugifyFilename,
   toBridgeError,
@@ -36,6 +37,10 @@ import type {
   PlatePreview,
   PlatePreviewRequest,
   ProgressCb,
+  RegionProgress,
+  RegionProgressCb,
+  RegionRivers,
+  RegionSpec,
   RiverNetwork,
   SaveProjectOutcome,
   SimProgress,
@@ -50,6 +55,7 @@ import type {
 const SIM_PROGRESS_EVENT = "sim-progress";
 const EROSION_PROGRESS_EVENT = "erosion-progress";
 const WORLD_BUILD_PROGRESS_EVENT = "world-build-progress";
+const REGION_PROGRESS_EVENT = "region-progress";
 const MENU_ACTION_EVENT = "menu-action";
 const OPEN_FILE_EVENT = "open-file-requested";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
@@ -152,6 +158,58 @@ export class TauriBridge implements EngineBridge {
       "rebuild_plates",
       { req },
     );
+  }
+
+  createRegion(spec: RegionSpec, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RegionProgress, WorldMeta>(
+      REGION_PROGRESS_EVENT,
+      onProgress,
+      "create_region",
+      { spec },
+    );
+  }
+
+  openRegion(id: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("open_region", { id });
+  }
+
+  updateRegion(id: string, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RegionProgress, WorldMeta>(
+      REGION_PROGRESS_EVENT,
+      onProgress,
+      "update_region",
+      { id },
+    );
+  }
+
+  renameRegion(id: string, name: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("rename_region", { id, name });
+  }
+
+  deleteRegion(id: string): Promise<WorldMeta> {
+    return invoke<WorldMeta>("delete_region", { id });
+  }
+
+  async cancelCreateRegion(): Promise<void> {
+    await invoke("cancel_create_region");
+  }
+
+  async fetchRegionLayer(layer: LayerId, month?: number): Promise<LayerRaster> {
+    const raw = await invoke<BinaryIpcResult>("fetch_region_layer", { layer, month: month ?? null });
+    return decodeLayerWire(toArrayBuffer(raw));
+  }
+
+  async fetchRegionCover(): Promise<LayerRaster> {
+    return decodeLayerWire(toArrayBuffer(await invoke<BinaryIpcResult>("fetch_region_cover")));
+  }
+
+  async fetchRegionRivers(): Promise<RegionRivers> {
+    const raw = await invoke<BinaryIpcResult>("fetch_region_rivers");
+    return decodeRegionRiversWire(toArrayBuffer(raw));
+  }
+
+  inspectRegionPoint(lat: number, lon: number): Promise<CellClimateReport> {
+    return invoke<CellClimateReport>("inspect_region_point", { lat, lon });
   }
 
   async cancelCreateWorld(): Promise<void> {
@@ -262,9 +320,27 @@ export class TauriBridge implements EngineBridge {
     return invoke<ExportReport>("export_file", { req });
   }
 
+  private exportRegionFile(req: ExportRequest): Promise<ExportReport> {
+    return invoke<ExportReport>("export_region_file", { req });
+  }
+
   async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
     const meta = await this.getWorldMeta();
-    const slug = slugifyFilename(meta.name);
+    return this.runExportDialog(meta.name, req, (next) => this.exportFile(next));
+  }
+
+  async exportRegionInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    const meta = await this.getWorldMeta();
+    const name = meta.region?.name ?? meta.name;
+    return this.runExportDialog(name, req, (next) => this.exportRegionFile(next));
+  }
+
+  private async runExportDialog(
+    name: string,
+    req: ExportRequest,
+    run: (next: ExportRequest) => Promise<ExportReport>,
+  ): Promise<ExportOutcome | null> {
+    const slug = slugifyFilename(name);
 
     const isSinglePng = req.format === "png_render" && !req.include_monthly_sequence;
     const isSingleHeightmapPng = req.format === "heightmap16_bit" && !req.as_zip;
@@ -299,7 +375,7 @@ export class TauriBridge implements EngineBridge {
     }
 
     if (!chosen) return null;
-    const report = await this.exportFile({ ...req, destination_path: chosen });
+    const report = await run({ ...req, destination_path: chosen });
     return {
       label: report.output_path,
       fileCount: report.files_written.length,

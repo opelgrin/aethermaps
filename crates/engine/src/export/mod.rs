@@ -16,6 +16,7 @@
 
 mod bundle;
 mod png_render;
+mod regional;
 mod sink;
 
 use std::borrow::Cow;
@@ -31,11 +32,8 @@ use crate::params::PlanetParams;
 use crate::project::{CropPixels, GeoCropBounds};
 use crate::world_state::LayerId;
 
-use bundle::{
-    encode_heightmap_16bit_pair, write_categorical_masks, write_game_data_bundle,
-    write_heightmap_16bit,
-};
-use png_render::{render_single_png, write_monthly_png_sequence};
+use bundle::{encode_heightmap_16bit_pair, write_categorical_masks, write_game_data_bundle};
+use png_render::render_single_png;
 use sink::{OutputSink, write_single_file};
 
 pub(super) const MONTH_SLUGS: [&str; MONTHS_PER_YEAR] = [
@@ -362,17 +360,74 @@ const fn is_single_png(req: &ExportRequest) -> bool {
     matches!(req.format, ExportFormat::PngRender) && !req.include_monthly_sequence
 }
 
+/// A map that can be exported: the whole world, or one region of it. Delivery to files, folders,
+/// archives, and downloads is the same for both.
+trait ExportContent {
+    /// Suggested download `(filename, content_type)`.
+    fn download_metadata(&self, req: &ExportRequest) -> (String, &'static str);
+    /// Layer of a 12-month PNG sequence.
+    fn sequence_layer(&self, req: &ExportRequest) -> Result<LayerId, EngineError>;
+    fn render_png(&self, req: &ExportRequest, month: Option<usize>)
+    -> Result<Vec<u8>, EngineError>;
+    /// 16-bit PNG and its JSON sidecar.
+    fn heightmap_pair(&self, req: &ExportRequest) -> Result<(Vec<u8>, Vec<u8>), EngineError>;
+    fn write_masks(&self, req: &ExportRequest, sink: &mut OutputSink) -> Result<(), EngineError>;
+    fn write_bundle(&self, req: &ExportRequest, sink: &mut OutputSink) -> Result<(), EngineError>;
+}
+
+impl ExportContent for ExportSource<'_> {
+    fn download_metadata(&self, req: &ExportRequest) -> (String, &'static str) {
+        download_metadata(self, req)
+    }
+
+    fn sequence_layer(&self, req: &ExportRequest) -> Result<LayerId, EngineError> {
+        self.climate_or_err()?;
+        Ok(resolve_render_layer(self, req))
+    }
+
+    fn render_png(
+        &self,
+        req: &ExportRequest,
+        month: Option<usize>,
+    ) -> Result<Vec<u8>, EngineError> {
+        render_single_png(self, req, month)
+    }
+
+    fn heightmap_pair(&self, req: &ExportRequest) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
+        encode_heightmap_16bit_pair(self, req)
+    }
+
+    fn write_masks(&self, req: &ExportRequest, sink: &mut OutputSink) -> Result<(), EngineError> {
+        write_categorical_masks(self, req, sink)
+    }
+
+    fn write_bundle(&self, req: &ExportRequest, sink: &mut OutputSink) -> Result<(), EngineError> {
+        write_game_data_bundle(self, req, sink)
+    }
+}
+
 /// Writes every multi-file export format into `sink` (single PNG renders are handled by callers).
 fn write_to_sink(
-    src: &ExportSource<'_>,
+    content: &dyn ExportContent,
     req: &ExportRequest,
     sink: &mut OutputSink,
 ) -> Result<(), EngineError> {
     match req.format {
-        ExportFormat::PngRender => write_monthly_png_sequence(src, req, sink),
-        ExportFormat::Heightmap16Bit => write_heightmap_16bit(src, req, sink),
-        ExportFormat::CategoricalMasks => write_categorical_masks(src, req, sink),
-        ExportFormat::GameDataBundle => write_game_data_bundle(src, req, sink),
+        ExportFormat::PngRender => {
+            let layer = content.sequence_layer(req)?;
+            for (month, slug) in MONTH_SLUGS.iter().enumerate() {
+                let png = content.render_png(req, Some(month))?;
+                sink.write_entry(&format!("{}_{slug}.png", layer.as_str()), &png, true)?;
+            }
+            Ok(())
+        }
+        ExportFormat::Heightmap16Bit => {
+            let (png, sidecar_json) = content.heightmap_pair(req)?;
+            sink.write_entry("heightmap.png", &png, true)?;
+            sink.write_entry("heightmap.json", &sidecar_json, false)
+        }
+        ExportFormat::CategoricalMasks => content.write_masks(req, sink),
+        ExportFormat::GameDataBundle => content.write_bundle(req, sink),
     }
 }
 
@@ -396,6 +451,33 @@ pub fn export_to_path(
     src: &ExportSource<'_>,
     req: &ExportRequest,
 ) -> Result<ExportReport, EngineError> {
+    write_to_path(src, req)
+}
+
+/// Runs an export request in memory, returning a single PNG or `.zip` payload ready for browser
+/// download.
+pub fn export_to_bytes(
+    src: &ExportSource<'_>,
+    req: &ExportRequest,
+) -> Result<ExportBytesResult, EngineError> {
+    write_to_bytes(src, req)
+}
+
+/// Streams a browser/HTTP download artifact (single PNG or `.zip`) directly to `dest_path`
+/// without buffering large multi-layer archives in RAM, returning `(filename, content_type)`.
+pub fn export_download_to_file(
+    src: &ExportSource<'_>,
+    req: &ExportRequest,
+    dest_path: &Path,
+) -> Result<(String, &'static str), EngineError> {
+    write_download(src, req, dest_path)
+}
+
+/// Writes `content` to `req.destination_path`: a file, folder, or `.zip` archive.
+fn write_to_path(
+    content: &dyn ExportContent,
+    req: &ExportRequest,
+) -> Result<ExportReport, EngineError> {
     if req.destination_path.trim().is_empty() {
         return Err(EngineError::ExportFailed {
             detail: "destination_path must be non-empty".to_string(),
@@ -405,9 +487,9 @@ pub fn export_to_path(
     let wants_zip = req.as_zip || has_extension(&dest, "zip");
 
     if is_single_png(req) {
-        let png = render_single_png(src, req, req.month)?;
+        let png = content.render_png(req, req.month)?;
         if wants_zip {
-            let (png_name, _) = download_metadata(src, req);
+            let (png_name, _) = content.download_metadata(req);
             let mut sink = OutputSink::new_zip_file(&dest)?;
             sink.write_entry(&png_name, &png, true)?;
             return sink.finish_to_report(req.format, &dest);
@@ -426,7 +508,7 @@ pub fn export_to_path(
         && !wants_zip
         && has_extension(&dest, "png")
     {
-        let (png, sidecar_json) = encode_heightmap_16bit_pair(src, req)?;
+        let (png, sidecar_json) = content.heightmap_pair(req)?;
         let sidecar_path = dest.with_extension("json");
         write_single_file(&dest, &png)?;
         write_single_file(&sidecar_path, &sidecar_json)?;
@@ -446,22 +528,21 @@ pub fn export_to_path(
     } else {
         OutputSink::new_dir(&dest)?
     };
-    write_to_sink(src, req, &mut sink)?;
+    write_to_sink(content, req, &mut sink)?;
     sink.finish_to_report(req.format, &dest)
 }
 
-/// Runs an export request in memory, returning a single PNG or `.zip` payload ready for browser
-/// download.
-pub fn export_to_bytes(
-    src: &ExportSource<'_>,
+/// Collects `content` in memory as a single PNG or `.zip`.
+fn write_to_bytes(
+    content: &dyn ExportContent,
     req: &ExportRequest,
 ) -> Result<ExportBytesResult, EngineError> {
-    let (filename, content_type) = download_metadata(src, req);
+    let (filename, content_type) = content.download_metadata(req);
     let bytes = if is_single_png(req) {
-        render_single_png(src, req, req.month)?
+        content.render_png(req, req.month)?
     } else {
         let mut sink = OutputSink::new_zip_memory();
-        write_to_sink(src, req, &mut sink)?;
+        write_to_sink(content, req, &mut sink)?;
         sink.finish_to_bytes()?
     };
     Ok(ExportBytesResult {
@@ -471,20 +552,19 @@ pub fn export_to_bytes(
     })
 }
 
-/// Streams a browser/HTTP download artifact (single PNG or `.zip`) directly to `dest_path`
-/// without buffering large multi-layer archives in RAM, returning `(filename, content_type)`.
-pub fn export_download_to_file(
-    src: &ExportSource<'_>,
+/// Streams `content` as a single PNG or `.zip` to `dest_path`, whatever that is called.
+fn write_download(
+    content: &dyn ExportContent,
     req: &ExportRequest,
     dest_path: &Path,
 ) -> Result<(String, &'static str), EngineError> {
-    let (filename, content_type) = download_metadata(src, req);
+    let (filename, content_type) = content.download_metadata(req);
     if is_single_png(req) {
-        let png = render_single_png(src, req, req.month)?;
+        let png = content.render_png(req, req.month)?;
         write_single_file(dest_path, &png)?;
     } else {
         let mut sink = OutputSink::new_zip_file(dest_path)?;
-        write_to_sink(src, req, &mut sink)?;
+        write_to_sink(content, req, &mut sink)?;
         sink.finish_to_report(req.format, dest_path)?;
     }
     Ok((filename, content_type))

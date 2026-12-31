@@ -4,7 +4,7 @@ import { TECTONIC_BOUNDS } from "../../bridge";
 import type { TectonicArchetype, TectonicControls } from "../../bridge";
 import { StudioSlider } from "../ui/StudioSlider";
 import { labelRuggedness, labelShelfWidth } from "./labels";
-import { SeedField } from "./SeedField";
+import { SeedField } from "../ui/SeedField";
 import { applyArchetype, ARCHETYPE_INFO, labelActivity } from "./tectonics";
 import type { TectonicForm } from "./tectonics";
 

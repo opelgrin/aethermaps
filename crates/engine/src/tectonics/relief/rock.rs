@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::{HARD_ROCK_PER_MYR, Rivers, SOFT_ROCK_PER_MYR, SphericalD8Geometry};
+use crate::erosion::{D8Geometry, HARD_ROCK_PER_MYR, Rivers, SOFT_ROCK_PER_MYR};
 use crate::grid::Grid;
 use crate::noise::SphericalNoise;
 
@@ -56,7 +56,7 @@ impl TectonicWorld {
                 })
             })
             .collect();
-        let geom = SphericalD8Geometry::from_grid(grid);
+        let geom = D8Geometry::from_grid(grid);
         let erodibility = geom.merge(&erodibility);
         Rivers::new(geom, erodibility, valley_width_m, settling)
     }

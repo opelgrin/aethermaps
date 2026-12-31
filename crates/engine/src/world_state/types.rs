@@ -20,6 +20,7 @@ use crate::world_build::{
     NoopWorldBuildObserver, WorldBuildObserver, WorldBuildProgress, WorldBuildStage,
 };
 
+use super::regions::RegionMeta;
 use super::wire::encode_f32_wire;
 
 /// Identifiers for all raster layers exposed over binary IPC.
@@ -163,6 +164,11 @@ pub struct WorldMeta {
     pub bookmarks: Vec<ViewportBookmark>,
     /// Whether the world has plates to edit: it was built from them, or began as a blank ocean.
     pub has_plates: bool,
+    /// The regional map that is currently open, if any.
+    pub region: Option<RegionMeta>,
+    /// All regional maps saved with this world, in creation order.
+    #[serde(default)]
+    pub regions: Vec<RegionMeta>,
 }
 
 /// Request specification for creating a fresh world in the editor.
@@ -454,6 +460,8 @@ pub struct CellClimateReport {
     pub biome_code: Option<String>,
     /// Lake classification (`"none"`, `"freshwater"`, `"endorheic"`).
     pub lake_kind: Option<String>,
+    /// Special ground that only regional maps show (`"marsh"`, `"dry_pan"`).
+    pub ground_kind: Option<String>,
     /// River volumetric discharge (`m³/s`).
     pub discharge_m3ps: Option<f32>,
     /// Annual downscaled precipitation (`mm/yr`).

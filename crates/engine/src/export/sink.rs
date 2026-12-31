@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 
 use image::{GrayImage, ImageBuffer, ImageFormat, Luma, RgbImage};
 use rayon::prelude::*;
+use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::classification::KoppenClass;
 use crate::error::EngineError;
 use crate::grid::{BilinearStencil, BilinearX, Grid};
 use crate::hydrology::LakeKind;
@@ -205,6 +207,13 @@ impl OutputSink {
     }
 }
 
+/// Encodes a manifest or sidecar; `what` names it in errors.
+pub(super) fn to_json(value: &impl Serialize, what: &str) -> Result<Vec<u8>, EngineError> {
+    serde_json::to_vec_pretty(value).map_err(|err| EngineError::ExportFailed {
+        detail: format!("failed to serialize {what}: {err}"),
+    })
+}
+
 pub(super) fn write_single_file(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -339,13 +348,29 @@ pub(super) fn build_water_mask_cropped(
     out
 }
 
+/// Intensity of a river in masks (`64..=255`), by the logarithm of its discharge over that of the
+/// smallest river, `min_ln`.
+pub(super) fn river_intensity(discharge_m3ps: f32, min_ln: f32) -> u8 {
+    let norm = ((discharge_m3ps.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped u8 intensity in 64..=255"
+    )]
+    let intensity = (64.0 + norm * 191.0).round() as u8;
+    intensity
+}
+
+/// Intensity by discharge, `0` where no river is shown.
 pub(super) fn build_river_mask_cropped(
     discharge: &Grid<f32>,
+    koppen: &Grid<u8>,
     crop: CropPixels,
     min_discharge_m3ps: f32,
 ) -> Vec<u8> {
     let gw = discharge.width();
     let q_slice = discharge.as_slice();
+    let koppen_slice = koppen.as_slice();
     let min_ln = min_discharge_m3ps.ln();
     let mut out = vec![0_u8; crop.width * crop.height];
     out.par_chunks_exact_mut(crop.width)
@@ -355,17 +380,11 @@ pub(super) fn build_river_mask_cropped(
             for (dx, dst) in dst_row.iter_mut().enumerate() {
                 let x = (crop.x0 + dx) % gw;
                 let q = q_slice[row_off + x];
-                *dst = if q < min_discharge_m3ps {
+                let frozen = KoppenClass::is_frozen_all_year(koppen_slice[row_off + x]);
+                *dst = if frozen || q < min_discharge_m3ps {
                     0
                 } else {
-                    let norm = ((q.ln() - min_ln) / 8.0).clamp(0.0, 1.0);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "clamped u8 intensity in 64..=255"
-                    )]
-                    let scaled = (64.0 + norm * 191.0).round() as u8;
-                    scaled
+                    river_intensity(q, min_ln)
                 };
             }
         });
@@ -448,7 +467,7 @@ pub(super) fn encode_rgb_png(img: &RgbImage) -> Result<Vec<u8>, EngineError> {
     Ok(cursor.into_inner())
 }
 
-fn slice_min_max(data: &[f32]) -> (f32, f32) {
+pub(super) fn slice_min_max(data: &[f32]) -> (f32, f32) {
     let (min_v, max_v) = if data.len() >= 65_536 {
         data.par_chunks(65_536)
             .map(|chunk| {

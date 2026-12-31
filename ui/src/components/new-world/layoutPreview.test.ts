@@ -4,7 +4,7 @@ import { TECTONIC_ARCHETYPES } from "../../bridge";
 import type { LayoutPreview } from "../../bridge";
 import { BOUNDARY_COLORS, PLATE_COLORS, PROVINCE_COLORS } from "../../lib/palette.generated";
 import { classViewPixels, provincesOnLand } from "./layoutPreview";
-import { parseSeed } from "./seed";
+import { parseSeed } from "../../lib/seed";
 import { applyArchetype, INITIAL_TECTONIC_FORM, tectonicParamsOf } from "./tectonics";
 
 /** Land everywhere except in the first column. */

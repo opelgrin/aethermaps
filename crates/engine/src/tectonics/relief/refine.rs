@@ -2,9 +2,7 @@
 
 use rayon::prelude::*;
 
-use crate::erosion::{
-    Coasts, ErosionStep, SphericalD8Geometry, WAVE_CUT_M, local_relief, standing_relief,
-};
+use crate::erosion::{Coasts, D8Geometry, ErosionStep, WAVE_CUT_M, local_relief, standing_relief};
 use crate::error::EngineError;
 use crate::grid::{Grid, lat_deg_for_row, lon_deg_for_col, to_f32};
 use crate::noise::SphericalNoise;
@@ -71,7 +69,7 @@ impl TectonicWorld {
             sea_level_m,
             duration_myr: ROUND_MYR,
         };
-        let coarse_cells = SphericalD8Geometry::from_grid(coarse);
+        let coarse_cells = D8Geometry::from_grid(coarse);
         round_done(SETUP_SHARE)?;
         let before = rivers.geom().merge(&fine);
         let mut cells = before.clone();
@@ -200,9 +198,9 @@ impl RestoreScratch {
 /// Both levels work on merged cells near the poles, as rivers do.
 fn restore_means(
     fine: &mut [f64],
-    fine_cells: &SphericalD8Geometry,
+    fine_cells: &D8Geometry,
     coarse: &Grid<f32>,
-    coarse_cells: &SphericalD8Geometry,
+    coarse_cells: &D8Geometry,
     sea_level_m: f64,
     scratch: &mut RestoreScratch,
 ) {

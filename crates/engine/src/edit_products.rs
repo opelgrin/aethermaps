@@ -22,7 +22,7 @@ use crate::climate_25d::moisture::{
     sample_orographic_precip_stencil_mm,
 };
 use crate::error::EngineError;
-use crate::grid::{BilinearStencil, Grid, to_f32};
+use crate::grid::{Grid, to_f32};
 use crate::hydrology::{
     HydrologyConfig, HydrologyMaps, OpenWaterClimate, OutletCut, WaterBalanceGrids,
     WaterBalanceSpinup, route_hydrology_from_water_balance,
@@ -378,41 +378,53 @@ impl CellEvaluator<'_> {
             let elev_m = *self.edit_effective_elev_m.get(x, y);
             let cell = geo.cell(column, f64::from(elev_m));
             if elev_m < 0.0 {
-                self.eval_ocean_cell(x, cell.sim_stencil, elev_m, row);
+                self.eval_ocean_cell((x, y), cell, elev_m, row);
             } else {
                 self.eval_land_cell((x, y), cell, elev_m, row);
             }
         }
     }
 
-    /// Ocean cells only sum synoptic rain; their class and soil products stay zero.
+    /// Ocean cells only sum rain; their class and soil products stay zero.
     #[inline]
     fn eval_ocean_cell(
         &self,
-        x: usize,
-        sim_stencil: BilinearStencil,
+        (x, y): (usize, usize),
+        cell: OrographicCellGeo,
         elev_m: f32,
         row: &mut PassRow<'_>,
     ) {
+        let synoptic_mm = &self.climate.moisture.precip_synoptic_monthly_mm;
+        let open_sea = self.orographic_budget.is_open_sea(x, y);
         let mut sum_precip_mm = 0.0_f64;
-        for (m, precip) in self
-            .climate
-            .moisture
-            .precip_synoptic_monthly_mm
-            .iter()
-            .enumerate()
-        {
-            let precip_mm = to_f32(f64::from(precip.sample_stencil(sim_stencil)).max(0.0));
+        for (m, synoptic_mm) in synoptic_mm.iter().enumerate() {
+            let precip_mm = if open_sea {
+                synoptic_mm.sample_stencil(cell.sim_stencil).max(0.0)
+            } else {
+                self.precip_mm(m, cell)
+            };
             sum_precip_mm += f64::from(precip_mm);
             if !row.months.is_empty() {
                 let temp_c =
                     self.climate
                         .temperature
-                        .sample_point_stencil_c(m, sim_stencil, elev_m);
+                        .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
                 row.keep_month(m, x, temp_c, precip_mm);
             }
         }
         row.annual_precip_mm[x] = to_f32(sum_precip_mm);
+    }
+
+    /// Rain of month `m` (`mm`) with the effect of mountains.
+    #[inline]
+    fn precip_mm(&self, m: usize, cell: OrographicCellGeo) -> f32 {
+        let moisture = &self.climate.moisture;
+        sample_orographic_precip_stencil_mm(
+            &moisture.orographic_fields(m, self.edit_effective_elev_m),
+            self.orographic_budget.month(m),
+            cell,
+            &self.orographic,
+        )
     }
 
     #[inline]
@@ -423,7 +435,6 @@ impl CellEvaluator<'_> {
         elev_m: f32,
         row: &mut PassRow<'_>,
     ) {
-        let moisture = &self.climate.moisture;
         let soil_params = self.cfg.soil_bucket_params();
         let mut stats = SeasonalStats::default();
         let mut storage_mm = self.spinup.seed_land_storage_stencil(cell.sim_stencil);
@@ -435,12 +446,7 @@ impl CellEvaluator<'_> {
                 self.climate
                     .temperature
                     .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
-            let precip_mm = sample_orographic_precip_stencil_mm(
-                &moisture.orographic_fields(m, self.edit_effective_elev_m),
-                self.orographic_budget.month(m),
-                cell,
-                &self.orographic,
-            );
+            let precip_mm = self.precip_mm(m, cell);
             row.keep_month(m, x, temp_c, precip_mm);
             stats.push_month(m, temp_c, precip_mm);
 

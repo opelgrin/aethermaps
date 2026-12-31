@@ -4,6 +4,7 @@ Essential rules for agents working in this repo. Read the detailed docs before m
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — design, coordinate system, physics stages, performance targets, IPC.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — active phase, milestones, and freeze gates.
 - [`docs/TESTING.md`](docs/TESTING.md) — testing philosophy, high-value invariants, and verification tiers.
+- [`docs/design/`](docs/design/README.md) — detailed specs and proposals for planned features, one file each. Keep them out of the roadmap.
 
 ## Core Guardrails
 - **Interactive editor, not a GCM lab.** Don't introduce multi-year primitive-equation solvers or spend iterations chasing marginal Earth/Köppen scores. Earth fixtures (`fixtures/`) are a macro sanity check, not a fitting target.
@@ -16,6 +17,7 @@ Every 2D raster across Rust, fixtures, IPC, WebGL2 shaders, and exports obeys:
 - Row-major flat buffer (`y * width + x`), `f32` continuous / `u8` categorical.
 - `y = 0` North (`+90°`) → `y = height - 1` South (`-90°`); `x = 0` West (`-180°`) → `x = width - 1` East (`+180°`), wrapping seamlessly modulo `width`.
 - `effective_elevation_m = sculpted_elevation_m - sea_level_offset_m`; `>= 0.0` is land, `< 0.0` is ocean.
+- **Regional maps are the one exception to wrapping:** their rasters are flat maps in metres with north at the top and open edges (`crates/engine/src/regional/`, [`docs/design/regional-maps.md`](docs/design/regional-maps.md#frame-and-projection)).
 - **Binary IPC only.** Never serialize 2D map grids as JSON arrays; transfer raw `Float32Array` / `Uint8Array` bytes.
 
 ## Visual Inspection Workflow

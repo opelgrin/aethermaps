@@ -597,10 +597,10 @@ fn reroute_endorheic_basin_inward(
 
 #[cfg(test)]
 mod tests {
-    use super::super::routing::SECONDS_PER_YEAR;
     use super::super::tests::synthetic_bowl_continent;
     use super::super::{WaterBalanceGrids, route_hydrology_from_water_balance};
     use super::*;
+    use crate::climate::SECONDS_PER_YEAR;
     use crate::climate::STANDARD_LAPSE_RATE_C_PER_M;
     use crate::grid::Grid;
     use crate::solar::solar_declination_rad;

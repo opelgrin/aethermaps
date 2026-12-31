@@ -7,6 +7,7 @@
 
 mod cache;
 mod plates;
+mod regions;
 mod runner;
 mod types;
 mod wire;
@@ -50,6 +51,9 @@ use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
 pub use plates::{PlateEditRequest, PlatePreviewRequest};
 pub(crate) use plates::{build_from_plates, preview_plates_wire};
+pub(crate) use regions::PreparedRegion;
+use regions::SavedRegions;
+pub use regions::{RegionMap, RegionMeta, RegionProgress, RegionSpec, SavedRegion};
 pub use runner::ErosionRunResult;
 pub(crate) use runner::{
     BuiltWorld, ErosionOutput, ErosionSnapshot, SimulationOutput, SimulationSnapshot, build_world,
@@ -74,6 +78,8 @@ pub struct WorldState {
     params: PlanetParams,
     sim_config: SimConfig,
     terrain_revision: u64,
+    /// Monotonically increasing revision bumped on every committed simulation.
+    sim_revision: u64,
     simulation_stale: bool,
     cache: Option<SimulationCache>,
     history: TileUndoStack,
@@ -81,6 +87,8 @@ pub struct WorldState {
     /// Plates the terrain was built from, or the single one of a blank ocean; `None` for worlds made
     /// in other ways.
     plates: Option<WorldPlates>,
+    /// Saved regional maps and the one currently open. They keep showing the world as it was when made.
+    regions: SavedRegions,
     /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
     /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a
     /// simulation can adopt new params without a terrain revision bump.
@@ -104,11 +112,13 @@ impl WorldState {
             params: PlanetParams::default(),
             sim_config: SimConfig::default(),
             terrain_revision: 1,
+            sim_revision: 0,
             simulation_stale: true,
             cache: None,
             history: TileUndoStack::default(),
             bookmarks: Vec::new(),
             plates: None,
+            regions: SavedRegions::default(),
             elevation_stats_cache: Mutex::new(None),
         }
     }
@@ -177,6 +187,8 @@ impl WorldState {
             redo_depth: self.history.redo_depth(),
             bookmarks: self.bookmarks.clone(),
             has_plates: self.plates.is_some(),
+            region: self.regions.active_meta(),
+            regions: self.regions.all_metas(),
         }
     }
 
@@ -302,13 +314,24 @@ impl WorldState {
     /// Encodes the current world into `.aether` archive bytes.
     pub fn save_project_bytes(&self) -> Result<Vec<u8>, EngineError> {
         let manifest = self.project_manifest();
-        encode_project_archive(&manifest, &self.elevation, self.plates.as_ref())
+        encode_project_archive(
+            &manifest,
+            &self.elevation,
+            self.plates.as_ref(),
+            self.saved_regions(),
+        )
     }
 
     /// Saves the current world to a `.aether` file on disk, returning the archive size in bytes.
     pub fn save_project_path(&self, path: &Path) -> Result<usize, EngineError> {
         let manifest = self.project_manifest();
-        save_project_file(path, &manifest, &self.elevation, self.plates.as_ref())
+        save_project_file(
+            path,
+            &manifest,
+            &self.elevation,
+            self.plates.as_ref(),
+            self.saved_regions(),
+        )
     }
 
     /// Loads a `.aether` archive from memory bytes, replacing the active world session.
@@ -328,6 +351,7 @@ impl WorldState {
             manifest,
             elevation,
             plates,
+            regions,
         } = archive;
         self.name = manifest.name;
         self.elevation = elevation;
@@ -335,7 +359,9 @@ impl WorldState {
         self.sim_config = SimConfig::new(manifest.sim_width, manifest.sim_height);
         self.bookmarks = manifest.bookmarks;
         self.plates = plates;
+        self.regions = SavedRegions::from_loaded(regions);
         self.terrain_revision = self.terrain_revision.saturating_add(1);
+        self.sim_revision = self.sim_revision.saturating_add(1);
         self.simulation_stale = true;
         self.cache = None;
         self.history.clear();
@@ -351,6 +377,8 @@ impl WorldState {
         self.history.clear();
         self.bookmarks.clear();
         self.plates = None;
+        self.regions = SavedRegions::default();
+        self.sim_revision = self.sim_revision.saturating_add(1);
     }
 
     /// Records that the newest undo step changed the terrain apart from its plates.
@@ -461,6 +489,8 @@ impl WorldState {
             || self.params != output.params
             || self.sim_config != output.sim_config;
         self.cache = Some(output.cache);
+        self.sim_revision = self.sim_revision.saturating_add(1);
+        self.refresh_regions_outdated();
         output.summary
     }
 
@@ -575,10 +605,10 @@ impl WorldState {
                 max: f32::MAX,
             });
         }
-        Ok(cache
-            .edit_products
+        let products = &cache.edit_products;
+        Ok(products
             .hydrology
-            .extract_river_polylines(threshold))
+            .extract_river_polylines(&products.classification.koppen, threshold))
     }
 
     /// Queries elevation, biome, Köppen class, hydrology, and 12-month climograph data at
@@ -616,6 +646,7 @@ impl WorldState {
                 zone_code: None,
                 biome_code: None,
                 lake_kind: None,
+                ground_kind: None,
                 discharge_m3ps: None,
                 annual_precip_mm: None,
                 annual_runoff_mm: None,
@@ -634,11 +665,6 @@ impl WorldState {
             .unwrap_or(Biome::Ocean);
         let lake = LakeKind::from_id(*cache.edit_products.hydrology.lake_mask.get(ex, ey))
             .unwrap_or(LakeKind::None);
-        let lake_label = match lake {
-            LakeKind::None => "none",
-            LakeKind::Freshwater => "freshwater",
-            LakeKind::Endorheic => "endorheic",
-        };
 
         let discharge_m3ps = *cache.edit_products.hydrology.discharge_m3ps.get(ex, ey);
         let annual_precip_mm = *cache.edit_products.hydrology.annual_precip_mm.get(ex, ey);
@@ -687,7 +713,8 @@ impl WorldState {
             koppen_code: Some(koppen.code().to_string()),
             zone_code: Some(zone.code().to_string()),
             biome_code: Some(biome.code().to_string()),
-            lake_kind: Some(lake_label.to_string()),
+            lake_kind: Some(lake.as_str().to_string()),
+            ground_kind: None,
             discharge_m3ps: Some(discharge_m3ps),
             annual_precip_mm: Some(annual_precip_mm),
             annual_runoff_mm: Some(annual_runoff_mm),

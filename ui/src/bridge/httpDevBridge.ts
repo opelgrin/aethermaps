@@ -4,6 +4,7 @@ import {
   decodeLayerWire,
   decodeLayoutPreviewWire,
   decodePlatePreviewWire,
+  decodeRegionRiversWire,
   ERROR_CODES,
 } from "./types";
 import type {
@@ -28,6 +29,10 @@ import type {
   PlatePreview,
   PlatePreviewRequest,
   ProgressCb,
+  RegionProgress,
+  RegionProgressCb,
+  RegionRivers,
+  RegionSpec,
   RiverNetwork,
   SaveProjectOutcome,
   SimProgress,
@@ -107,6 +112,12 @@ export class HttpDevBridge implements EngineBridge {
     return done;
   }
 
+  private async getBytes(path: string): Promise<ArrayBuffer> {
+    const resp = await this.fetchImpl(`${this.baseUrl}${path}`);
+    await assertOk(resp);
+    return resp.arrayBuffer();
+  }
+
   private async postOptionalDirtyPatch(path: string): Promise<DirtyPatch | null> {
     const resp = await this.fetchImpl(`${this.baseUrl}${path}`, { method: "POST" });
     if (resp.status === 204) return null;
@@ -123,9 +134,7 @@ export class HttpDevBridge implements EngineBridge {
 
   async fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster> {
     const query = month !== undefined ? `?month=${encodeURIComponent(String(month))}` : "";
-    const resp = await this.fetchImpl(`${this.baseUrl}/api/world/layer/${layer}${query}`);
-    await assertOk(resp);
-    return decodeLayerWire(await resp.arrayBuffer());
+    return decodeLayerWire(await this.getBytes(`/api/world/layer/${layer}${query}`));
   }
 
   async fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork> {
@@ -189,6 +198,60 @@ export class HttpDevBridge implements EngineBridge {
 
   async cancelCreateWorld(): Promise<void> {
     await this.postJsonRaw("/api/world/new/cancel", {});
+  }
+
+  async createRegion(spec: RegionSpec, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<RegionProgress, { meta: WorldMeta }>(
+      "/api/region/new",
+      spec,
+      onProgress,
+    );
+    return meta;
+  }
+
+  openRegion(id: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/open", { id });
+  }
+
+  async updateRegion(id: string, onProgress: RegionProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<RegionProgress, { meta: WorldMeta }>(
+      "/api/region/update",
+      { id },
+      onProgress,
+    );
+    return meta;
+  }
+
+  renameRegion(id: string, name: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/rename", { id, name });
+  }
+
+  deleteRegion(id: string): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/delete", { id });
+  }
+
+  async cancelCreateRegion(): Promise<void> {
+    await this.postJsonRaw("/api/region/new/cancel", {});
+  }
+
+  async fetchRegionLayer(layer: LayerId, month?: number): Promise<LayerRaster> {
+    const query = month !== undefined ? `?month=${encodeURIComponent(String(month))}` : "";
+    return decodeLayerWire(await this.getBytes(`/api/region/layer/${layer}${query}`));
+  }
+
+  async fetchRegionCover(): Promise<LayerRaster> {
+    return decodeLayerWire(await this.getBytes("/api/region/cover"));
+  }
+
+  async fetchRegionRivers(): Promise<RegionRivers> {
+    return decodeRegionRiversWire(await this.getBytes("/api/region/rivers"));
+  }
+
+  async inspectRegionPoint(lat: number, lon: number): Promise<CellClimateReport> {
+    const query = `?lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}`;
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/region/inspect${query}`);
+    await assertOk(resp);
+    return (await resp.json()) as CellClimateReport;
   }
 
   async importHeightmap(
@@ -282,8 +345,16 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as CellClimateReport;
   }
 
-  async exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
-    const resp = await this.postJsonRaw("/api/world/export-download", req);
+  exportInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    return this.downloadExport("/api/world/export-download", req);
+  }
+
+  exportRegionInteractive(req: ExportRequest): Promise<ExportOutcome | null> {
+    return this.downloadExport("/api/region/export-download", req);
+  }
+
+  private async downloadExport(endpoint: string, req: ExportRequest): Promise<ExportOutcome> {
+    const resp = await this.postJsonRaw(endpoint, req);
     const buf = await resp.arrayBuffer();
     const filename = resp.headers.get("X-Aether-Filename") ?? "aethermaps_export.zip";
     const contentType = resp.headers.get("Content-Type") ?? "application/octet-stream";

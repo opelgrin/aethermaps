@@ -6,35 +6,20 @@ use std::borrow::Cow;
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 
+use crate::classification::KoppenClass;
 use crate::climate::check_month;
 use crate::error::EngineError;
 use crate::grid::Grid;
 use crate::hydrology::DEFAULT_RIVER_MIN_DISCHARGE_M3PS;
 use crate::palette::{
-    biome_color, blend_rgb, discharge_color, elevation_color, koppen_color, ocean_tint,
-    precip_annual_color, precip_monthly_color, runoff_color, scale_rgb, soil_moisture_color,
-    sst_color, temperature_color, zone_color,
+    CLOSED_LAKE_RGB, LAKE_RGB, biome_color, blend_rgb, discharge_color, elevation_color,
+    koppen_color, ocean_tint, precip_annual_color, precip_monthly_color, runoff_color, scale_rgb,
+    soil_moisture_color, sst_color, temperature_color, zone_color,
 };
 use crate::world_state::LayerId;
 
-use super::sink::{OutputSink, encode_rgb_png};
-use super::{ExportRequest, ExportSource, MONTH_SLUGS, resolve_crop, resolve_render_layer};
-
-pub(super) fn write_monthly_png_sequence(
-    src: &ExportSource<'_>,
-    req: &ExportRequest,
-    sink: &mut OutputSink,
-) -> Result<(), EngineError> {
-    if src.climate.is_none() {
-        return Err(EngineError::SimulationRequired);
-    }
-    let layer = resolve_render_layer(src, req);
-    for (m, slug) in MONTH_SLUGS.iter().enumerate() {
-        let png = render_single_png(src, req, Some(m))?;
-        sink.write_entry(&format!("{}_{slug}.png", layer.as_str()), &png, true)?;
-    }
-    Ok(())
-}
+use super::sink::encode_rgb_png;
+use super::{ExportRequest, ExportSource, resolve_crop, resolve_render_layer};
 
 struct RenderLayerGrids<'a> {
     temp: Option<Cow<'a, Grid<f32>>>,
@@ -74,6 +59,15 @@ fn prepare_render_grids<'a>(
     Ok(RenderLayerGrids { temp, precip, sst })
 }
 
+/// Colour of a class, or of the sea at `elev_m` for class `0`.
+pub(super) fn class_rgb(id: u8, elev_m: f32, color: impl Fn(u8) -> [u8; 3]) -> [u8; 3] {
+    if id == 0 {
+        ocean_tint(elev_m)
+    } else {
+        color(id)
+    }
+}
+
 #[inline]
 fn sample_base_layer_rgb(
     layer: LayerId,
@@ -89,27 +83,15 @@ fn sample_base_layer_rgb(
         LayerId::Elevation => elevation_color(e),
         LayerId::Biome => {
             let id = products.map_or(0, |p| *p.classification.biome.get(x, y));
-            if id == 0 {
-                ocean_tint(e)
-            } else {
-                biome_color(id)
-            }
+            class_rgb(id, e, biome_color)
         }
         LayerId::Koppen => {
             let id = products.map_or(0, |p| *p.classification.koppen.get(x, y));
-            if id == 0 {
-                ocean_tint(e)
-            } else {
-                koppen_color(id)
-            }
+            class_rgb(id, e, koppen_color)
         }
         LayerId::Zone => {
             let id = products.map_or(0, |p| *p.classification.zone.get(x, y));
-            if id == 0 {
-                ocean_tint(e)
-            } else {
-                zone_color(id)
-            }
+            class_rgb(id, e, zone_color)
         }
         LayerId::Temperature => {
             temperature_color(grids.temp.as_ref().map_or(0.0, |g| *g.get(x, y)))
@@ -212,8 +194,8 @@ pub(super) fn render_single_png(
                     && let Some(p) = products
                 {
                     match *p.hydrology.lake_mask.get(x, y) {
-                        1 => rgb = [42, 138, 212],
-                        2 => rgb = [54, 174, 178],
+                        1 => rgb = LAKE_RGB,
+                        2 => rgb = CLOSED_LAKE_RGB,
                         _ => {}
                     }
                 }
@@ -222,7 +204,9 @@ pub(super) fn render_single_png(
                     && let Some(p) = products
                 {
                     let q = *p.hydrology.discharge_m3ps.get(x, y);
-                    if q >= DEFAULT_RIVER_MIN_DISCHARGE_M3PS {
+                    let frozen =
+                        KoppenClass::is_frozen_all_year(*p.classification.koppen.get(x, y));
+                    if q >= DEFAULT_RIVER_MIN_DISCHARGE_M3PS && !frozen {
                         let frac = ((q.ln() - min_q_ln) / q_ln_span).clamp(0.25, 1.0);
                         rgb = blend_rgb(rgb, [56, 189, 248], 0.45 + 0.5 * frac);
                     }
@@ -236,20 +220,30 @@ pub(super) fn render_single_png(
             }
         });
 
+    finish_png(raw, (crop.width, crop.height), legend_h, layer, month)
+}
+
+/// Encodes a rendered map of `w × h` pixels with `legend_h` blank rows below it, which get the
+/// legend.
+pub(super) fn finish_png(
+    raw: Vec<u8>,
+    (w, h): (usize, usize),
+    legend_h: usize,
+    layer: LayerId,
+    month: Option<usize>,
+) -> Result<Vec<u8>, EngineError> {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "rendered image dimensions fit in u32"
     )]
-    let mut img = RgbImage::from_raw(crop.width as u32, total_h as u32, raw).ok_or_else(|| {
+    let mut img = RgbImage::from_raw(w as u32, (h + legend_h) as u32, raw).ok_or_else(|| {
         EngineError::ExportFailed {
             detail: "failed to construct rendered RGB image buffer".to_string(),
         }
     })?;
-
     if legend_h > 0 {
-        draw_legend_strip(&mut img, crop.width, crop.height, legend_h, layer, month);
+        draw_legend_strip(&mut img, w, h, legend_h, layer, month);
     }
-
     encode_rgb_png(&img)
 }
 

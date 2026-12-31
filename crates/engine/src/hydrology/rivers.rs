@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::classification::KoppenClass;
 use crate::d8::{D8_OFFSETS, d8_neighbor};
-use crate::grid::to_f32;
+use crate::grid::{Grid, to_f32};
 use crate::math::cell_u32;
 
 use super::HydrologyMaps;
@@ -30,8 +31,15 @@ impl HydrologyMaps {
     /// Extracts contiguous river mainstem & tributary polylines above `min_discharge_m3ps` (`m³/s`),
     /// cleanly split at the `±180°` antimeridian with light interior smoothing so D8 rivers render
     /// smoothly on both 2D equirectangular and 3D spherical globe canvases.
+    ///
+    /// Rivers start where the land thaws: cells that `koppen` (same size as these maps) marks as
+    /// frozen all year have none, but their water still counts downstream.
     #[must_use]
-    pub fn extract_river_polylines(&self, min_discharge_m3ps: f32) -> RiverNetwork {
+    pub fn extract_river_polylines(
+        &self,
+        koppen: &Grid<u8>,
+        min_discharge_m3ps: f32,
+    ) -> RiverNetwork {
         let threshold = min_discharge_m3ps.max(1.0);
         let w = self.discharge_m3ps.width();
         let h = self.discharge_m3ps.height();
@@ -39,8 +47,14 @@ impl HydrologyMaps {
         let q_s = self.discharge_m3ps.as_slice();
         let dir_s = self.flow_dir.as_slice();
         let lake_s = self.lake_mask.as_slice();
+        let koppen_s = koppen.as_slice();
 
-        let is_river = |idx: usize| q_s[idx] >= threshold && lake_s[idx] == 0 && dir_s[idx] < 8;
+        let is_river = |idx: usize| {
+            q_s[idx] >= threshold
+                && lake_s[idx] == 0
+                && dir_s[idx] < 8
+                && !KoppenClass::is_frozen_all_year(koppen_s[idx])
+        };
 
         let downstream_of = |idx: usize| -> Option<usize> {
             let dir = usize::from(dir_s[idx]);

@@ -9,6 +9,7 @@ import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
   formatDischarge,
   formatElevation,
+  formatLatLon,
   formatPrecip,
   formatTemp,
   formatWindSpeed,
@@ -26,6 +27,8 @@ interface TelemetryFooterProps {
   showBrushBar: boolean;
   /** Whether the map shows plates being edited instead of `renderedLayer`. */
   editingPlates: boolean;
+  /** Whether the user is picking the place of a regional map, or looking at one. */
+  region: "pick" | "view" | null;
   meta: WorldMeta | null;
   runtimeMode: RuntimeMode;
 }
@@ -69,6 +72,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   renderedLayer,
   showBrushBar,
   editingPlates,
+  region,
   meta,
   runtimeMode,
 }: TelemetryFooterProps) {
@@ -86,7 +90,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
         <Compass className="h-3.5 w-3.5 text-brass" />
         {hoverSample ? (
           <span className="text-ink">
-            {hoverSample.lat.toFixed(1)}°, {hoverSample.lon.toFixed(1)}°
+            {formatLatLon(hoverSample.lat, hoverSample.lon, region === "view")}
             {hoverSample.elevationM !== null && (
               <span className="text-ink-muted">
                 {" "}
@@ -108,6 +112,12 @@ export const TelemetryFooter = memo(function TelemetryFooter({
           <span className="truncate">
             Drag pan/orbit · Click plate or boundary · A add plate · C paint continent · S split · J join · G map/globe · Esc back
           </span>
+        ) : region === "pick" ? (
+          <span className="truncate">
+            Drag a frame · Click place one · Space+drag or right-drag pan/orbit · G map/globe · Esc back
+          </span>
+        ) : region === "view" ? (
+          <span className="truncate">Drag pan · Click inspect · L layers · I inspector · 0 whole map</span>
         ) : showBrushBar ? (
           <span className="truncate">Space+drag or right-drag pan/orbit · [ ] width · V inspect · Tab zen</span>
         ) : (

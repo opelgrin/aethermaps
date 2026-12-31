@@ -1,10 +1,11 @@
 //! 2x3 visual atlas PNG composer and side-by-side diff heatmap renderer.
 
+pub(crate) mod regional;
 pub(crate) mod tectonics;
 
 use std::path::Path;
 
-use aether_engine::{D8_OFFSETS, Grid, HydrologyMaps, LakeKind};
+use aether_engine::{D8_OFFSETS, Grid, KoppenClass, LakeKind};
 use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 
@@ -130,7 +131,7 @@ fn draw_biome_panel(
         &run.hydro.lake_mask,
         &run.edit,
     );
-    draw_river_network(img, ox, oy, &run.hydro);
+    draw_river_network(img, ox, oy, run);
     draw_caption(
         img,
         ox,
@@ -437,16 +438,11 @@ pub(crate) fn render_diff_png(
     })
 }
 
-fn draw_erosion_overview_panel(
-    img: &mut RgbaImage,
-    col: u32,
-    title: &str,
-    elev: &Grid<f32>,
-    hydro: &HydrologyMaps,
-) {
+fn draw_erosion_overview_panel(img: &mut RgbaImage, col: u32, title: &str, run: &WorldRun) {
+    let (elev, hydro) = (&run.edit, &run.hydro);
     let (ox, oy) = open_panel(img, col, 0, title);
     render_elevation_map(img, ox, oy, elev);
-    draw_river_network(img, ox, oy, hydro);
+    draw_river_network(img, ox, oy, run);
     draw_caption(
         img,
         ox,
@@ -605,10 +601,8 @@ fn draw_erosion_zoom_panel(img: &mut RgbaImage, before_elev: &Grid<f32>, after_e
 pub(crate) fn render_erosion_comparison_png(
     title: &str,
     subtitle: &str,
-    before_elev: &Grid<f32>,
-    before_hydro: &HydrologyMaps,
-    after_elev: &Grid<f32>,
-    after_hydro: &HydrologyMaps,
+    before: &WorldRun,
+    after: &WorldRun,
     out_path: &Path,
 ) -> Result<()> {
     let canvas_w = MARGIN * 2 + PANEL_W * 2 + GUTTER;
@@ -622,18 +616,11 @@ pub(crate) fn render_erosion_comparison_png(
         &mut img,
         0,
         "1. BEFORE EROSION (HILLSHADE + RIVERS)",
-        before_elev,
-        before_hydro,
+        before,
     );
-    draw_erosion_overview_panel(
-        &mut img,
-        1,
-        "2. AFTER EROSION (HILLSHADE + RIVERS)",
-        after_elev,
-        after_hydro,
-    );
-    draw_erosion_delta_panel(&mut img, before_elev, after_elev);
-    draw_erosion_zoom_panel(&mut img, before_elev, after_elev);
+    draw_erosion_overview_panel(&mut img, 1, "2. AFTER EROSION (HILLSHADE + RIVERS)", after);
+    draw_erosion_delta_panel(&mut img, &before.edit, &after.edit);
+    draw_erosion_zoom_panel(&mut img, &before.edit, &after.edit);
 
     img.save(out_path)
         .with_context(|| format!("failed to write erosion comparison {}", out_path.display()))?;
@@ -981,14 +968,17 @@ fn render_shaded_biome_with_lakes(
     );
 }
 
-/// Overlays D8 rivers scaled smoothly by `log10(discharge_m3ps)` onto a panel.
-fn draw_river_network(img: &mut RgbaImage, ox: u32, oy: u32, hydrology: &HydrologyMaps) {
+/// Overlays D8 rivers scaled smoothly by `log10(discharge_m3ps)` onto a panel, except on land that
+/// stays frozen all year.
+fn draw_river_network(img: &mut RgbaImage, ox: u32, oy: u32, run: &WorldRun) {
     const MIN_DRAW_Q_M3PS: f32 = 1_200.0;
+    let hydrology = &run.hydro;
     let w = hydrology.discharge_m3ps.width();
     let h = hydrology.discharge_m3ps.height();
     let q_s = hydrology.discharge_m3ps.as_slice();
     let dir_s = hydrology.flow_dir.as_slice();
     let lake_s = hydrology.lake_mask.as_slice();
+    let koppen_s = run.edit_classes.koppen.as_slice();
 
     let sx_scale = f64::from(MAP_W) / w as f64;
     let sy_scale = f64::from(MAP_H) / h as f64;
@@ -998,7 +988,8 @@ fn draw_river_network(img: &mut RgbaImage, ox: u32, oy: u32, hydrology: &Hydrolo
         for x in 0..w {
             let idx = row_off + x;
             let q = q_s[idx];
-            if q < MIN_DRAW_Q_M3PS || lake_s[idx] != 0 {
+            let frozen = KoppenClass::is_frozen_all_year(koppen_s[idx]);
+            if q < MIN_DRAW_Q_M3PS || lake_s[idx] != 0 || frozen {
                 continue;
             }
             let dir = dir_s[idx];
@@ -1276,4 +1267,9 @@ fn blend(dst: Rgba<u8>, src: Rgba<u8>, alpha: f32) -> Rgba<u8> {
         mix(dst[2], src[2]),
         255,
     ])
+}
+
+fn save(img: &RgbaImage, out: &Path) -> Result<()> {
+    img.save(out)
+        .with_context(|| format!("failed to write {}", out.display()))
 }

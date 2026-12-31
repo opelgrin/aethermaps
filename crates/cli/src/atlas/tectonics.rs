@@ -8,13 +8,13 @@ use aether_engine::palette::{
 };
 use aether_engine::tectonics::{BoundaryKind, LayoutMaps, Province, TectonicWorld, lat_lon_deg};
 use aether_engine::{EARTH_RADIUS_M, Grid, wrap_lon_deg};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use image::{Rgba, RgbaImage};
 
 use super::{
     BG_COLOR, GUTTER, HEADER_H, MAP_H, MAP_W, MARGIN, PANEL_H, PANEL_W, TEXT_MUTED, TEXT_PRIMARY,
     blend, central_gradient, draw_caption, elevation_color, fill_rect, is_edge, opaque, open_panel,
-    overlay_coast_graticule, render_map,
+    overlay_coast_graticule, render_map, save,
 };
 use crate::font::draw_text;
 use crate::palette::apply_shade;
@@ -60,11 +60,6 @@ fn new_sheet_cols(columns: u32, rows: u32, title: &str, subtitle: &str) -> RgbaI
 
 fn new_sheet(rows: u32, title: &str, subtitle: &str) -> RgbaImage {
     new_sheet_cols(COLUMNS, rows, title, subtitle)
-}
-
-fn save(img: &RgbaImage, out: &Path) -> Result<()> {
-    img.save(out)
-        .with_context(|| format!("failed to write {}", out.display()))
 }
 
 fn grid_slot(i: usize) -> (u32, u32) {
@@ -293,14 +288,19 @@ pub(crate) fn render_relief_pole_sheet(
 }
 
 /// Elevation colors of a map cell, lit from the northwest.
-fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> {
+pub(super) fn shaded_relief(elev: &Grid<f32>, sx: usize, sy: usize) -> Rgba<u8> {
     let dy_m = elev.dy_m();
     let (right, down) = central_gradient(elev, sx, sy, elev.dx_m(sy).max(0.25 * dy_m), dy_m);
     shade(*elev.get(sx, sy), right, down)
 }
 
 /// Elevation color lit from the top left, given the slopes to the right and down.
-fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
+pub(super) fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
+    apply_shade(elevation_color(elev_m), light(elev_m, right, down))
+}
+
+/// Brightness of ground lit from the top left, given the slopes to the right and down.
+pub(super) fn light(elev_m: f32, right: f64, down: f64) -> f32 {
     /// Vertical exaggeration, as a brightness change per unit of slope.
     const EXAGGERATION: f64 = 22.0;
     let strength = if elev_m >= 0.0 {
@@ -313,7 +313,7 @@ fn shade(elev_m: f32, right: f64, down: f64) -> Rgba<u8> {
         reason = "light is within 0.55..1.32"
     )]
     let light = (1.0 + (right + down) * 0.7 * strength).clamp(0.55, 1.32) as f32;
-    apply_shade(elevation_color(elev_m), light)
+    light
 }
 
 /// Renders shaded terrain of up to a dozen worlds side by side.

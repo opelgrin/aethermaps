@@ -30,7 +30,7 @@ import { HeightmapImportPanel } from "./new-world/HeightmapImportPanel";
 import { INITIAL_PROCEDURAL_FORM, terrainForArchetype } from "./new-world/procedural";
 import { ProceduralPanel } from "./new-world/ProceduralPanel";
 import { ProceduralPreview } from "./new-world/ProceduralPreview";
-import { parseSeed, randomSeed, SEED_ERROR } from "./new-world/seed";
+import { parseSeed, randomSeed, SEED_ERROR } from "../lib/seed";
 import { TectonicPanel } from "./new-world/TectonicPanel";
 import { TectonicPreview } from "./new-world/TectonicPreview";
 import { INITIAL_TECTONIC_FORM, tectonicParamsOf } from "./new-world/tectonics";

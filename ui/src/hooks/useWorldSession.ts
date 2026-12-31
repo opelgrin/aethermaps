@@ -7,6 +7,7 @@ import type {
   DirtyPatch,
   EngineBridge,
   ErosionProgress,
+  ExportOutcome,
   ExportRequest,
   GlobalErosionConfig,
   GlobalErosionSummary,
@@ -16,6 +17,8 @@ import type {
   NewWorldSpec,
   PlanetParams,
   PlateEditRequest,
+  RegionProgressCb,
+  RegionSpec,
   RiverNetwork,
   RuntimeMode,
   SimProgress,
@@ -91,6 +94,8 @@ function isCancelledError(err: unknown): boolean {
 }
 
 /** Default river-network extraction threshold (mirrors engine `DEFAULT_RIVER_MIN_DISCHARGE_M3PS`). */
+/** Time each month stays on show while the year plays (`ms`). */
+export const MONTH_ON_SHOW_MS = 650;
 const DEFAULT_RIVER_MIN_DISCHARGE_M3PS = 600;
 
 /** Stamps that one pass through the brush queue sends to the engine, in order. */
@@ -518,7 +523,7 @@ export function useWorldSession({
             tick();
           }
         });
-      }, 650);
+      }, MONTH_ON_SHOW_MS);
     };
     tick();
 
@@ -995,7 +1000,7 @@ export function useWorldSession({
       if (!curMeta) return;
       const snap = canvasHandleRef.current?.captureCameraSnapshot();
       if (!snap) return;
-      const label = draftName.trim() || `Region ${(curMeta.bookmarks?.length ?? 0) + 1}`;
+      const label = draftName.trim() || `View ${(curMeta.bookmarks?.length ?? 0) + 1}`;
       const nextBm: ViewportBookmark = {
         id: `bm-${Date.now()}`,
         name: label,
@@ -1008,7 +1013,7 @@ export function useWorldSession({
         const updated = await bridge.setBookmarks([...(curMeta.bookmarks ?? []), nextBm]);
         setMeta(updated);
         setProjectDirty(true);
-        onShowToast(`Saved bookmark "${label}"`);
+        onShowToast(`Saved view "${label}"`);
       } catch (err) {
         reportError(err);
       }
@@ -1115,16 +1120,123 @@ export function useWorldSession({
     [applyMeta, bridge, clearSimulatedViews, flushPendingParams, onShowToast, reloadElevation, reportError],
   );
 
-  const handleRunExport = useCallback(
-    async (req: ExportRequest) => {
-      await flushPendingParams();
-      const outcome = await bridge.exportInteractive(req);
+  /** Applies a change to the saved regions; resolves with whether the world now has it. */
+  const changeRegions = useCallback(
+    async (change: () => Promise<WorldMeta>, { opensOnly = false } = {}): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      setErrorMessage(null);
+      try {
+        const newMeta = await change();
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        if (!opensOnly) setProjectDirty(true);
+        return true;
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+        return false;
+      }
+    },
+    [applyMeta, reportError],
+  );
+
+  /** Whether the user cancelled the region build that is under way. */
+  const regionCancelledRef = useRef(false);
+
+  /** Stops the region build that is under way, whether or not the engine has begun it. */
+  const handleCancelRegion = useCallback(async (): Promise<void> => {
+    regionCancelledRef.current = true;
+    try {
+      await bridge.cancelCreateRegion();
+    } catch (err) {
+      reportError(err);
+    }
+  }, [bridge, reportError]);
+
+  /** Runs a cancellable build of a region from the world as the user sees it. */
+  const buildRegion = useCallback(
+    async (
+      build: (onProgress: RegionProgressCb) => Promise<WorldMeta>,
+      onProgress: RegionProgressCb,
+    ): Promise<boolean> => {
+      const session = worldSessionRef.current;
+      regionCancelledRef.current = false;
+      setErrorMessage(null);
+      try {
+        await flushPendingParams();
+        if (!(await settleTerrain()) || regionCancelledRef.current) return false;
+        const newMeta = await build((progress) => {
+          // A cancellation sent along with the build can reach the engine first, which has nothing
+          // to stop by then. Progress shows that the build has begun, so ask again.
+          if (regionCancelledRef.current) void handleCancelRegion();
+          if (session === worldSessionRef.current) onProgress(progress);
+        });
+        if (session !== worldSessionRef.current) return false;
+        applyMeta(newMeta);
+        setProjectDirty(true);
+        return true;
+      } catch (err) {
+        if (!isCancelledError(err) && session === worldSessionRef.current) {
+          reportError(err);
+        }
+        return false;
+      }
+    },
+    [applyMeta, flushPendingParams, handleCancelRegion, reportError, settleTerrain],
+  );
+
+  /** Makes a regional map of the open world; resolves with whether the world now holds it. */
+  const handleCreateRegion = useCallback(
+    (spec: RegionSpec, onProgress: RegionProgressCb) =>
+      buildRegion((forward) => bridge.createRegion(spec, forward), onProgress),
+    [bridge, buildRegion],
+  );
+
+  /** Rebuilds a saved region from the current simulation, keeping its ID and name. */
+  const handleUpdateRegion = useCallback(
+    (id: string, onProgress: RegionProgressCb) =>
+      buildRegion((forward) => bridge.updateRegion(id, forward), onProgress),
+    [bridge, buildRegion],
+  );
+
+  /** Reopens a saved region by recalculating its rivers, climate, and biomes. */
+  const handleOpenRegion = useCallback(
+    (id: string) => changeRegions(() => bridge.openRegion(id), { opensOnly: true }),
+    [bridge, changeRegions],
+  );
+
+  /** Renames a saved region. */
+  const handleRenameRegion = useCallback(
+    (id: string, name: string) => changeRegions(() => bridge.renameRegion(id, name)),
+    [bridge, changeRegions],
+  );
+
+  /** Deletes a saved region, closing it if it is open. */
+  const handleDeleteRegion = useCallback(
+    (id: string) => changeRegions(() => bridge.deleteRegion(id)),
+    [bridge, changeRegions],
+  );
+
+  const announceExport = useCallback(
+    (outcome: ExportOutcome | null) => {
       if (outcome) {
         onShowToast(`Exported ${outcome.label} (${(outcome.bytes / 1024).toFixed(1)} KB)`);
       }
       return outcome;
     },
-    [bridge, flushPendingParams, onShowToast],
+    [onShowToast],
+  );
+
+  const handleRunRegionExport = useCallback(
+    async (req: ExportRequest) => announceExport(await bridge.exportRegionInteractive(req)),
+    [announceExport, bridge],
+  );
+
+  const handleRunExport = useCallback(
+    async (req: ExportRequest) => {
+      await flushPendingParams();
+      return announceExport(await bridge.exportInteractive(req));
+    },
+    [announceExport, bridge, flushPendingParams],
   );
 
   const toggleOverlay = useCallback((key: keyof OverlayOptions) => {
@@ -1201,7 +1313,14 @@ export function useWorldSession({
     handleCreateWorld,
     handleCancelCreateWorld,
     handleRebuildPlates,
+    handleCreateRegion,
+    handleCancelRegion,
+    handleOpenRegion,
+    handleUpdateRegion,
+    handleRenameRegion,
+    handleDeleteRegion,
     settleTerrain,
+    reportError,
     handleImportHeightmap,
     handleSaveProject,
     handleOpenProject,
@@ -1213,6 +1332,7 @@ export function useWorldSession({
     handleSaveCurrentBookmark,
     handleDeleteBookmark,
     handleRunExport,
+    handleRunRegionExport,
     toggleOverlay,
     updateParam,
     updateSimGrid,

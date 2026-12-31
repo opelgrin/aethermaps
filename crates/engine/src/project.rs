@@ -7,10 +7,14 @@
 //!   heightfield (`m`, `y = 0` North `+90°`, `x = 0` West `-180°`).
 //! - `plates.json`, only for worlds with plates: their [`PlateLayout`] and whether the terrain
 //!   was changed since it was built from them. Versions that do not know this entry skip it.
+//! - `regions/index.json` and
+//!   `regions/<id>/{snapshot.json,snapshot.bin.zst,rivers.bin.zst,elevation.f32.zst,cover.u8.zst}`,
+//!   only for worlds with saved regional maps. Versions that do not know these entries skip them.
 //!
 //! Climate and hydrology outputs are intentionally excluded so project files stay compact
 //! (`~0.5–4 MB`) and deterministically recompute on load.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::Path;
@@ -24,9 +28,11 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::climate::SimConfig;
 use crate::elevation::WorldElevation;
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{Grid, extend_f32_slice_le_bytes};
 use crate::params::PlanetParams;
+use crate::regional::{RegionSnapshot, RegionTerrain, SnapshotHeader};
 use crate::tectonics::{PlateLayout, WorldPlates};
+use crate::world_state::{RegionMeta, SavedRegion};
 
 /// Current `.aether` project manifest schema version.
 pub const AETHER_PROJECT_SCHEMA_VERSION: u32 = 1;
@@ -34,9 +40,13 @@ pub const AETHER_PROJECT_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_ENTRY: &str = "manifest.json";
 const ELEVATION_ENTRY: &str = "elevation.f32.zst";
 const PLATES_ENTRY: &str = "plates.json";
+const REGIONS_INDEX_ENTRY: &str = "regions/index.json";
 const ZSTD_LEVEL: i32 = 3;
 /// Maximum allowed decompressed size of each JSON entry (`4 MiB`) to prevent ZIP bombs.
 const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Most memory (`16 MiB`) set aside for an entry before any of it is read. A damaged file may claim
+/// a far larger size than it holds.
+const MAX_RESERVED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum supported edit-grid width in `.aether` archives (`8192×4096`).
 const MAX_PROJECT_EDIT_WIDTH: usize = 8_192;
 /// Maximum supported edit-grid height in `.aether` archives.
@@ -284,6 +294,8 @@ pub struct ProjectArchive {
     pub elevation: WorldElevation,
     /// Plates the terrain was built from, if any.
     pub plates: Option<WorldPlates>,
+    /// Saved regional maps with their snapshots and working-grid terrain.
+    pub regions: Vec<SavedRegion>,
 }
 
 /// Contents of `plates.json`; `L` is an owned or borrowed [`PlateLayout`].
@@ -293,13 +305,14 @@ struct PlatesEntry<L> {
     sculpted: bool,
 }
 
-/// Streams `manifest` and `elevation` into any `Write + Seek` ZIP target without buffering
-/// duplicate full-grid copies in RAM.
+/// Streams `manifest`, `elevation`, optional `plates`, and optional `regions` into any
+/// `Write + Seek` ZIP target without buffering duplicate full-grid copies in RAM.
 fn write_project_archive_to<W: Write + Seek>(
     target: W,
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
     plates: Option<&WorldPlates>,
+    regions: &[SavedRegion],
 ) -> Result<W, EngineError> {
     manifest.params.validate()?;
     SimConfig::new(manifest.sim_width, manifest.sim_height).validate()?;
@@ -328,36 +341,9 @@ fn write_project_archive_to<W: Write + Seek>(
         write_json_entry(&mut writer, PLATES_ENTRY, &entry)?;
     }
 
-    // Stream zstd-compressed little-endian f32 elevation chunks directly into the Stored ZIP entry.
-    let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    writer
-        .start_file(ELEVATION_ENTRY, bin_opts)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("zip start elevation failed: {err}"),
-        })?;
-    {
-        let mut encoder = zstd::stream::Encoder::new(&mut writer, ZSTD_LEVEL).map_err(|err| {
-            EngineError::InvalidProject {
-                detail: format!("failed to initialize zstd encoder: {err}"),
-            }
-        })?;
-        let mut chunk_buf = Vec::with_capacity(64 * 1024);
-        for slice in grid.as_slice().chunks(16 * 1024) {
-            chunk_buf.clear();
-            for &v in slice {
-                chunk_buf.extend_from_slice(&v.to_le_bytes());
-            }
-            encoder
-                .write_all(&chunk_buf)
-                .map_err(|err| EngineError::InvalidProject {
-                    detail: format!("zstd write elevation failed: {err}"),
-                })?;
-        }
-        encoder
-            .finish()
-            .map_err(|err| EngineError::InvalidProject {
-                detail: format!("zstd finish elevation failed: {err}"),
-            })?;
+    write_zstd_f32_entry(&mut writer, ELEVATION_ENTRY, grid.as_slice())?;
+    if !regions.is_empty() {
+        write_regions(&mut writer, regions)?;
     }
 
     writer.finish().map_err(|err| EngineError::InvalidProject {
@@ -387,15 +373,123 @@ fn read_project_archive_from<R: Read + Seek>(source: R) -> Result<ProjectArchive
             height: manifest.edit_height,
         })?;
 
-    let data = read_zstd_elevation_payload(&mut archive, expected_cells, expected_bytes)?;
+    let data = read_zstd_f32_entry(
+        &mut archive,
+        ELEVATION_ENTRY,
+        expected_cells,
+        expected_bytes,
+    )?;
     let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
     let elevation = WorldElevation::new(grid)?;
     let plates = read_plates(&mut archive)?;
+    let regions = read_regions(&mut archive)?;
     Ok(ProjectArchive {
         manifest,
         elevation,
         plates,
+        regions,
     })
+}
+
+fn validate_region_id(id: &str) -> Result<(), EngineError> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(EngineError::InvalidProject {
+            detail: format!("invalid saved region id `{id}`"),
+        });
+    }
+    Ok(())
+}
+
+fn write_regions<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    regions: &[SavedRegion],
+) -> Result<(), EngineError> {
+    let mut seen = HashSet::with_capacity(regions.len());
+    let mut metas = Vec::with_capacity(regions.len());
+    for region in regions {
+        validate_region_id(region.id())?;
+        if !seen.insert(region.id()) {
+            return Err(EngineError::InvalidProject {
+                detail: format!("duplicate saved region id `{}`", region.id()),
+            });
+        }
+        metas.push(region.meta());
+    }
+    write_json_entry(writer, REGIONS_INDEX_ENTRY, &metas)?;
+    for region in regions {
+        let prefix = format!("regions/{}", region.id());
+        let rivers = region.snapshot().encode_rivers();
+        let header = region.snapshot().encode_header(rivers.len());
+        write_json_entry(writer, &format!("{prefix}/snapshot.json"), &header)?;
+        let rasters = region.snapshot().encode_rasters();
+        write_zstd_bytes_entry(writer, &format!("{prefix}/snapshot.bin.zst"), &rasters)?;
+        write_zstd_bytes_entry(writer, &format!("{prefix}/rivers.bin.zst"), &rivers)?;
+        write_zstd_f32_entry(
+            writer,
+            &format!("{prefix}/elevation.f32.zst"),
+            &region.terrain().elevation_m,
+        )?;
+        write_zstd_bytes_entry(
+            writer,
+            &format!("{prefix}/cover.u8.zst"),
+            &region.terrain().cover,
+        )?;
+    }
+    Ok(())
+}
+
+fn read_regions<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<Vec<SavedRegion>, EngineError> {
+    if archive.index_for_name(REGIONS_INDEX_ENTRY).is_none() {
+        return Ok(Vec::new());
+    }
+    let metas: Vec<RegionMeta> = read_json_entry(archive, REGIONS_INDEX_ENTRY)?;
+    let mut seen = HashSet::with_capacity(metas.len());
+    let mut regions = Vec::with_capacity(metas.len());
+    for meta in metas {
+        validate_region_id(&meta.id)?;
+        if !seen.insert(meta.id.clone()) {
+            return Err(EngineError::InvalidProject {
+                detail: format!("duplicate saved region id `{}`", meta.id),
+            });
+        }
+        let prefix = format!("regions/{}", meta.id);
+        let header: SnapshotHeader = read_json_entry(archive, &format!("{prefix}/snapshot.json"))?;
+        header.check_world((MAX_PROJECT_EDIT_WIDTH, MAX_PROJECT_EDIT_HEIGHT))?;
+        let raster_bytes = header.expected_raster_bytes()?;
+        let work_cells = header.expected_working_cells()?;
+        let work_elev_bytes =
+            work_cells
+                .checked_mul(4)
+                .ok_or_else(|| EngineError::InvalidProject {
+                    detail: format!("region `{}` elevation size overflow", meta.id),
+                })?;
+        let rasters =
+            read_zstd_bytes_entry(archive, &format!("{prefix}/snapshot.bin.zst"), raster_bytes)?;
+        let rivers = header
+            .expected_river_bytes()?
+            .map(|bytes| read_zstd_bytes_entry(archive, &format!("{prefix}/rivers.bin.zst"), bytes))
+            .transpose()?;
+        let snapshot = RegionSnapshot::from_archive(header, &rasters, rivers.as_deref())?;
+        let elevation_m = read_zstd_f32_entry(
+            archive,
+            &format!("{prefix}/elevation.f32.zst"),
+            work_cells,
+            work_elev_bytes,
+        )?;
+        let cover = read_zstd_bytes_entry(archive, &format!("{prefix}/cover.u8.zst"), work_cells)?;
+        regions.push(SavedRegion::from_archive(
+            meta,
+            snapshot,
+            RegionTerrain { elevation_m, cover },
+        )?);
+    }
+    Ok(regions)
 }
 
 /// Reads the plates of a world built from them; `None` for other worlds and older files.
@@ -490,20 +584,112 @@ fn read_and_validate_manifest<R: Read + Seek>(
     Ok(manifest)
 }
 
-fn read_zstd_elevation_payload<R: Read + Seek>(
+/// Adds a zstd-compressed entry whose content `write` streams.
+fn write_zstd_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<(), EngineError> {
+    let bin_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer
+        .start_file(name, bin_opts)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("zip start `{name}` failed: {err}"),
+        })?;
+    let mut encoder = zstd::stream::Encoder::new(writer, ZSTD_LEVEL).map_err(|err| {
+        EngineError::InvalidProject {
+            detail: format!("failed to initialize zstd encoder for `{name}`: {err}"),
+        }
+    })?;
+    write(&mut encoder).map_err(|err| EngineError::InvalidProject {
+        detail: format!("zstd write `{name}` failed: {err}"),
+    })?;
+    encoder
+        .finish()
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("zstd finish `{name}` failed: {err}"),
+        })?;
+    Ok(())
+}
+
+fn write_zstd_bytes_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), EngineError> {
+    write_zstd_entry(writer, name, |out| out.write_all(bytes))
+}
+
+fn write_zstd_f32_entry<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    name: &str,
+    values: &[f32],
+) -> Result<(), EngineError> {
+    write_zstd_entry(writer, name, |out| {
+        let mut chunk_buf = Vec::with_capacity(64 * 1024);
+        for chunk in values.chunks(16 * 1024) {
+            chunk_buf.clear();
+            extend_f32_slice_le_bytes(&mut chunk_buf, chunk);
+            out.write_all(&chunk_buf)?;
+        }
+        Ok(())
+    })
+}
+
+/// Decompresses an entry up to one byte past its expected size, which is enough to tell that it is
+/// too long without reading a ZIP bomb.
+fn open_zstd_entry<'a, R: Read + Seek>(
+    archive: &'a mut ZipArchive<R>,
+    name: &str,
+    expected_bytes: usize,
+) -> Result<impl Read + 'a, EngineError> {
+    let entry = archive
+        .by_name(name)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("missing `{name}` in .aether archive: {err}"),
+        })?;
+    let decoder = zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
+        detail: format!("failed to open zstd stream for `{name}`: {err}"),
+    })?;
+    Ok(decoder.take(expected_bytes as u64 + 1))
+}
+
+fn oversized_entry(name: &str, expected_bytes: usize) -> EngineError {
+    EngineError::InvalidProject {
+        detail: format!("`{name}` decompressed payload exceeds expected {expected_bytes} bytes"),
+    }
+}
+
+fn read_zstd_bytes_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
+    name: &str,
+    expected_bytes: usize,
+) -> Result<Vec<u8>, EngineError> {
+    let mut out = Vec::with_capacity(expected_bytes.min(MAX_RESERVED_BYTES));
+    open_zstd_entry(archive, name, expected_bytes)?
+        .read_to_end(&mut out)
+        .map_err(|err| EngineError::InvalidProject {
+            detail: format!("failed to decompress `{name}`: {err}"),
+        })?;
+    if out.len() > expected_bytes {
+        return Err(oversized_entry(name, expected_bytes));
+    }
+    if out.len() != expected_bytes {
+        return Err(EngineError::BufferLengthMismatch {
+            expected: expected_bytes,
+            actual: out.len(),
+        });
+    }
+    Ok(out)
+}
+
+fn read_zstd_f32_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
     expected_cells: usize,
     expected_bytes: usize,
 ) -> Result<Vec<f32>, EngineError> {
-    let entry = archive
-        .by_name(ELEVATION_ENTRY)
-        .map_err(|err| EngineError::InvalidProject {
-            detail: format!("missing `{ELEVATION_ENTRY}` in .aether archive: {err}"),
-        })?;
-    let decoder = zstd::stream::Decoder::new(entry).map_err(|err| EngineError::InvalidProject {
-        detail: format!("failed to open zstd stream for `{ELEVATION_ENTRY}`: {err}"),
-    })?;
-    let mut limited = decoder.take(expected_bytes as u64 + 1);
+    let mut limited = open_zstd_entry(archive, name, expected_bytes)?;
     let mut data = Vec::with_capacity(expected_cells);
     let mut buf = vec![0_u8; 64 * 1024];
     let mut leftover = [0_u8; 4];
@@ -514,18 +700,14 @@ fn read_zstd_elevation_payload<R: Read + Seek>(
         let n = limited
             .read(&mut buf)
             .map_err(|err| EngineError::InvalidProject {
-                detail: format!("failed to decompress `{ELEVATION_ENTRY}`: {err}"),
+                detail: format!("failed to decompress `{name}`: {err}"),
             })?;
         if n == 0 {
             break;
         }
         total_read += n;
         if total_read > expected_bytes {
-            return Err(EngineError::InvalidProject {
-                detail: format!(
-                    "`{ELEVATION_ENTRY}` decompressed payload exceeds expected {expected_bytes} bytes"
-                ),
-            });
+            return Err(oversized_entry(name, expected_bytes));
         }
 
         let mut slice = &buf[..n];
@@ -565,8 +747,15 @@ pub fn encode_project_archive(
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
     plates: Option<&WorldPlates>,
+    regions: &[SavedRegion],
 ) -> Result<Vec<u8>, EngineError> {
-    let cursor = write_project_archive_to(Cursor::new(Vec::new()), manifest, elevation, plates)?;
+    let cursor = write_project_archive_to(
+        Cursor::new(Vec::new()),
+        manifest,
+        elevation,
+        plates,
+        regions,
+    )?;
     Ok(cursor.into_inner())
 }
 
@@ -581,6 +770,7 @@ pub fn save_project_file(
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
     plates: Option<&WorldPlates>,
+    regions: &[SavedRegion],
 ) -> Result<usize, EngineError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -592,7 +782,8 @@ pub fn save_project_file(
     let file = File::create(path).map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to create `{}`: {err}", path.display()),
     })?;
-    let mut writer = write_project_archive_to(BufWriter::new(file), manifest, elevation, plates)?;
+    let mut writer =
+        write_project_archive_to(BufWriter::new(file), manifest, elevation, plates, regions)?;
     writer.flush().map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to flush `{}`: {err}", path.display()),
     })?;
@@ -649,9 +840,12 @@ mod tests {
             }],
         };
 
-        let bytes = encode_project_archive(&manifest, &elev, None).expect("encode .aether");
+        let bytes = encode_project_archive(&manifest, &elev, None, &[]).expect("encode .aether");
         // Zstd should compress smoothly varying f32 terrain noticeably smaller than raw 32 KB.
         assert!(bytes.len() < 128 * 64 * 4);
+
+        let zip = ZipArchive::new(Cursor::new(&bytes)).expect("zip");
+        assert!(zip.index_for_name(REGIONS_INDEX_ENTRY).is_none());
 
         let decoded = decode_project_archive(&bytes).expect("decode .aether");
         assert_eq!(decoded.manifest, manifest);
@@ -660,6 +854,7 @@ mod tests {
             elev.sculpted_grid().as_slice()
         );
         assert_eq!(decoded.plates, None, "this world has no plates");
+        assert_eq!(decoded.regions, []);
     }
 
     fn small_world() -> (ProjectManifest, WorldElevation) {
@@ -680,7 +875,7 @@ mod tests {
                 layout: Arc::new(layout.clone()),
                 sculpted,
             };
-            let bytes = encode_project_archive(&manifest, &elevation, Some(&plates));
+            let bytes = encode_project_archive(&manifest, &elevation, Some(&plates), &[]);
             let decoded = decode_project_archive(&bytes.expect("encode")).expect("decode");
             assert_eq!(decoded.plates, Some(plates));
         }
@@ -692,7 +887,8 @@ mod tests {
         let mut layout = PlateLayout::generate(&TectonicParams::default()).expect("layout");
         layout.fragments[0].plate = Some(99);
         let plates = WorldPlates::fresh(layout);
-        let bytes = encode_project_archive(&manifest, &elevation, Some(&plates)).expect("encode");
+        let bytes =
+            encode_project_archive(&manifest, &elevation, Some(&plates), &[]).expect("encode");
         let err = decode_project_archive(&bytes).expect_err("must reject the layout");
         assert!(matches!(err, EngineError::InvalidProject { .. }), "{err}");
     }
@@ -740,5 +936,207 @@ mod tests {
             lon_max_deg: 20.0,
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn saved_regions_round_trip_and_preserve_ids_and_reopen_exactness() {
+        crate::regional::with_test_working_cells(25_000, || {
+            use crate::regional::{RegionDetail, RegionFrame, RegionSettings, reopen_region};
+            use crate::world_state::RegionSpec;
+
+            let world =
+                crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
+                    .expect("world");
+            let session = crate::WorldSession::new(world);
+            let simulate = || {
+                session
+                    .run_simulation(
+                        PlanetParams::default(),
+                        Some(SimConfig::new(36, 18)),
+                        |_| {},
+                    )
+                    .expect("sim")
+            };
+            simulate();
+
+            let spec = |name: &str, lon: f64| RegionSpec {
+                name: name.to_string(),
+                frame: RegionFrame {
+                    center_lat_deg: 10.0,
+                    center_lon_deg: lon,
+                    width_km: 1_600.0,
+                    height_km: 1_200.0,
+                },
+                detail: RegionDetail::Draft,
+                settings: RegionSettings::default(),
+            };
+            let meta1 = session
+                .create_region(spec("West", 20.0), |_| {})
+                .expect("r1");
+            let id1 = meta1.region.as_ref().expect("open").id.clone();
+            let meta2 = session
+                .create_region(spec("East", 140.0), |_| {})
+                .expect("r2");
+            let id2 = meta2.region.as_ref().expect("open").id.clone();
+
+            // Delete the first region so the saved file only contains region-2; next ID must skip it.
+            session.delete_region(&id1).expect("delete r1");
+            let before_region = session
+                .with_world(|w| {
+                    let saved = w.saved_regions().first().expect("saved r2");
+                    reopen_region(saved.snapshot(), saved.terrain())
+                })
+                .expect("reopen before");
+            let archive_bytes = session
+                .with_world(|w| w.save_project_bytes())
+                .expect("save bytes");
+
+            let loaded = crate::WorldSession::new(
+                crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(1))
+                    .expect("fresh"),
+            );
+            let loaded_meta = loaded
+                .replace_world(|w| w.load_project_bytes(&archive_bytes))
+                .expect("load bytes");
+            assert!(loaded_meta.region.is_none());
+            assert_eq!(loaded_meta.regions.len(), 1);
+            assert_eq!(loaded_meta.regions[0].id, id2);
+            assert_eq!(loaded_meta.regions[0].spec.name, "East");
+
+            let after_region = loaded
+                .with_world(|w| {
+                    let saved = w.saved_regions().first().expect("loaded r2");
+                    assert_eq!(
+                        saved.snapshot().as_ref(),
+                        session
+                            .with_world(|orig| Ok(Arc::clone(orig.saved_regions()[0].snapshot())))
+                            .expect("orig snap")
+                            .as_ref()
+                    );
+                    assert_eq!(
+                        saved.terrain().as_ref(),
+                        session
+                            .with_world(|orig| Ok(Arc::clone(orig.saved_regions()[0].terrain())))
+                            .expect("orig terrain")
+                            .as_ref()
+                    );
+                    reopen_region(saved.snapshot(), saved.terrain())
+                })
+                .expect("reopen after");
+            assert_eq!(after_region, before_region);
+
+            // Re-simulating the identical loaded world keeps the saved region up to date.
+            loaded
+                .run_simulation(
+                    PlanetParams::default(),
+                    Some(SimConfig::new(36, 18)),
+                    |_| {},
+                )
+                .expect("resim");
+            let after_sim = loaded.with_world(|w| Ok(w.meta())).expect("meta");
+            assert!(!after_sim.regions[0].outdated);
+
+            // Creating a new region after reload must not reuse an existing ID.
+            let created = loaded
+                .create_region(spec("Third", -20.0), |_| {})
+                .expect("r3");
+            assert_ne!(created.region.expect("open r3").id, id2);
+
+            // Opening the loaded region works end-to-end.
+            let opened = loaded.open_region(&id2).expect("open loaded r2");
+            assert_eq!(opened.region.expect("active").id, id2);
+        });
+    }
+
+    /// Project with one region whose `snapshot.json` went through `change`.
+    fn project_with_changed_snapshot(change: impl Fn(&mut serde_json::Value)) -> Vec<u8> {
+        static BASE_ARCHIVE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let bytes = BASE_ARCHIVE.get_or_init(|| {
+            crate::regional::with_test_working_cells(25_000, || {
+                use crate::regional::{RegionDetail, RegionFrame, RegionSettings};
+                use crate::world_state::RegionSpec;
+
+                let world = crate::WorldState::new_synthetic(
+                    SyntheticWorldKind::Cordillera,
+                    32,
+                    16,
+                    Some(7),
+                )
+                .expect("world");
+                let session = crate::WorldSession::new(world);
+                let sim_config = Some(SimConfig::new(36, 18));
+                session
+                    .run_simulation(PlanetParams::default(), sim_config, |_| {})
+                    .expect("sim");
+                let spec = RegionSpec {
+                    name: "West".to_string(),
+                    frame: RegionFrame {
+                        center_lat_deg: 10.0,
+                        center_lon_deg: 20.0,
+                        width_km: 1_600.0,
+                        height_km: 1_200.0,
+                    },
+                    detail: RegionDetail::Draft,
+                    settings: RegionSettings::default(),
+                };
+                session.create_region(spec, |_| {}).expect("region");
+                session
+                    .with_world(|w| w.save_project_bytes())
+                    .expect("save")
+            })
+        });
+
+        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).expect("zip");
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).expect("entry");
+            let name = entry.name().to_string();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).expect("read");
+            if name.ends_with("/snapshot.json") {
+                let mut header = serde_json::from_slice(&content).expect("header");
+                change(&mut header);
+                content = serde_json::to_vec(&header).expect("json");
+            }
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file(name, options).expect("start");
+            writer.write_all(&content).expect("write");
+        }
+        writer.finish().expect("finish").into_inner()
+    }
+
+    #[test]
+    fn region_sizes_beyond_the_limits_are_reported() {
+        let unchanged = decode_project_archive(&project_with_changed_snapshot(|_| {}));
+        assert_eq!(unchanged.expect("project").regions.len(), 1);
+
+        // Far more than any memory holds, but not enough to overflow.
+        let huge = project_with_changed_snapshot(|header| {
+            for side in ["w", "h", "world_w", "world_h"] {
+                header["layout"][side] = 200_000_000_u64.into();
+            }
+        });
+        let err = decode_project_archive(&huge).expect_err("must reject the sizes");
+        assert!(matches!(err, EngineError::InvalidProject { .. }), "{err}");
+
+        // Within the limits of the world, but more than the file holds.
+        let short = project_with_changed_snapshot(|header| {
+            header["river_bytes"] = (32 * 16 * 80).into();
+        });
+        let err = decode_project_archive(&short).expect_err("must notice missing rivers");
+        assert!(
+            matches!(err, EngineError::BufferLengthMismatch { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn region_id_rejects_path_traversal() {
+        assert!(validate_region_id("region-1").is_ok());
+        assert!(validate_region_id("abc_123").is_ok());
+        assert!(validate_region_id("").is_err());
+        assert!(validate_region_id("../escape").is_err());
+        assert!(validate_region_id("a/b").is_err());
     }
 }

@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use crate::grid::to_f32;
 
 use super::config::MAX_THERMAL_RATE;
-use super::drainage::SphericalD8Geometry;
+use super::drainage::D8Geometry;
 
 /// How ground that stands too steeply moves downhill.
 #[derive(Debug, Clone, Copy)]
@@ -34,7 +34,7 @@ impl Talus {
     /// so material spreads equally far on every grid. Fine grids split it into several passes to
     /// keep each one within [`MAX_THERMAL_RATE`].
     pub(super) fn creep(
-        geom: &SphericalD8Geometry,
+        geom: &D8Geometry,
         slope: f64,
         creep_diffusivity_m2: f64,
         protect_ocean: bool,
@@ -58,7 +58,7 @@ impl Talus {
         &self,
         elevation_m: &mut [f64],
         sea_level_m: f64,
-        geom: &SphericalD8Geometry,
+        geom: &D8Geometry,
         scratch: &mut TalusScratch,
     ) {
         let n = elevation_m.len();
@@ -88,7 +88,7 @@ impl Talus {
     /// moves excess volume `ΔV = (rate / 8) * excess_m * min(A_a, A_b)` from the higher cell to the
     /// lower cell. Because every directed edge is symmetric, total spherical volume `Σ h_i A_i` is
     /// conserved exactly (up to floating-point rounding) while running lock-free in parallel.
-    fn pass(&self, src: &[f32], dst: &mut [f32], geom: &SphericalD8Geometry) {
+    fn pass(&self, src: &[f32], dst: &mut [f32], geom: &D8Geometry) {
         let coeff = self.rate / 8.0;
         dst.par_iter_mut().enumerate().for_each(|(idx, dst_cell)| {
             let h_i = src[idx];

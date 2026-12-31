@@ -61,8 +61,8 @@ export function buildRiverRibbonGeometry(network: RiverNetwork): Float32Array {
       const tA = clamp01((Math.log10(Math.max(a[2], 1)) - logMin) / logSpan);
       const tB = clamp01((Math.log10(Math.max(b[2], 1)) - logMin) / logSpan);
 
-      const hwA = 0.08 + 0.34 * tA;
-      const hwB = 0.08 + 0.34 * tB;
+      const hwA = 0.07 + 0.17 * tA;
+      const hwB = 0.07 + 0.17 * tB;
 
       const colA = riverColor(tA);
       const colB = riverColor(tB);

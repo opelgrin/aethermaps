@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use crate::grid::to_f32;
 
 use super::config::NO_RECEIVER;
-use super::drainage::{DrainageNetwork, SphericalD8Geometry};
+use super::drainage::{D8Geometry, DrainageNetwork};
 
 /// Square averaging window centred on each raster cell, with reusable raster scratch buffers.
 pub(super) struct FlowWindow {
@@ -27,7 +27,7 @@ pub(super) struct FlowWindow {
 }
 
 impl FlowWindow {
-    pub(super) fn new(geom: &SphericalD8Geometry, min_width_m: f64) -> Self {
+    pub(super) fn new(geom: &D8Geometry, min_width_m: f64) -> Self {
         let dy_m = geom.dy_m();
         let width_m = geom
             .row_d8_dist
@@ -65,7 +65,7 @@ impl FlowWindow {
     /// on it, written directly into `out`.
     pub(super) fn gather_into(
         &mut self,
-        geom: &SphericalD8Geometry,
+        geom: &D8Geometry,
         is_land: impl Fn(usize) -> bool + Sync,
         flow: &DrainageNetwork,
         out: &mut Vec<f32>,
@@ -119,9 +119,10 @@ impl FlowWindow {
 }
 
 /// Sums `value(idx)` over the window around every raster cell into `out`, counting partly covered
-/// cells by their covered fraction. Wraps in longitude and stops at the poles.
+/// cells by their covered fraction. Wraps in longitude around the globe and stops at open edges and
+/// the poles.
 fn sum_window(
-    geom: &SphericalD8Geometry,
+    geom: &D8Geometry,
     row_coverage: &[(isize, f32)],
     row_half_cells: &[f64],
     zonal_sums: &mut [f32],
@@ -142,10 +143,14 @@ fn sum_window(
                 let half = row_half_cells[y];
                 for (x, sum) in row.iter_mut().enumerate() {
                     let center = x as f64 + 0.5;
-                    *sum = to_f32(
-                        wrapped_prefix(prefix, center + half)
-                            - wrapped_prefix(prefix, center - half),
-                    );
+                    let (west, east) = (center - half, center + half);
+                    *sum = to_f32(if geom.wraps {
+                        wrapped_prefix(prefix, east) - wrapped_prefix(prefix, west)
+                    } else {
+                        let edge = w as f64;
+                        wrapped_prefix(prefix, east.min(edge))
+                            - wrapped_prefix(prefix, west.max(0.0))
+                    });
                 }
             },
         );

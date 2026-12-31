@@ -90,6 +90,22 @@ export function parseElevationInput(
   return anchor ?? elevationFromDisplay(value, system);
 }
 
+/** Coordinates of a cell. Those of regional maps are as small as a thousandth of a degree. */
+export function formatLatLon(latDeg: number, lonDeg: number, regional: boolean): string {
+  const decimals = regional ? 3 : 1;
+  return `${latDeg.toFixed(decimals)}°, ${lonDeg.toFixed(decimals)}°`;
+}
+
+/** Converts a distance to the active display unit (unrounded). */
+export function distanceToDisplay(km: number, system: UnitSystem): number {
+  return system === "imperial" ? kmToMi(km) : km;
+}
+
+/** Converts a distance entered in the active display unit back to kilometres. */
+export function distanceFromDisplay(value: number, system: UnitSystem): number {
+  return system === "imperial" ? value / MI_PER_KM : value;
+}
+
 export function tempToDisplay(tempC: number, system: UnitSystem): number {
   return system === "imperial" ? cToF(tempC) : tempC;
 }
@@ -110,7 +126,7 @@ export function precipUnit(system: UnitSystem): "mm" | "in" {
   return system === "imperial" ? "in" : "mm";
 }
 
-function distanceUnit(system: UnitSystem): "km" | "mi" {
+export function distanceUnit(system: UnitSystem): "km" | "mi" {
   return system === "imperial" ? "mi" : "km";
 }
 
@@ -214,8 +230,38 @@ export function formatPrecip(
 }
 
 export function formatDistanceKm(km: number, system: UnitSystem): string {
-  const val = system === "imperial" ? kmToMi(km) : km;
-  return `${Math.round(val)}${distanceUnit(system)}`;
+  return `${Math.round(distanceToDisplay(km, system))}${distanceUnit(system)}`;
+}
+
+/** Width and height of a map: `820 × 610 km`. */
+export function formatFrameSize(widthKm: number, heightKm: number, system: UnitSystem): string {
+  const [width, height] = [widthKm, heightKm].map((km) =>
+    Math.round(distanceToDisplay(km, system)),
+  );
+  return `${width} × ${height} ${distanceUnit(system)}`;
+}
+
+/** Side of a map cell: `500 m`. */
+export function formatCellSize(cellM: number, system: UnitSystem): string {
+  if (system === "imperial") return formatElevation(cellM, system, { grouped: true });
+  return cellM < 1000 ? `${cellM} m` : `${cellM / 1000} km`;
+}
+
+/** Longest round length that fits into `maxM`, for a scale bar. */
+export function scaleBarLength(maxM: number, system: UnitSystem): { lengthM: number; label: string } {
+  const imperial = system === "imperial";
+  const mileM = 1000 / MI_PER_KM;
+  const [unitM, unit] = imperial
+    ? maxM >= mileM
+      ? [mileM, "mi"]
+      : [1 / FT_PER_M, "ft"]
+    : maxM >= 1000
+      ? [1000, "km"]
+      : [1, "m"];
+  const most = maxM / unitM;
+  const decade = 10 ** Math.floor(Math.log10(most));
+  const count = decade * ([5, 2, 1].find((step) => step * decade <= most) ?? 1);
+  return { lengthM: count * unitM, label: `${count} ${unit}` };
 }
 
 /** Speed of a tectonic plate. */

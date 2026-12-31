@@ -6,11 +6,15 @@ use crate::grid::{Grid, to_f32};
 use crate::params::PlanetParams;
 use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
 
+use super::budget::OrographicBudget;
 use super::forcing::{
     budyko_recycle_fraction, local_condensation_rate, relative_humidity_condensation_factor,
     split_recycling_rates,
 };
-use super::orography::{OrographicFields, downscale_orographic_precip_month_mm};
+use super::orography::{
+    OrographicColumn, OrographicContext, OrographicFields, OrographicRow,
+    downscale_orographic_precip_month_mm, orographic_factor,
+};
 
 /// Annual rain (`mm/yr`) as the editor shows it.
 fn annual_precip_on_edit_grid_mm(sim: &SimClimate, effective_elev_m: &Grid<f32>) -> Grid<f32> {
@@ -450,15 +454,13 @@ fn narrow_sculpted_ridge_casts_smooth_non_striped_rain_shadow() {
     );
 }
 
-/// Land rain (`mm·m²`) of `field`, sampled at the cells of `elev`.
-fn land_rain_total(field: &Grid<f32>, elev: &Grid<f32>) -> f64 {
+/// Rain (`mm·m²`) of `field` over land and sea, sampled at the cells of `elev`.
+fn rain_total(field: &Grid<f32>, elev: &Grid<f32>) -> f64 {
     let mut sum = 0.0;
     for y in 0..elev.height() {
         for x in 0..elev.width() {
-            if *elev.get(x, y) >= 0.0 {
-                let mm = field.sample_bilinear(elev.lat_deg(y), elev.lon_deg(x));
-                sum += f64::from(mm) * elev.cell_area_m2(y);
-            }
+            let mm = field.sample_bilinear(elev.lat_deg(y), elev.lon_deg(x));
+            sum += f64::from(mm) * elev.cell_area_m2(y);
         }
     }
     sum
@@ -499,15 +501,15 @@ fn downscale_rough_land(shift_deg: f64) -> (Grid<f32>, Grid<f32>, Grid<f32>) {
 }
 
 #[test]
-fn orographic_downscale_never_adds_land_rain() {
+fn orographic_downscale_never_adds_rain() {
     let (edit, p_syn, p_edit) = downscale_rough_land(0.0);
-    let before = land_rain_total(&p_syn, &edit);
-    let after = land_rain_total(&p_edit, &edit);
+    let before = rain_total(&p_syn, &edit);
+    let after = rain_total(&p_edit, &edit);
     let ratio = after / before;
     // This land is all steep relief, so shadows outweigh windward gains by more than on real maps.
     assert!(
         (0.8..=1.0 + 1.0e-6).contains(&ratio),
-        "land rain total changed by a factor of {ratio:.6}"
+        "rain total changed by a factor of {ratio:.6}"
     );
 
     // The balance must not be met by switching the modulation off.
@@ -705,9 +707,17 @@ fn orographic_balance_treats_a_ridge_alike_at_every_latitude() {
 
 #[test]
 fn small_islands_are_balanced_wherever_they_fall_on_the_sample_grid() {
-    // Fine enough that inland cells are skipped; the islands are smaller than the sample spacing.
+    // Fine enough that cells away from coasts are skipped; the islands are smaller than the sample
+    // spacing, and so are their rain shadows over the sea.
     let (w, h) = (2048, 1024);
-    for (x0, y0) in [(1000, 350), (1001, 350), (1000, 351), (1001, 351)] {
+    let mut islands_mm = Vec::new();
+    for (x0, y0) in [
+        (1000, 350),
+        (1001, 350),
+        (1000, 351),
+        (1001, 351),
+        (1002, 353),
+    ] {
         let edit = Grid::from_fn(w, h, |x, y| {
             if x == x0 && y == y0 {
                 3_000.0
@@ -716,10 +726,112 @@ fn small_islands_are_balanced_wherever_they_fall_on_the_sample_grid() {
             }
         })
         .unwrap();
-        let island_mm = *downscale_uniform_westerly(&edit).get(x0, y0);
+        let rain = downscale_uniform_westerly(&edit);
+        let (mut gained, mut lost) = (0.0, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let change = (f64::from(*rain.get(x, y)) - 100.0) * edit.cell_area_m2(y);
+                gained += change.max(0.0);
+                lost += (-change).max(0.0);
+            }
+        }
         assert!(
-            (20.0..=100.01).contains(&island_mm),
-            "island at ({x0}, {y0}) got {island_mm:.1} mm from a 100 mm supply"
+            gained <= lost * (1.0 + 1.0e-6),
+            "island at ({x0}, {y0}) adds rain: gained {gained:.3e}, lost {lost:.3e}"
         );
+        islands_mm.push(*rain.get(x0, y0));
+    }
+    let (least, most) = islands_mm
+        .iter()
+        .fold((f32::INFINITY, 0.0_f32), |(lo, hi), &mm| {
+            (lo.min(mm), hi.max(mm))
+        });
+    assert!(
+        most / least < 1.02,
+        "rain depends on the sample grid: {islands_mm:?}"
+    );
+}
+
+#[test]
+fn rain_shadow_continues_over_the_sea() {
+    // A 3000 m range whose lee coast lies 80 km behind the crest, in a wind from the west.
+    let (w, h) = (1024, 512);
+    let km_per_cell = 360.0 / w as f64 * 111.2 * 45.0_f64.to_radians().cos();
+    let east_km = |x: usize| (x as f64 - 512.0) * km_per_cell;
+    let edit = Grid::from_fn(w, h, |x, y| {
+        let lat = crate::grid::lat_deg_for_row(y, h);
+        if (35.0..=55.0).contains(&lat) && (-300.0..=80.0).contains(&east_km(x)) {
+            to_f32(200.0 + 3_000.0 * (-(east_km(x) / 60.0).powi(2)).exp())
+        } else {
+            -3_000.0
+        }
+    })
+    .unwrap();
+    let rain = downscale_uniform_westerly(&edit);
+    let y = edit.nearest_cell(45.0, 0.0).1;
+    let coast = (512..w).find(|&x| *edit.get(x, y) < 0.0).unwrap();
+    let (on_land, at_sea) = (*rain.get(coast - 1, y), *rain.get(coast, y));
+    assert!(on_land < 40.0, "no rain shadow on land: {on_land:.0} mm");
+    assert!(
+        (0.8..=1.25).contains(&(at_sea / on_land)),
+        "rain jumps from {on_land:.0} to {at_sea:.0} mm at the coast"
+    );
+    // It fades without another jump, and open sea keeps its rain.
+    for x in coast..w - 1 {
+        let (here, next) = (*rain.get(x, y), *rain.get(x + 1, y));
+        assert!((next - here).abs() < 25.0, "{here:.0} to {next:.0} mm");
+        if east_km(x) > 500.0 {
+            assert!((here - 100.0).abs() < 1.0e-3, "open sea got {here:.1} mm");
+        }
+    }
+}
+
+#[test]
+fn no_wind_brings_mountain_air_to_the_open_sea() {
+    // Peaks at many latitudes. Near a pole, a short way crosses many columns.
+    let (w, h) = (512, 256);
+    let peaks = [
+        (100, 2),
+        (300, 12),
+        (420, 40),
+        (60, 128),
+        (200, 200),
+        (350, 250),
+    ];
+    let edit = Grid::from_fn(w, h, |x, y| {
+        if peaks.contains(&(x, y)) {
+            6_000.0
+        } else {
+            -3_000.0
+        }
+    })
+    .unwrap();
+    let params = OrographicDownscaleParams::default();
+    let ctx = OrographicContext::for_edit_grid(&edit, params);
+    let uniform = |value: f64| Grid::new(90, 45, to_f32(value)).unwrap();
+    let rain = uniform(100.0);
+    for direction in 0..16 {
+        let (v, u) = (f64::from(direction) * std::f64::consts::PI / 8.0).sin_cos();
+        // Strong enough for the longest drift of clouds.
+        let (wind_u, wind_v) = (uniform(60.0 * u), uniform(60.0 * v));
+        let fields = |_| OrographicFields {
+            precip_synoptic_mm: &rain,
+            wind_u_mps: &wind_u,
+            wind_v_mps: &wind_v,
+            edit_effective_elev_m: &edit,
+        };
+        let budget = OrographicBudget::new(fields, &params).unwrap();
+        let mut open_sea = 0;
+        for y in 0..h {
+            let row = OrographicRow::new(&rain, budget.month(0), edit.lat_deg(y));
+            for x in (0..w).filter(|&x| budget.is_open_sea(x, y)) {
+                let column = OrographicColumn::new(&rain, budget.month(0), edit.lon_deg(x));
+                let cell = row.cell(column, f64::from(*edit.get(x, y)));
+                let factor = orographic_factor(&fields(0), cell, &ctx);
+                assert_eq!(factor, 1.0, "at ({x}, {y}) in wind {direction}");
+                open_sea += 1;
+            }
+        }
+        assert!(2 * open_sea > w * h, "only {open_sea} cells of open sea");
     }
 }

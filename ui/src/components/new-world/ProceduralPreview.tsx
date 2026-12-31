@@ -8,7 +8,7 @@ import { renderElevationPreview } from "./elevationPreview";
 import type { PreviewStats } from "./elevationPreview";
 import { terrainForArchetype } from "./procedural";
 import type { ProceduralForm } from "./procedural";
-import { parseSeed } from "./seed";
+import { parseSeed } from "../../lib/seed";
 import { useDebouncedPreview } from "./useDebouncedPreview";
 
 const PREVIEW_WIDTH = 256;

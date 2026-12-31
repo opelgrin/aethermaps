@@ -15,9 +15,9 @@ use aether_engine::{
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
     ErrorPayload, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
     LayoutPreviewRequest, NewWorldSpec, NoopObserver, PlanetParams, PlateEditRequest,
-    PlatePreviewRequest, SimConfig, SyntheticWorldKind, TerrainPreviewRequest, ViewportBookmark,
-    WorldSession, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
-    sanitize_filename,
+    PlatePreviewRequest, RegionSpec, SimConfig, SyntheticWorldKind, TerrainPreviewRequest,
+    ViewportBookmark, WorldSession, WorldState, generate_layout_preview_wire,
+    generate_terrain_preview_wire, sanitize_filename,
 };
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, ValueEnum};
@@ -276,6 +276,15 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         return;
     }
 
+    if method == Method::Post && path == "/api/region/new" {
+        handle_create_region(request, session);
+        return;
+    }
+    if method == Method::Post && path == "/api/region/update" {
+        handle_update_region(request, session);
+        return;
+    }
+
     let result = if method == Method::Options {
         Ok(Response::empty(StatusCode(204)).boxed())
     } else {
@@ -326,6 +335,9 @@ fn route(
         }
         (Method::Get, p) if p.starts_with("/api/world/layer/") => {
             handle_layer(&p["/api/world/layer/".len()..], query, session)
+        }
+        (_, p) if p.starts_with("/api/region/") => {
+            route_region(request, method, &p["/api/region/".len()..], query, session)
         }
         (Method::Post, "/api/world/params") => {
             let req: ParamsRequest = read_json_body(request)?;
@@ -387,6 +399,60 @@ fn route(
         }
         (Method::Post, "/api/world/export-download") => handle_export_download(request, session),
         _ => Err(HttpError::NotFound(format!("route not found: {path}"))),
+    }
+}
+
+/// Endpoints of the open regional map.
+fn route_region(
+    request: &mut Request,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    session: &WorldSession,
+) -> HandlerResult {
+    match (method, path) {
+        (Method::Get, "inspect") => {
+            let lat = parse_required_query::<f64>(query, "lat")?;
+            let lon = parse_required_query::<f64>(query, "lon")?;
+            let report = session.with_region(|r| r.inspect_point(lat, lon))?;
+            Ok(json_response(200, &report))
+        }
+        (Method::Get, "cover") => Ok(binary_octet_response(
+            session.with_region(|r| Ok(r.cover_wire_bytes()))?,
+        )),
+        (Method::Get, "rivers") => Ok(binary_octet_response(
+            session.with_region(|r| Ok(r.rivers_wire_bytes()))?,
+        )),
+        (Method::Get, p) if p.starts_with("layer/") => {
+            let layer = LayerId::from_str(&p["layer/".len()..])?;
+            let month = parse_optional_query::<usize>(query, "month")?;
+            Ok(binary_octet_response(
+                session.with_region(|r| r.layer_wire_bytes(layer, month))?,
+            ))
+        }
+        (Method::Post, "open") => {
+            let body: RegionIdRequest = read_json_body(request)?;
+            Ok(json_response(200, &session.open_region(&body.id)?))
+        }
+        (Method::Post, "rename") => {
+            let body: RenameRegionRequest = read_json_body(request)?;
+            Ok(json_response(
+                200,
+                &session.rename_region(&body.id, &body.name)?,
+            ))
+        }
+        (Method::Post, "delete") => {
+            let body: RegionIdRequest = read_json_body(request)?;
+            Ok(json_response(200, &session.delete_region(&body.id)?))
+        }
+        (Method::Post, "export-download") => handle_region_export_download(request, session),
+        (Method::Post, "new/cancel") => {
+            session.cancel_region();
+            Ok(Response::empty(StatusCode(204)).boxed())
+        }
+        _ => Err(HttpError::NotFound(format!(
+            "route not found: /api/region/{path}"
+        ))),
     }
 }
 
@@ -495,6 +561,37 @@ fn handle_rebuild_plates(mut request: Request, session: &WorldSession) {
     }
 }
 
+#[derive(Deserialize)]
+struct RegionIdRequest {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct RenameRegionRequest {
+    id: String,
+    name: String,
+}
+
+/// Makes a regional map, streaming progress like [`handle_create_world`].
+fn handle_create_region(mut request: Request, session: &WorldSession) {
+    match read_json_body::<RegionSpec>(&mut request) {
+        Ok(spec) => stream_run(request, "meta", |on_progress| {
+            session.create_region(spec, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
+/// Rebuilds an existing saved region from the current simulation, streaming progress.
+fn handle_update_region(mut request: Request, session: &WorldSession) {
+    match read_json_body::<RegionIdRequest>(&mut request) {
+        Ok(body) => stream_run(request, "meta", |on_progress| {
+            session.update_region(&body.id, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
 fn handle_erode(mut request: Request, session: &WorldSession) {
     match read_json_body::<GlobalErosionConfig>(&mut request) {
         Ok(config) => stream_run(request, "result", |on_progress| {
@@ -546,12 +643,26 @@ fn binary_octet_response(bytes: Vec<u8>) -> ResponseBox {
 }
 
 fn handle_export_download(request: &mut Request, session: &WorldSession) -> HandlerResult {
+    stream_export_download(request, |req, path| {
+        session.with_world(|w| w.export_download_to_file(req, path))
+    })
+}
+
+fn handle_region_export_download(request: &mut Request, session: &WorldSession) -> HandlerResult {
+    stream_export_download(request, |req, path| {
+        session.with_region(|r| r.export_download_to_file(req, path))
+    })
+}
+
+fn stream_export_download(
+    request: &mut Request,
+    export: impl FnOnce(&ExportRequest, &Path) -> Result<(String, &'static str), EngineError>,
+) -> HandlerResult {
     let req: ExportRequest = read_json_body(request)?;
 
     let seq = TEMP_DOWNLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("aether_export_{}_{seq}.tmp", std::process::id()));
-    let result = session
-        .with_world(|w| w.export_download_to_file(&req, &path))
+    let result = export(&req, &path)
         .map_err(HttpError::from)
         .and_then(|meta| {
             let file = File::open(&path).map_err(|_| {
@@ -687,8 +798,11 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> ResponseBox {
 const fn engine_error_status(err: &EngineError) -> u16 {
     match err {
         EngineError::RejectedEdit { source, .. } => engine_error_status(source),
-        EngineError::SimulationRequired | EngineError::NoPlates => 409,
-        EngineError::UnknownLayer { .. } => 404,
+        EngineError::SimulationRequired
+        | EngineError::SimulationOutdated
+        | EngineError::NoRegion
+        | EngineError::NoPlates => 409,
+        EngineError::UnknownLayer { .. } | EngineError::RegionNotFound { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,
         EngineError::InvalidDimensions { .. }

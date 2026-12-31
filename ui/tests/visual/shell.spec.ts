@@ -185,7 +185,7 @@ test.describe("Phase 2.4 Studio Menu, New Project, Bookmarks, .aether Save/Load 
     await page.getByTestId("export-btn").click();
     await expect(page.getByTestId("export-modal")).toBeVisible();
     await page.getByTestId("export-format-game_data_bundle").click();
-    await expect(page.getByTestId("export-crop-select")).toContainText("Bookmark: Central Island");
+    await expect(page.getByTestId("export-crop-select")).toContainText("View: Central Island");
 
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, "phase24_03_export_modal.png"),

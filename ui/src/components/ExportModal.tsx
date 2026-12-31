@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 
-import { DISPLAY_LAYERS, errorText } from "../bridge";
+import { DISPLAY_LAYERS, errorText, isRegionLayer } from "../bridge";
 import type {
   BundleEncoding,
   BundleResolution,
@@ -19,8 +19,11 @@ import type {
   ExportOverlayConfig,
   ExportRequest,
   LayerId,
+  RegionMeta,
   ViewportBookmark,
 } from "../bridge";
+import { useUnitSystem } from "../hooks/useUnitSystem";
+import { formatCellSize, formatFrameSize } from "../lib/units";
 import { MONTH_LABELS } from "../lib/colorscales";
 import { ModalDialog } from "./ui/ModalDialog";
 
@@ -30,6 +33,8 @@ interface ExportModalProps {
   activeLayer: LayerId;
   selectedMonth: number | null;
   bookmarks: readonly ViewportBookmark[];
+  /** When set, exports this open regional map instead of the whole world. */
+  region?: RegionMeta | null;
   isTauri: boolean;
   onClose: () => void;
   onRunExport: (req: ExportRequest) => Promise<ExportOutcome | null>;
@@ -99,12 +104,18 @@ export function ExportModal({
   activeLayer,
   selectedMonth,
   bookmarks,
+  region = null,
   isTauri,
   onClose,
   onRunExport,
 }: ExportModalProps) {
+  const units = useUnitSystem();
+  const isRegional = region !== null;
+  const effectiveHasSim = isRegional || hasSimulation;
   const [format, setFormat] = useState<ExportFormat>("png_render");
-  const [layer, setLayer] = useState<LayerId>(activeLayer);
+  const [layer, setLayer] = useState<LayerId>(
+    isRegional && !isRegionLayer(activeLayer) ? "elevation" : activeLayer,
+  );
   const [monthlySequence, setMonthlySequence] = useState(false);
   const [overlays, setOverlays] = useState<ExportOverlayConfig>({
     hillshade: true,
@@ -151,7 +162,7 @@ export function ExportModal({
   const formatRequiresSim =
     FORMAT_CARDS.some((card) => card.id === format && card.requiresSim) ||
     (format === "png_render" && (layer !== "elevation" || monthlySequence));
-  const simBlocked = formatRequiresSim && !hasSimulation;
+  const simBlocked = formatRequiresSim && !effectiveHasSim;
 
   const isMultiFile =
     format === "game_data_bundle" ||
@@ -200,10 +211,21 @@ export function ExportModal({
       {/* Header */}
       <div className="flex items-center justify-between border-b border-line bg-panel px-5 py-3.5">
         <div>
-          <h2 className="text-sm font-semibold text-ink">Creator &amp; Game-Dev Export Pack</h2>
+          <h2 className="text-sm font-semibold text-ink">
+            {region ? `Export ${region.name}` : "Creator & Game-Dev Export Pack"}
+          </h2>
           <p className="text-[11px] text-ink-muted">
-            Powered by the shared Rust export pipeline (also headless via{" "}
-            <code className="font-mono text-ink">aether-cli export</code>).
+            {region ? (
+              <>
+                Lambert azimuthal equal-area · {formatFrameSize(region.width_km, region.height_km, units)} ·{" "}
+                {formatCellSize(region.cell_m, units)} cells
+              </>
+            ) : (
+              <>
+                Powered by the shared Rust export pipeline (also headless via{" "}
+                <code className="font-mono text-ink">aether-cli export</code>).
+              </>
+            )}
           </p>
         </div>
         <button
@@ -222,7 +244,7 @@ export function ExportModal({
         <div className="grid grid-cols-2 gap-2">
           {FORMAT_CARDS.map((card) => {
             const Icon = card.icon;
-            const disabled = card.requiresSim && !hasSimulation;
+            const disabled = card.requiresSim && !effectiveHasSim;
             const active = format === card.id;
             return (
               <button
@@ -249,28 +271,30 @@ export function ExportModal({
           })}
         </div>
 
-        {/* Regional Crop Selector (Full Globe or Saved Viewport Bookmark) */}
-        <div className="flex items-center justify-between gap-3 rounded-sm border border-line bg-sunken/60 px-3 py-2">
-          <div>
-            <div className="font-medium text-ink">Geographic Extent</div>
-            <div className="text-[10px] text-ink-muted">
-              Export the full globe or crop to any saved Viewport Bookmark.
+        {/* Regional Crop Selector (full globe or a saved view) */}
+        {!isRegional && (
+          <div className="flex items-center justify-between gap-3 rounded-sm border border-line bg-sunken/60 px-3 py-2">
+            <div>
+              <div className="font-medium text-ink">Geographic Extent</div>
+              <div className="text-[10px] text-ink-muted">
+                Export the full globe or crop it to one of your saved views.
+              </div>
             </div>
+            <select
+              data-testid="export-crop-select"
+              value={bookmarkCropId}
+              onChange={(e) => setBookmarkCropId(e.target.value)}
+              className="rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-xs text-ink focus:border-brass focus:outline-none"
+            >
+              <option value="__full__">Full Globe (−90°..90°)</option>
+              {cropBookmarks.map((bm) => (
+                <option key={bm.id} value={bm.id}>
+                  View: {bm.name}
+                </option>
+              ))}
+            </select>
           </div>
-          <select
-            data-testid="export-crop-select"
-            value={bookmarkCropId}
-            onChange={(e) => setBookmarkCropId(e.target.value)}
-            className="rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-xs text-ink focus:border-brass focus:outline-none"
-          >
-            <option value="__full__">Full Globe (−90°..90°)</option>
-            {cropBookmarks.map((bm) => (
-              <option key={bm.id} value={bm.id}>
-                Bookmark: {bm.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        )}
 
         {/* Format-Specific Controls */}
         {format === "png_render" && (
@@ -284,11 +308,11 @@ export function ExportModal({
                   onChange={(e) => setLayer(e.target.value as LayerId)}
                   className="w-full rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-xs text-ink focus:border-brass focus:outline-none"
                 >
-                  {DISPLAY_LAYERS.map((spec) => (
+                  {DISPLAY_LAYERS.filter((spec) => !isRegional || isRegionLayer(spec.id)).map((spec) => (
                     <option
                       key={spec.id}
                       value={spec.id}
-                      disabled={spec.requiresSimulation && !hasSimulation}
+                      disabled={spec.requiresSimulation && !effectiveHasSim}
                     >
                       {spec.label}
                     </option>
@@ -299,7 +323,7 @@ export function ExportModal({
                 <label className="flex cursor-pointer items-center gap-2 rounded-sm border border-line bg-panel-raised px-2.5 py-1.5 text-[11px] text-ink-muted hover:text-ink">
                   <input
                     type="checkbox"
-                    disabled={!hasSimulation}
+                    disabled={!effectiveHasSim}
                     checked={monthlySequence}
                     onChange={(e) => setMonthlySequence(e.target.checked)}
                     className="h-3.5 w-3.5 accent-brass"
@@ -386,6 +410,7 @@ export function ExportModal({
                   </button>
                 </div>
               </div>
+            {!isRegional && (
               <div>
                 <div className="mb-1 text-[11px] text-ink-muted">Monthly Layer Resolution</div>
                 <div className="grid grid-cols-2 gap-0.5 rounded-sm border border-line bg-panel p-0.5 text-[11px]">
@@ -413,6 +438,7 @@ export function ExportModal({
                   </button>
                 </div>
               </div>
+            )}
             </div>
 
             <div>
@@ -420,7 +446,9 @@ export function ExportModal({
                 Streamed 12-Month Layers (<code className="font-mono">monthly/01..12/</code>)
               </div>
               <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {MONTHLY_LAYER_OPTIONS.map((opt) => {
+                {MONTHLY_LAYER_OPTIONS.filter(
+                  (opt) => !isRegional || opt.id === "temperature" || opt.id === "precipitation",
+                ).map((opt) => {
                   const checked = monthlyLayers.includes(opt.id);
                   return (
                     <label

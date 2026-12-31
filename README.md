@@ -173,6 +173,7 @@ After editing any color ramp in `crates/engine/src/palette.rs`, class display na
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Current milestones and post-MVP plans
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Design charter, coordinate invariants, 5-stage physics, performance targets, and IPC
 - [`docs/TESTING.md`](docs/TESTING.md) — Testing philosophy, high-value invariants, and verification tiers
+- [`docs/design/`](docs/design/README.md) — Detailed specs and proposals for planned features
 - [`docs/RELEASING.md`](docs/RELEASING.md) — Dry runs, publishing a release, and recovering from a failed one
 - [`CHANGELOG.md`](CHANGELOG.md) — Project history and notable changes
 - [`AGENTS.md`](AGENTS.md) — Engineering rules and verification workflow for contributors and AI agents

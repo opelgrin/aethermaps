@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::grid::to_f32;
 
 use super::config::MAX_THERMAL_RATE;
-use super::drainage::{DrainageNetwork, SphericalD8Geometry};
+use super::drainage::{D8Geometry, DrainageNetwork};
 use super::flow_width::FlowWindow;
 use super::thermal::{Talus, TalusScratch};
 pub(crate) use coast::{Coasts, WAVE_CUT_M, Waves};
@@ -37,7 +37,7 @@ pub(crate) struct ErosionStep {
 
 /// River network of one grid with its rock properties.
 pub(crate) struct Rivers {
-    geom: SphericalD8Geometry,
+    geom: D8Geometry,
     flow: DrainageNetwork,
     flow_window: FlowWindow,
     /// Erodibility per cell (`1/Myr`).
@@ -58,7 +58,7 @@ impl Rivers {
     /// Rivers whose valleys are at least `valley_width_m` apart, or one cell if that is wider, in
     /// rock of the given erodibility (`1/Myr`, per merged cell). `settling` is usually [`SETTLING`].
     pub(crate) fn new(
-        geom: SphericalD8Geometry,
+        geom: D8Geometry,
         erodibility: Vec<f64>,
         valley_width_m: f64,
         settling: f64,
@@ -88,11 +88,16 @@ impl Rivers {
         self.rain = rain;
     }
 
-    pub(crate) const fn geom(&self) -> &SphericalD8Geometry {
+    /// Sets cells on land where rivers end, such as lakes without an outlet.
+    pub(crate) fn set_sinks(&mut self, sinks: Vec<u32>) {
+        self.flow.sinks = sinks;
+    }
+
+    pub(crate) const fn geom(&self) -> &D8Geometry {
         &self.geom
     }
 
-    pub(crate) fn into_geom(self) -> SphericalD8Geometry {
+    pub(crate) fn into_geom(self) -> D8Geometry {
         self.geom
     }
 
@@ -139,7 +144,7 @@ impl Rivers {
     }
 
     /// Landslides: moves rock downhill wherever the ground stands too steeply.
-    fn slide(&mut self, elevation_m: &mut [f64], sea_level_m: f64) {
+    pub(crate) fn slide(&mut self, elevation_m: &mut [f64], sea_level_m: f64) {
         let landslides = Talus {
             slope: STEEPEST_SLOPE * (SLOPE_REF_M / self.geom.dy_m()).sqrt(),
             rate: MAX_THERMAL_RATE,
