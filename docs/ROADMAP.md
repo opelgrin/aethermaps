@@ -25,7 +25,7 @@
   - *Mountain glaciers:* Snow that outlasts the summer also builds glaciers on high mountains and cold islands, not only continental ice sheets. They flow down valleys to where they melt, or into the sea.
   - *Rivers start at the ice edge:* Rivers begin where a glacier or ice sheet ends, with its meltwater, on the world map and on regional maps. Until then, they are hidden where even the warmest month is below `0 °C`, which also hides summer streams on cold, dry land without ice.
 - **2.5D Climate Refinements (In-Engine Extensions):** Modular extensions that keep the current steady-state 2.5D PDE architecture and sub-second runtime intact: anisotropic storm-track diffusivity (`K_x` vs. `K_y` on the existing 5-point spherical stencil) and an optional geometry-driven ocean overturning heat-transport proxy in Stage 1 for stronger poleward basin warmth.
-- **Game Engine & GIS Export Presets:** Building on the Phase 2.4 engine-agnostic Game Data Bundle, add turnkey 3D terrain presets (tiled heightmaps, channel-packed biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**) plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
+- **Game Engine & GIS Export Presets:** Building on the engine-agnostic Game Data Bundle, add turnkey 3D terrain presets (tiled heightmaps, channel-packed biome splatmaps, and river flowmaps/splines for **Unreal, Unity, and Godot**) plus **GeoTIFF / GeoJSON / SVG** for QGIS, Illustrator, and Wonderdraft.
 
 ### Mid-Term Horizon (Expanded Genesis, Exotic Physics & Artistic Control)
 - **Terrain Genesis & Geology:**

@@ -18,7 +18,7 @@ To avoid repeating the failure modes of the previous prototype:
 - **No Earth cell-by-cell fitting.** Real Earth is a qualitative & macro-scale sanity check, not an optimization target. Chasing scalar RMS errors or sub-2% Köppen improvements is forbidden.
 - **No slow default core loops.** At default resolutions, the core climate loop must stay interactive (roughly a few seconds on a modern laptop, not minutes).
 
-**Deferred past MVP (first release = Phase 2 editor + Phase 3 packaging):**
+**Deferred past MVP:**
 - **No exoplanet physics.** MVP simulates **Earth-like planets** (Earth radius, gravity, rotation rate, atmospheric composition) with 4 bounded worldbuilding knobs.
 - **No artistic climate overrides.** Climate, hydrology, and biomes emerge purely from elevation and planetary parameters in MVP.
 
@@ -34,7 +34,7 @@ aethermaps/
 ├── Cargo.toml                 # Cargo workspace root
 ├── docs/
 │   ├── ARCHITECTURE.md        # This technical charter
-│   ├── ROADMAP.md             # Phased milestones & kickstart plan
+│   ├── ROADMAP.md             # Planned features & horizon
 │   └── TESTING.md             # Testing philosophy & verification tiers
 ├── crates/
 │   ├── engine/                # Pure Rust: terrain, 2.5D climate, hydrology, biomes, project I/O
@@ -74,7 +74,6 @@ Wall-clock numbers below are **reference targets** (`--release` on a modern mult
 
 | Workload | Reference Resolution | Target (`--release`) | Note |
 |---|---|---|---|
-| Phase 0 `aether-cli validate` | Earth `512×256` + 3 synthetic | `~0.5 s` | Elevation previews only |
 | Climate (`Stages 1–4` + classification) | `180×90` sim grid | `~1–3 s` | Default interactive mode |
 | Hydrology (`Stage 5`) | `1024×512` edit grid | `~1.5 s` | Default edit resolution |
 | Hydrology (`Stage 5`) | `2048×1024` edit grid | `~7 s` | Detailed edit resolution |
@@ -178,7 +177,7 @@ Lakes are only known once Stage 5 has routed water, so `simulate_world` (`crates
 Ocean currents and winds are not re-solved. One pass is enough: a further pass changes lakes several times less than the first, and a fixed pass count cannot oscillate. The rerun starts from the lake outlets already cut in the first routing. Use `aether-cli validate --no-lake-feedback` to compare against the uncoupled climate.
 
 ### Known 1-Level 2.5D Scope Boundaries
-The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE model. The following real-world phenomena are **known structural limits** of this formulation and are explicitly deferred to post-MVP extensions or a future pluggable `2.5D+` / exoplanet backend (see [`docs/ROADMAP.md`](ROADMAP.md#post-mvp-horizon-aspirational--out-of-scope-for-phases-13)) rather than approximated with stacked latitude/temperature gates inside Stage 4:
+The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE model. The following real-world phenomena are **known structural limits** of this formulation and are explicitly deferred to post-MVP extensions or a future pluggable `2.5D+` / exoplanet backend (see [`docs/ROADMAP.md`](ROADMAP.md)) rather than approximated with stacked latitude/temperature gates inside Stage 4:
 - **Subtropical oceanic anticyclones:** Splitting the subtropical high belt into distinct oceanic cells via stationary planetary waves (which feed warm, moist return flow onto humid subtropical east coasts); without them, subtropical east coasts run drier than on Earth.
 - **Vertical separation of heat lows & monsoons:** Separating shallow, dry continental summer heat lows from deep, moist monsoon troughs.
 - **Multi-layer convection & radiative feedbacks:** Zonal overturning cells (Walker circulation), explicit CAPE / convective adjustment (equatorial rainforests currently rely on a unified ITCZ land-convection boost and RH exemption), and cloud-albedo radiative feedback.
@@ -192,7 +191,7 @@ The built-in `aether-2.5d` solver is a fast, steady-state 1-level monthly PDE mo
 
 ## 6. Macro-Plausibility Validation Criteria
 
-Earth reference validation stays anchored at the default `180×90` sim grid (`fixtures/earth_koppen_180x90.png` and `fixtures/earth_zone_180x90.png`). See [`ROADMAP.md`](ROADMAP.md) for the active Phase 1 freeze checklist.
+Earth reference validation stays anchored at the default `180×90` sim grid (`fixtures/earth_koppen_180x90.png` and `fixtures/earth_zone_180x90.png`).
 
 1. **Performance:** Meets the interactive reference targets in [Performance Targets](#performance-targets) (`--release`) with no unexplained regression vs. baseline in `aether-cli diff`.
 2. **Numerical Invariants:** Zero NaNs/Infs, bounded temperatures (`[-90°C, +60°C]`), non-negative precipitation, global mean annual precipitation within `[700, 1200] mm/yr`, exact longitude periodicity (no seam at `±180°`), plus a non-default sim-grid sanity run (e.g. `360×180`, no NaNs/blow-up).
