@@ -266,17 +266,15 @@ export interface ViewportBookmark {
 
 export interface SimGridPreset {
   id: string;
-  label: string;
   width: number;
   height: number;
-  hint: string;
 }
 
 export const SIM_GRID_PRESETS: readonly SimGridPreset[] = [
-  { id: "fast", label: "Fast (180×90)", width: 180, height: 90, hint: "~0.2 s · Interactive" },
-  { id: "detailed", label: "Detailed (360×180)", width: 360, height: 180, hint: "~1.2 s · Sharp" },
-  { id: "ultra", label: "Ultra (540×270)", width: 540, height: 270, hint: "~3.5 s · High-Res" },
-  { id: "extreme", label: "Extreme (720×360)", width: 720, height: 360, hint: "~8 s · Reference" },
+  { id: "fast", width: 180, height: 90 },
+  { id: "detailed", width: 360, height: 180 },
+  { id: "ultra", width: 540, height: 270 },
+  { id: "extreme", width: 720, height: 360 },
 ];
 
 export interface WorldMeta {

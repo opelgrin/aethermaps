@@ -138,6 +138,7 @@ export function ProceduralPanel({ form, onChange }: ProceduralPanelProps) {
             <button
               key={a.id}
               type="button"
+              aria-pressed={form.archetype === a.id}
               data-testid={`archetype-${a.id}`}
               onClick={() => onChange({ ...form, archetype: a.id })}
               className={`flex flex-col items-start rounded-sm border px-2.5 py-1.5 text-left transition ${
@@ -152,6 +153,7 @@ export function ProceduralPanel({ form, onChange }: ProceduralPanelProps) {
           ))}
           <button
             type="button"
+            aria-pressed={form.archetype === "custom"}
             data-testid="archetype-custom"
             onClick={() => onChange({ ...form, archetype: "custom" })}
             className={`col-span-2 flex items-center justify-between rounded-sm border px-2.5 py-1.5 text-left transition ${

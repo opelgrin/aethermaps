@@ -8,6 +8,7 @@ import {
   formatDistanceKm,
   formatElevation,
   formatElevationInput,
+  formatGridSpacing,
   formatPrecip,
   formatTemp,
   formatTempDelta,
@@ -81,6 +82,11 @@ describe("unit conversions and formatting", () => {
 
     expect(formatDistanceKm(160, "metric")).toBe("160km");
     expect(formatDistanceKm(160, "imperial")).toBe("99mi");
+    expect(formatGridSpacing(180, "metric")).toBe("2° · ~222 km");
+    expect(formatGridSpacing(180, "imperial")).toBe("2° · ~138 mi");
+    expect(formatGridSpacing(540, "metric")).toBe("0.67° · ~74 km");
+    expect(formatGridSpacing(1024, "metric")).toBe("0.35° · ~39 km");
+    expect(formatGridSpacing(4096, "metric")).toBe("0.09° · ~10 km");
     expect(formatWindSpeed(10, "metric")).toBe("10.0 m/s");
     expect(formatWindSpeed(10, "imperial")).toBe("22.4 mph");
     expect(formatDischarge(100, "metric")).toBe("100 m³/s");

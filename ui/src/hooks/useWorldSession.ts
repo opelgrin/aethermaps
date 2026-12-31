@@ -1243,15 +1243,22 @@ export function useWorldSession({
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
-  const updateParam = useCallback(
-    <K extends keyof PlanetParams>(key: K, value: PlanetParams[K]) => {
-      const nextParams = { ...paramsRef.current, [key]: value };
+  const updateParams = useCallback(
+    (nextParams: PlanetParams) => {
+      const seaChanged = nextParams.sea_level_offset_m !== paramsRef.current.sea_level_offset_m;
       setParams(nextParams);
       setParamsDirty(true);
       setProjectDirty(true);
-      scheduleParamsSync(nextParams, simGridRef.current, key === "sea_level_offset_m");
+      scheduleParamsSync(nextParams, simGridRef.current, seaChanged);
     },
     [scheduleParamsSync],
+  );
+
+  const updateParam = useCallback(
+    <K extends keyof PlanetParams>(key: K, value: PlanetParams[K]) => {
+      updateParams({ ...paramsRef.current, [key]: value });
+    },
+    [updateParams],
   );
 
   const updateSimGrid = useCallback(
@@ -1335,6 +1342,7 @@ export function useWorldSession({
     handleRunRegionExport,
     toggleOverlay,
     updateParam,
+    updateParams,
     updateSimGrid,
   };
 }

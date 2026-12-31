@@ -5,6 +5,11 @@ import { MapPin, SlidersHorizontal, X } from "lucide-react";
 import { PLANET_PARAM_BOUNDS } from "../bridge";
 import type { CellClimateReport, PlanetParams, RiverNetwork, SimSummary } from "../bridge";
 import { useUnitSystem } from "../hooks/useUnitSystem";
+import {
+  CLIMATE_PRESETS,
+  formatClimatePresetDesc,
+  matchingClimatePreset,
+} from "../lib/climatePresets";
 import { formatElevation, formatTempDelta } from "../lib/units";
 import { CellReport } from "./CellReport";
 import { SimSummaryCard } from "./ui/SimSummaryCard";
@@ -24,6 +29,7 @@ interface CellInspectorPanelProps {
   onClose: () => void;
   onSelectMonth: (month: number | null) => void;
   onUpdateParam: <K extends keyof PlanetParams>(key: K, value: PlanetParams[K]) => void;
+  onUpdateParams: (next: PlanetParams) => void;
   onStartResize: (e: React.PointerEvent<HTMLDivElement>) => void;
   onMoveResize: (e: React.PointerEvent<HTMLDivElement>) => void;
   onEndResize: (e: React.PointerEvent<HTMLDivElement>) => void;
@@ -44,12 +50,14 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
   onClose,
   onSelectMonth,
   onUpdateParam,
+  onUpdateParams,
   onStartResize,
   onMoveResize,
   onEndResize,
   onResetWidth,
 }: CellInspectorPanelProps) {
   const unitSystem = useUnitSystem();
+  const activePreset = matchingClimatePreset(params);
 
   return (
     <aside
@@ -153,6 +161,35 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
           <section className="flex flex-col gap-3.5">
             <div className="border-b border-line pb-1 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
               Planetary Knobs
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
+                Preset
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {CLIMATE_PRESETS.map((preset) => {
+                  const selected = activePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`planet-preset-${preset.id}`}
+                      aria-pressed={selected}
+                      title={formatClimatePresetDesc(preset, unitSystem)}
+                      onClick={() => {
+                        if (!selected) onUpdateParams(preset.params);
+                      }}
+                      className={`rounded-sm border px-2 py-1 text-left text-[11px] font-medium transition ${
+                        selected
+                          ? "border-brass-line bg-brass-soft text-brass"
+                          : "border-line bg-sunken/60 text-ink-muted hover:border-line-strong hover:text-ink"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             <StudioSlider
               label="Temp Offset"

@@ -245,7 +245,7 @@ impl TileUndoStack {
 
     /// Returns `true` if at least one stroke can be undone.
     #[must_use]
-    pub fn can_undo(&self) -> bool {
+    pub const fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
@@ -257,7 +257,7 @@ impl TileUndoStack {
 
     /// Number of strokes currently on the Undo stack.
     #[must_use]
-    pub fn undo_depth(&self) -> usize {
+    pub const fn undo_depth(&self) -> usize {
         self.undo.len()
     }
 
