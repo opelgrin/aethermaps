@@ -2,7 +2,7 @@
 //!
 //! Ice dug hollows into cold land, and wind digs them into deserts. Rivers fill hollows with
 //! sediment, and those that are young or deep enough to survive hold a lake, a salt lake, or a dry
-//! pan, depending on how much water flows in and evaporates. See `docs/design/regional-maps.md`.
+//! pan, depending on how much water flows in and evaporates. See `docs/ARCHITECTURE.md` (Regional Maps).
 
 use rayon::prelude::*;
 
