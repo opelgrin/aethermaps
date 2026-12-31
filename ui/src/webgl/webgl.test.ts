@@ -15,8 +15,8 @@ import { buildGlobeSphereMesh } from "./globeMesh";
 import { buildLayerLut, LUT_WIDTH } from "./luts";
 import { MapRenderer } from "./MapRenderer";
 import { GLOBE_3D_FRAG, SURFACE_2D_FRAG } from "./shaders";
+import { buildWorldRiverMesh, REGION_RIVER_STRIDE } from "./regionRivers";
 import {
-  buildRiverRibbonGeometry,
   buildStreamlineGeometry,
   OVERLAY_VERTEX_STRIDE,
 } from "./streamlines";
@@ -97,7 +97,7 @@ describe("WebGL2 LUTs and GPU overlay geometry", () => {
   });
 
   it("builds valid river ribbons and RK2 streamlines with finite vertices", () => {
-    const riverVerts = buildRiverRibbonGeometry({
+    const riverMesh = buildWorldRiverMesh({
       min_discharge_m3ps: 500,
       max_discharge_m3ps: 25000,
       polylines: [
@@ -110,8 +110,9 @@ describe("WebGL2 LUTs and GPU overlay geometry", () => {
         },
       ],
     });
-    expect(riverVerts.length).toBe(2 * 6 * OVERLAY_VERTEX_STRIDE);
-    expect(Array.from(riverVerts).every((v) => Number.isFinite(v))).toBe(true);
+    expect(riverMesh.vertices.length).toBe(3 * 2 * REGION_RIVER_STRIDE);
+    expect(riverMesh.indices.length).toBe(2 * 6);
+    expect(Array.from(riverMesh.vertices).every((v) => Number.isFinite(v))).toBe(true);
 
     // Uniform eastward zonal wind field (10 m/s)
     const w = 36;

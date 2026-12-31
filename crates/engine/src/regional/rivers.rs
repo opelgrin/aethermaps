@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::classification::KoppenClass;
 use crate::grid::to_f32;
+use crate::hydrology::faintest_river_m3ps;
 
 use super::climate::CellClimate;
 use super::discharge::Flow;
@@ -11,21 +12,10 @@ use super::snapshot::RegionSnapshot;
 use super::terrain::Surface;
 use super::water::Cover;
 
-/// Discharge (`m³/s`) of the smallest rivers on cells of 1 km. A river needs a catchment many cells
-/// wide to be told apart from its neighbours, so the limit grows with the size of the cells.
-pub const FAINTEST_RIVER_M3PS: f64 = 6.0;
-/// Exponent of that growth.
-pub const FAINTEST_RIVER_POWER: f64 = 1.5;
 /// Rounds of smoothing, which take the steps of the grid out of the lines.
 const SMOOTHING_ROUNDS: u32 = 3;
 /// Every how many cells a line keeps a point.
 const POINT_SPACING: usize = 2;
-
-/// Discharge (`m³/s`) of the smallest rivers shown on cells or pixels of `cell_m`.
-#[must_use]
-pub fn faintest_river_m3ps(cell_m: f64) -> f64 {
-    FAINTEST_RIVER_M3PS * (cell_m * 1.0e-3).powf(FAINTEST_RIVER_POWER)
-}
 
 /// A stretch of river from its source, or from where it enters the map, to its mouth.
 #[derive(Debug, Clone, PartialEq)]

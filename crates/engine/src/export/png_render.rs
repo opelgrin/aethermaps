@@ -10,7 +10,7 @@ use crate::classification::KoppenClass;
 use crate::climate::check_month;
 use crate::error::EngineError;
 use crate::grid::Grid;
-use crate::hydrology::DEFAULT_RIVER_MIN_DISCHARGE_M3PS;
+use crate::hydrology::world_river_min_discharge_m3ps;
 use crate::palette::{
     CLOSED_LAKE_RGB, LAKE_RGB, biome_color, blend_rgb, discharge_color, elevation_color,
     koppen_color, ocean_tint, precip_annual_color, precip_monthly_color, runoff_color, scale_rgb,
@@ -172,7 +172,8 @@ pub(super) fn render_single_png(
     let max_discharge = products
         .map_or(1.0_f32, |p| p.hydrology.stats.max_discharge_m3ps)
         .max(1.0);
-    let min_q_ln = DEFAULT_RIVER_MIN_DISCHARGE_M3PS.ln();
+    let min_draw_q = world_river_min_discharge_m3ps(ew);
+    let min_q_ln = min_draw_q.ln();
     let q_ln_span = (max_discharge.ln() - min_q_ln + 1e-4).max(1e-4);
     let overlays = req.overlays;
 
@@ -206,7 +207,7 @@ pub(super) fn render_single_png(
                     let q = *p.hydrology.discharge_m3ps.get(x, y);
                     let frozen =
                         KoppenClass::is_frozen_all_year(*p.classification.koppen.get(x, y));
-                    if q >= DEFAULT_RIVER_MIN_DISCHARGE_M3PS && !frozen {
+                    if q >= min_draw_q && !frozen {
                         let frac = ((q.ln() - min_q_ln) / q_ln_span).clamp(0.25, 1.0);
                         rgb = blend_rgb(rgb, [56, 189, 248], 0.45 + 0.5 * frac);
                     }

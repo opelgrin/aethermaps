@@ -1,13 +1,39 @@
 //! Vector river polylines traced along the routed D8 drainage graph.
 
+use std::f64::consts::PI;
+
 use serde::{Deserialize, Serialize};
 
 use crate::classification::KoppenClass;
 use crate::d8::{D8_OFFSETS, d8_neighbor};
-use crate::grid::{Grid, to_f32};
+use crate::grid::{EARTH_RADIUS_M, Grid, to_f32};
 use crate::math::cell_u32;
 
 use super::HydrologyMaps;
+
+/// Discharge (`m³/s`) of the smallest rivers on cells of 1 km. A river needs a catchment many cells
+/// wide to be told apart from its neighbours, so the limit grows with the size of the cells.
+pub const FAINTEST_RIVER_M3PS: f64 = 6.0;
+/// Exponent of that growth.
+pub const FAINTEST_RIVER_POWER: f64 = 1.5;
+
+/// Discharge (`m³/s`) of the smallest rivers shown on cells or pixels of `cell_m`.
+#[must_use]
+pub fn faintest_river_m3ps(cell_m: f64) -> f64 {
+    FAINTEST_RIVER_M3PS * (cell_m * 1.0e-3).powf(FAINTEST_RIVER_POWER)
+}
+
+/// Equatorial cell width (`m`) on a global equirectangular grid of `grid_width` columns.
+#[must_use]
+pub fn equatorial_cell_m(grid_width: usize) -> f64 {
+    2.0 * PI * EARTH_RADIUS_M / grid_width.max(1) as f64
+}
+
+/// Default minimum discharge (`m³/s`) for world rivers on a grid of `grid_width` columns.
+#[must_use]
+pub fn world_river_min_discharge_m3ps(grid_width: usize) -> f32 {
+    to_f32(faintest_river_m3ps(equatorial_cell_m(grid_width)))
+}
 
 /// A single contiguous river polyline split cleanly at the `±180°` antimeridian.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,4 +218,23 @@ fn push_smoothed_polyline(out: &mut Vec<RiverPolyline>, mut vertices: Vec<[f32; 
         vertices = smoothed;
     }
     out.push(RiverPolyline { vertices });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_river_threshold_scales_with_cell_size() {
+        let q_1k = world_river_min_discharge_m3ps(1024);
+        let q_2k = world_river_min_discharge_m3ps(2048);
+        let q_4k = world_river_min_discharge_m3ps(4096);
+        assert!(q_1k > q_2k && q_2k > q_4k && q_4k > 0.0);
+        // Doubling resolution halves cell_m, reducing threshold by 2^1.5 ≈ 2.83×.
+        let ratio = f64::from(q_1k / q_2k);
+        assert!((ratio - 2.0_f64.powf(FAINTEST_RIVER_POWER)).abs() < 1e-3);
+        // Matches regional's faintest_river_m3ps at the same equatorial cell width.
+        let expected = to_f32(faintest_river_m3ps(equatorial_cell_m(2048)));
+        assert!((q_2k - expected).abs() < 1e-3);
+    }
 }

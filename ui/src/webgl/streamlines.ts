@@ -1,4 +1,3 @@
-import type { RiverNetwork } from "../bridge";
 import { wrapLonDeg } from "./camera";
 
 /**
@@ -11,80 +10,6 @@ const DEG_TO_RAD = Math.PI / 180;
 
 export interface StreamlineBuildOptions {
   kind: "wind" | "ocean";
-}
-
-/**
- * Converts extracted Rust [`RiverNetwork`] polylines into GPU triangle ribbon vertices
- * whose half-width scales smoothly with `log10(discharge_m3ps)`.
- */
-export function buildRiverRibbonGeometry(network: RiverNetwork): Float32Array {
-  let segmentCount = 0;
-  for (const poly of network.polylines) {
-    const pts = poly.vertices;
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      if (a && b && Math.abs(b[0] - a[0]) <= 180) {
-        segmentCount += 1;
-      }
-    }
-  }
-  if (segmentCount === 0) {
-    return new Float32Array(0);
-  }
-
-  const out = new Float32Array(segmentCount * 6 * OVERLAY_VERTEX_STRIDE);
-  let cursor = 0;
-  const logMin = Math.log10(Math.max(network.min_discharge_m3ps, 1));
-  const logMax = Math.log10(Math.max(network.max_discharge_m3ps, network.min_discharge_m3ps * 10));
-  const logSpan = Math.max(logMax - logMin, 1e-3);
-
-  for (const poly of network.polylines) {
-    const pts = poly.vertices;
-    if (pts.length < 2) continue;
-
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      if (!a || !b) continue;
-      if (Math.abs(b[0] - a[0]) > 180) continue;
-
-      const prev = pts[i - 1] ?? a;
-      const next = pts[i + 2] ?? b;
-
-      const ta = normalizedTangent(prev[0], prev[1], b[0], b[1]);
-      const tb = normalizedTangent(a[0], a[1], next[0], next[1]);
-
-      const na = computePerpDeg(ta[0], ta[1], a[1]);
-      const nb = computePerpDeg(tb[0], tb[1], b[1]);
-
-      const tA = clamp01((Math.log10(Math.max(a[2], 1)) - logMin) / logSpan);
-      const tB = clamp01((Math.log10(Math.max(b[2], 1)) - logMin) / logSpan);
-
-      const hwA = 0.07 + 0.17 * tA;
-      const hwB = 0.07 + 0.17 * tB;
-
-      const colA = riverColor(tA);
-      const colB = riverColor(tB);
-
-      cursor = writeQuad(
-        out,
-        cursor,
-        a[0],
-        a[1],
-        na[0] * hwA,
-        na[1] * hwA,
-        colA,
-        b[0],
-        b[1],
-        nb[0] * hwB,
-        nb[1] * hwB,
-        colB,
-      );
-    }
-  }
-
-  return out;
 }
 
 /**
@@ -321,14 +246,6 @@ function normalizedTangent(x0: number, y0: number, x1: number, y1: number): [num
 export function computePerpDeg(tx: number, ty: number, latDeg: number): [number, number] {
   const cosLat = Math.max(Math.cos(latDeg * DEG_TO_RAD), 0.25);
   return [-ty / cosLat, tx];
-}
-
-function riverColor(norm: number): [number, number, number, number] {
-  const r = 0.24 + 0.14 * norm;
-  const g = 0.64 + 0.22 * norm;
-  const b = 0.90 + 0.08 * norm;
-  const a = 0.78 + 0.20 * norm;
-  return [r, g, b, a];
 }
 
 function streamlineColor(
