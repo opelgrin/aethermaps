@@ -410,6 +410,16 @@ mod tests {
     }
 
     #[test]
+    fn default_demo_starts_as_a_blank_ocean_with_a_plate() {
+        let world = WorldState::new_default_demo().expect("default demo world");
+        let meta = world.meta();
+        assert!(meta.has_plates);
+        assert!(meta.land_fraction < 1.0e-6);
+        let snapshot = world.plates_snapshot().expect("plates");
+        assert_eq!(*snapshot.plates.layout, PlateLayout::blank_ocean(0));
+    }
+
+    #[test]
     fn preview_frames_hold_the_edited_world() {
         let mut world = world_with_plates();
         world.params.sea_level_offset_m = 50.0;

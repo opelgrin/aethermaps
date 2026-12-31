@@ -61,7 +61,11 @@ test.describe("Phase 3.2 Cartographic Dual Themes & Key Editor States", () => {
 
     // Explicitly launch & auto-simulate N–S Cordillera so this spec is isolated from prior tests
     await expect(page.getByTestId("welcome-modal")).toBeVisible();
-    await page.getByTestId("welcome-sample-cordillera").click();
+    await page.getByTestId("welcome-new-project").click();
+    await page.getByTestId("new-world-tab-procedural").click();
+    await page.getByTestId("archetype-cordillera").click();
+    await page.getByTestId("auto-simulate-checkbox").check();
+    await page.getByTestId("create-world-submit-btn").click();
     await expect(page.getByTestId("timeline-bar")).toBeVisible({ timeout: 30_000 });
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome");
 

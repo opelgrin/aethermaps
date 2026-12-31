@@ -812,7 +812,6 @@ export function App() {
       {welcomeOpen && (
         <WelcomeModal
           open={welcomeOpen}
-          busy={session.creatingWorld || session.simRunning}
           engineLabel={
             session.meta ? `${session.meta.engine_id} v${session.meta.engine_version}` : "aether-2.5d"
           }
@@ -827,9 +826,6 @@ export function App() {
           }}
           onOpenProject={handleOpenProject}
           onOpenRecentPath={(entry) => void session.handleOpenRecentPath(entry)}
-          onLaunchSample={async (spec) => {
-            await session.handleCreateWorld(spec, { autoSimulate: true });
-          }}
         />
       )}
       {newWorldOpen && (

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { FolderOpen, Globe, ImageUp, Mountain, Sparkles, Waves, X } from "lucide-react";
+import { CloudSun, FolderOpen, Globe, ImageUp, Mountain, Waves, X } from "lucide-react";
 
 import {
   DEFAULT_PLANET_PARAMS,
@@ -561,7 +561,7 @@ export function NewWorldModal({
 
           <div>
             <div className={`flex items-center gap-1 ${SECTION_HEADING}`}>
-              <Sparkles className="h-3 w-3 text-brass" />
+              <CloudSun className="h-3 w-3 text-brass" />
               <span>Planetary Climate Preset</span>
             </div>
             <div className="grid grid-cols-2 gap-1.5">

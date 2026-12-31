@@ -147,14 +147,26 @@ impl WorldState {
         Ok(Self::from_elevation(kind.display_name(), elevation))
     }
 
-    /// Creates a default interactive startup world (`cordillera` at `1024×512`).
+    /// Creates the default startup world (a blank ocean on a single resting plate at `1024×512`).
     pub fn new_default_demo() -> Result<Self, EngineError> {
-        Self::new_synthetic(
-            SyntheticWorldKind::Cordillera,
-            DEFAULT_EDIT_WIDTH,
-            DEFAULT_EDIT_HEIGHT,
-            None,
-        )
+        let spec = NewWorldSpec {
+            width: DEFAULT_EDIT_WIDTH,
+            height: DEFAULT_EDIT_HEIGHT,
+            sim_width: None,
+            sim_height: None,
+            terrain: NewWorldTerrain::BlankOcean {
+                name: "Blank Ocean".to_string(),
+                depth_m: None,
+                seed: 0,
+            },
+            params: None,
+        };
+        let built = build_world(&spec, &mut NoopWorldBuildObserver)?;
+        let mut state = Self::from_elevation(built.name, built.elevation);
+        state.params = built.params;
+        state.sim_config = built.sim_config;
+        state.plates = built.plates;
+        Ok(state)
     }
 
     /// Human-readable name of the active world.

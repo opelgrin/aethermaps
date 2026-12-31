@@ -21,11 +21,15 @@ test.describe("Metric & Imperial Display Units", () => {
     const canvas = page.getByTestId("map-webgl-canvas");
     await expect(canvas).toBeVisible();
 
-    // Launch & simulate sample world
+    // Launch & simulate N–S Cordillera
     await expect(page.getByTestId("welcome-modal")).toBeVisible();
+    await page.getByTestId("welcome-new-project").click();
+    await page.getByTestId("new-world-tab-procedural").click();
+    await page.getByTestId("archetype-cordillera").click();
+    await page.getByTestId("auto-simulate-checkbox").check();
     // The shared dev server may still have the previous test’s simulated timeline.
     const created = page.waitForResponse("**/api/world/new");
-    await page.getByTestId("welcome-sample-cordillera").click();
+    await page.getByTestId("create-world-submit-btn").click();
     // The response streams progress; it ends once the new world is in place.
     await (await created).finished();
     await expect(canvas).toHaveAttribute("data-rendered-layer", "biome", { timeout: 30_000 });

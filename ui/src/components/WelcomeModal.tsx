@@ -1,16 +1,5 @@
-import {
-  Clock,
-  Compass,
-  FilePlus2,
-  FolderOpen,
-  ImageUp,
-  Mountain,
-  Sparkles,
-  Waves,
-  X,
-} from "lucide-react";
+import { Clock, Compass, FilePlus2, FolderOpen, ImageUp, Waves, X } from "lucide-react";
 
-import type { NewWorldSpec } from "../bridge";
 import { shortcutLabel } from "../lib/shortcuts";
 import type { ShortcutId } from "../lib/shortcuts";
 import { AetherMark } from "./ui/AetherMark";
@@ -26,7 +15,6 @@ export interface RecentProjectEntry {
 
 interface WelcomeModalProps {
   open: boolean;
-  busy: boolean;
   engineLabel: string;
   showOnStartup: boolean;
   recentProjects: readonly RecentProjectEntry[];
@@ -36,56 +24,7 @@ interface WelcomeModalProps {
   onOpenNewProject: (initialTab: "tectonic" | "procedural" | "import" | "blank") => void;
   onOpenProject: () => void;
   onOpenRecentPath: (entry: RecentProjectEntry) => void;
-  onLaunchSample: (spec: NewWorldSpec) => Promise<void>;
 }
-
-const SAMPLE_WORLDS: readonly {
-  id: string;
-  title: string;
-  subtitle: string;
-  tag: string;
-  spec: NewWorldSpec;
-}[] = [
-  {
-    id: "procedural",
-    title: "Procedural Continents",
-    subtitle: "Multi-continent globe with mountain belts, deserts & rivers",
-    tag: "Balanced",
-    spec: {
-      mode: "procedural",
-      name: "Aether Prime",
-      width: 1024,
-      height: 512,
-      seed: 42_001,
-    },
-  },
-  {
-    id: "archipelago",
-    title: "Equatorial Archipelago",
-    subtitle: "Tropical volcanic island chains, trade winds & lush coasts",
-    tag: "Islands",
-    spec: {
-      mode: "synthetic",
-      preset: "archipelago",
-      name: "Equatorial Archipelago",
-      width: 1024,
-      height: 512,
-    },
-  },
-  {
-    id: "cordillera",
-    title: "N–S Cordillera",
-    subtitle: "Continental alpine spine with sharp rain shadows & endorheic basins",
-    tag: "Rain Shadow",
-    spec: {
-      mode: "synthetic",
-      preset: "cordillera",
-      name: "N–S Cordillera",
-      width: 1024,
-      height: 512,
-    },
-  },
-];
 
 interface LauncherButtonProps {
   icon: typeof FilePlus2;
@@ -149,7 +88,6 @@ function formatRelativeTime(iso: string): string {
 
 export function WelcomeModal({
   open,
-  busy,
   engineLabel,
   showOnStartup,
   recentProjects,
@@ -159,7 +97,6 @@ export function WelcomeModal({
   onOpenNewProject,
   onOpenProject,
   onOpenRecentPath,
-  onLaunchSample,
 }: WelcomeModalProps) {
   if (!open) return null;
 
@@ -211,7 +148,7 @@ export function WelcomeModal({
 
       {/* Two-Column Quick Launcher */}
       <div className="grid grid-cols-1 gap-0 md:grid-cols-[1.05fr_1fr]">
-        {/* Left Column: Start & Recent Projects */}
+        {/* Left Column: Start Creating */}
         <div className="flex flex-col gap-4 border-b border-line p-5 md:border-r md:border-b-0">
           <div>
             <div className="mb-2 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
@@ -254,96 +191,7 @@ export function WelcomeModal({
             </div>
           </div>
 
-          {/* Recent Projects */}
-          <div className="flex flex-1 flex-col">
-            <div className="mb-2 flex items-center gap-1.5 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
-              <Clock className="h-3 w-3" />
-              <span>Recent Projects</span>
-            </div>
-
-            {recentProjects.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center rounded-sm border border-dashed border-line-strong/80 bg-sunken/45 px-3 py-4 text-center text-[11px] text-ink-subtle">
-                Saved or opened <code className="mx-1 font-mono text-ink-muted">.aether</code>{" "}
-                projects appear here.
-              </div>
-            ) : (
-              <div className="flex flex-col gap-1">
-                {recentProjects.map((entry) => {
-                  const clickable = isTauri && entry.path !== null;
-                  return (
-                    <button
-                      key={`${entry.name}-${entry.path ?? entry.updatedAt}`}
-                      type="button"
-                      disabled={!clickable}
-                      title={
-                        clickable
-                          ? `Open ${entry.path ?? entry.name}`
-                          : "Use Open .aether… to reload local files in browser dev mode"
-                      }
-                      onClick={() => {
-                        if (clickable) {
-                          onClose();
-                          onOpenRecentPath(entry);
-                        }
-                      }}
-                      className="flex items-center justify-between rounded-sm border border-line bg-sunken/60 px-2.5 py-1.5 text-left text-xs transition hover:border-line-strong hover:bg-hover disabled:cursor-default disabled:opacity-75 disabled:hover:bg-sunken/60"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-ink">{entry.name}</div>
-                        <div className="truncate font-mono text-[10px] text-ink-subtle">
-                          {entry.editWidth}×{entry.editHeight}
-                          {entry.path ? ` · ${entry.path.split(/[\\/]/).pop() ?? ""}` : ""}
-                        </div>
-                      </div>
-                      <span className="shrink-0 pl-2 text-[10px] text-ink-subtle">
-                        {formatRelativeTime(entry.updatedAt)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Right Column: Curated Sample Worlds (Auto-Simulated on Launch) */}
-        <div className="flex flex-col gap-3 bg-sunken/45 p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
-              <Sparkles className="h-3 w-3 text-brass" />
-              <span>Explore a Sample World</span>
-            </div>
-            <span className="text-[10px] text-ink-subtle">Auto-simulates</span>
-          </div>
-
-          <div className="flex flex-col gap-2">
-            {SAMPLE_WORLDS.map((sample) => (
-              <button
-                key={sample.id}
-                type="button"
-                data-testid={`welcome-sample-${sample.id}`}
-                disabled={busy}
-                onClick={() => {
-                  onClose();
-                  void onLaunchSample(sample.spec);
-                }}
-                className="group flex flex-col gap-1 rounded-sm border border-line bg-panel-raised p-3 text-left transition hover:border-brass-line hover:bg-brass-soft/45 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                    <Mountain className="h-3.5 w-3.5 text-verdigris" />
-                    {sample.title}
-                  </span>
-                  <span className="rounded-xs border border-line bg-sunken px-1.5 py-0.5 font-mono text-[9px] text-ink-muted">
-                    {sample.tag}
-                  </span>
-                </div>
-                <p className="text-[11px] leading-snug text-ink-muted">{sample.subtitle}</p>
-              </button>
-            ))}
-          </div>
-
-          <div className="mt-auto flex items-center gap-2 rounded-sm border border-line bg-panel-raised/70 px-3 py-2 text-[11px] text-ink-muted">
+          <div className="mt-auto flex items-center gap-2 rounded-sm border border-line bg-sunken/45 px-3 py-2 text-[11px] text-ink-muted">
             <Compass className="h-3.5 w-3.5 shrink-0 text-brass" />
             <span>
               Tip: press{" "}
@@ -353,6 +201,59 @@ export function WelcomeModal({
               anytime for brushes, camera &amp; timeline hotkeys.
             </span>
           </div>
+        </div>
+
+        {/* Right Column: Recent Projects */}
+        <div className="flex flex-col gap-2 bg-sunken/45 p-5">
+          <div className="flex items-center gap-1.5 text-[9px] font-semibold tracking-[0.14em] text-ink-subtle uppercase">
+            <Clock className="h-3 w-3" />
+            <span>Recent Projects</span>
+          </div>
+
+          {recentProjects.length === 0 ? (
+            <div className="flex flex-1 items-center justify-center rounded-sm border border-dashed border-line-strong/80 bg-panel-raised/60 px-6 py-8 text-center text-[11px] leading-relaxed text-ink-subtle">
+              <span>
+                Saved or opened <code className="font-mono text-ink-muted">.aether</code> projects
+                appear here.
+              </span>
+            </div>
+          ) : (
+            <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-0.5">
+              {recentProjects.map((entry) => {
+                const clickable = isTauri && entry.path !== null;
+                return (
+                  <button
+                    key={`${entry.name}-${entry.path ?? entry.updatedAt}`}
+                    type="button"
+                    disabled={!clickable}
+                    title={
+                      clickable
+                        ? `Open ${entry.path ?? entry.name}`
+                        : "Use Open .aether… to reload local files in browser dev mode"
+                    }
+                    onClick={() => {
+                      if (clickable) {
+                        onClose();
+                        onOpenRecentPath(entry);
+                      }
+                    }}
+                    className="flex items-center justify-between rounded-sm border border-line bg-panel-raised px-3 py-2 text-left text-xs transition hover:border-line-strong hover:bg-hover disabled:cursor-default disabled:opacity-75 disabled:hover:bg-panel-raised"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-ink">{entry.name}</div>
+                      <div className="truncate font-mono text-[10px] text-ink-subtle">
+                        {entry.editWidth}×{entry.editHeight}
+                        {entry.path ? ` · ${entry.path.split(/[\\/]/).pop() ?? ""}` : ""}
+                      </div>
+                    </div>
+                    <span className="shrink-0 pl-2 text-[10px] text-ink-subtle">
+                      {formatRelativeTime(entry.updatedAt)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
