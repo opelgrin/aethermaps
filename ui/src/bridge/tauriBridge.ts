@@ -346,7 +346,7 @@ export class TauriBridge implements EngineBridge {
     const isSingleHeightmapPng = req.format === "heightmap16_bit" && !req.as_zip;
     const wantsZip = req.as_zip === true;
 
-    let chosen: string | null = null;
+    let chosen: string | null;
     if (isSinglePng) {
       chosen = await saveDialog({
         title: "Export Map PNG Render",
