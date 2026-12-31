@@ -7,14 +7,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Regional Maps:** Turn any part of a simulated world into a detailed map with the new **Regional map** tool (`R`), with local relief, rivers, lakes, climate, and biomes. Regional maps are saved with the project, marked when the world has changed since they were made, and can be exported.
+- **Regional Maps:** Turn any part of a simulated world into a detailed local map with **New Regional Map** (`R`), featuring local relief, rivers, lakes, marshes, dry pans, climate, and biomes. Choose a detail tier (`Draft`, `Standard`, or `Detailed`) and keep multiple saved regions per project, marked outdated when their underlying world area changes.
+- **Regional Map Exports:** Export an open regional map as a visual PNG (or 12-month sequence), 16-bit heightmap, categorical masks, or game data bundle with projection, center, and cell-size metadata.
+- **Regions in Project Files:** `.aether` files now save regional maps alongside their world. Earlier projects still open normally, and older versions skip the new region entries.
 
 ### Changed
 - **Views:** Map bookmarks are now called views.
 - **Rivers in Frozen Land:** Rivers now start where the land thaws. They are no longer shown where even the warmest month is below freezing, on maps and in exports.
+- **World-Map River Width:** Widest rivers on the world map are drawn narrower for cleaner proportions.
 
 ### Fixed
-- **Rain at Coasts behind Mountains:** Rain shadows now continue over the sea instead of ending abruptly at the coast.
+- **Rain at Coasts behind Mountains:** Rain shadows now continue over the sea instead of ending abruptly at the coast, slightly shifting nearby coastal rainfall.
 
 ## [0.6.0] - 2026-12-30
 
