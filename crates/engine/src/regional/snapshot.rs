@@ -326,6 +326,18 @@ pub(crate) struct SnapshotHeader {
 }
 
 impl SnapshotHeader {
+    /// Checks that the world of the snapshot is within `most` columns and rows, which limits the
+    /// sizes of everything stored with it.
+    pub(crate) fn check_world(&self, most: (usize, usize)) -> Result<(), EngineError> {
+        let (width, height) = (self.layout.world_w, self.layout.world_h);
+        if width <= most.0 && height <= most.1 {
+            return Ok(());
+        }
+        Err(EngineError::InvalidProject {
+            detail: format!("region snapshot has an unsupported world size ({width}x{height})"),
+        })
+    }
+
     /// Validates layout dimensions and returns the exact byte length of `snapshot.bin.zst`.
     pub(crate) fn expected_raster_bytes(&self) -> Result<usize, EngineError> {
         self.frame.validate()?;

@@ -44,6 +44,9 @@ const REGIONS_INDEX_ENTRY: &str = "regions/index.json";
 const ZSTD_LEVEL: i32 = 3;
 /// Maximum allowed decompressed size of each JSON entry (`4 MiB`) to prevent ZIP bombs.
 const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Most memory (`16 MiB`) set aside for an entry before any of it is read. A damaged file may claim
+/// a far larger size than it holds.
+const MAX_RESERVED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum supported edit-grid width in `.aether` archives (`8192×4096`).
 const MAX_PROJECT_EDIT_WIDTH: usize = 8_192;
 /// Maximum supported edit-grid height in `.aether` archives.
@@ -457,6 +460,7 @@ fn read_regions<R: Read + Seek>(
         }
         let prefix = format!("regions/{}", meta.id);
         let header: SnapshotHeader = read_json_entry(archive, &format!("{prefix}/snapshot.json"))?;
+        header.check_world((MAX_PROJECT_EDIT_WIDTH, MAX_PROJECT_EDIT_HEIGHT))?;
         let raster_bytes = header.expected_raster_bytes()?;
         let work_cells = header.expected_working_cells()?;
         let work_elev_bytes =
@@ -661,7 +665,7 @@ fn read_zstd_bytes_entry<R: Read + Seek>(
     name: &str,
     expected_bytes: usize,
 ) -> Result<Vec<u8>, EngineError> {
-    let mut out = Vec::with_capacity(expected_bytes);
+    let mut out = Vec::with_capacity(expected_bytes.min(MAX_RESERVED_BYTES));
     open_zstd_entry(archive, name, expected_bytes)?
         .read_to_end(&mut out)
         .map_err(|err| EngineError::InvalidProject {
@@ -1040,6 +1044,80 @@ mod tests {
         // Opening the loaded region works end-to-end.
         let opened = loaded.open_region(&id2).expect("open loaded r2");
         assert_eq!(opened.region.expect("active").id, id2);
+    }
+
+    /// Project with one region whose `snapshot.json` went through `change`.
+    fn project_with_changed_snapshot(change: impl Fn(&mut serde_json::Value)) -> Vec<u8> {
+        use crate::regional::{RegionDetail, RegionFrame, RegionSettings};
+        use crate::world_state::RegionSpec;
+
+        let world =
+            crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
+                .expect("world");
+        let session = crate::WorldSession::new(world);
+        let sim_config = Some(SimConfig::new(36, 18));
+        session
+            .run_simulation(PlanetParams::default(), sim_config, |_| {})
+            .expect("sim");
+        let spec = RegionSpec {
+            name: "West".to_string(),
+            frame: RegionFrame {
+                center_lat_deg: 10.0,
+                center_lon_deg: 20.0,
+                width_km: 1_600.0,
+                height_km: 1_200.0,
+            },
+            detail: RegionDetail::Draft,
+            settings: RegionSettings::default(),
+        };
+        session.create_region(spec, |_| {}).expect("region");
+        let bytes = session
+            .with_world(|w| w.save_project_bytes())
+            .expect("save");
+
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("zip");
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).expect("entry");
+            let name = entry.name().to_string();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).expect("read");
+            if name.ends_with("/snapshot.json") {
+                let mut header = serde_json::from_slice(&content).expect("header");
+                change(&mut header);
+                content = serde_json::to_vec(&header).expect("json");
+            }
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file(name, options).expect("start");
+            writer.write_all(&content).expect("write");
+        }
+        writer.finish().expect("finish").into_inner()
+    }
+
+    #[test]
+    fn region_sizes_beyond_the_limits_are_reported() {
+        let unchanged = decode_project_archive(&project_with_changed_snapshot(|_| {}));
+        assert_eq!(unchanged.expect("project").regions.len(), 1);
+
+        // Far more than any memory holds, but not enough to overflow.
+        let huge = project_with_changed_snapshot(|header| {
+            for side in ["w", "h", "world_w", "world_h"] {
+                header["layout"][side] = 200_000_000_u64.into();
+            }
+        });
+        let err = decode_project_archive(&huge).expect_err("must reject the sizes");
+        assert!(matches!(err, EngineError::InvalidProject { .. }), "{err}");
+
+        // Within the limits of the world, but more than the file holds.
+        let short = project_with_changed_snapshot(|header| {
+            header["river_bytes"] = (32 * 16 * 80).into();
+        });
+        let err = decode_project_archive(&short).expect_err("must notice missing rivers");
+        assert!(
+            matches!(err, EngineError::BufferLengthMismatch { .. }),
+            "{err}"
+        );
     }
 
     #[test]
