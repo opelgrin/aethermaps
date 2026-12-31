@@ -940,142 +940,153 @@ mod tests {
 
     #[test]
     fn saved_regions_round_trip_and_preserve_ids_and_reopen_exactness() {
-        use crate::regional::{RegionDetail, RegionFrame, RegionSettings, reopen_region};
-        use crate::world_state::RegionSpec;
+        crate::regional::with_test_working_cells(25_000, || {
+            use crate::regional::{RegionDetail, RegionFrame, RegionSettings, reopen_region};
+            use crate::world_state::RegionSpec;
 
-        let world =
-            crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
-                .expect("world");
-        let session = crate::WorldSession::new(world);
-        let simulate = || {
-            session
+            let world =
+                crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
+                    .expect("world");
+            let session = crate::WorldSession::new(world);
+            let simulate = || {
+                session
+                    .run_simulation(
+                        PlanetParams::default(),
+                        Some(SimConfig::new(36, 18)),
+                        |_| {},
+                    )
+                    .expect("sim")
+            };
+            simulate();
+
+            let spec = |name: &str, lon: f64| RegionSpec {
+                name: name.to_string(),
+                frame: RegionFrame {
+                    center_lat_deg: 10.0,
+                    center_lon_deg: lon,
+                    width_km: 1_600.0,
+                    height_km: 1_200.0,
+                },
+                detail: RegionDetail::Draft,
+                settings: RegionSettings::default(),
+            };
+            let meta1 = session
+                .create_region(spec("West", 20.0), |_| {})
+                .expect("r1");
+            let id1 = meta1.region.as_ref().expect("open").id.clone();
+            let meta2 = session
+                .create_region(spec("East", 140.0), |_| {})
+                .expect("r2");
+            let id2 = meta2.region.as_ref().expect("open").id.clone();
+
+            // Delete the first region so the saved file only contains region-2; next ID must skip it.
+            session.delete_region(&id1).expect("delete r1");
+            let before_region = session
+                .with_world(|w| {
+                    let saved = w.saved_regions().first().expect("saved r2");
+                    reopen_region(saved.snapshot(), saved.terrain())
+                })
+                .expect("reopen before");
+            let archive_bytes = session
+                .with_world(|w| w.save_project_bytes())
+                .expect("save bytes");
+
+            let loaded = crate::WorldSession::new(
+                crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(1))
+                    .expect("fresh"),
+            );
+            let loaded_meta = loaded
+                .replace_world(|w| w.load_project_bytes(&archive_bytes))
+                .expect("load bytes");
+            assert!(loaded_meta.region.is_none());
+            assert_eq!(loaded_meta.regions.len(), 1);
+            assert_eq!(loaded_meta.regions[0].id, id2);
+            assert_eq!(loaded_meta.regions[0].spec.name, "East");
+
+            let after_region = loaded
+                .with_world(|w| {
+                    let saved = w.saved_regions().first().expect("loaded r2");
+                    assert_eq!(
+                        saved.snapshot().as_ref(),
+                        session
+                            .with_world(|orig| Ok(Arc::clone(orig.saved_regions()[0].snapshot())))
+                            .expect("orig snap")
+                            .as_ref()
+                    );
+                    assert_eq!(
+                        saved.terrain().as_ref(),
+                        session
+                            .with_world(|orig| Ok(Arc::clone(orig.saved_regions()[0].terrain())))
+                            .expect("orig terrain")
+                            .as_ref()
+                    );
+                    reopen_region(saved.snapshot(), saved.terrain())
+                })
+                .expect("reopen after");
+            assert_eq!(after_region, before_region);
+
+            // Re-simulating the identical loaded world keeps the saved region up to date.
+            loaded
                 .run_simulation(
                     PlanetParams::default(),
                     Some(SimConfig::new(36, 18)),
                     |_| {},
                 )
-                .expect("sim")
-        };
-        simulate();
+                .expect("resim");
+            let after_sim = loaded.with_world(|w| Ok(w.meta())).expect("meta");
+            assert!(!after_sim.regions[0].outdated);
 
-        let spec = |name: &str, lon: f64| RegionSpec {
-            name: name.to_string(),
-            frame: RegionFrame {
-                center_lat_deg: 10.0,
-                center_lon_deg: lon,
-                width_km: 1_600.0,
-                height_km: 1_200.0,
-            },
-            detail: RegionDetail::default(),
-            settings: RegionSettings::default(),
-        };
-        let meta1 = session
-            .create_region(spec("West", 20.0), |_| {})
-            .expect("r1");
-        let id1 = meta1.region.as_ref().expect("open").id.clone();
-        let meta2 = session
-            .create_region(spec("East", 140.0), |_| {})
-            .expect("r2");
-        let id2 = meta2.region.as_ref().expect("open").id.clone();
+            // Creating a new region after reload must not reuse an existing ID.
+            let created = loaded
+                .create_region(spec("Third", -20.0), |_| {})
+                .expect("r3");
+            assert_ne!(created.region.expect("open r3").id, id2);
 
-        // Delete the first region so the saved file only contains region-2; next ID must skip it.
-        session.delete_region(&id1).expect("delete r1");
-        let before_region = session
-            .with_world(|w| {
-                let saved = w.saved_regions().first().expect("saved r2");
-                reopen_region(saved.snapshot(), saved.terrain())
-            })
-            .expect("reopen before");
-        let archive_bytes = session
-            .with_world(|w| w.save_project_bytes())
-            .expect("save bytes");
-
-        let loaded = crate::WorldSession::new(
-            crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(1))
-                .expect("fresh"),
-        );
-        let loaded_meta = loaded
-            .replace_world(|w| w.load_project_bytes(&archive_bytes))
-            .expect("load bytes");
-        assert!(loaded_meta.region.is_none());
-        assert_eq!(loaded_meta.regions.len(), 1);
-        assert_eq!(loaded_meta.regions[0].id, id2);
-        assert_eq!(loaded_meta.regions[0].spec.name, "East");
-
-        let after_region = loaded
-            .with_world(|w| {
-                let saved = w.saved_regions().first().expect("loaded r2");
-                assert_eq!(
-                    saved.snapshot().as_ref(),
-                    session
-                        .with_world(|orig| Ok(Arc::clone(orig.saved_regions()[0].snapshot())))
-                        .expect("orig snap")
-                        .as_ref()
-                );
-                assert_eq!(
-                    saved.terrain().as_ref(),
-                    session
-                        .with_world(|orig| Ok(Arc::clone(orig.saved_regions()[0].terrain())))
-                        .expect("orig terrain")
-                        .as_ref()
-                );
-                reopen_region(saved.snapshot(), saved.terrain())
-            })
-            .expect("reopen after");
-        assert_eq!(after_region, before_region);
-
-        // Re-simulating the identical loaded world keeps the saved region up to date.
-        loaded
-            .run_simulation(
-                PlanetParams::default(),
-                Some(SimConfig::new(36, 18)),
-                |_| {},
-            )
-            .expect("resim");
-        let after_sim = loaded.with_world(|w| Ok(w.meta())).expect("meta");
-        assert!(!after_sim.regions[0].outdated);
-
-        // Creating a new region after reload must not reuse an existing ID.
-        let created = loaded
-            .create_region(spec("Third", -20.0), |_| {})
-            .expect("r3");
-        assert_ne!(created.region.expect("open r3").id, id2);
-
-        // Opening the loaded region works end-to-end.
-        let opened = loaded.open_region(&id2).expect("open loaded r2");
-        assert_eq!(opened.region.expect("active").id, id2);
+            // Opening the loaded region works end-to-end.
+            let opened = loaded.open_region(&id2).expect("open loaded r2");
+            assert_eq!(opened.region.expect("active").id, id2);
+        });
     }
 
     /// Project with one region whose `snapshot.json` went through `change`.
     fn project_with_changed_snapshot(change: impl Fn(&mut serde_json::Value)) -> Vec<u8> {
-        use crate::regional::{RegionDetail, RegionFrame, RegionSettings};
-        use crate::world_state::RegionSpec;
+        static BASE_ARCHIVE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let bytes = BASE_ARCHIVE.get_or_init(|| {
+            crate::regional::with_test_working_cells(25_000, || {
+                use crate::regional::{RegionDetail, RegionFrame, RegionSettings};
+                use crate::world_state::RegionSpec;
 
-        let world =
-            crate::WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
+                let world = crate::WorldState::new_synthetic(
+                    SyntheticWorldKind::Cordillera,
+                    32,
+                    16,
+                    Some(7),
+                )
                 .expect("world");
-        let session = crate::WorldSession::new(world);
-        let sim_config = Some(SimConfig::new(36, 18));
-        session
-            .run_simulation(PlanetParams::default(), sim_config, |_| {})
-            .expect("sim");
-        let spec = RegionSpec {
-            name: "West".to_string(),
-            frame: RegionFrame {
-                center_lat_deg: 10.0,
-                center_lon_deg: 20.0,
-                width_km: 1_600.0,
-                height_km: 1_200.0,
-            },
-            detail: RegionDetail::Draft,
-            settings: RegionSettings::default(),
-        };
-        session.create_region(spec, |_| {}).expect("region");
-        let bytes = session
-            .with_world(|w| w.save_project_bytes())
-            .expect("save");
+                let session = crate::WorldSession::new(world);
+                let sim_config = Some(SimConfig::new(36, 18));
+                session
+                    .run_simulation(PlanetParams::default(), sim_config, |_| {})
+                    .expect("sim");
+                let spec = RegionSpec {
+                    name: "West".to_string(),
+                    frame: RegionFrame {
+                        center_lat_deg: 10.0,
+                        center_lon_deg: 20.0,
+                        width_km: 1_600.0,
+                        height_km: 1_200.0,
+                    },
+                    detail: RegionDetail::Draft,
+                    settings: RegionSettings::default(),
+                };
+                session.create_region(spec, |_| {}).expect("region");
+                session
+                    .with_world(|w| w.save_project_bytes())
+                    .expect("save")
+            })
+        });
 
-        let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("zip");
+        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).expect("zip");
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).expect("entry");

@@ -582,241 +582,249 @@ mod tests {
                 width_km: 1_600.0,
                 height_km: 1_200.0,
             },
-            detail: RegionDetail::default(),
+            detail: RegionDetail::Draft,
             settings: RegionSettings::default(),
         }
     }
 
     #[test]
     fn regions_need_a_current_simulation_and_keep_their_world() {
-        let session = small_session();
-        let create = || session.create_region(region_spec(20.0), |_| {});
-        assert_eq!(create(), Err(EngineError::SimulationRequired));
-        assert!(session.with_region(|_| Ok(())).is_err());
+        crate::regional::with_test_working_cells(25_000, || {
+            let session = small_session();
+            let create = || session.create_region(region_spec(20.0), |_| {});
+            assert_eq!(create(), Err(EngineError::SimulationRequired));
+            assert!(session.with_region(|_| Ok(())).is_err());
 
-        let simulate = || {
-            session
-                .run_simulation(
-                    PlanetParams::default(),
-                    Some(SimConfig::new(36, 18)),
-                    |_| {},
-                )
-                .expect("simulation")
-        };
-        simulate();
-        let spec = region_spec(20.0);
-        let world_cell_m = crate::grid::EARTH_RADIUS_M * std::f64::consts::PI / 16.0;
-        let expected_cell_m = spec.frame.cell_m_for(spec.detail, world_cell_m);
-        let meta = create().expect("region").region.expect("open region");
-        assert_eq!(meta.spec.name, "Test Region");
-        assert!((meta.cell_m - expected_cell_m).abs() < f64::EPSILON);
-        assert_eq!(
-            (meta.width, meta.height),
-            spec.frame.cells_for(expected_cell_m)
-        );
-
-        let heights = || {
-            session
-                .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
-                .expect("heights")
-        };
-        for layer in LayerId::ALL {
-            let served = session.with_region(|r| r.layer_wire_bytes(layer, None));
+            let simulate = || {
+                session
+                    .run_simulation(
+                        PlanetParams::default(),
+                        Some(SimConfig::new(36, 18)),
+                        |_| {},
+                    )
+                    .expect("simulation")
+            };
+            simulate();
+            let spec = region_spec(20.0);
+            let world_cell_m = crate::grid::EARTH_RADIUS_M * std::f64::consts::PI / 16.0;
+            let expected_cell_m = spec.frame.cell_m_for(spec.detail, world_cell_m);
+            let meta = create().expect("region").region.expect("open region");
+            assert_eq!(meta.spec.name, "Test Region");
+            assert!((meta.cell_m - expected_cell_m).abs() < f64::EPSILON);
             assert_eq!(
-                served.is_ok(),
-                RegionMap::LAYERS.contains(&layer),
-                "{layer:?}"
+                (meta.width, meta.height),
+                spec.frame.cells_for(expected_cell_m)
             );
-        }
-        let before = heights();
-        session
-            .mutate_terrain(|w| {
-                let stroke = serde_json::json!({
-                    "kind": "raise", "lat_deg": 10.0, "lon_deg": 20.0,
-                    "radius_km": 1_500.0, "strength": 1.0,
-                });
-                w.apply_brush_wire_bytes(serde_json::from_value(stroke).expect("stroke"))
-            })
-            .expect("brush");
-        assert_eq!(create(), Err(EngineError::SimulationOutdated));
-        assert_eq!(heights(), before, "sculpting the world changed a region");
 
-        session
-            .replace_world(|w| {
-                w.create_world(&build_spec(
-                    NewWorldTerrain::BlankOcean {
-                        name: "Sea".to_string(),
-                        depth_m: None,
-                        seed: 1,
-                    },
-                    32,
-                ))
-            })
-            .expect("new world");
-        assert!(session.with_region(|_| Ok(())).is_err());
+            let heights = || {
+                session
+                    .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
+                    .expect("heights")
+            };
+            for layer in LayerId::ALL {
+                let served = session.with_region(|r| r.layer_wire_bytes(layer, None));
+                assert_eq!(
+                    served.is_ok(),
+                    RegionMap::LAYERS.contains(&layer),
+                    "{layer:?}"
+                );
+            }
+            let before = heights();
+            session
+                .mutate_terrain(|w| {
+                    let stroke = serde_json::json!({
+                        "kind": "raise", "lat_deg": 10.0, "lon_deg": 20.0,
+                        "radius_km": 1_500.0, "strength": 1.0,
+                    });
+                    w.apply_brush_wire_bytes(serde_json::from_value(stroke).expect("stroke"))
+                })
+                .expect("brush");
+            assert_eq!(create(), Err(EngineError::SimulationOutdated));
+            assert_eq!(heights(), before, "sculpting the world changed a region");
+
+            session
+                .replace_world(|w| {
+                    w.create_world(&build_spec(
+                        NewWorldTerrain::BlankOcean {
+                            name: "Sea".to_string(),
+                            depth_m: None,
+                            seed: 1,
+                        },
+                        32,
+                    ))
+                })
+                .expect("new world");
+            assert!(session.with_region(|_| Ok(())).is_err());
+        });
     }
 
     #[test]
     fn cancelled_regions_leave_the_open_one_in_place() {
-        let session = small_session();
-        session
-            .run_simulation(
-                PlanetParams::default(),
-                Some(SimConfig::new(36, 18)),
-                |_| {},
-            )
-            .expect("simulation");
-        let first = session
-            .create_region(region_spec(20.0), |_| {})
-            .expect("region");
-        let mut reports = 0;
-        let cancelled = session.create_region(region_spec(60.0), |_| {
-            reports += 1;
-            session.cancel_region();
-        });
-        assert_eq!(cancelled, Err(EngineError::Cancelled));
-        assert_eq!(reports, 1);
-        let open = session.with_world(|w| Ok(w.meta())).expect("meta");
-        assert_eq!(open.region, first.region);
-    }
-
-    #[test]
-    fn saved_regions_support_open_rename_update_delete_and_outdated() {
-        let session = small_session();
-        let simulate = || {
+        crate::regional::with_test_working_cells(25_000, || {
+            let session = small_session();
             session
                 .run_simulation(
                     PlanetParams::default(),
                     Some(SimConfig::new(36, 18)),
                     |_| {},
                 )
-                .expect("simulation")
-        };
-        simulate();
+                .expect("simulation");
+            let first = session
+                .create_region(region_spec(20.0), |_| {})
+                .expect("region");
+            let mut reports = 0;
+            let cancelled = session.create_region(region_spec(60.0), |_| {
+                reports += 1;
+                session.cancel_region();
+            });
+            assert_eq!(cancelled, Err(EngineError::Cancelled));
+            assert_eq!(reports, 1);
+            let open = session.with_world(|w| Ok(w.meta())).expect("meta");
+            assert_eq!(open.region, first.region);
+        });
+    }
 
-        let first_meta = session
-            .create_region(region_spec(20.0), |_| {})
-            .expect("first region");
-        let first_id = first_meta.region.as_ref().expect("open").id.clone();
-        let first_elev = session
-            .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
-            .expect("first elev");
+    #[test]
+    fn saved_regions_support_open_rename_update_delete_and_outdated() {
+        crate::regional::with_test_working_cells(25_000, || {
+            let session = small_session();
+            let simulate = || {
+                session
+                    .run_simulation(
+                        PlanetParams::default(),
+                        Some(SimConfig::new(36, 18)),
+                        |_| {},
+                    )
+                    .expect("simulation")
+            };
+            simulate();
 
-        let mut second_spec = region_spec(140.0);
-        second_spec.name = "East".to_string();
-        let second_meta = session
-            .create_region(second_spec, |_| {})
-            .expect("second region");
-        let second_id = second_meta.region.as_ref().expect("open").id.clone();
-        assert_ne!(first_id, second_id);
-        assert_eq!(second_meta.regions.len(), 2);
-        assert!(!second_meta.regions[0].outdated);
-        assert!(!second_meta.regions[1].outdated);
+            let first_meta = session
+                .create_region(region_spec(20.0), |_| {})
+                .expect("first region");
+            let first_id = first_meta.region.as_ref().expect("open").id.clone();
+            let first_elev = session
+                .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
+                .expect("first elev");
 
-        // Renaming updates both the list and the open region.
-        let renamed = session
-            .rename_region(&second_id, "  Far East  ")
-            .expect("rename");
-        assert_eq!(renamed.region.as_ref().expect("open").spec.name, "Far East");
-        assert_eq!(renamed.regions[1].spec.name, "Far East");
+            let mut second_spec = region_spec(140.0);
+            second_spec.name = "East".to_string();
+            let second_meta = session
+                .create_region(second_spec, |_| {})
+                .expect("second region");
+            let second_id = second_meta.region.as_ref().expect("open").id.clone();
+            assert_ne!(first_id, second_id);
+            assert_eq!(second_meta.regions.len(), 2);
+            assert!(!second_meta.regions[0].outdated);
+            assert!(!second_meta.regions[1].outdated);
 
-        // Reopening the first region recalculates identical terrain from saved data.
-        let reopened = session.open_region(&first_id).expect("open first");
-        assert_eq!(reopened.region.as_ref().expect("open").id, first_id);
-        let reopened_elev = session
-            .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
-            .expect("reopened elev");
-        assert_eq!(reopened_elev, first_elev);
+            // Renaming updates both the list and the open region.
+            let renamed = session
+                .rename_region(&second_id, "  Far East  ")
+                .expect("rename");
+            assert_eq!(renamed.region.as_ref().expect("open").spec.name, "Far East");
+            assert_eq!(renamed.regions[1].spec.name, "Far East");
 
-        // Re-simulating without any change keeps regions up to date.
-        simulate();
-        let still_fresh = session.with_world(|w| Ok(w.meta())).expect("meta");
-        assert!(still_fresh.regions.iter().all(|r| !r.outdated));
+            // Reopening the first region recalculates identical terrain from saved data.
+            let reopened = session.open_region(&first_id).expect("open first");
+            assert_eq!(reopened.region.as_ref().expect("open").id, first_id);
+            let reopened_elev = session
+                .with_region(|r| r.layer_wire_bytes(LayerId::Elevation, None))
+                .expect("reopened elev");
+            assert_eq!(reopened_elev, first_elev);
 
-        // Raising terrain inside the first region and re-simulating marks it outdated.
-        session
-            .mutate_terrain(|w| {
-                let stroke = serde_json::json!({
-                    "kind": "raise", "lat_deg": 10.0, "lon_deg": 20.0,
-                    "radius_km": 1_500.0, "strength": 1.0,
-                });
-                w.apply_brush_wire_bytes(serde_json::from_value(stroke).expect("stroke"))
-            })
-            .expect("brush");
-        simulate();
-        let after_edit = session.with_world(|w| Ok(w.meta())).expect("meta");
-        let first_after = after_edit
-            .regions
-            .iter()
-            .find(|r| r.id == first_id)
-            .expect("first present");
-        assert!(first_after.outdated);
-        assert!(after_edit.region.as_ref().expect("open").outdated);
+            // Re-simulating without any change keeps regions up to date.
+            simulate();
+            let still_fresh = session.with_world(|w| Ok(w.meta())).expect("meta");
+            assert!(still_fresh.regions.iter().all(|r| !r.outdated));
 
-        // Updating preserves permanent ID and name, clears outdated, and refreshes terrain.
-        session
-            .rename_region(&first_id, "Renamed West")
-            .expect("rename first");
-        let updated = session.update_region(&first_id, |_| {}).expect("update");
-        let updated_open = updated.region.as_ref().expect("open");
-        assert_eq!(updated_open.id, first_id);
-        assert_eq!(updated_open.spec.name, "Renamed West");
-        assert!(!updated_open.outdated);
-        assert!(updated_open.revision > first_meta.region.expect("old").revision);
+            // Raising terrain inside the first region and re-simulating marks it outdated.
+            session
+                .mutate_terrain(|w| {
+                    let stroke = serde_json::json!({
+                        "kind": "raise", "lat_deg": 10.0, "lon_deg": 20.0,
+                        "radius_km": 1_500.0, "strength": 1.0,
+                    });
+                    w.apply_brush_wire_bytes(serde_json::from_value(stroke).expect("stroke"))
+                })
+                .expect("brush");
+            simulate();
+            let after_edit = session.with_world(|w| Ok(w.meta())).expect("meta");
+            let first_after = after_edit
+                .regions
+                .iter()
+                .find(|r| r.id == first_id)
+                .expect("first present");
+            assert!(first_after.outdated);
+            assert!(after_edit.region.as_ref().expect("open").outdated);
 
-        // Deleting the active region closes it and never reuses its ID.
-        let deleted = session.delete_region(&first_id).expect("delete");
-        assert!(deleted.region.is_none());
-        assert_eq!(deleted.regions.len(), 1);
-        assert_eq!(
-            session.with_region(|_| Ok(())).err(),
-            Some(EngineError::NoRegion)
-        );
-        assert_eq!(
-            session.open_region(&first_id).err(),
-            Some(EngineError::RegionNotFound {
-                id: first_id.clone()
-            })
-        );
-        let third = session
-            .create_region(region_spec(-20.0), |_| {})
-            .expect("third");
-        assert_ne!(third.region.expect("third").id, first_id);
+            // Updating preserves permanent ID and name, clears outdated, and refreshes terrain.
+            session
+                .rename_region(&first_id, "Renamed West")
+                .expect("rename first");
+            let updated = session.update_region(&first_id, |_| {}).expect("update");
+            let updated_open = updated.region.as_ref().expect("open");
+            assert_eq!(updated_open.id, first_id);
+            assert_eq!(updated_open.spec.name, "Renamed West");
+            assert!(!updated_open.outdated);
+            assert!(updated_open.revision > first_meta.region.expect("old").revision);
+
+            // Deleting the active region closes it and never reuses its ID.
+            let deleted = session.delete_region(&first_id).expect("delete");
+            assert!(deleted.region.is_none());
+            assert_eq!(deleted.regions.len(), 1);
+            assert_eq!(
+                session.with_region(|_| Ok(())).err(),
+                Some(EngineError::NoRegion)
+            );
+            assert_eq!(
+                session.open_region(&first_id).err(),
+                Some(EngineError::RegionNotFound {
+                    id: first_id.clone()
+                })
+            );
+            let third = session
+                .create_region(region_spec(-20.0), |_| {})
+                .expect("third");
+            assert_ne!(third.region.expect("third").id, first_id);
+        });
     }
 
     #[test]
     fn regions_opened_in_one_world_never_end_up_in_another() {
-        let session = small_session();
-        session
-            .run_simulation(
-                PlanetParams::default(),
-                Some(SimConfig::new(36, 18)),
-                |_| {},
-            )
-            .expect("simulation");
-        let id = session
-            .create_region(region_spec(20.0), |_| {})
-            .expect("region")
-            .region
-            .expect("open")
-            .id;
-        let project = session
-            .with_world(|w| w.save_project_bytes())
-            .expect("project");
+        crate::regional::with_test_working_cells(25_000, || {
+            let session = small_session();
+            session
+                .run_simulation(
+                    PlanetParams::default(),
+                    Some(SimConfig::new(36, 18)),
+                    |_| {},
+                )
+                .expect("simulation");
+            let id = session
+                .create_region(region_spec(20.0), |_| {})
+                .expect("region")
+                .region
+                .expect("open")
+                .id;
+            let project = session
+                .with_world(|w| w.save_project_bytes())
+                .expect("project");
 
-        let prepared = session
-            .with_world(|w| w.prepare_open_region(&id))
-            .expect("prepared");
-        let region = reopen_region(&prepared.snapshot, &prepared.terrain).expect("region");
-        // Meanwhile, a world with a region of the same id and revision takes the place of this one.
-        let other = session
-            .replace_world(|w| w.load_project_bytes(&project))
-            .expect("load");
-        assert_eq!(other.regions[0].id, id);
+            let prepared = session
+                .with_world(|w| w.prepare_open_region(&id))
+                .expect("prepared");
+            let region = reopen_region(&prepared.snapshot, &prepared.terrain).expect("region");
+            // Meanwhile, a world with a region of the same id and revision takes the place of this one.
+            let other = session
+                .replace_world(|w| w.load_project_bytes(&project))
+                .expect("load");
+            assert_eq!(other.regions[0].id, id);
 
-        let late = session.with_world(|w| w.commit_open_region(&id, &prepared, region));
-        assert_eq!(late, Err(EngineError::Cancelled));
-        assert!(session.with_region(|_| Ok(())).is_err());
-        assert!(session.open_region(&id).is_ok());
+            let late = session.with_world(|w| w.commit_open_region(&id, &prepared, region));
+            assert_eq!(late, Err(EngineError::Cancelled));
+            assert!(session.with_region(|_| Ok(())).is_err());
+            assert!(session.open_region(&id).is_ok());
+        });
     }
 }

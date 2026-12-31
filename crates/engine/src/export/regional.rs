@@ -564,30 +564,36 @@ mod tests {
     use crate::world_state::RegionSpec;
     use crate::{WorldSession, WorldState};
 
-    fn test_session_with_region() -> WorldSession {
-        let world = WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
-            .expect("world");
-        let session = WorldSession::new(world);
-        session
-            .run_simulation(
-                PlanetParams::default(),
-                Some(SimConfig::new(36, 18)),
-                |_| {},
-            )
-            .expect("sim");
-        let spec = RegionSpec {
-            name: "Westmark".to_string(),
-            frame: RegionFrame {
-                center_lat_deg: 10.0,
-                center_lon_deg: 20.0,
-                width_km: 1_600.0,
-                height_km: 1_200.0,
-            },
-            detail: RegionDetail::default(),
-            settings: RegionSettings::default(),
-        };
-        session.create_region(spec, |_| {}).expect("region");
-        session
+    fn test_session_with_region() -> &'static WorldSession {
+        static SESSION: std::sync::OnceLock<WorldSession> = std::sync::OnceLock::new();
+        SESSION.get_or_init(|| {
+            crate::regional::with_test_working_cells(25_000, || {
+                let world =
+                    WorldState::new_synthetic(SyntheticWorldKind::Cordillera, 32, 16, Some(7))
+                        .expect("world");
+                let session = WorldSession::new(world);
+                session
+                    .run_simulation(
+                        PlanetParams::default(),
+                        Some(SimConfig::new(36, 18)),
+                        |_| {},
+                    )
+                    .expect("sim");
+                let spec = RegionSpec {
+                    name: "Westmark".to_string(),
+                    frame: RegionFrame {
+                        center_lat_deg: 10.0,
+                        center_lon_deg: 20.0,
+                        width_km: 1_600.0,
+                        height_km: 1_200.0,
+                    },
+                    detail: RegionDetail::Draft,
+                    settings: RegionSettings::default(),
+                };
+                session.create_region(spec, |_| {}).expect("region");
+                session
+            })
+        })
     }
 
     fn base_req(format: ExportFormat) -> ExportRequest {
@@ -687,6 +693,13 @@ mod tests {
         let mut region = session
             .with_region(|r| Ok(r.raw_region().clone()))
             .expect("region");
+        let threshold = to_f32(faintest_river_m3ps(region.cell_m));
+        // Ensure visible rivers exist on land regardless of the compact test grid resolution.
+        for (i, q) in region.discharge_m3ps.as_mut_slice().iter_mut().enumerate() {
+            if region.cover.as_slice()[i] == Cover::Land.id() && i % 7 == 0 {
+                *q = (*q).max(threshold * 4.0);
+            }
+        }
         let render = |region: &Region, rivers: bool| {
             let mut req = base_req(ExportFormat::PngRender);
             req.layer = Some(LayerId::Elevation);

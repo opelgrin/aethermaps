@@ -22,6 +22,8 @@ mod water;
 
 pub use checks::{OverlapCheck, RegionChecks, RiverCheck};
 pub use climate::WorldClimate;
+#[cfg(test)]
+pub(crate) use frame::with_test_working_cells;
 pub use frame::{
     BORDER_WORLD_CELLS, DEFAULT_REGION_KM, MAX_REGION_CELLS, MAX_REGION_KM, MIN_REGION_CELL_M,
     MIN_REGION_KM, Projection, RegionDetail, RegionFrame, WIDEST_BORDER,

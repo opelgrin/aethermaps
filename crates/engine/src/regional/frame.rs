@@ -113,12 +113,9 @@ impl RegionFrame {
         let width_m = self.width_km * 1.0e3;
         let height_m = self.height_km * 1.0e3;
         let min_for_side = width_m.max(height_m) / MAX_REGION_CELLS as f64;
-        let min_for_budget = cell_m_for_budget(
-            width_m,
-            height_m,
-            world_cell_m.max(0.0),
-            detail.max_working_cells() as f64,
-        );
+        let budget = working_cell_budget(detail);
+        let min_for_budget =
+            cell_m_for_budget(width_m, height_m, world_cell_m.max(0.0), budget as f64);
         snap_cell_m(MIN_REGION_CELL_M.max(min_for_side).max(min_for_budget))
     }
 
@@ -128,6 +125,39 @@ impl RegionFrame {
         let count = |km: f64| 2 * cell_count(0.5 * km * 1.0e3 / cell_m);
         (count(self.width_km), count(self.height_km))
     }
+}
+
+/// Working-cell budget used by [`RegionFrame::cell_m_for`].
+#[cfg(not(test))]
+const fn working_cell_budget(detail: RegionDetail) -> usize {
+    detail.max_working_cells()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WORKING_CELLS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn working_cell_budget(detail: RegionDetail) -> usize {
+    TEST_WORKING_CELLS
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| detail.max_working_cells())
+}
+
+/// Runs `f` on the current thread with a smaller working-grid cell budget for fast unit tests.
+/// Production budgets and [`RegionDetail::max_working_cells`] remain unchanged.
+#[cfg(test)]
+pub(crate) fn with_test_working_cells<R>(cells: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WORKING_CELLS.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TEST_WORKING_CELLS.with(|slot| slot.replace(Some(cells)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Cells of hidden land along each side of a frame.

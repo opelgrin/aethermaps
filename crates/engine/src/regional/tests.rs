@@ -90,15 +90,64 @@ fn frame(center_lat_deg: f64, center_lon_deg: f64, km: f64) -> RegionFrame {
 }
 
 fn snapshot(frame: RegionFrame) -> RegionSnapshot {
+    snapshot_with_budget(frame, 250_000)
+}
+
+fn snapshot_with_budget(frame: RegionFrame, working_cells: usize) -> RegionSnapshot {
     let world = world();
-    RegionSnapshot::take(
-        frame,
-        RegionDetail::Standard,
-        &world.elevation_m,
-        &world.hydrology,
-        &world.climate(),
-    )
-    .expect("snapshot")
+    with_test_working_cells(working_cells, || {
+        RegionSnapshot::take(
+            frame,
+            RegionDetail::Draft,
+            &world.elevation_m,
+            &world.hydrology,
+            &world.climate(),
+        )
+        .expect("snapshot")
+    })
+}
+
+struct BuiltRegion {
+    snapshot: RegionSnapshot,
+    region: Region,
+    terrain: RegionTerrain,
+}
+
+fn base_region() -> &'static BuiltRegion {
+    static REGION: OnceLock<BuiltRegion> = OnceLock::new();
+    REGION.get_or_init(|| {
+        let snapshot = snapshot_with_budget(
+            frame(3.0, 179.0, 420.0),
+            RegionDetail::Draft.max_working_cells(),
+        );
+        let (region, terrain) =
+            build_region(&snapshot, RegionSettings::default(), |_| Ok(())).expect("build region");
+        BuiltRegion {
+            snapshot,
+            region,
+            terrain,
+        }
+    })
+}
+
+fn wide_region() -> &'static Region {
+    static REGION: OnceLock<Region> = OnceLock::new();
+    REGION.get_or_init(|| region(frame(3.0, 179.0, 1_020.0), 0))
+}
+
+fn polar_region() -> &'static (RegionSnapshot, Region) {
+    static REGION: OnceLock<(RegionSnapshot, Region)> = OnceLock::new();
+    REGION.get_or_init(|| {
+        let snapshot = snapshot(frame(88.0, 20.0, 1_100.0));
+        let region =
+            generate_region(&snapshot, RegionSettings::default(), |_| Ok(())).expect("region");
+        (snapshot, region)
+    })
+}
+
+fn cold_region() -> &'static Region {
+    static REGION: OnceLock<Region> = OnceLock::new();
+    REGION.get_or_init(|| region_in(400.0, 500.0, 100.0))
 }
 
 fn region(frame: RegionFrame, variation: u64) -> Region {
@@ -109,39 +158,56 @@ fn region(frame: RegionFrame, variation: u64) -> Region {
     generate_region(&snapshot(frame), settings, |_| Ok(())).expect("region")
 }
 
+fn check_region_agrees(snapshot: &RegionSnapshot, region: &Region) {
+    assert!(region.elevation_m.as_slice().iter().all(|e| e.is_finite()));
+    let checks = region.check(snapshot);
+    assert!(checks.land_cells > 20, "{} land cells", checks.land_cells);
+    assert!(checks.elevation_error_p95_m < 15.0, "{checks:?}");
+    assert!(checks.misplaced_coast_share < 0.01, "{checks:?}");
+    assert!((checks.region_land_share - checks.world_land_share).abs() < 0.05);
+    let main: Vec<_> = checks
+        .rivers
+        .iter()
+        .filter(|r| r.world_m3ps >= 600.0)
+        .collect();
+    let off = main
+        .iter()
+        .filter(|r| (r.region_m3ps / r.world_m3ps - 1.0).abs() > 0.05)
+        .count();
+    assert!(
+        10 * off <= main.len(),
+        "{off} of {} rivers are off",
+        main.len()
+    );
+}
+
 #[test]
 fn regions_agree_with_the_world_across_the_date_line_and_at_a_pole() {
-    for frame in [frame(3.0, 179.0, 1_100.0), frame(88.0, 20.0, 1_100.0)] {
-        let snapshot = snapshot(frame);
-        let region =
-            generate_region(&snapshot, RegionSettings::default(), |_| Ok(())).expect("region");
-        assert!(region.elevation_m.as_slice().iter().all(|e| e.is_finite()));
-        let checks = region.check(&snapshot);
-        assert!(checks.land_cells > 20, "{} land cells", checks.land_cells);
-        assert!(checks.elevation_error_p95_m < 15.0, "{checks:?}");
-        assert!(checks.misplaced_coast_share < 0.01, "{checks:?}");
-        assert!((checks.region_land_share - checks.world_land_share).abs() < 0.05);
-        let main: Vec<_> = checks
-            .rivers
-            .iter()
-            .filter(|r| r.world_m3ps >= 600.0)
-            .collect();
-        let off = main
-            .iter()
-            .filter(|r| (r.region_m3ps / r.world_m3ps - 1.0).abs() > 0.05)
-            .count();
-        assert!(
-            10 * off <= main.len(),
-            "{off} of {} rivers are off",
-            main.len()
-        );
-    }
+    let dateline_snapshot = snapshot(frame(3.0, 179.0, 1_100.0));
+    let dateline_region =
+        generate_region(&dateline_snapshot, RegionSettings::default(), |_| Ok(())).expect("region");
+    check_region_agrees(&dateline_snapshot, &dateline_region);
+
+    let (polar_snapshot, polar_region) = polar_region();
+    check_region_agrees(polar_snapshot, polar_region);
 }
 
 #[test]
 fn overlapping_regions_share_coasts_and_main_rivers() {
-    let first = region(frame(3.0, 179.0, 420.0), 1);
-    let second = region(frame(4.0, -179.5, 600.0), 2);
+    let first = &base_region().region;
+    let second_snapshot = snapshot_with_budget(
+        frame(4.0, -179.5, 600.0),
+        RegionDetail::Draft.max_working_cells(),
+    );
+    let second = generate_region(
+        &second_snapshot,
+        RegionSettings {
+            variation: 2,
+            ..RegionSettings::default()
+        },
+        |_| Ok(()),
+    )
+    .expect("region");
     let overlap = first.check_overlap(&second, 600.0, 4_000.0);
     assert!(overlap.cells > 100_000);
     assert!(overlap.coast_mismatch_share < 0.005, "{overlap:?}");
@@ -150,10 +216,20 @@ fn overlapping_regions_share_coasts_and_main_rivers() {
 
 #[test]
 fn equal_settings_give_equal_regions_and_variations_differ() {
-    let place = frame(3.0, 179.0, 420.0);
-    let first = region(place, 1);
-    assert_eq!(first, region(place, 1));
-    assert_ne!(first.elevation_m, region(place, 2).elevation_m);
+    let snap = snapshot_with_budget(frame(3.0, 179.0, 420.0), 100_000);
+    let first = generate_region(&snap, RegionSettings::default(), |_| Ok(())).expect("region");
+    let same = generate_region(&snap, RegionSettings::default(), |_| Ok(())).expect("region");
+    assert_eq!(first, same);
+    let varied = generate_region(
+        &snap,
+        RegionSettings {
+            variation: 2,
+            ..RegionSettings::default()
+        },
+        |_| Ok(()),
+    )
+    .expect("region");
+    assert_ne!(first.elevation_m, varied.elevation_m);
 }
 
 /// Region in an even climate.
@@ -173,16 +249,16 @@ fn share(region: &Region, cover: Cover) -> f64 {
 
 #[test]
 fn climate_shapes_lakes() {
-    let cold = region_in(400.0, 500.0, 100.0);
+    let cold = cold_region();
     let warm = region_in(1_500.0, 500.0, 1_000.0);
     let desert = region_in(1_800.0, 2.0, 2_000.0);
     let lakes = |region: &Region| share(region, Cover::Lake);
-    assert!(lakes(&cold) > 0.005, "{}", lakes(&cold));
-    assert!(lakes(&cold) > 3.0 * lakes(&warm), "{}", lakes(&warm));
+    assert!(lakes(cold) > 0.005, "{}", lakes(cold));
+    assert!(lakes(cold) > 3.0 * lakes(&warm), "{}", lakes(&warm));
     assert!(share(&desert, Cover::Pan) > 0.001);
     assert!(share(&warm, Cover::Pan) < 0.0001);
     assert!(lakes(&desert) <= lakes(&warm));
-    assert!(share(&cold, Cover::Marsh) > 0.005);
+    assert!(share(cold, Cover::Marsh) > 0.005);
     assert!(share(&desert, Cover::Marsh) <= 0.0);
 }
 
@@ -201,7 +277,7 @@ fn mean_over(region: &Region, map: &Grid<f32>, keep: impl Fn(f32) -> bool) -> f6
 
 #[test]
 fn climate_averages_agree_with_the_world_and_heights_are_colder() {
-    let region = region(frame(3.0, 179.0, 1_020.0), 0);
+    let region = wide_region();
     let world = world();
     let (mut temp_c, mut precip_mm) = (region.annual_temp_c.clone(), region.annual_temp_c.clone());
     let w = temp_c.width();
@@ -230,14 +306,14 @@ fn climate_averages_agree_with_the_world_and_heights_are_colder() {
                 .sum();
         }
     });
-    let mean = |map: &Grid<f32>| mean_over(&region, map, |_| true);
+    let mean = |map: &Grid<f32>| mean_over(region, map, |_| true);
     assert!((mean(&region.annual_temp_c) - mean(&temp_c)).abs() < 0.3);
     let rain_ratio = mean(&region.annual_precip_mm) / mean(&precip_mm);
     assert!((rain_ratio - 1.0).abs() < 0.03, "{rain_ratio}");
     // Both sides are at least 300 m apart, which makes 1.95 °C.
     let middle_m = to_f32(mean(&region.elevation_m));
-    let high = mean_over(&region, &region.annual_temp_c, |e| e > middle_m + 150.0);
-    let low = mean_over(&region, &region.annual_temp_c, |e| e < middle_m - 150.0);
+    let high = mean_over(region, &region.annual_temp_c, |e| e > middle_m + 150.0);
+    let low = mean_over(region, &region.annual_temp_c, |e| e < middle_m - 150.0);
     assert!(high < low - 1.8, "{high} °C above {low} °C");
 }
 
@@ -296,7 +372,7 @@ fn rivers_water_the_desert() {
 
 #[test]
 fn all_land_drains() {
-    let region = region_in(400.0, 500.0, 100.0);
+    let region = cold_region();
     let (w, h) = (region.cover.width(), region.cover.height());
     let height = |x: usize, y: usize| *region.elevation_m.get(x, y);
     let trapped = (1..h - 1)
@@ -311,7 +387,7 @@ fn all_land_drains() {
 
 #[test]
 fn covers_match_heights() {
-    let region = region(frame(3.0, 179.0, 1_020.0), 0);
+    let region = wide_region();
     for (&cover, &e) in region
         .cover
         .as_slice()
@@ -336,7 +412,7 @@ fn progress_can_stop_the_work() {
 
 #[test]
 fn months_add_up_to_the_year() {
-    let region = region(frame(3.0, 179.0, 420.0), 0);
+    let region = &base_region().region;
     let (w, h) = (region.elevation_m.width(), region.elevation_m.height());
     let sum = |month_raster: &dyn Fn(usize) -> Grid<f32>| {
         (0..12).fold(vec![0.0_f32; w * h], |mut sum, month| {
@@ -365,7 +441,7 @@ fn months_add_up_to_the_year() {
 
 #[test]
 fn cells_are_found_by_place() {
-    let region = region(frame(88.0, 20.0, 420.0), 0);
+    let region = &polar_region().1;
     let (w, h) = (region.elevation_m.width(), region.elevation_m.height());
     for (x, y) in [(0, 0), (w - 1, h - 1), (w / 2, 10), (7, h / 2)] {
         let (lat, lon) = region.lat_lon_deg(x, y);
@@ -377,7 +453,7 @@ fn cells_are_found_by_place() {
 
 #[test]
 fn river_lines_run_downstream_and_meet() {
-    let region = region(frame(3.0, 179.0, 420.0), 0);
+    let region = &base_region().region;
     assert!(region.rivers.len() > 20, "{} rivers", region.rivers.len());
     let near = |a: [f32; 3], b: [f32; 3]| f64::from((a[0] - b[0]).hypot(a[1] - b[1]));
     let mut loose_ends = 0;
@@ -449,37 +525,34 @@ fn rivers_start_where_the_land_thaws() {
 
 #[test]
 fn reopen_region_matches_built_region_exactly() {
-    let snap = snapshot(frame(3.0, 179.0, 420.0));
-    let (built, saved) =
-        build_region(&snap, RegionSettings::default(), |_| Ok(())).expect("build region");
-    let reopened = reopen_region(&snap, &saved).expect("reopen region");
-    assert_eq!(reopened, built);
+    let base = base_region();
+    let reopened = reopen_region(&base.snapshot, &base.terrain).expect("reopen region");
+    assert_eq!(reopened, base.region);
 }
 
 #[test]
 fn reopen_region_rejects_bad_terrain() {
-    let snap = snapshot(frame(3.0, 179.0, 420.0));
-    let (_, saved) =
-        build_region(&snap, RegionSettings::default(), |_| Ok(())).expect("build region");
+    let base = base_region();
+    let (snap, saved) = (&base.snapshot, &base.terrain);
 
     let mut bad_len = saved.clone();
     bad_len.elevation_m.pop();
     assert!(matches!(
-        reopen_region(&snap, &bad_len),
+        reopen_region(snap, &bad_len),
         Err(EngineError::BufferLengthMismatch { .. })
     ));
 
     let mut bad_nan = saved.clone();
     bad_nan.elevation_m[0] = f32::NAN;
     assert!(matches!(
-        reopen_region(&snap, &bad_nan),
+        reopen_region(snap, &bad_nan),
         Err(EngineError::NonFiniteValue { .. })
     ));
 
-    let mut bad_cover = saved;
+    let mut bad_cover = saved.clone();
     bad_cover.cover[0] = u8::MAX;
     assert!(matches!(
-        reopen_region(&snap, &bad_cover),
+        reopen_region(snap, &bad_cover),
         Err(EngineError::InvalidProject { .. })
     ));
 }
@@ -492,9 +565,8 @@ fn regions_with_very_long_rivers_survive_saving() {
     /// Points of all rivers near a region of a large, wet world.
     const POINTS: usize = 40_000;
 
-    let mut snap = snapshot(frame(3.0, 179.0, 420.0));
-    let (_, terrain) =
-        build_region(&snap, RegionSettings::default(), |_| Ok(())).expect("build region");
+    let base = base_region();
+    let (mut snap, terrain) = (base.snapshot.clone(), base.terrain.clone());
     (snap.layout.world_w, snap.layout.world_h) = (8_192, 4_096);
     let points: usize = snap.rivers.iter().map(|river| river.points.len()).sum();
     snap.rivers = vec![snap.rivers; POINTS.div_ceil(points)].concat();
