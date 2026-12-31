@@ -14,7 +14,7 @@ Essential rules for agents working in this repo. Detailed docs:
 
 ## Grid & Data Invariants
 - Row-major flat buffers (`y * width + x`), `f32` continuous / `u8` categorical; `y = 0` North → South, `x = 0` West → East wrapping modulo `width`; `effective_elevation_m = sculpted_elevation_m - sea_level_offset_m` (`>= 0.0` is land). Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#3-coordinate-system--two-grid-data-model).
-- **Regional maps don't wrap:** flat rasters in metres with north at the top and open edges (`crates/engine/src/regional/`, [`docs/design/regional-maps.md`](docs/design/regional-maps.md#frame-and-projection)).
+- **Regional maps don't wrap:** flat rasters in metres with north at the top and open edges (`crates/engine/src/regional/`, [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#regional-maps)).
 - **Binary IPC only.** Never serialize 2D map grids as JSON arrays; transfer raw `Float32Array` / `Uint8Array` bytes.
 
 ## Visual Inspection Workflow

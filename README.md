@@ -51,15 +51,18 @@ If no release is posted yet for your platform, see [Building from Source](#build
 - **Simulate a living climate**
   - Adjust four bounded planetary knobs — global temperature offset, axial tilt, sea-level offset, and moisture factor — and re-simulate on a fast background worker thread with selectable simulation resolution.
   - Scrub through all 12 months to watch seasonal winds, temperatures, precipitation, soil moisture, runoff, and sea ice shift across your map.
+- **Zoom into regional maps**
+  - Select any part of a simulated world with **New Regional Map** (`R`) to generate a detailed local map (`100 m – 1 km` per cell) with local relief, rivers, lakes, marshes, dry pans, climate, and biomes that agree with the world map.
+  - Choose a detail tier (`Draft`, `Standard`, or `Detailed`), keep multiple saved regions per project, and get notified when a region's world area changes.
 - **Inspect & explore**
   - Switch between the seamless-wrap 2D canvas (with hillshading, bathymetry, coastlines, rivers, wind/current streamlines, and isolines) and a 3D globe sharing the same textures.
-  - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport bookmarks, and press `?` for keyboard shortcuts.
+  - Read live hover telemetry, pin an annual climograph anywhere on the globe, save viewport views, and press `?` for keyboard shortcuts.
   - Open **Preferences** from the AetherMaps menu (`Ctrl+,` or `Cmd+,`) to choose units and theme, manage startup and panel width, or adjust rendering quality.
     - **Auto** accounts for display density, map size and GPU support. **Adaptive quality** pauses extra sampling and uses lighter Cartographic smoothing during navigation, sculpting and timeline playback.
     - Under **Classification boundaries**, choose **Scientific** for original grid cells or **Cartographic** for smoother biome and Köppen boundaries. These settings affect the editor preview only.
 - **Save & export anywhere**
-  - Save compact `.aether` project files (heightfield, plates, parameters, and bookmarks).
-  - Export visual PNG renders (with optional 12-month sequences), 16-bit heightmaps, categorical masks (biome, Köppen, land/sea/lake, rivers), or self-describing static + 12-month **Game Data Bundles** for engines and GIS tools.
+  - Save compact `.aether` project files (heightfield, plates, parameters, views, and regional maps).
+  - Export visual PNG renders (with optional 12-month sequences), 16-bit heightmaps, categorical masks (biome, Köppen, land/sea/lake, rivers), or self-describing static + 12-month **Game Data Bundles** for engines and GIS tools — including open regional maps with projection, center, and cell-size metadata.
 
 ## How the Simulation Works
 
@@ -83,7 +86,7 @@ AetherMaps prioritizes interactive speed (a full world simulation runs in ~0.1�
 - **No dynamic glaciation or snowpack albedo yet:** Sea ice is modeled, but continental ice sheets and seasonal snowpack/snowmelt feedback are not yet coupled into temperature and runoff *(planned)*.
 - **Slightly wet deep boreal interiors:** Broad mid-latitude storm-track mixing can leave very deep subarctic continental interiors somewhat wetter than Earth's driest subarctic basins.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#known-1-level-25d-scope-boundaries) for technical scope boundaries and [`docs/ROADMAP.md`](docs/ROADMAP.md#post-mvp-horizon-aspirational--out-of-scope-for-phases-13) for planned extensions.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#known-1-level-25d-scope-boundaries) for technical scope boundaries and [`docs/ROADMAP.md`](docs/ROADMAP.md) for planned extensions.
 
 ## Building from Source
 
@@ -132,7 +135,7 @@ aethermaps/
 ├── src-tauri/      # Thin Tauri v2 desktop shell (WorldSession, binary IPC, native menus)
 ├── ui/             # Vite + React + TypeScript + WebGL2 frontend + Playwright visual tests
 ├── fixtures/       # Compact Earth elevation, Köppen/zone references, and landmark definitions
-└── docs/           # ARCHITECTURE.md, ROADMAP.md, TESTING.md
+└── docs/           # ARCHITECTURE.md, ROADMAP.md, TESTING.md, RELEASING.md, and design/
 ```
 
 ### CLI Commands (`aether-cli`)
@@ -144,6 +147,7 @@ aethermaps/
 | `diff <dir_a> <dir_b>` | Compare two validation runs with timing deltas and side-by-side diff PNGs |
 | `bench` | Run repeatable 2K/4K timing and peak-RSS benchmarks |
 | `export` | Run headless Creator & Game-Dev Export Pack generation |
+| `region-preview` | Generate regional maps beside their parent world (`--gallery`, `--overlap`) |
 | `serve-dev` | Serve `WorldState` over localhost binary HTTP for browser dev & Playwright |
 | `palette-ts` | Regenerate TypeScript palette, class name, and parameter modules from `crates/engine` |
 

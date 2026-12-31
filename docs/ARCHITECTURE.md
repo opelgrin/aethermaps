@@ -34,8 +34,10 @@ aethermaps/
 ├── Cargo.toml                 # Cargo workspace root
 ├── docs/
 │   ├── ARCHITECTURE.md        # This technical charter
+│   ├── RELEASING.md           # Release checklist and recovery
 │   ├── ROADMAP.md             # Planned features & horizon
-│   └── TESTING.md             # Testing philosophy & verification tiers
+│   ├── TESTING.md             # Testing philosophy & verification tiers
+│   └── design/                # Specs for planned features
 ├── crates/
 │   ├── engine/                # Pure Rust: terrain, 2.5D climate, hydrology, biomes, project I/O
 │   └── cli/                   # Headless agent/dev CLI: run, validate, diff, export, PNG atlases, dev server
@@ -55,7 +57,7 @@ Every 2D raster in the entire codebase (Rust, fixtures, WebGL textures, exports)
 - **Storage:** Row-major `Vec<f32>` (or `Vec<u8>`), length `width * height`, indexed as `y * width + x`.
 - **Latitude (`y`):** Row `0` is **North (`+90°`)**, row `height - 1` is **South (`-90°`)**. Cell centers: `lat(y) = 90.0 - (y + 0.5) * (180.0 / height)`.
 - **Longitude (`x`):** Col `0` is **West (`-180°`)**, col `width - 1` is **East (`+180°`)**, wrapping seamlessly modulo `width`. Cell centers: `lon(x) = -180.0 + (x + 0.5) * (360.0 / width)`.
-- **Regional maps are the exception:** their rasters are row-major with north at the top and west on the left, but they are flat maps in metres (Lambert azimuthal equal-area) whose edges do not wrap. North is exactly up only on the central meridian. See [Regional Maps](design/regional-maps.md#frame-and-projection).
+- **Regional maps are the exception:** their rasters are row-major with north at the top and west on the left, but they are flat maps in metres (Lambert azimuthal equal-area) whose edges do not wrap. North is exactly up only on the central meridian. See [Regional Maps](#regional-maps).
 - **Elevation:** Single continuous `f32` heightfield in **meters** (`-6000 m` to `+8848 m` typical; `fixtures/earth_elevation_512x256.png` is encoded to `[-6000, +6000] m`). **Sea level is `0.0 m`**: `effective_elevation_m = sculpted_elevation_m - sea_level_offset_m`, where `>= 0.0` is land and `< 0.0` is ocean (bathymetry).
 
 ### Two-Grid Separation
@@ -254,11 +256,26 @@ export interface EngineBridge {
   - Sizes of brushes and strokes are shown as their full width on the ground, whatever the engine takes.
 - **6 Core Brushes:** `Raise`, `Lower`, `Set Altitude`, `Flatten / Plateau`, `Smooth`, `Mountain Ridge` (directional/ridged noise stamp). Configurable width, falloff curve, strength, and optional land-only/ocean-only lock. Snapshot/tile-based Undo/Redo stack (≥ 50 steps).
 - **Inspection UI:** Map-first layout (collapsible left tool/param sidebar, collapsible right inspector/legend, bottom 12-month timeline scrubber). Hover readout (`lat, lon, altitude, active layer value`); click-pin opens an **annual climograph** (Walter-Lieth temperature curve + monthly precip bars + Köppen/Biome badge + elevation/river readout).
-- **Project File (`.aether`):** Zip archive containing `manifest.json` (schema version, `engine_id`/`engine_version`, grid dimensions, planetary params, saved viewport bookmarks) + `elevation.f32.zst` (lossless compressed heightfield) + `plates.json` for worlds with plates (the plate layout, and whether the terrain has been changed since). Files without `plates.json` open normally, without plate editing. Climate is deterministically recomputed in a few seconds on load (keeping project files tiny, ~1–4 MB).
-- **Exports (Creator & Game-Dev Pack):** Implemented in `crates/engine` so both the UI export modal and headless `aether-cli export` share one pipeline (supporting full globe or saved regional crops):
+- **Project File (`.aether`):** Zip archive containing `manifest.json` (schema version, `engine_id`/`engine_version`, grid dimensions, planetary params, saved viewport views — stored under `bookmarks`) + `elevation.f32.zst` (lossless compressed heightfield) + `plates.json` for worlds with plates (the plate layout, and whether the terrain has been changed since) + `regions/index.json` and `regions/<id>/{snapshot.json,snapshot.bin.zst,rivers.bin.zst,elevation.f32.zst,cover.u8.zst}` for worlds with saved regional maps. Files without `plates.json` or region entries open normally; older versions skip unknown entries. World climate is deterministically recomputed in a few seconds on load.
+- **Exports (Creator & Game-Dev Pack):** Implemented in `crates/engine` so both the UI export modal and headless `aether-cli export` share one pipeline (supporting the full globe, saved regional crops, or an open regional map with `lambert_azimuthal_equal_area` projection, centre, and cell-size metadata):
   - **Visual PNG renders:** High-res map renders with active overlays + optional legend, plus optional 12-month PNG sequences for seasonal layers.
   - **Heightmap & categorical masks:** 16-bit grayscale PNG heightmap (with sidecar `heightmap.json` documenting min/max meters) and categorical PNG masks (Biome, Köppen-Geiger, Land/Sea/Lake, River network).
   - **Game Data Bundle (static + 12-month):** Self-describing folder or `.zip` with `manifest.json` (dimensions, lat/lon bounds, coordinate convention, `engine_id`/`engine_version`, `PlanetParams`, per-layer `dtype`/`units`/`min`/`max`, and categorical ID tables), static edit-grid rasters (elevation, land/ocean/lake mask, biome, Köppen, simplified zone, river discharge, D8 flow direction, optional river polylines JSON), and user-selectable **monthly (`01`–`12`) layers** (temperature, precipitation, soil moisture, runoff, winds `(u, v)`, SST / sea-ice, ocean currents `(u_o, v_o)`). Streamed month-by-month to disk to bound RAM at high resolutions, with selectable raw row-major `f32`/`u8` binaries or normalized 16-bit PNGs and selectable edit-grid or sim-grid resolution.
+
+### Regional Maps
+A saved regional map (`crates/engine/src/regional/`) selects part of a simulated world and builds a detailed 2D local map (`100 m – 1 km` per cell) that agrees with the world's elevation, coastlines, main rivers, and climate.
+- **Frame & projection:** Defined by a centre `(lat, lon)` and size `(width_km, height_km)` using a **Lambert azimuthal equal-area** projection centred on the frame. Every cell has equal area, poles and the date line need no special handling, and edges do not wrap. North is exactly up only on the central meridian, so the view shows a north arrow.
+- **Cell size & detail tiers:** Driven by a working-cell budget covering the visible frame plus a hidden border (`1.5` world cells on each side, capped at `600` cells): `Draft` (`1M` cells), `Standard` (`4M`, default), and `Detailed` (`16M`). Cell size is at least `100 m`, each visible side stays within `4096` cells (baseline WebGL2 `MAX_TEXTURE_SIZE`), and sizes snap to clean steps (`10 m` below `200 m`, `25 m` below `500 m`, `50 m` below `1 km`, `100 m` from `1 km`).
+- **Boundaries & non-goals:** Terrain is shaped on the world map — regions have no sculpting, no endless zoom, and never alter the world map or its climate.
+- **Generation pipeline:**
+  1. `RegionSnapshot::take` copies elevation, monthly climate, runoff, rivers, and lakes under the frame and hidden border.
+  2. Main rivers, lakes, and coasts follow the world using noise tied to positions on the globe so overlapping regions agree on them; river beds always descend (showing gorges where the world only cut outlets in its routing surface).
+  3. Resolution doubles repeatedly, adding relief scaled to surrounding relief, carving valleys, and restoring world-cell averages.
+  4. Local lakes (ice-dug hollows in cold land, wind-dug hollows in deserts, sediment fill, water balance into overflowing lakes, salt lakes, or dry pans) and gently sloping filled hollows are added below the world map's lake threshold.
+  5. Water routes through the shared flat open-edge `D8Geometry` solver with world river inflows at the border; runoff between gauges scales so main rivers keep their world discharge. Rivers are drawn as lines and hidden where even the warmest month is below `0 °C`.
+  6. Monthly climate and biomes are computed on demand from the snapshot (`-6.5 °C/km` temperature lapse rate, relief-adjusted rain preserving world-cell averages with rain shadows continuing over the sea, river-floodplain greening, marshes, and the same Köppen/biome rules as the world).
+- **Persistence & staleness:** `.aether` stores each region's permanent ID, settings, snapshot, and finished working-grid terrain/cover; rivers, climate, and biomes are recalculated when reopened. A region is marked outdated when the world data in its snapshot changes (known limit: exact comparison can over-mark distant regions after small edits).
+- **Settlements & realms compatibility:** Anything placed on maps in future features uses latitude/longitude with a permanent ID and physical units (never cell indices), has a single owner (world vs. region), stores borders once on the globe, and keeps political provinces separate from crust provinces in `tectonics/provinces.rs`.
 
 ---
 
@@ -271,3 +288,4 @@ Tooling is designed so AI agents can **run, measure, and visually see** every ch
    - `report.json` (timings per stage, invariants pass/fail, all 15 Earth landmarks modeled vs. reference, all 4 SST contrasts, exact & tolerant Köppen scores).
 2. **`crates/cli diff <dir_a> <dir_b>`** — Generates side-by-side comparison PNGs, difference heatmaps, and a JSON delta summary.
 3. **`crates/cli serve-dev`** — Exposes the real Rust `engine` over localhost HTTP binary endpoints for `ui/` browser dev & **Playwright** headless visual verification (`pnpm test:visual`), capturing labeled screenshots of the actual React + WebGL2 editor, brush strokes, overlays, and 3D globe preview.
+4. **`crates/cli region-preview`** — Builds regional maps beside their parent world (with `--gallery` for inspecting a fixed set of ordinary places and `--overlap` for checking agreement between overlapping frames).

@@ -12,6 +12,4 @@ Use one file per feature, starting with its status:
 - **Accepted:** agreed, ready to build.
 - **Built:** shipped. The spec is kept for its reasoning and no longer updated.
 
-| Spec | Status |
-|---|---|
-| [Regional Maps](regional-maps.md) | Accepted |
+No active design specs right now.

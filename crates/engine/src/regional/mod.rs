@@ -1,7 +1,7 @@
 //! Regional maps: detailed local terrain and rivers that agree with the world.
 //!
 //! [`RegionSnapshot::take`] copies what a region needs from the world, and [`generate_region`] builds
-//! the region from that copy alone. The design is described in `docs/design/regional-maps.md`.
+//! the region from that copy alone. See `docs/ARCHITECTURE.md` (Regional Maps).
 
 mod checks;
 mod climate;
