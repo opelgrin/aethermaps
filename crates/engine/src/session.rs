@@ -182,7 +182,7 @@ impl WorldSession {
     pub fn open_region(&self, id: &str) -> Result<WorldMeta, EngineError> {
         let prepared = self.with_world(|w| w.prepare_open_region(id))?;
         let region = reopen_region(&prepared.snapshot, &prepared.terrain)?;
-        self.with_world(|w| w.commit_open_region(id, prepared.revision, region))
+        self.with_world(|w| w.commit_open_region(id, &prepared, region))
     }
 
     /// Renames a saved region.
@@ -782,5 +782,41 @@ mod tests {
             .create_region(region_spec(-20.0), |_| {})
             .expect("third");
         assert_ne!(third.region.expect("third").id, first_id);
+    }
+
+    #[test]
+    fn regions_opened_in_one_world_never_end_up_in_another() {
+        let session = small_session();
+        session
+            .run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                |_| {},
+            )
+            .expect("simulation");
+        let id = session
+            .create_region(region_spec(20.0), |_| {})
+            .expect("region")
+            .region
+            .expect("open")
+            .id;
+        let project = session
+            .with_world(|w| w.save_project_bytes())
+            .expect("project");
+
+        let prepared = session
+            .with_world(|w| w.prepare_open_region(&id))
+            .expect("prepared");
+        let region = reopen_region(&prepared.snapshot, &prepared.terrain).expect("region");
+        // Meanwhile, a world with a region of the same id and revision takes the place of this one.
+        let other = session
+            .replace_world(|w| w.load_project_bytes(&project))
+            .expect("load");
+        assert_eq!(other.regions[0].id, id);
+
+        let late = session.with_world(|w| w.commit_open_region(&id, &prepared, region));
+        assert_eq!(late, Err(EngineError::Cancelled));
+        assert!(session.with_region(|_| Ok(())).is_err());
+        assert!(session.open_region(&id).is_ok());
     }
 }

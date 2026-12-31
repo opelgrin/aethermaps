@@ -252,7 +252,6 @@ pub(crate) struct PreparedRegion {
 /// Data captured under a short lock to reopen a saved region lock-free.
 #[derive(Debug)]
 pub(crate) struct PreparedOpenRegion {
-    pub(crate) revision: u64,
     pub(crate) snapshot: Arc<RegionSnapshot>,
     pub(crate) terrain: Arc<RegionTerrain>,
 }
@@ -485,21 +484,21 @@ impl WorldState {
     pub(crate) fn prepare_open_region(&self, id: &str) -> Result<PreparedOpenRegion, EngineError> {
         let entry = self.regions.find(id)?;
         Ok(PreparedOpenRegion {
-            revision: entry.revision,
             snapshot: Arc::clone(&entry.snapshot),
             terrain: Arc::clone(&entry.terrain),
         })
     }
 
-    /// Opens a recalculated region if the saved entry still exists at the same revision.
+    /// Opens a region recalculated from `prepared`, if that is still what the entry holds. IDs and
+    /// revisions cannot tell: they start over in every world, and another one may be open by now.
     pub(crate) fn commit_open_region(
         &mut self,
         id: &str,
-        expected_revision: u64,
+        prepared: &PreparedOpenRegion,
         region: Region,
     ) -> Result<WorldMeta, EngineError> {
         let entry = self.regions.find(id)?;
-        if entry.revision != expected_revision {
+        if !Arc::ptr_eq(&entry.snapshot, &prepared.snapshot) {
             return Err(EngineError::Cancelled);
         }
         self.regions.active = Some((id.to_string(), Arc::new(region)));
