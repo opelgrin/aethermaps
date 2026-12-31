@@ -66,7 +66,7 @@ export function ProceduralPreview({
       <canvas
         ref={canvasRef}
         data-testid="terrain-preview-canvas"
-        className="block aspect-2/1 max-h-[188px] w-full object-cover"
+        className="block aspect-2/1 w-full"
       />
       <div
         data-testid="terrain-preview-stats"
@@ -83,7 +83,7 @@ export function ProceduralPreview({
           <span>Generating preview…</span>
         )}
         <span className="text-ink-subtle">
-          {loading ? "Updating…" : `${PREVIEW_WIDTH}×${PREVIEW_HEIGHT} live preview`}
+          {loading ? "Updating…" : `${PREVIEW_WIDTH} × ${PREVIEW_HEIGHT} live preview`}
         </span>
       </div>
     </div>

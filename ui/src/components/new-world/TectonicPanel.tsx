@@ -40,7 +40,7 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
   );
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-2">
       <div>
         <div className={`mb-1.5 ${HEADING}`}>Stage of Plate Motion</div>
         <div className="grid grid-cols-2 gap-1.5">
@@ -70,7 +70,7 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
         onChange={(seedText) => onChange({ ...form, seedText })}
       />
 
-      <div className="flex flex-col gap-2.5 rounded-sm border border-line bg-sunken/60 p-2.5">
+      <div className="flex flex-col gap-2 rounded-sm border border-line bg-sunken/60 p-2">
         <div className="flex h-5 items-center justify-between">
           <span className={HEADING}>Adjust</span>
           {adjusted && (
@@ -85,7 +85,7 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
             </button>
           )}
         </div>
-        <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
           {slider(
             "ocean_fraction",
             "Ocean Coverage",
@@ -100,7 +100,7 @@ export function TectonicPanel({ form, onChange }: TectonicPanelProps) {
           )}
           {slider("shelf_width", "Continental Shelf", labelShelfWidth(params.shelf_width))}
         </div>
-        <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 border-t border-line pt-2.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-line pt-2 sm:grid-cols-2">
           {slider("globe_tilt_deg", "Turn Globe", `${params.globe_tilt_deg}°`)}
           {/* Without a turn there is no direction to choose. */}
           {slider(

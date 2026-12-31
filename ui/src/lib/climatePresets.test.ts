@@ -42,5 +42,10 @@ describe("climatePresets", () => {
     expect(formatClimatePresetDesc(iceAge, "metric")).toContain("-100 m");
     expect(formatClimatePresetDesc(iceAge, "imperial")).toContain("-9 °F");
     expect(formatClimatePresetDesc(iceAge, "imperial")).toContain("-328 ft");
+
+    const highTilt = CLIMATE_PRESETS.find((p) => p.id === "high_tilt");
+    expect(highTilt).toBeDefined();
+    if (!highTilt) return;
+    expect(formatClimatePresetDesc(highTilt, "metric")).toBe("0 °C · 35° tilt · 1.0× moisture");
   });
 });

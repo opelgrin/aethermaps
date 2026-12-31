@@ -41,6 +41,7 @@ import {
   elevationUnit,
   formatElevation,
   formatElevationInput,
+  formatGridSpacing,
   parseElevationInput,
 } from "../lib/units";
 
@@ -84,14 +85,14 @@ interface NewWorldModalProps {
   ) => Promise<boolean>;
 }
 
-const RESOLUTIONS: readonly { width: number; height: number; label: string; hint: string }[] = [
-  { width: 1024, height: 512, label: "1024 × 512", hint: "Fast editing (~2 MB)" },
-  { width: 2048, height: 1024, label: "2048 × 1024", hint: "Detailed (~8 MB)" },
-  { width: 4096, height: 2048, label: "4096 × 2048", hint: "Ultra (~33 MB)" },
+const EDIT_GRIDS: readonly { width: number; height: number }[] = [
+  { width: 1024, height: 512 },
+  { width: 2048, height: 1024 },
+  { width: 4096, height: 2048 },
 ];
 
 const SECTION_HEADING =
-  "mb-1 text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase";
+  "mb-1.5 text-[10px] font-semibold tracking-[0.1em] text-ink-subtle uppercase";
 
 export function NewWorldModal({
   open,
@@ -137,7 +138,7 @@ export function NewWorldModal({
 
   if (!open) return null;
 
-  const selectedRes = RESOLUTIONS[resIdx] ?? RESOLUTIONS[0];
+  const selectedRes = EDIT_GRIDS[resIdx] ?? EDIT_GRIDS[0];
   const width = selectedRes?.width ?? 1024;
   const height = selectedRes?.height ?? 512;
 
@@ -293,11 +294,11 @@ export function NewWorldModal({
       maxWidthClass="max-w-5xl"
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-line bg-panel px-5 py-2.5">
+      <div className="flex items-center justify-between border-b border-line bg-panel px-5 py-2">
         <div>
           <h2 className="text-sm font-semibold text-ink">New Project</h2>
           <p className="text-[11px] text-ink-muted">
-            Configure world terrain source, edit/simulation grids, and initial planetary climate.
+            Choose how your world begins, its grid detail, and starting climate.
           </p>
         </div>
         <button
@@ -314,7 +315,7 @@ export function NewWorldModal({
       {/* Two-Column Studio Dialog Body */}
       <div
         inert={busy}
-        className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto transition-opacity md:grid-cols-[1.2fr_1fr] ${
+        className={`grid min-h-0 flex-1 grid-cols-1 overflow-y-auto transition-opacity md:grid-cols-[1.45fr_1fr] ${
           busy ? "opacity-60" : ""
         }`}
       >
@@ -360,7 +361,7 @@ export function NewWorldModal({
               </Tabs.Trigger>
             </Tabs.List>
 
-            <div className="flex flex-1 flex-col gap-2 p-3 text-xs">
+            <div className="flex flex-1 flex-col gap-2 px-3.5 py-2.5 text-xs">
               <Tabs.Content value="procedural">
                 <ProceduralPanel form={proceduralForm} onChange={setProceduralForm} />
               </Tabs.Content>
@@ -416,7 +417,7 @@ export function NewWorldModal({
         </div>
 
         {/* Right Column: Live Preview, Project, Grid & Planetary Settings */}
-        <div className="flex flex-col gap-2 bg-sunken/40 p-3 text-xs">
+        <div className="flex flex-col gap-1.5 bg-sunken/40 px-3 py-2 text-xs">
           {tab === "procedural" && (
             <ProceduralPreview
               form={proceduralForm}
@@ -434,8 +435,11 @@ export function NewWorldModal({
           )}
 
           <div>
-            <label className={`block ${SECTION_HEADING}`}>Project Name</label>
+            <label htmlFor="project-name-input" className={`block ${SECTION_HEADING}`}>
+              Project Name
+            </label>
             <input
+              id="project-name-input"
               type="text"
               data-testid="project-name-input"
               value={projectName}
@@ -443,55 +447,77 @@ export function NewWorldModal({
                 setProjectName(e.target.value);
                 setNameTouched(true);
               }}
-              className="w-full rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 text-ink focus:border-brass focus:outline-none"
+              className="w-full rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1 text-ink focus:border-brass focus:outline-none"
             />
           </div>
 
           <div>
-            <div className={`mb-1.5 ${SECTION_HEADING}`}>Edit Grid Resolution</div>
-            <div className="grid grid-cols-3 gap-1.5">
-              {RESOLUTIONS.map((r, idx) => (
-                <button
-                  key={r.label}
-                  type="button"
-                  data-testid={`res-btn-${r.width}`}
-                  onClick={() => setResIdx(idx)}
-                  className={`flex flex-col items-start rounded-sm border px-2 py-1.5 text-left transition ${
-                    resIdx === idx
-                      ? "border-brass-line bg-brass-soft/65 text-ink"
-                      : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  <span className="font-mono text-[10px] font-semibold text-ink">{r.label}</span>
-                  <span className="text-[9px] text-ink-muted">{r.hint}</span>
-                </button>
-              ))}
+            <div className={SECTION_HEADING}>Edit Grid Resolution</div>
+            <div
+              role="radiogroup"
+              aria-label="Edit grid resolution"
+              className="grid grid-cols-3 gap-1.5"
+            >
+              {EDIT_GRIDS.map((r, idx) => {
+                const active = resIdx === idx;
+                return (
+                  <button
+                    key={`${r.width}x${r.height}`}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-testid={`res-btn-${r.width}`}
+                    onClick={() => setResIdx(idx)}
+                    className={`flex flex-col items-start rounded-sm border px-2 py-1 text-left leading-tight transition ${
+                      active
+                        ? "border-brass-line bg-brass-soft/65 text-ink"
+                        : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
+                    }`}
+                  >
+                    <span className="font-mono text-[10px] font-semibold text-ink tabular-nums">
+                      {r.width} × {r.height}
+                    </span>
+                    <span className="font-mono text-[9px] text-ink-muted tabular-nums">
+                      {formatGridSpacing(r.width, unitSystem)}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div>
             <div className={SECTION_HEADING}>Simulation Grid Resolution</div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {SIM_GRID_PRESETS.map((s, idx) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  data-testid={`new-sim-res-${s.width}`}
-                  onClick={() => setSimIdx(idx)}
-                  className={`flex flex-col items-start rounded-sm border px-1.5 py-1 text-left transition ${
-                    simIdx === idx
-                      ? "border-brass-line bg-brass-soft/65 text-ink"
-                      : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  <span className="font-mono text-[10px] font-semibold text-ink">
-                    {s.width}×{s.height}
-                  </span>
-                  <span className="truncate text-[9px] text-ink-muted">
-                    {s.hint.split(" · ")[0]}
-                  </span>
-                </button>
-              ))}
+            <div
+              role="radiogroup"
+              aria-label="Simulation grid resolution"
+              className="grid grid-cols-4 gap-1.5"
+            >
+              {SIM_GRID_PRESETS.map((s, idx) => {
+                const active = simIdx === idx;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-testid={`new-sim-res-${s.width}`}
+                    onClick={() => setSimIdx(idx)}
+                    className={`flex flex-col items-start rounded-sm border px-1.5 py-1 text-left leading-tight transition ${
+                      active
+                        ? "border-brass-line bg-brass-soft/65 text-ink"
+                        : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
+                    }`}
+                  >
+                    <span className="font-mono text-[10px] font-semibold text-ink tabular-nums">
+                      {s.width} × {s.height}
+                    </span>
+                    <span className="whitespace-nowrap font-mono text-[9px] text-ink-muted tabular-nums">
+                      {formatGridSpacing(s.width, unitSystem)}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -500,25 +526,34 @@ export function NewWorldModal({
               <CloudSun className="h-3 w-3 text-brass" />
               <span>Planetary Climate Preset</span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {CLIMATE_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  data-testid={`climate-preset-${preset.id}`}
-                  onClick={() => setClimatePresetId(preset.id)}
-                  className={`flex flex-col items-start rounded-sm border px-2 py-1 text-left transition ${
-                    climatePresetId === preset.id
-                      ? "border-brass-line bg-brass-soft/65 text-ink"
-                      : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  <span className="text-[11px] font-medium text-ink">{preset.label}</span>
-                  <span className="text-[9px] text-ink-muted">
-                    {formatClimatePresetDesc(preset, unitSystem)}
-                  </span>
-                </button>
-              ))}
+            <div
+              role="radiogroup"
+              aria-label="Planetary climate preset"
+              className="grid grid-cols-2 gap-1.5"
+            >
+              {CLIMATE_PRESETS.map((preset) => {
+                const active = climatePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-testid={`climate-preset-${preset.id}`}
+                    onClick={() => setClimatePresetId(preset.id)}
+                    className={`flex flex-col items-start rounded-sm border px-2 py-1 text-left leading-tight transition ${
+                      active
+                        ? "border-brass-line bg-brass-soft/65 text-ink"
+                        : "border-line bg-panel-raised text-ink-muted hover:border-line-strong hover:text-ink"
+                    }`}
+                  >
+                    <span className="text-[11px] font-medium text-ink">{preset.label}</span>
+                    <span className="text-[9px] text-ink-muted">
+                      {formatClimatePresetDesc(preset, unitSystem)}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -534,7 +569,7 @@ export function NewWorldModal({
       {busy && buildProgress ? (
         <BuildProgressFooter progress={buildProgress} onCancel={onCancelBuild} />
       ) : (
-        <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-5 py-2.5">
+        <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-5 py-2">
           <button
             type="button"
             data-testid="open-project-from-modal-btn"
@@ -551,7 +586,10 @@ export function NewWorldModal({
 
           <div className="flex items-center gap-3">
             {tab !== "blank" && (
-              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted hover:text-ink">
+              <label
+                title="The selected climate preset sets the starting sea level right away. Check this to run climate and hydrology as soon as the world is created."
+                className="flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted hover:text-ink"
+              >
                 <input
                   type="checkbox"
                   data-testid="auto-simulate-checkbox"
@@ -578,7 +616,7 @@ export function NewWorldModal({
               onClick={() => void handleSubmit()}
               className="rounded-sm bg-ink px-4 py-1.5 text-xs font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {busy ? "Creating..." : tab === "import" ? "Import & Create" : "Create Project"}
+              {busy ? "Creating…" : tab === "import" ? "Import & Create" : "Create Project"}
             </button>
           </div>
         </div>

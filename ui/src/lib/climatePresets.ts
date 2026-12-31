@@ -10,9 +10,21 @@ export interface ClimatePreset {
   detail: (params: PlanetParams, unitSystem: UnitSystem) => string;
 }
 
-function seaLevelDetail(params: PlanetParams, unitSystem: UnitSystem): string {
+function formatMoisture(factor: number): string {
+  const fixed = factor.toFixed(2);
+  return `${fixed.endsWith("0") ? fixed.slice(0, -1) : fixed}× moisture`;
+}
+
+function seaAndMoistureDetail(params: PlanetParams, unitSystem: UnitSystem): string {
   const sea = formatElevation(params.sea_level_offset_m, unitSystem, { signed: true });
-  return `${sea} sea · ${params.moisture_factor.toFixed(2)}× moisture`;
+  return `${sea} sea · ${formatMoisture(params.moisture_factor)}`;
+}
+
+function tiltAndMoistureDetail(params: PlanetParams): string {
+  const tilt = Number.isInteger(params.axial_tilt_deg)
+    ? String(params.axial_tilt_deg)
+    : params.axial_tilt_deg.toFixed(1);
+  return `${tilt}° tilt · ${formatMoisture(params.moisture_factor)}`;
 }
 
 export const CLIMATE_PRESETS: readonly ClimatePreset[] = [
@@ -20,7 +32,7 @@ export const CLIMATE_PRESETS: readonly ClimatePreset[] = [
     id: "earth",
     label: "Earth-like",
     params: DEFAULT_PLANET_PARAMS,
-    detail: (p) => `${p.axial_tilt_deg.toFixed(1)}° tilt · ${p.moisture_factor.toFixed(1)}× moisture`,
+    detail: tiltAndMoistureDetail,
   },
   {
     id: "ice_age",
@@ -31,7 +43,7 @@ export const CLIMATE_PRESETS: readonly ClimatePreset[] = [
       sea_level_offset_m: -100.0,
       moisture_factor: 0.85,
     },
-    detail: seaLevelDetail,
+    detail: seaAndMoistureDetail,
   },
   {
     id: "greenhouse",
@@ -42,7 +54,7 @@ export const CLIMATE_PRESETS: readonly ClimatePreset[] = [
       sea_level_offset_m: 65.0,
       moisture_factor: 1.25,
     },
-    detail: seaLevelDetail,
+    detail: seaAndMoistureDetail,
   },
   {
     id: "high_tilt",
@@ -51,7 +63,7 @@ export const CLIMATE_PRESETS: readonly ClimatePreset[] = [
       ...DEFAULT_PLANET_PARAMS,
       axial_tilt_deg: PLANET_PARAM_BOUNDS.axial_tilt_deg.max,
     },
-    detail: (p) => `${p.axial_tilt_deg}° axial tilt · extreme summers`,
+    detail: tiltAndMoistureDetail,
   },
 ];
 

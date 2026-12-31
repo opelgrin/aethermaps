@@ -229,8 +229,21 @@ export function formatPrecip(
   return `${num}${plus ? "+" : ""}${space ? " " : ""}${precipUnit(system)}${suffix}`;
 }
 
+/** Earth radius used by the engine for global grid geometry (`km`). */
+const EARTH_RADIUS_KM = 6371;
+
 export function formatDistanceKm(km: number, system: UnitSystem): string {
   return `${Math.round(distanceToDisplay(km, system))}${distanceUnit(system)}`;
+}
+
+/** Angular and equatorial cell size of a 2:1 global grid: `2° · ~222 km`. */
+export function formatGridSpacing(width: number, system: UnitSystem): string {
+  const safeWidth = Math.max(1, width);
+  const deg = 360 / safeWidth;
+  const degLabel = Number.isInteger(deg) ? String(deg) : String(Number(deg.toFixed(2)));
+  const cellKm = (2 * Math.PI * EARTH_RADIUS_KM) / safeWidth;
+  const dist = Math.round(distanceToDisplay(cellKm, system));
+  return `${degLabel}° · ~${dist} ${distanceUnit(system)}`;
 }
 
 /** Width and height of a map: `820 × 610 km`. */

@@ -85,11 +85,11 @@ export function TectonicPreview({
 
   return (
     <div className="overflow-hidden rounded-sm border border-line bg-sunken">
-      <div className="relative flex aspect-2/1 max-h-[200px] w-full items-center justify-center bg-sunken">
+      <div className="relative aspect-2/1 w-full bg-sunken">
         <canvas
           ref={canvasRef}
           data-testid="tectonic-preview-canvas"
-          className={`mx-auto block aspect-2/1 max-h-[200px] ${layout ? "" : "opacity-0"}`}
+          className={`block h-full w-full ${layout ? "" : "opacity-0"}`}
         />
         {!layout && (
           <span
@@ -100,7 +100,7 @@ export function TectonicPreview({
           </span>
         )}
       </div>
-      <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-2 py-1">
+      <div className="flex items-center justify-between gap-2 border-t border-line bg-panel px-2 py-0.5">
         <div role="group" aria-label="Preview view" className="flex gap-1">
           {VIEWS.map(({ id, label }) => (
             <button
@@ -127,9 +127,9 @@ export function TectonicPreview({
             (loading || oceanPct === null ? "Updating…" : `${Math.round(oceanPct)}% ocean`)}
         </span>
       </div>
-      <div className="min-h-[3.4rem] border-t border-line bg-panel px-2 py-1 text-[10px] text-ink-muted">
+      <div className="border-t border-line bg-panel px-2 py-1 text-[9.5px] leading-tight text-ink-muted">
         {legend.length > 0 ? (
-          <ul className="flex flex-wrap gap-x-2.5 gap-y-0.5">
+          <ul className="flex flex-wrap gap-x-2 gap-y-0.5">
             {legend.map(([name, color]) => (
               <li key={name} className="flex items-center gap-1">
                 <span
@@ -142,7 +142,7 @@ export function TectonicPreview({
             ))}
           </ul>
         ) : (
-          "Rough shape only. Mountains, rivers and finer coasts form when you create the world."
+          "Rough layout only. Mountains, rivers & finer coasts form on create."
         )}
       </div>
     </div>
