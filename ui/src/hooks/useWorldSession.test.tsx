@@ -302,6 +302,27 @@ describe("useWorldSession engine runs with a pending parameter edit", () => {
     expect(session.errorMessage).toContain("connection lost");
     expect(session.projectDirty).toBe(true);
   });
+
+  it("syncs a preset in one call and reloads elevation when sea level changes", async () => {
+    const fetchCallsBefore = bridge.fetchLayerBinary.mock.calls.length;
+    const preset = {
+      global_temp_offset_c: 4.5,
+      axial_tilt_deg: 23.44,
+      sea_level_offset_m: 65.0,
+      moisture_factor: 1.25,
+    };
+    await act(async () => {
+      session.updateParams(preset);
+      void session.handleSimulate();
+    });
+    expect(bridge.setPlanetParams).toHaveBeenCalledTimes(1);
+    expect(bridge.setPlanetParams).toHaveBeenCalledWith(preset, {
+      width: META.sim_width,
+      height: META.sim_height,
+    });
+    expect(bridge.fetchLayerBinary.mock.calls.length).toBe(fetchCallsBefore + 1);
+    expect(bridge.fetchLayerBinary).toHaveBeenLastCalledWith("elevation");
+  });
 });
 
 describe("useWorldSession brush queue", () => {

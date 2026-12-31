@@ -764,6 +764,7 @@ export function App() {
                 onClose={closeRightPanel}
                 onSelectMonth={handleSelectMonthStopped}
                 onUpdateParam={session.updateParam}
+                onUpdateParams={session.updateParams}
                 onStartResize={startRightResize}
                 onMoveResize={layout.movePanelResize}
                 onEndResize={layout.endPanelResize}

@@ -7,7 +7,6 @@ import {
   ERROR_CODES,
   errorText,
   hasErrorCode,
-  PLANET_PARAM_BOUNDS,
   SIM_GRID_PRESETS,
 } from "../bridge";
 import type {
@@ -30,6 +29,7 @@ import { HeightmapImportPanel } from "./new-world/HeightmapImportPanel";
 import { INITIAL_PROCEDURAL_FORM, terrainForArchetype } from "./new-world/procedural";
 import { ProceduralPanel } from "./new-world/ProceduralPanel";
 import { ProceduralPreview } from "./new-world/ProceduralPreview";
+import { CLIMATE_PRESETS, formatClimatePresetDesc } from "../lib/climatePresets";
 import { parseSeed, randomSeed, SEED_ERROR } from "../lib/seed";
 import { TectonicPanel } from "./new-world/TectonicPanel";
 import { TectonicPreview } from "./new-world/TectonicPreview";
@@ -41,9 +41,7 @@ import {
   elevationUnit,
   formatElevation,
   formatElevationInput,
-  formatTempDelta,
   parseElevationInput,
-  type UnitSystem,
 } from "../lib/units";
 
 export interface NewProjectOptions {
@@ -90,68 +88,6 @@ const RESOLUTIONS: readonly { width: number; height: number; label: string; hint
   { width: 1024, height: 512, label: "1024 × 512", hint: "Fast editing (~2 MB)" },
   { width: 2048, height: 1024, label: "2048 × 1024", hint: "Detailed (~8 MB)" },
   { width: 4096, height: 2048, label: "4096 × 2048", hint: "Ultra (~33 MB)" },
-];
-
-interface ClimatePreset {
-  id: string;
-  label: string;
-  params: PlanetParams;
-  /** Text shown after the temperature offset. */
-  detail: (params: PlanetParams, unitSystem: UnitSystem) => string;
-}
-
-function formatClimatePresetDesc(preset: ClimatePreset, unitSystem: UnitSystem): string {
-  const offsetC = preset.params.global_temp_offset_c;
-  const temp = formatTempDelta(offsetC, unitSystem, {
-    decimals: Number.isInteger(offsetC) ? 0 : 1,
-    signed: offsetC !== 0,
-  });
-  return `${temp} · ${preset.detail(preset.params, unitSystem)}`;
-}
-
-function seaLevelDetail(params: PlanetParams, unitSystem: UnitSystem): string {
-  const sea = formatElevation(params.sea_level_offset_m, unitSystem, { signed: true });
-  return `${sea} sea · ${params.moisture_factor.toFixed(2)}× moisture`;
-}
-
-const CLIMATE_PRESETS: readonly ClimatePreset[] = [
-  {
-    id: "earth",
-    label: "Earth-like",
-    params: DEFAULT_PLANET_PARAMS,
-    detail: (p) => `${p.axial_tilt_deg.toFixed(1)}° tilt · ${p.moisture_factor.toFixed(1)}× moisture`,
-  },
-  {
-    id: "ice_age",
-    label: "Ice Age",
-    params: {
-      global_temp_offset_c: -5.0,
-      axial_tilt_deg: 22.5,
-      sea_level_offset_m: -100.0,
-      moisture_factor: 0.85,
-    },
-    detail: seaLevelDetail,
-  },
-  {
-    id: "greenhouse",
-    label: "Greenhouse",
-    params: {
-      ...DEFAULT_PLANET_PARAMS,
-      global_temp_offset_c: 4.5,
-      sea_level_offset_m: 65.0,
-      moisture_factor: 1.25,
-    },
-    detail: seaLevelDetail,
-  },
-  {
-    id: "high_tilt",
-    label: "High Seasonality",
-    params: {
-      ...DEFAULT_PLANET_PARAMS,
-      axial_tilt_deg: PLANET_PARAM_BOUNDS.axial_tilt_deg.max,
-    },
-    detail: (p) => `${p.axial_tilt_deg}° axial tilt · extreme summers`,
-  },
 ];
 
 const SECTION_HEADING =
