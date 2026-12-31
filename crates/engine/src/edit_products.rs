@@ -191,30 +191,7 @@ fn run_edit_pass(
         edit_effective_elev_m.width(),
         edit_effective_elev_m.height(),
     );
-    let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
-    let orographic_budget = climate.moisture.orographic_budget(edit_effective_elev_m)?;
-    let columns: Vec<_> = (0..w)
-        .map(|x| {
-            OrographicColumn::new(
-                &climate.sim_elevation_m,
-                orographic_budget.month(0),
-                edit_effective_elev_m.lon_deg(x),
-            )
-        })
-        .collect();
-    let evaluator = CellEvaluator {
-        climate,
-        edit_effective_elev_m,
-        orographic: OrographicContext::for_edit_grid(
-            edit_effective_elev_m,
-            climate.moisture.orographic_params,
-        ),
-        orographic_budget,
-        cfg,
-        inv_soil_norm: 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0)),
-        radiation_by_row: radiation_by_row_mj_m2_day(h, &spinup.dec_by_month),
-        spinup,
-    };
+    let (evaluator, columns) = CellEvaluator::new(climate, edit_effective_elev_m, params, cfg)?;
     let mut rasters = PassRasters::new(w * h, keep_months);
     rasters
         .rows_mut(w)
@@ -366,14 +343,56 @@ struct CellEvaluator<'a> {
     spinup: WaterBalanceSpinup,
 }
 
-impl CellEvaluator<'_> {
-    /// Evaluates edit-grid row `y`.
-    fn eval_row(&self, y: usize, columns: &[OrographicColumn], row: &mut PassRow<'_>) {
-        let geo = OrographicRow::new(
+impl<'a> CellEvaluator<'a> {
+    /// Evaluator of a grid, and what its columns have in common.
+    fn new(
+        climate: &'a SimClimate,
+        edit_effective_elev_m: &'a Grid<f32>,
+        params: &PlanetParams,
+        cfg: &'a HydrologyConfig,
+    ) -> Result<(Self, Vec<OrographicColumn>), EngineError> {
+        let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
+        let orographic_budget = climate.moisture.orographic_budget(edit_effective_elev_m)?;
+        let columns = (0..edit_effective_elev_m.width())
+            .map(|x| {
+                OrographicColumn::new(
+                    &climate.sim_elevation_m,
+                    orographic_budget.month(0),
+                    edit_effective_elev_m.lon_deg(x),
+                )
+            })
+            .collect();
+        let evaluator = Self {
+            climate,
+            edit_effective_elev_m,
+            orographic: OrographicContext::for_edit_grid(
+                edit_effective_elev_m,
+                climate.moisture.orographic_params,
+            ),
+            orographic_budget,
+            cfg,
+            inv_soil_norm: 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0)),
+            radiation_by_row: radiation_by_row_mj_m2_day(
+                edit_effective_elev_m.height(),
+                &spinup.dec_by_month,
+            ),
+            spinup,
+        };
+        Ok((evaluator, columns))
+    }
+
+    /// What the cells of row `y` have in common.
+    fn row_geo(&self, y: usize) -> OrographicRow {
+        OrographicRow::new(
             &self.climate.sim_elevation_m,
             self.orographic_budget.month(0),
             self.edit_effective_elev_m.lat_deg(y),
-        );
+        )
+    }
+
+    /// Evaluates edit-grid row `y`.
+    fn eval_row(&self, y: usize, columns: &[OrographicColumn], row: &mut PassRow<'_>) {
+        let geo = self.row_geo(y);
         for (x, &column) in columns.iter().enumerate() {
             let elev_m = *self.edit_effective_elev_m.get(x, y);
             let cell = geo.cell(column, f64::from(elev_m));
