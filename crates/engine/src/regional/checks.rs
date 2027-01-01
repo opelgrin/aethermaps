@@ -6,7 +6,7 @@ use crate::grid::{EARTH_RADIUS_M, Grid};
 
 use super::Region;
 use super::discharge::gauges;
-use super::frame::{MapGrid, Projection, lat_lon_deg};
+use super::frame::{MapGrid, lat_lon_deg};
 use super::patch::whole;
 use super::snapshot::RegionSnapshot;
 use super::water::Cover;
@@ -140,10 +140,6 @@ impl Region {
             self.elevation_m.height(),
             self.cell_m,
         )
-    }
-
-    fn projection(&self) -> Projection {
-        Projection::new(self.frame.center_lat_deg, self.frame.center_lon_deg)
     }
 
     /// Compares the region with the world it was made from.

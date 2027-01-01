@@ -138,6 +138,18 @@ impl TravelGrid {
         }
     }
 
+    /// Moves the top-left corner of a planar grid to `(west, north)` (`m` from the frame centre), for
+    /// a grid that does not cover its map to the last column and row.
+    pub(super) const fn with_corner_m(mut self, (west, north): (f64, f64)) -> Self {
+        if let GridKind::Planar {
+            west_m, north_m, ..
+        } = &mut self.kind
+        {
+            (*west_m, *north_m) = (west, north);
+        }
+        self
+    }
+
     pub(super) const fn cell_m(&self) -> Option<f64> {
         match self.kind {
             GridKind::Planar { cell_m, .. } => Some(cell_m),

@@ -56,7 +56,8 @@ pub(super) fn describe_catchments(
         });
     }
     let kinds: Vec<SiteKind> = sites.iter().map(|s| s.kind).collect();
-    let trade_pop = routes::trade_populations(links, &kinds, ports, routes::TradeConfig::default());
+    let trade_pop =
+        routes::trade_populations(links, &kinds, ports, |_| routes::TradeConfig::default());
     sites
         .iter()
         .enumerate()

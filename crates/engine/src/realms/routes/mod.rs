@@ -12,15 +12,11 @@ mod trade;
 
 use std::collections::HashSet;
 
-#[cfg(test)]
-use crate::grid::to_f32;
-
-#[cfg(test)]
-use super::ground::Ground;
 use super::travel::Travel;
 use super::{RouteLevel, RouteWay, WaterSpanKind};
 
 pub(super) use exploratory::{ExploratoryLink, exploratory_pass_with_config};
+pub(super) use legs::{cells_along, way_to};
 pub(super) use select::find_group;
 pub(super) use trade::{TradeConfig, trade_populations};
 
@@ -270,90 +266,4 @@ fn quantile(values: impl Iterator<Item = f64>, q: f64) -> f64 {
     sorted.sort_unstable_by(f64::total_cmp);
     let index = super::grid::floor_index(q * sorted.len() as f64, sorted.len().max(1));
     sorted.get(index).copied().unwrap_or(0.0)
-}
-
-/// Gently smooths a planar route polyline (`m` east and north of centre) without crossing coasts.
-#[cfg(test)]
-pub(super) fn smooth_line_planar_m(
-    ground: &Ground,
-    cells: &[usize],
-    way: RouteWay,
-    is_pure_river: bool,
-    start_m: (f64, f64),
-    end_m: (f64, f64),
-) -> Vec<[f32; 2]> {
-    let mut points: Vec<((f64, f64), bool)> = cells
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &cell)| {
-            let p = if i == 0 {
-                start_m
-            } else if i + 1 == cells.len() {
-                end_m
-            } else {
-                ground.grid.cell_center_m(cell)?
-            };
-            Some((p, ground.water[cell]))
-        })
-        .collect();
-    if points.len() >= 3 {
-        let (passes, corner) = if way == RouteWay::Boat && is_pure_river {
-            (1, 0.18)
-        } else {
-            (2, 0.25)
-        };
-        for _ in 0..passes {
-            points = chaikin_planar(ground, &points, corner);
-        }
-    }
-    points
-        .into_iter()
-        .map(|((e, n), _)| [to_f32(e), to_f32(n)])
-        .collect()
-}
-
-/// Minimum river discharge (`m³/s`) that planar road smoothing avoids cutting across when
-/// neither endpoint of a segment already lies on a river crossing.
-#[cfg(test)]
-const RIVER_SMOOTH_GUARD_M3PS: f32 = 15.0;
-
-#[cfg(test)]
-fn chaikin_planar(
-    ground: &Ground,
-    points: &[((f64, f64), bool)],
-    corner: f64,
-) -> Vec<((f64, f64), bool)> {
-    let mut out = Vec::with_capacity(points.len() * 2);
-    out.push(points[0]);
-    for pair in points.windows(2) {
-        let ((a, wa), (b, wb)) = (pair[0], pair[1]);
-        if wa != wb {
-            if out.last().is_none_or(|&(last, _)| last != a) {
-                out.push((a, wa));
-            }
-            out.push((b, wb));
-            continue;
-        }
-        let mix = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-        let q0 = mix(corner);
-        let q1 = mix(1.0 - corner);
-        let cell_a = ground.grid.cell_at_map(a.0, a.1);
-        let cell_b = ground.grid.cell_at_map(b.0, b.1);
-        let both_buildable = cell_a.is_some_and(|c| ground.buildable[c])
-            && cell_b.is_some_and(|c| ground.buildable[c]);
-        let both_off_river = !wa
-            && cell_a.is_some_and(|c| ground.discharge_m3ps[c] < RIVER_SMOOTH_GUARD_M3PS)
-            && cell_b.is_some_and(|c| ground.discharge_m3ps[c] < RIVER_SMOOTH_GUARD_M3PS);
-        let safe = |p: (f64, f64), w: bool| {
-            ground.grid.cell_at_map(p.0, p.1).is_some_and(|c| {
-                ground.water[c] == w
-                    && (!both_buildable || ground.buildable[c])
-                    && (!both_off_river || ground.discharge_m3ps[c] < RIVER_SMOOTH_GUARD_M3PS)
-            })
-        };
-        out.push((if safe(q0, wa) { q0 } else { a }, wa));
-        out.push((if safe(q1, wb) { q1 } else { b }, wb));
-    }
-    out.push(*points.last().unwrap_or(&points[0]));
-    out
 }

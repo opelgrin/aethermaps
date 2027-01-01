@@ -253,4 +253,44 @@ impl Region {
         let (world, source) = (&self.monthly.world, self.monthly.source(cell));
         to_f32(world.rain_change(source, elev_m) * world.rain_mm(month, source))
     }
+
+    /// Projection of this region's flat equal-area grid.
+    #[must_use]
+    pub const fn projection(&self) -> super::Projection {
+        self.monthly.world.projection
+    }
+
+    /// Physical height of one world edit cell (`m`) in the parent world.
+    #[must_use]
+    pub(crate) fn world_cell_m(&self) -> f64 {
+        self.monthly.world.world_cell_rad * crate::grid::EARTH_RADIUS_M
+    }
+
+    /// Smooth invertible world-to-region bend (`Bends::bent`), evaluated at fixed world-anchored
+    /// octaves so overlapping regions agree regardless of frame size or detail tier.
+    #[must_use]
+    pub(crate) fn bent_unit(&self, source: [f64; 3]) -> [f64; 3] {
+        let world_cell_rad = self.monthly.world.world_cell_rad;
+        let bends = super::warp::Bends::new(world_cell_rad);
+        let octaves = bends.octaves(world_cell_rad / 16.0);
+        bends.bent(source, octaves)
+    }
+
+    /// Inverse of [`Self::bent_unit`]: maps a bent globe point back to its smooth world position.
+    #[must_use]
+    pub(crate) fn unbent_unit(&self, bent: [f64; 3]) -> [f64; 3] {
+        let world_cell_rad = self.monthly.world.world_cell_rad;
+        let bends = super::warp::Bends::new(world_cell_rad);
+        let octaves = bends.octaves(world_cell_rad / 16.0);
+        bends.source(bent, octaves)
+    }
+
+    /// Maps a world `(lat_deg, lon_deg)` through [`Self::bent_unit`] onto this region's planar map
+    /// (`m` east and north of the centre).
+    #[must_use]
+    pub(crate) fn bent_lat_lon_to_map(&self, lat_deg: f64, lon_deg: f64) -> (f64, f64) {
+        let source =
+            crate::noise::SphericalNoise::unit_sphere(lat_deg.to_radians(), lon_deg.to_radians());
+        self.projection().to_map(self.bent_unit(source))
+    }
 }

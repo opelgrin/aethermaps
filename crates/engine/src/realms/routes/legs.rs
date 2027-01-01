@@ -213,8 +213,7 @@ pub(super) fn keep_faster(best: &mut Meetings, pair: (u32, u32), meeting: Meetin
 
 /// Nodes from the city on one side of a meeting to the one on the other.
 pub(super) fn joined_ways(search: &Search, (_, from, to): Meeting) -> Vec<usize> {
-    let mut nodes = way_back(search, from as usize);
-    nodes.reverse();
+    let mut nodes = way_to(search, from as usize);
     nodes.extend(way_back(search, to as usize));
     nodes
 }
@@ -236,6 +235,31 @@ fn describe(
     days: f64,
     way: RouteWay,
 ) -> Link {
+    let (cells, cell_water_kinds) = cells_along(travel, nodes, way);
+    Link {
+        cities,
+        cells,
+        cell_water_kinds,
+        days,
+        way,
+        level: RouteLevel::Common,
+        traffic: 0.0,
+    }
+}
+
+/// Nodes from the start of a search to `node`.
+pub(in crate::realms) fn way_to(search: &Search, node: usize) -> Vec<usize> {
+    let mut nodes = way_back(search, node);
+    nodes.reverse();
+    nodes
+}
+
+/// Cells along a way through `nodes`, and for boats the kind of water between each two of them.
+pub(in crate::realms) fn cells_along(
+    travel: &Travel<'_>,
+    nodes: &[usize],
+    way: RouteWay,
+) -> (Vec<usize>, Vec<WaterSpanKind>) {
     let ground = travel.ground;
     let mut cells = vec![travel.cell_of(nodes[0])];
     let mut cell_water_kinds = Vec::new();
@@ -254,13 +278,5 @@ fn describe(
             cell_water_kinds.push(kind);
         }
     }
-    Link {
-        cities,
-        cells,
-        cell_water_kinds,
-        days,
-        way,
-        level: RouteLevel::Common,
-        traffic: 0.0,
-    }
+    (cells, cell_water_kinds)
 }

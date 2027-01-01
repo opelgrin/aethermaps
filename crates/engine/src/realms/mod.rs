@@ -36,6 +36,7 @@ mod neighbors;
 mod pipeline;
 mod pockets;
 mod provinces;
+pub mod regional;
 mod rivers;
 mod routes;
 mod settlements;
@@ -67,6 +68,17 @@ pub use edit::{MAX_NAME_CHARS, RealmEdit};
 pub(crate) use fixed::ClosedLand;
 pub use fixed::{FixedCity, FixedProvince, FixedRealm, OverlordChoice, RealmEdits};
 pub use hash::realms_input_hash;
+pub use regional::{
+    FixedRegionalSettlement, HAMLET_MAX_POPULATION, MAX_REGIONAL_LINE_BYTES, ProjectedBorder,
+    ProjectedName, ProjectedWorldCity, ProjectedWorldPolitical, ProjectedWorldRoute,
+    ProvinceBudget, REGIONAL_REALMS_SCHEMA_VERSION, RegionFocus, RegionalEdit, RegionalEditEffect,
+    RegionalEdits, RegionalEndpoint, RegionalPoliticalMap, RegionalRealmSettings,
+    RegionalRealmTimings, RegionalRealmsIndex, RegionalRoute, RegionalRouteRecord,
+    RegionalSettlement, SavedRegionRealms, SettlementTier, UrbanFootprint, apply_regional_edit,
+    edits_keeping_all, frame_for_province, frame_for_realm, generate_regional_realms,
+    project_world_features, recompute_regional_realms, regional_population_grid,
+    regional_realm_fills, town_footprints_for_saved, world_realms_projection_hash,
+};
 pub use travel::TravelConfig;
 pub use types::{
     City, MAX_REALMS, NO_PROVINCE, PoliticalMap, Province, Realm, RealmIdCounters, RealmSettings,

@@ -140,8 +140,7 @@ impl Founding<'_, '_> {
             kind: cluster.site_kind,
             people,
         };
-        let p_trade = self.port_population(cluster.traffic);
-        self.found(site, BottleneckOrigin::Port, p_trade);
+        self.found(site, BottleneckOrigin::Port);
         ports.push(cell);
         cluster.accepted = true;
     }

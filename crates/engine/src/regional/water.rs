@@ -77,6 +77,12 @@ impl Cover {
         matches!(self, Self::Land | Self::Marsh)
     }
 
+    /// Whether it is open water: the sea or a lake.
+    #[must_use]
+    pub const fn is_water(self) -> bool {
+        matches!(self, Self::Sea | Self::Lake | Self::ClosedLake)
+    }
+
     /// The same kind of lake on the world map.
     #[must_use]
     pub const fn lake_kind(self) -> LakeKind {

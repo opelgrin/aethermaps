@@ -1,8 +1,12 @@
 //! Shared route stretches: splits merged road and boat edge graphs at places, junctions, level
 //! changes, and water-kind transitions, then smooths each unique stretch once with its endpoints
-//! fixed and reassembles complete polylines and `water_spans` for every logical [`Route`].
+//! fixed and reassembles complete polylines and `water_spans` for every logical leg.
+//!
+//! The world map and regional maps share all of this, and differ in how they smooth a [`Chain`].
 
 use std::collections::{HashMap, HashSet};
+
+use rayon::prelude::*;
 
 use crate::grid::to_f32;
 use crate::math::cell_u32;
@@ -16,19 +20,51 @@ use super::{Route, RouteLevel, RouteWay, WaterSpan, WaterSpanKind};
 /// An undirected cell edge key `(min, max)`.
 type EdgeKey = (usize, usize);
 
-/// Metadata aggregated across all logical links that share one undirected cell edge.
+/// Metadata aggregated across all legs that share one undirected cell edge.
 #[derive(Clone, Copy)]
 struct EdgeInfo {
     level: RouteLevel,
     water_kind: Option<WaterSpanKind>,
 }
 
-/// One unique smoothed chain of cells between two split nodes.
+/// A way between two places, as far as stretches are concerned.
+pub(super) struct Leg<'a> {
+    pub(super) way: RouteWay,
+    pub(super) level: RouteLevel,
+    pub(super) cells: &'a [usize],
+    /// Water kind of each step between `cells` of a boat leg.
+    pub(super) cell_water_kinds: &'a [WaterSpanKind],
+    /// Where the leg starts and ends, in the coordinates of the finished line.
+    pub(super) ends: [[f32; 2]; 2],
+}
+
+/// Complete line of a [`Leg`], put together from its smoothed stretches.
+pub(super) struct AssembledLeg {
+    pub(super) line: Vec<[f32; 2]>,
+    pub(super) water_spans: Vec<WaterSpan>,
+}
+
+/// One unique chain of cells between two split nodes.
+pub(super) struct Chain {
+    pub(super) way: RouteWay,
+    /// Water that a boat chain runs on, which is the same all along it.
+    pub(super) water_kind: Option<WaterSpanKind>,
+    pub(super) cells: Vec<usize>,
+}
+
+impl Chain {
+    pub(super) fn is_river(&self) -> bool {
+        self.water_kind == Some(WaterSpanKind::River)
+    }
+
+    pub(super) fn ends(&self) -> [usize; 2] {
+        [self.cells[0], self.cells[self.cells.len() - 1]]
+    }
+}
+
 struct Stretch {
-    way: RouteWay,
-    water_kind: Option<WaterSpanKind>,
-    cells: Vec<usize>,
-    /// Smoothed `[lat_deg, lon_deg]` vertices, starting at `cells[0]` and ending at `cells.last()`.
+    chain: Chain,
+    /// Smoothed vertices, starting at the first cell of the chain and ending at the last one.
     line: Vec<[f32; 2]>,
 }
 
@@ -41,42 +77,76 @@ pub(super) fn assemble_routes(
     city_lat_lon: impl Fn(usize) -> (f64, f64),
     city_id: impl Fn(usize) -> u32,
 ) -> Vec<Route> {
-    let mut city_pos: HashMap<usize, (f64, f64)> = HashMap::with_capacity(city_cells.len());
-    let mut place_cells: HashSet<usize> = HashSet::with_capacity(city_cells.len());
-    for (idx, &cell) in city_cells.iter().enumerate() {
-        city_pos.insert(cell, city_lat_lon(idx));
-        place_cells.insert(cell);
-    }
-
-    // Build separate stretch indices for Road and Boat so road/boat never merge at a port cell.
-    let road_index = build_stretches(ground, links, RouteWay::Road, &place_cells, &city_pos);
-    let boat_index = build_stretches(ground, links, RouteWay::Boat, &place_cells, &city_pos);
-
+    let city_pos: HashMap<usize, (f64, f64)> = city_cells
+        .iter()
+        .enumerate()
+        .map(|(idx, &cell)| (cell, city_lat_lon(idx)))
+        .collect();
+    let vertex = |(lat, lon): (f64, f64)| [to_f32(lat), to_f32(lon)];
+    let legs: Vec<Leg<'_>> = links
+        .iter()
+        .map(|link| Leg {
+            way: link.way,
+            level: link.level,
+            cells: &link.cells,
+            cell_water_kinds: &link.cell_water_kinds,
+            ends: link.cities.map(|city| vertex(city_lat_lon(city))),
+        })
+        .collect();
+    let lines = assemble_legs(
+        &legs,
+        |cell| city_pos.contains_key(&cell),
+        |cell| vertex(ground.grid.lat_lon_deg(cell)),
+        |chain| {
+            let ends = chain.ends().map(|cell| {
+                let city = city_pos.get(&cell).copied();
+                city.unwrap_or_else(|| ground.grid.lat_lon_deg(cell))
+            });
+            smooth_line_sphere(ground, chain, ends)
+        },
+    );
     links
         .iter()
-        .map(|link| {
-            let index = match link.way {
-                RouteWay::Road => &road_index,
-                RouteWay::Boat => &boat_index,
+        .zip(lines)
+        .map(|(link, leg)| Route {
+            cities: link.cities.map(&city_id),
+            way: link.way,
+            level: link.level,
+            days: link.days,
+            traffic: link.traffic,
+            water_spans: leg.water_spans,
+            line: leg.line,
+        })
+        .collect()
+}
+
+/// Smooths every stretch that `legs` share once, and puts the line of each leg together from them,
+/// in the same order.
+///
+/// `vertex` is the plain position of a cell, and `smooth` draws a chain between its two ends.
+pub(super) fn assemble_legs(
+    legs: &[Leg<'_>],
+    is_place: impl Fn(usize) -> bool,
+    vertex: impl Fn(usize) -> [f32; 2],
+    smooth: impl Fn(&Chain) -> Vec<[f32; 2]> + Sync,
+) -> Vec<AssembledLeg> {
+    // Roads and boats have their own stretches, so that they never merge at a port.
+    let roads = build_stretches(legs, RouteWay::Road, &is_place, &smooth);
+    let boats = build_stretches(legs, RouteWay::Boat, &is_place, &smooth);
+    legs.iter()
+        .map(|leg| {
+            let index = match leg.way {
+                RouteWay::Road => &roads,
+                RouteWay::Boat => &boats,
             };
-            let (line, water_spans) = assemble_link(ground, link, index, &city_lat_lon);
-            Route {
-                cities: link.cities.map(&city_id),
-                way: link.way,
-                level: link.level,
-                days: link.days,
-                traffic: link.traffic,
-                water_spans,
-                line,
-            }
+            assemble_leg(leg, index, &vertex)
         })
         .collect()
 }
 
 struct StretchIndex {
     stretches: Vec<Stretch>,
-    /// Maps `(a, b)` undirected edge to `(stretch_idx, forward_matches_a_to_b)`.
-    edge_to_stretch: HashMap<EdgeKey, (usize, bool)>,
+    edge_to_stretch: HashMap<EdgeKey, usize>,
 }
 
 const fn edge_key(a: usize, b: usize) -> EdgeKey {
@@ -84,16 +154,15 @@ const fn edge_key(a: usize, b: usize) -> EdgeKey {
 }
 
 fn build_stretches(
-    ground: &Ground,
-    links: &[Link],
+    legs: &[Leg<'_>],
     way: RouteWay,
-    place_cells: &HashSet<usize>,
-    city_pos: &HashMap<usize, (f64, f64)>,
+    is_place: &impl Fn(usize) -> bool,
+    smooth: &(impl Fn(&Chain) -> Vec<[f32; 2]> + Sync),
 ) -> StretchIndex {
-    let edges = collect_edges(links, way);
+    let edges = collect_edges(legs, way);
     let adj = build_edge_adj(&edges);
     let is_split = |cell: usize| -> bool {
-        if place_cells.contains(&cell) {
+        if is_place(cell) {
             return true;
         }
         let Some(neighbors) = adj.get(&cell) else {
@@ -107,7 +176,7 @@ fn build_stretches(
     };
 
     let mut visited: HashSet<EdgeKey> = HashSet::with_capacity(edges.len());
-    let mut stretches = Vec::new();
+    let mut chains = Vec::new();
     let mut edge_to_stretch = HashMap::with_capacity(edges.len());
     let mut nodes: Vec<usize> = adj.keys().copied().collect();
     nodes.sort_unstable();
@@ -127,34 +196,40 @@ fn build_stretches(
                 let cells = walk_chain(start, next, &adj, &mut visited, |c| {
                     if splits_only { is_split(c) } else { c == start }
                 });
-                push_stretch(
-                    ground,
+                for pair in cells.windows(2) {
+                    edge_to_stretch.insert(edge_key(pair[0], pair[1]), chains.len());
+                }
+                chains.push(Chain {
                     way,
-                    info.water_kind,
+                    water_kind: info.water_kind,
                     cells,
-                    city_pos,
-                    &mut stretches,
-                    &mut edge_to_stretch,
-                );
+                });
             }
         }
     }
+    let stretches = chains
+        .into_par_iter()
+        .map(|chain| Stretch {
+            line: smooth(&chain),
+            chain,
+        })
+        .collect();
     StretchIndex {
         stretches,
         edge_to_stretch,
     }
 }
 
-fn collect_edges(links: &[Link], way: RouteWay) -> HashMap<EdgeKey, EdgeInfo> {
+fn collect_edges(legs: &[Leg<'_>], way: RouteWay) -> HashMap<EdgeKey, EdgeInfo> {
     let mut edges: HashMap<EdgeKey, EdgeInfo> = HashMap::new();
-    for link in links.iter().filter(|l| l.way == way) {
-        for (i, pair) in link.cells.windows(2).enumerate() {
+    for leg in legs.iter().filter(|l| l.way == way) {
+        for (i, pair) in leg.cells.windows(2).enumerate() {
             let (a, b) = (pair[0], pair[1]);
             if a == b {
                 continue;
             }
             let wk = (way == RouteWay::Boat).then(|| {
-                link.cell_water_kinds
+                leg.cell_water_kinds
                     .get(i)
                     .copied()
                     .unwrap_or(WaterSpanKind::OpenWater)
@@ -162,15 +237,15 @@ fn collect_edges(links: &[Link], way: RouteWay) -> HashMap<EdgeKey, EdgeInfo> {
             edges
                 .entry(edge_key(a, b))
                 .and_modify(|info| {
-                    if link.level > info.level {
-                        info.level = link.level;
+                    if leg.level > info.level {
+                        info.level = leg.level;
                     }
                     if wk == Some(WaterSpanKind::OpenWater) {
                         info.water_kind = wk;
                     }
                 })
                 .or_insert(EdgeInfo {
-                    level: link.level,
+                    level: leg.level,
                     water_kind: wk,
                 });
         }
@@ -216,53 +291,15 @@ fn walk_chain(
     cells
 }
 
-fn push_stretch(
-    ground: &Ground,
-    way: RouteWay,
-    water_kind: Option<WaterSpanKind>,
-    cells: Vec<usize>,
-    city_pos: &HashMap<usize, (f64, f64)>,
-    stretches: &mut Vec<Stretch>,
-    edge_to_stretch: &mut HashMap<EdgeKey, (usize, bool)>,
-) {
-    let idx = stretches.len();
-    for pair in cells.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        edge_to_stretch.insert(edge_key(a, b), (idx, a < b));
-    }
-    let pos = |cell: usize| {
-        city_pos
-            .get(&cell)
-            .copied()
-            .unwrap_or_else(|| ground.grid.lat_lon_deg(cell))
-    };
-    let start_ll = pos(cells[0]);
-    let end_ll = pos(*cells.last().unwrap_or(&cells[0]));
-    let is_pure_river = way == RouteWay::Boat && water_kind == Some(WaterSpanKind::River);
-    let line = smooth_line_sphere(ground, &cells, way, is_pure_river, start_ll, end_ll);
-    stretches.push(Stretch {
-        way,
-        water_kind,
-        cells,
-        line,
-    });
-}
-
-fn assemble_link(
-    ground: &Ground,
-    link: &Link,
+fn assemble_leg(
+    leg: &Leg<'_>,
     index: &StretchIndex,
-    city_lat_lon: &impl Fn(usize) -> (f64, f64),
-) -> (Vec<[f32; 2]>, Vec<WaterSpan>) {
-    if link.cells.len() < 2 {
-        let start = city_lat_lon(link.cities[0]);
-        let end = city_lat_lon(link.cities[1]);
-        let line = vec![
-            [to_f32(start.0), to_f32(start.1)],
-            [to_f32(end.0), to_f32(end.1)],
-        ];
-        let spans = if link.way == RouteWay::Boat {
-            let kind = link
+    vertex: &impl Fn(usize) -> [f32; 2],
+) -> AssembledLeg {
+    if leg.cells.len() < 2 {
+        let line = leg.ends.to_vec();
+        let spans = if leg.way == RouteWay::Boat {
+            let kind = leg
                 .cell_water_kinds
                 .first()
                 .copied()
@@ -271,34 +308,36 @@ fn assemble_link(
         } else {
             Vec::new()
         };
-        return (line, spans);
+        return AssembledLeg {
+            line,
+            water_spans: spans,
+        };
     }
 
     let mut line: Vec<[f32; 2]> = Vec::new();
     let mut water_spans: Vec<WaterSpan> = Vec::new();
     let mut i = 0;
-    while i + 1 < link.cells.len() {
-        let (a, b) = (link.cells[i], link.cells[i + 1]);
+    while i + 1 < leg.cells.len() {
+        let (a, b) = (leg.cells[i], leg.cells[i + 1]);
         if a == b {
             i += 1;
             continue;
         }
-        let Some(&(s_idx, _)) = index.edge_to_stretch.get(&edge_key(a, b)) else {
+        let Some(&s_idx) = index.edge_to_stretch.get(&edge_key(a, b)) else {
             // Fallback single point if somehow unindexed.
-            let (lat, lon) = ground.grid.lat_lon_deg(a);
             if line.is_empty() {
-                line.push([to_f32(lat), to_f32(lon)]);
+                line.push(vertex(a));
             }
-            let (lat2, lon2) = ground.grid.lat_lon_deg(b);
-            line.push([to_f32(lat2), to_f32(lon2)]);
+            line.push(vertex(b));
             i += 1;
             continue;
         };
         let stretch = &index.stretches[s_idx];
-        let forward = stretch.cells.first() == Some(&a);
+        let chain = &stretch.chain;
+        let forward = chain.cells.first() == Some(&a);
         let start_vertex = cell_u32(if line.is_empty() { 0 } else { line.len() - 1 });
-        if stretch.way == RouteWay::Boat {
-            let kind = stretch.water_kind.unwrap_or(WaterSpanKind::OpenWater);
+        if leg.way == RouteWay::Boat {
+            let kind = chain.water_kind.unwrap_or(WaterSpanKind::OpenWater);
             if water_spans.last().is_none_or(|s| s.kind != kind) {
                 water_spans.push(WaterSpan {
                     kind,
@@ -312,34 +351,32 @@ fn assemble_link(
         } else {
             line.extend(stretch.line.iter().rev().skip(skip).copied());
         }
-        // Advance past all edges belonging to this stretch in the link.
-        let step_count = stretch.cells.len().saturating_sub(1);
+        // Advance past all edges belonging to this stretch in the leg.
+        let step_count = chain.cells.len().saturating_sub(1);
         i += step_count.max(1);
-        // Guard against a link entering/leaving mid-stretch (shouldn't happen because places split).
-        if i < link.cells.len() {
+        // Guard against a leg entering/leaving mid-stretch (shouldn't happen because places split).
+        if i < leg.cells.len() {
             let expected_end = if forward {
-                stretch.cells.last()
+                chain.cells.last()
             } else {
-                stretch.cells.first()
+                chain.cells.first()
             };
-            if expected_end != Some(&link.cells[i]) {
+            if expected_end != Some(&leg.cells[i]) {
                 // Re-sync conservatively.
                 i = i.saturating_sub(step_count.max(1)) + 1;
             }
         }
     }
-    (line, water_spans)
+    AssembledLeg { line, water_spans }
 }
 
 /// Endpoint-preserving Chaikin smoothing on the unit sphere with endpoint + midpoint coast guard.
-pub(super) fn smooth_line_sphere(
+fn smooth_line_sphere(
     ground: &Ground,
-    cells: &[usize],
-    way: RouteWay,
-    is_pure_river: bool,
-    start_lat_lon: (f64, f64),
-    end_lat_lon: (f64, f64),
+    chain: &Chain,
+    [start_lat_lon, end_lat_lon]: [(f64, f64); 2],
 ) -> Vec<[f32; 2]> {
+    let (cells, is_pure_river) = (&chain.cells, chain.is_river());
     let mut points: Vec<([f64; 3], bool)> = cells
         .iter()
         .enumerate()
@@ -355,11 +392,7 @@ pub(super) fn smooth_line_sphere(
         })
         .collect();
     if points.len() >= 3 {
-        let (passes, corner) = if way == RouteWay::Boat && is_pure_river {
-            (1, 0.18)
-        } else {
-            (2, 0.25)
-        };
+        let (passes, corner) = if is_pure_river { (1, 0.18) } else { (2, 0.25) };
         for _ in 0..passes {
             points = chaikin_sphere(ground, &points, corner, is_pure_river);
         }
