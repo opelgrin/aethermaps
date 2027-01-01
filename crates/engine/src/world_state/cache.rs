@@ -1,6 +1,7 @@
 //! Bounded LRU monthly downscale caches and [`SimulationCache`] for [`super::WorldState`].
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::climate::{MONTHS_PER_YEAR, SimClimate, check_month};
 use crate::edit_products::{DownscaledMonths, EditProducts};
@@ -85,19 +86,23 @@ impl MonthlyGridLru {
 }
 
 /// Cached climate, classification, and hydrology outputs for the active world.
+///
+/// The finished results are shared, so that work outside the session lock can hold on to them.
 #[derive(Debug)]
 pub(super) struct SimulationCache {
-    pub(super) climate: SimClimate,
-    pub(super) edit_products: EditProducts,
-    pub(super) effective_edit: Grid<f32>,
+    pub(super) climate: Arc<SimClimate>,
+    pub(super) edit_products: Arc<EditProducts>,
+    pub(super) effective_edit: Arc<Grid<f32>>,
     /// `effective_edit` with the lakes that fed back into `climate` filled to their surface.
-    lake_filled_elev_m: Option<Grid<f32>>,
+    lake_filled_elev_m: Option<Arc<Grid<f32>>>,
     /// Bounded LRU cache of monthly downscaled edit-grid temperature rasters (`°C`).
     pub(super) downscaled_temp_monthly_c: MonthlyGridLru,
     /// Bounded LRU cache of monthly downscaled edit-grid precipitation rasters (`mm/month`).
     pub(super) downscaled_precip_monthly_mm: MonthlyGridLru,
     /// On-demand cached annual mean edit-grid temperature raster (`°C`).
     pub(super) annual_temp_edit_c: Option<Grid<f32>>,
+    /// On-demand cached world population density (`people/km²`), keyed by `population_scale.to_bits()`.
+    pub(super) world_population: std::sync::Mutex<Option<(u32, Arc<Grid<f32>>)>>,
 }
 
 impl SimulationCache {
@@ -123,18 +128,19 @@ impl SimulationCache {
             downscaled_precip_monthly_mm.seed(months.precip_mm);
         }
         Self {
-            climate,
-            edit_products,
-            effective_edit,
-            lake_filled_elev_m,
+            climate: Arc::new(climate),
+            edit_products: Arc::new(edit_products),
+            effective_edit: Arc::new(effective_edit),
+            lake_filled_elev_m: lake_filled_elev_m.map(Arc::new),
             downscaled_temp_monthly_c,
             downscaled_precip_monthly_mm,
             annual_temp_edit_c,
+            world_population: std::sync::Mutex::new(None),
         }
     }
 
     /// Elevation (`m`) to downscale `climate` over: water surface on lakes, terrain elsewhere.
-    pub(super) fn climate_elev_m(&self) -> &Grid<f32> {
+    pub(super) fn climate_elev_m(&self) -> &Arc<Grid<f32>> {
         self.lake_filled_elev_m
             .as_ref()
             .unwrap_or(&self.effective_edit)

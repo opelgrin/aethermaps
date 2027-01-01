@@ -4,11 +4,15 @@ import { getLayerLegendLabels } from "../webgl/luts";
 import {
   cToF,
   deltaCToF,
+  formatArea,
+  formatDays,
+  formatDensity,
   formatDischarge,
   formatDistanceKm,
   formatElevation,
   formatElevationInput,
   formatGridSpacing,
+  formatPeople,
   formatPrecip,
   formatTemp,
   formatTempDelta,
@@ -138,5 +142,39 @@ describe("unit conversions and formatting", () => {
       minLabel: "29 °F (Ice)",
       maxLabel: "+90 °F",
     });
+  });
+});
+
+describe("numbers of political maps", () => {
+  const plain = (text: string) => text.replace(/[\s\u202f\u00a0,.’']/g, "");
+
+  it("rounds people to what a generated map is worth", () => {
+    expect(formatPeople(1_271_000_000)).toBe(`${(1.27).toLocaleString()} billion`);
+    expect(formatPeople(999_800_000)).toBe("1 billion");
+    expect(formatPeople(1_843_210)).toBe(`${(1.84).toLocaleString()} million`);
+    expect(plain(formatPeople(438_912))).toBe("439000");
+    // Just below a million never reads as "1,000,000".
+    expect(formatPeople(999_800)).toBe("1 million");
+    expect(formatPeople(0)).toBe("0");
+  });
+
+  it("converts areas and densities", () => {
+    expect(plain(formatArea(259_000, "metric"))).toBe("259000km²");
+    expect(plain(formatArea(259_000, "imperial"))).toBe("100000mi²");
+    expect(formatArea(2.43, "metric")).toBe("2.4 km²");
+    expect(formatArea(0.34, "metric")).toBe("0.34 km²");
+    expect(formatArea(0.004, "metric")).toBe("< 0.01 km²");
+    expect(formatArea(0.34, "imperial")).toBe("0.13 mi²");
+    expect(formatDensity(500, 100, "metric")).toBe("5.0 people/km²");
+    expect(formatDensity(5_000, 100, "imperial")).toBe("129 people/mi²");
+    expect(formatDensity(5, 0, "metric")).toBe("—");
+  });
+
+  it("counts days", () => {
+    expect(["0.3", "1.2", "6.6"].map((d) => formatDays(Number(d)))).toEqual([
+      "under a day",
+      "1 day",
+      "7 days",
+    ]);
   });
 });

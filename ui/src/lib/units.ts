@@ -297,3 +297,48 @@ export function formatDischarge(
   const val = system === "imperial" ? m3psToCfs(m3ps) : m3ps;
   return `${formatNumber(val, decimals, false, false)} ${dischargeUnit(system)}`;
 }
+
+const KM2_PER_MI2 = 1 / MI_PER_KM ** 2;
+
+/** Rounds to three significant digits, which is all that the numbers of a generated map are worth. */
+function roughly(value: number): number {
+  return Number(value.toPrecision(3));
+}
+
+/** A number of people: `1.27 billion`, `1.84 million`, `440,000`. */
+export function formatPeople(people: number): string {
+  if (people >= 999_500_000) return `${roughly(people / 1e9).toLocaleString()} billion`;
+  if (people >= 999_500) return `${roughly(people / 1e6).toLocaleString()} million`;
+  return Math.round(roughly(people)).toLocaleString();
+}
+
+function areaToDisplay(km2: number, system: UnitSystem): [area: number, unit: string] {
+  return system === "imperial" ? [km2 / KM2_PER_MI2, "mi²"] : [km2, "km²"];
+}
+
+export function formatArea(km2: number, system: UnitSystem): string {
+  const [area, unit] = areaToDisplay(km2, system);
+  if (area <= 0) return `0 ${unit}`;
+  if (area < 0.01) return `< 0.01 ${unit}`;
+  if (area < 1) return `${formatNumber(area, 2, false, false)} ${unit}`;
+  if (area < 10) return `${formatNumber(area, 1, false, false)} ${unit}`;
+  return `${Math.round(roughly(area)).toLocaleString()} ${unit}`;
+}
+
+export function formatDensity(
+  people: number,
+  km2: number,
+  system: UnitSystem,
+  { plus = false } = {},
+): string {
+  if (km2 <= 0) return "—";
+  const [area, unit] = areaToDisplay(km2, system);
+  const density = people / area;
+  return `${density < 10 ? density.toFixed(1) : Math.round(density)}${plus ? "+" : ""} people/${unit}`;
+}
+
+/** Travel time in whole days. */
+export function formatDays(days: number): string {
+  const rounded = Math.round(days);
+  return rounded < 1 ? "under a day" : `${rounded} ${rounded === 1 ? "day" : "days"}`;
+}

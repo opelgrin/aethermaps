@@ -1,5 +1,6 @@
 //! Regional maps saved with the world, and the one that is open beside it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -8,13 +9,18 @@ use crate::classification::{Biome, KoppenClass};
 use crate::error::EngineError;
 use crate::grid::{Grid, extend_f32_slice_le_bytes, wrap_lon_deg};
 use crate::params::BoundedParam;
+use crate::realms::{Progress, RegionFocus, SavedRegionRealms};
 use crate::regional::{
     Cover, DEFAULT_REGION_KM, MAX_REGION_KM, MIN_REGION_KM, MainRivers, Region, RegionDetail,
-    RegionFrame, RegionSettings, RegionSnapshot, RegionTerrain, WorldClimate,
+    RegionFrame, RegionSettings, RegionSnapshot, RegionTerrain, WorldClimate, build_region,
 };
 
 use super::WorldState;
 use super::cache::SimulationCache;
+use super::region_realms::{
+    ActiveRegionRealmsCache, BuiltRegionRealms, PreparedRegionRealms, RegionalRealmsHistory,
+    RegionalRealmsMeta,
+};
 use super::types::{CellClimateReport, LayerId, WorldMeta};
 use super::wire::{encode_f32_wire, encode_u8_wire};
 
@@ -40,6 +46,9 @@ pub struct RegionSpec {
     pub detail: RegionDetail,
     #[serde(flatten)]
     pub settings: RegionSettings,
+    /// Optional world province or realm this region was framed around (live UI highlight only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<RegionFocus>,
 }
 
 impl RegionSpec {
@@ -79,6 +88,9 @@ pub struct RegionMeta {
     /// Whether the world data in this region's snapshot has changed since it was made.
     #[serde(default)]
     pub outdated: bool,
+    /// Summary of saved regional towns, villages, and roads, if generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realms_meta: Option<RegionalRealmsMeta>,
 }
 
 /// Progress of a region being made.
@@ -88,7 +100,8 @@ pub struct RegionProgress {
     pub fraction: f64,
 }
 
-/// A saved region with its snapshot and finished working-grid terrain.
+/// A saved region with its snapshot, finished working-grid terrain, and optional regional
+/// settlements/roads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedRegion {
     id: String,
@@ -97,6 +110,7 @@ pub struct SavedRegion {
     terrain: Arc<RegionTerrain>,
     revision: u64,
     outdated: bool,
+    pub(super) realms: Option<SavedRegionRealms>,
 }
 
 impl SavedRegion {
@@ -116,7 +130,12 @@ impl SavedRegion {
             width,
             height,
             outdated: self.outdated,
+            realms_meta: self.realms.as_ref().map(RegionalRealmsMeta::from_saved),
         }
+    }
+
+    pub(super) const fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[must_use]
@@ -124,11 +143,17 @@ impl SavedRegion {
         &self.snapshot
     }
 
+    #[must_use]
+    pub const fn realms(&self) -> Option<&SavedRegionRealms> {
+        self.realms.as_ref()
+    }
+
     /// Builds a [`SavedRegion`] from a decoded project archive, validating dimensions and terrain.
     pub(crate) fn from_archive(
         meta: RegionMeta,
         snapshot: RegionSnapshot,
         terrain: RegionTerrain,
+        realms: Option<SavedRegionRealms>,
     ) -> Result<Self, EngineError> {
         if meta.id.trim().is_empty() {
             return Err(EngineError::InvalidProject {
@@ -158,6 +183,7 @@ impl SavedRegion {
             terrain: Arc::new(terrain),
             revision: meta.revision,
             outdated: meta.outdated,
+            realms,
         })
     }
 
@@ -170,9 +196,12 @@ impl SavedRegion {
 /// All regions saved with a world, plus the one currently open.
 #[derive(Debug)]
 pub(crate) struct SavedRegions {
-    entries: Vec<SavedRegion>,
+    pub(super) entries: Vec<SavedRegion>,
     /// Id and rasters of the open one.
     active: Option<(String, Arc<Region>)>,
+    pub(super) realms_history: HashMap<String, RegionalRealmsHistory>,
+    /// Derived political rasters & projections cached for the active open region.
+    pub(super) realms_cache: std::sync::Mutex<ActiveRegionRealmsCache>,
     next_id: u64,
     next_revision: u64,
 }
@@ -194,6 +223,8 @@ impl SavedRegions {
         Self {
             entries,
             active: None,
+            realms_history: HashMap::new(),
+            realms_cache: std::sync::Mutex::new(ActiveRegionRealmsCache::default()),
             next_id: max_id.saturating_add(1),
             next_revision: max_rev.saturating_add(1),
         }
@@ -211,7 +242,7 @@ impl SavedRegions {
         rev
     }
 
-    fn find(&self, id: &str) -> Result<&SavedRegion, EngineError> {
+    pub(super) fn find(&self, id: &str) -> Result<&SavedRegion, EngineError> {
         self.entries
             .iter()
             .find(|entry| entry.id == id)
@@ -225,13 +256,33 @@ impl SavedRegions {
             .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })
     }
 
+    /// Id and rasters of the open region.
+    pub(super) fn active(&self) -> Result<(&str, &Arc<Region>), EngineError> {
+        let (id, region) = self.active.as_ref().ok_or(EngineError::NoRegion)?;
+        Ok((id, region))
+    }
+
+    /// The settlements of a saved region with their history.
+    pub(super) fn realms_and_history_mut(
+        &mut self,
+        id: &str,
+    ) -> Result<(&mut Option<SavedRegionRealms>, &mut RegionalRealmsHistory), EngineError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })?;
+        let history = self.realms_history.entry(id.to_owned()).or_default();
+        Ok((&mut entry.realms, history))
+    }
+
     fn is_active(&self, id: &str) -> bool {
         self.active.as_ref().is_some_and(|(active, _)| active == id)
     }
 
     pub(crate) fn active_meta(&self) -> Option<RegionMeta> {
         let (id, _) = self.active.as_ref()?;
-        self.find(id).ok().map(SavedRegion::meta)
+        Some(self.find(id).ok()?.meta())
     }
 
     pub(crate) fn all_metas(&self) -> Vec<RegionMeta> {
@@ -244,9 +295,48 @@ impl SavedRegions {
 pub(crate) struct PreparedRegion {
     /// The saved region to update; `None` makes a new one.
     id: Option<String>,
-    pub(crate) spec: RegionSpec,
-    pub(crate) snapshot: RegionSnapshot,
+    spec: RegionSpec,
+    snapshot: RegionSnapshot,
+    realms_build: Option<PreparedRegionRealms>,
     sim_revision: u64,
+}
+
+/// A finished region with its settlements, ready to be saved.
+#[derive(Debug)]
+pub(crate) struct BuiltRegion {
+    region: Region,
+    terrain: RegionTerrain,
+    realms: Option<BuiltRegionRealms>,
+}
+
+impl PreparedRegion {
+    /// Builds the region. `progress` receives the finished share of the work and may stop it.
+    pub(crate) fn build(&self, progress: Progress<'_>) -> Result<BuiltRegion, EngineError> {
+        /// Share of the work before settlements are placed, if there are any.
+        const TERRAIN_SHARE: f64 = 0.85;
+        let terrain_share = if self.realms_build.is_some() {
+            TERRAIN_SHARE
+        } else {
+            1.0
+        };
+        let (region, terrain) = build_region(&self.snapshot, self.spec.settings, |share| {
+            progress(terrain_share * share)
+        })?;
+        let realms = self
+            .realms_build
+            .as_ref()
+            .map(|realms| {
+                realms.run(&region, &mut |share| {
+                    progress(terrain_share + share * (1.0 - terrain_share))
+                })
+            })
+            .transpose()?;
+        Ok(BuiltRegion {
+            region,
+            terrain,
+            realms,
+        })
+    }
 }
 
 /// Data captured under a short lock to reopen a saved region lock-free.
@@ -405,7 +495,7 @@ fn take_snapshot(
 
 impl WorldState {
     /// Simulation that regions can be made from, which has to be up to date.
-    fn region_source(&self) -> Result<&SimulationCache, EngineError> {
+    pub(super) fn region_source(&self) -> Result<&SimulationCache, EngineError> {
         let cache = self.cache.as_ref().ok_or(EngineError::SimulationRequired)?;
         if self.simulation_stale {
             return Err(EngineError::SimulationOutdated);
@@ -418,10 +508,19 @@ impl WorldState {
         spec.settings.validate()?;
         let cache = self.region_source()?;
         let snapshot = take_snapshot(cache, &spec, &cache.main_rivers()?)?;
+        let saved = id
+            .as_deref()
+            .and_then(|id| self.regions.find(id).ok()?.realms.as_ref());
+        let realms_build = self
+            .realms
+            .is_some()
+            .then(|| self.prepare_region_realms(id.as_deref(), saved, None))
+            .transpose()?;
         Ok(PreparedRegion {
             id,
             spec,
             snapshot,
+            realms_build,
             sim_revision: self.sim_revision,
         })
     }
@@ -441,22 +540,30 @@ impl WorldState {
     }
 
     /// Saves a finished region. A new one gets a permanent ID and is opened; an update keeps the ID
-    /// and current name of the region, and shows if that is open.
+    /// and current name of the region, and shows if that is open. Its new settlements are one undo
+    /// step.
     pub(crate) fn commit_region(
         &mut self,
         prepared: PreparedRegion,
-        terrain: RegionTerrain,
-        region: Region,
+        built: BuiltRegion,
     ) -> Result<WorldMeta, EngineError> {
         let revision = self.regions.alloc_revision();
         let snapshot = Arc::new(prepared.snapshot);
-        let terrain = Arc::new(terrain);
+        let terrain = Arc::new(built.terrain);
+        let (saved_realms, derived_realms) = built
+            .realms
+            .map(|built| (built.saved, built.derived))
+            .unzip();
         let (id, opens) = if let Some(id) = prepared.id {
             let entry = self.regions.find_mut(&id)?;
             entry.snapshot = snapshot;
             entry.terrain = terrain;
             entry.revision = revision;
             entry.outdated = false;
+            if saved_realms.is_some() {
+                let (current, history) = self.regions.realms_and_history_mut(&id)?;
+                history.replace(current, saved_realms);
+            }
             let is_open = self.regions.is_active(&id);
             (id, is_open)
         } else {
@@ -468,12 +575,18 @@ impl WorldState {
                 terrain,
                 revision,
                 outdated: false,
+                realms: saved_realms,
             });
             (id, true)
         };
         if opens {
-            self.regions.active = Some((id, Arc::new(region)));
+            self.regions.active = Some((id.clone(), Arc::new(built.region)));
+            if let Some(derived) = derived_realms {
+                self.seed_region_realms_cache(&id, revision, derived);
+            }
         }
+        // The world may have changed while the region was made.
+        self.refresh_region_realms_outdated();
         if self.sim_revision != prepared.sim_revision {
             self.refresh_regions_outdated();
         }
@@ -517,6 +630,7 @@ impl WorldState {
             return Err(EngineError::RegionNotFound { id: id.to_string() });
         };
         self.regions.entries.remove(pos);
+        self.regions.realms_history.remove(id);
         if self.regions.is_active(id) {
             self.regions.active = None;
         }

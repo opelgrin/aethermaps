@@ -60,6 +60,13 @@ impl WorldElevation {
         self.effective_elevation_m(x, y, sea_level_offset_m) >= 0.0
     }
 
+    /// Like [`Self::is_land`], for the cell nearest to a place (`deg`).
+    #[must_use]
+    pub fn is_land_at(&self, lat_deg: f64, lon_deg: f64, sea_level_offset_m: f32) -> bool {
+        let (x, y) = self.sculpted_m.nearest_cell(lat_deg, lon_deg);
+        self.is_land(x, y, sea_level_offset_m)
+    }
+
     /// Computes the full effective elevation grid (`sculpted_m - sea_level_offset_m`).
     #[must_use]
     pub fn effective_grid(&self, sea_level_offset_m: f32) -> Grid<f32> {

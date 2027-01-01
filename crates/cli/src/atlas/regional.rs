@@ -251,25 +251,13 @@ pub(crate) fn render_region_realms_png(
         draw_polyline_px(&mut detail, &b.line_m, to_px, [30, 26, 22], 2);
     }
     for r in &political.routes {
-        let pts_m: Vec<[f32; 2]> = r
-            .line
-            .iter()
-            .map(|&[lat, lon]| {
-                let (e, n) = proj.lat_lon_to_map(f64::from(lat), f64::from(lon));
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "regional map metre offsets fit within f32 precision for PNG rendering"
-                )]
-                [e as f32, n as f32]
-            })
-            .collect();
         let (col, thick) = match (r.way, r.level) {
             (RouteWay::Road, RouteLevel::Minor) => ([130, 96, 56], 1),
             (RouteWay::Road, RouteLevel::Main) => ([196, 74, 22], 3),
             (RouteWay::Road, RouteLevel::Common) => ([164, 92, 34], 2),
             (RouteWay::Boat, _) => ([44, 118, 178], 1),
         };
-        draw_polyline_px(&mut detail, &pts_m, to_px, col, thick);
+        draw_polyline_px(&mut detail, &r.line_m(proj), to_px, col, thick);
     }
     for r in &political.projected.routes {
         let (col, thick) = match (r.way, r.level) {

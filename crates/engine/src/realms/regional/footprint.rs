@@ -83,15 +83,7 @@ impl RoadMask {
                 (RouteWay::Road, RouteLevel::Minor) => 1,
                 (RouteWay::Boat, _) => continue,
             };
-            let pts_m: Vec<[f32; 2]> = route
-                .line
-                .iter()
-                .map(|&[lat, lon]| {
-                    let (e, n) = projection.lat_lon_to_map(f64::from(lat), f64::from(lon));
-                    [to_f32(e), to_f32(n)]
-                })
-                .collect();
-            mask.rasterize_map_line(region, &pts_m, tier);
+            mask.rasterize_map_line(region, &route.line_m(projection), tier);
         }
         mask
     }

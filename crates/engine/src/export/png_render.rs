@@ -127,7 +127,9 @@ fn sample_base_layer_rgb(
         | LayerId::WindV
         | LayerId::OceanCurrentU
         | LayerId::OceanCurrentV
-        | LayerId::LakeMask => unreachable!("rejected before render loop"),
+        | LayerId::LakeMask
+        | LayerId::Realms
+        | LayerId::Population => unreachable!("rejected before render loop"),
     }
 }
 
@@ -149,6 +151,8 @@ pub(super) fn render_single_png(
             | LayerId::OceanCurrentU
             | LayerId::OceanCurrentV
             | LayerId::LakeMask
+            | LayerId::Realms
+            | LayerId::Population
     ) {
         return Err(EngineError::ExportFailed {
             detail: format!(

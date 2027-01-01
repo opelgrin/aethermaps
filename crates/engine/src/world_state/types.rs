@@ -20,6 +20,7 @@ use crate::world_build::{
     NoopWorldBuildObserver, WorldBuildObserver, WorldBuildProgress, WorldBuildStage,
 };
 
+use super::realms::RealmsMeta;
 use super::regions::RegionMeta;
 use super::wire::encode_f32_wire;
 
@@ -59,11 +60,17 @@ pub enum LayerId {
     WindV,
     /// Sea-level-equivalent surface pressure (`Pa`, sim grid, `f32`; monthly or annual mean).
     Pressure,
+    /// Class in [`crate::palette::REALM_CLASS_COLORS`] of the realm that holds each place (up to
+    /// twice the size of the edit grid, `u8`). Follows the saved borders, so it needs a political
+    /// map but no simulation.
+    Realms,
+    /// People that the land feeds (`people/km²`, edit grid, `f32`), computed on every request.
+    Population,
 }
 
 impl LayerId {
     /// Every layer, in declaration order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Elevation,
         Self::Biome,
         Self::Koppen,
@@ -80,6 +87,8 @@ impl LayerId {
         Self::WindU,
         Self::WindV,
         Self::Pressure,
+        Self::Realms,
+        Self::Population,
     ];
 
     /// Wire identifier string matching serde `snake_case`.
@@ -102,6 +111,8 @@ impl LayerId {
             Self::WindU => "wind_u",
             Self::WindV => "wind_v",
             Self::Pressure => "pressure",
+            Self::Realms => "realms",
+            Self::Population => "population",
         }
     }
 }
@@ -169,6 +180,15 @@ pub struct WorldMeta {
     /// All regional maps saved with this world, in creation order.
     #[serde(default)]
     pub regions: Vec<RegionMeta>,
+    /// Summary of the political map saved with this world, if any.
+    #[serde(default)]
+    pub realms: Option<RealmsMeta>,
+    /// Steps back in the history of the political map, which is apart from that of the terrain.
+    #[serde(default)]
+    pub realms_undo_depth: usize,
+    /// Undone steps of the political map.
+    #[serde(default)]
+    pub realms_redo_depth: usize,
 }
 
 /// Request specification for creating a fresh world in the editor.

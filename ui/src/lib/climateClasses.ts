@@ -62,3 +62,12 @@ export function presentClassIds(raster: Uint8Array): ReadonlySet<number> {
   }
   return ids;
 }
+
+/** Reads an engine code such as `TROPICAL_FOREST` as words. */
+export function formatCodeLabel(code: string): string {
+  return code
+    .toLowerCase()
+    .split("_")
+    .map((part) => (part.length > 0 ? part.charAt(0).toUpperCase() + part.slice(1) : part))
+    .join(" ");
+}

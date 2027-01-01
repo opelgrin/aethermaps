@@ -579,14 +579,16 @@ fn regions_with_very_long_rivers_survive_saving() {
             frame: snap.frame,
             detail: RegionDetail::default(),
             settings: RegionSettings::default(),
+            focus: None,
         },
         revision: 1,
         cell_m,
         width,
         height,
         outdated: false,
+        realms_meta: None,
     };
-    let saved = SavedRegion::from_archive(meta, snap, terrain).expect("saved region");
+    let saved = SavedRegion::from_archive(meta, snap, terrain, None).expect("saved region");
     let world = WorldState::new_procedural("Wet", 32, 16, 1).expect("world");
     let elevation = WorldElevation::new(Grid::from_par_fn(32, 16, |_, _| 1.0).expect("grid"));
     let bytes = encode_project_archive(
@@ -594,6 +596,7 @@ fn regions_with_very_long_rivers_survive_saving() {
         &elevation.expect("elevation"),
         None,
         std::slice::from_ref(&saved),
+        None,
     )
     .expect("save");
     let loaded = decode_project_archive(&bytes).expect("a saved project opens again");

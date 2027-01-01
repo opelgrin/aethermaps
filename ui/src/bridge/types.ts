@@ -8,6 +8,7 @@ import {
   EROSION_PRESETS as ENGINE_EROSION_PRESETS,
   PLANET_PARAM_LIMITS,
   PLATE_EDIT_LIMITS,
+  REALMS_LIMITS,
   REGION_DETAIL_TIERS,
   REGION_LAYERS,
   REGION_LIMITS,
@@ -31,7 +32,9 @@ export type LayerId =
   | "ocean_current_v"
   | "wind_u"
   | "wind_v"
-  | "pressure";
+  | "pressure"
+  | "realms"
+  | "population";
 
 export type LayerDtype = "f32" | "u8";
 export type LayerGridKind = "edit" | "sim";
@@ -44,6 +47,8 @@ export interface LayerSpec {
   unit: string;
   supportsMonth: boolean;
   requiresSimulation: boolean;
+  /** Whether it needs a political map; missing where it does not. */
+  requiresRealms?: true;
 }
 
 export const LAYER_SPECS: Record<LayerId, LayerSpec> = {
@@ -191,6 +196,25 @@ export const LAYER_SPECS: Record<LayerId, LayerSpec> = {
     supportsMonth: true,
     requiresSimulation: true,
   },
+  realms: {
+    id: "realms",
+    label: "Realms",
+    dtype: "u8",
+    grid: "edit",
+    unit: "class",
+    supportsMonth: false,
+    requiresSimulation: false,
+    requiresRealms: true,
+  },
+  population: {
+    id: "population",
+    label: "Population",
+    dtype: "f32",
+    grid: "edit",
+    unit: "people/km²",
+    supportsMonth: false,
+    requiresSimulation: true,
+  },
 };
 
 /** User-selectable map layers, grouped as the layer switcher shows them. */
@@ -212,8 +236,14 @@ export const LAYER_GROUPS: readonly { label: string; layers: readonly LayerSpec[
   { label: "Ocean", layers: [LAYER_SPECS.sst] },
 ];
 
+/** Layers of cities and realms, which the layer switcher shows below the others. */
+export const POLITICAL_LAYERS: readonly LayerSpec[] = [LAYER_SPECS.realms, LAYER_SPECS.population];
+
 export function isRegionLayer(layer: LayerId): boolean {
-  return (REGION_LAYERS as readonly LayerId[]).includes(layer);
+  return (
+    (REGION_LAYERS as readonly LayerId[]).includes(layer) ||
+    POLITICAL_LAYERS.some((spec) => spec.id === layer)
+  );
 }
 
 export const REGION_LAYER_GROUPS = LAYER_GROUPS.map((group) => ({
@@ -221,6 +251,7 @@ export const REGION_LAYER_GROUPS = LAYER_GROUPS.map((group) => ({
   layers: group.layers.filter((layer) => isRegionLayer(layer.id)),
 })).filter((group) => group.layers.length > 0);
 
+/** Layers that can be exported as pictures. */
 export const DISPLAY_LAYERS: readonly LayerSpec[] = LAYER_GROUPS.flatMap((group) => group.layers);
 
 export interface PlanetParams {
@@ -296,11 +327,191 @@ export interface WorldMeta {
   land_fraction: number;
   undo_depth: number;
   redo_depth: number;
+  /** Steps that `undoRealms` and `redoRealms` can take, apart from those of the terrain. */
+  realms_undo_depth: number;
+  realms_redo_depth: number;
   bookmarks: ViewportBookmark[];
   /** The regional map currently open from this world. */
   region: RegionMeta | null;
   /** All regional maps saved with this world, in creation order. */
   regions: RegionMeta[];
+  /** Summary of the political map, if the world has one. */
+  realms: RealmsMeta | null;
+}
+
+/** What the user chooses before cities and realms are made; mirrors `RealmSettings` in Rust. */
+export interface RealmSettings {
+  /** How many people the land feeds, relative to the default. */
+  population: number;
+  /** Usual travel time between neighbouring cities on land (`days`). */
+  city_spacing_days: number;
+  /** Number of realms, or `null` for as many as the provinces suggest. */
+  realms: number | null;
+  /** Share of the land in provinces that no realm claims. */
+  wilderness: number;
+  seed: number;
+}
+
+/** Engine-enforced limits plus the slider step each control uses. */
+export const REALMS_BOUNDS = {
+  population: { ...REALMS_LIMITS.population, step: 0.05 },
+  city_spacing_days: { ...REALMS_LIMITS.city_spacing_days, step: 1 },
+  wilderness: { ...REALMS_LIMITS.wilderness, step: 0.05 },
+} as const;
+
+export interface RealmsProgress {
+  fraction: number;
+}
+
+export type RealmsProgressCb = (progress: RealmsProgress) => void;
+
+export interface RealmsMeta {
+  settings: RealmSettings;
+  /** Whether terrain, sea level, or climate changed since the map was made. */
+  outdated: boolean;
+  /** Counts the times that this world's political map was made or updated. */
+  revision: number;
+  city_count: number;
+  flooded_city_count: number;
+  province_count: number;
+  realm_count: number;
+  /** Ids that the next city, province, and realm of the user get. */
+  next_ids: { city: number; province: number; realm: number };
+  /** What the next generated map keeps, with everything that locked realms hold. */
+  fixed_city_count: number;
+  fixed_province_count: number;
+  fixed_realm_count: number;
+}
+
+/** One change to the political map; mirrors `RealmEdit` in Rust. */
+export type RealmEdit =
+  | { kind: "rename_city" | "rename_province" | "rename_realm"; id: number; name: string }
+  | { kind: "add_city"; lat_deg: number; lon_deg: number }
+  | { kind: "move_city"; id: number; lat_deg: number; lon_deg: number }
+  | { kind: "remove_city" | "dissolve_realm"; id: number }
+  | {
+      kind: "split_province" | "set_province_capital" | "set_realm_capital" | "create_realm";
+      city: number;
+    }
+  | { kind: "merge_provinces"; from: number; into: number }
+  | { kind: "assign_province"; id: number; realm: number | null }
+  | { kind: "set_color"; realm: number; color: number }
+  | { kind: "set_overlord"; realm: number; overlord: number | null }
+  | { kind: "set_locked"; realm: number; locked: boolean };
+
+/** Why a city stands where it does. */
+export type SiteKind =
+  | "plain"
+  | "pass"
+  | "coast"
+  | "sheltered_coast"
+  | "lake_shore"
+  | "river"
+  | "head_of_navigation"
+  | "confluence"
+  | "river_mouth"
+  | "river_crossing"
+  | "crossroads"
+  | "border_crossing"
+  | "waystation"
+  | "roadside"
+  | "lake_outlet"
+  | "fishing_cove"
+  | "oasis"
+  | "marsh_edge"
+  | "valley_mouth"
+  | "pasture";
+
+export interface City {
+  id: number;
+  lat_deg: number;
+  lon_deg: number;
+  name: string;
+  population: number;
+  /** Urban population sustained by trade (`P_local = population - trade_population`). */
+  trade_population: number;
+  province: number;
+  site: SiteKind;
+  /** People close enough to bring it food, weighted by how near they are. */
+  people_nearby: number;
+  /** Whether ships can land. */
+  is_port: boolean;
+  /** Whether the next generated map keeps it. */
+  is_fixed: boolean;
+  /** Whether the sea or a lake covers it now. */
+  is_flooded: boolean;
+}
+
+/** The place in a land that lies farthest from its edges, which suits its name best. */
+export interface NameAnchor {
+  lat_deg: number;
+  lon_deg: number;
+  /** Distance to the closest edge or shore. */
+  radius_km: number;
+}
+
+export interface Province {
+  id: number;
+  /** Id of the city that governs it. */
+  capital: number;
+  name: string;
+  realm: number | null;
+  area_km2: number;
+  population: number;
+  /** Missing where no land is left above the sea. */
+  anchor: NameAnchor | null;
+}
+
+export interface Realm {
+  id: number;
+  capital: number;
+  name: string;
+  /** Id of the realm that it is a vassal of. */
+  overlord: number | null;
+  /** Number of its colour; see `realmRgb`. */
+  color: number;
+  anchor: NameAnchor | null;
+}
+
+export type RouteWay = "road" | "boat";
+export type RouteLevel = "minor" | "common" | "main";
+export type WaterSpanKind = "river" | "open_water";
+
+export interface WaterSpan {
+  kind: WaterSpanKind;
+  /** Index of the first vertex belonging to this span. */
+  start: number;
+}
+
+/** Latitudes and longitudes (`deg`) of the points along a line, in turn. */
+export type LatLonLine = Float32Array;
+
+export interface Route {
+  cities: [number, number];
+  way: RouteWay;
+  level: RouteLevel;
+  /** Travel time, as the mean of both ways (`days`). */
+  days: number;
+  water_spans?: WaterSpan[];
+  line: LatLonLine;
+}
+
+export interface Border {
+  /** Ids of the provinces to the left and right of the line; `null` where nobody rules. */
+  provinces: [number | null, number | null];
+  line: LatLonLine;
+}
+
+/** Cities, routes, provinces, and realms of a world. */
+export interface PoliticalMap {
+  revision: number;
+  cities: City[];
+  provinces: Province[];
+  realms: Realm[];
+  borders: Border[];
+  routes: Route[];
+  /** Ids of the lands that the next generated map keeps, and of the realms that are locked. */
+  kept: { provinces: number[]; realms: number[]; locked: number[] };
 }
 
 /** Part of the world that a regional map covers: a rectangle in its own map projection. */
@@ -314,6 +525,130 @@ export interface RegionFrame {
 /** Working-cell budget that determines a regional map's cell size. */
 export type RegionDetail = keyof typeof REGION_DETAIL_TIERS;
 
+/** Optional world province or realm a regional map was framed around (live highlight only). */
+export type RegionFocus =
+  | { kind: "province"; id: number }
+  | { kind: "realm"; id: number };
+
+export type SettlementTier = "town" | "village";
+
+export interface RegionalSettlement {
+  id: number;
+  tier: SettlementTier;
+  lat_deg: number;
+  lon_deg: number;
+  name: string;
+  population: number;
+  trade_population?: number;
+  province: number | null;
+  site: SiteKind;
+  people_nearby: number;
+  is_port: boolean;
+  is_fixed: boolean;
+}
+
+export interface UrbanFootprint {
+  area_km2: number;
+  cell_count: number;
+  /** Closed smoothed outer polygon rings in planar map metres (`[east_m, north_m]`). */
+  rings_m: [number, number][][];
+}
+
+export interface RegionalSettlementView extends RegionalSettlement {
+  east_m: number;
+  north_m: number;
+  footprint: UrbanFootprint | null;
+}
+
+export type RegionalEndpoint =
+  | { kind: "world_city"; id: number }
+  | { kind: "regional"; id: number };
+
+export interface RegionalRouteView {
+  endpoints: [RegionalEndpoint, RegionalEndpoint];
+  way: RouteWay;
+  level: RouteLevel;
+  days: number;
+  traffic: number;
+  water_spans?: WaterSpan[];
+  line_m: [number, number][];
+}
+
+export interface ProjectedWorldCity {
+  city_id: number;
+  snapped_lat_deg: number;
+  snapped_lon_deg: number;
+  east_m: number;
+  north_m: number;
+  province: number;
+  footprint: UrbanFootprint | null;
+}
+
+export interface ProjectedBorder {
+  provinces: [number | null, number | null];
+  line_m: [number, number][];
+}
+
+export interface ProjectedWorldRoute {
+  cities: [number, number];
+  way: RouteWay;
+  level: RouteLevel;
+  days: number;
+  traffic: number;
+  water_spans?: WaterSpan[];
+  line_m: [number, number][];
+}
+
+/** Where the name of a province or realm fits on the part of it that a regional map shows. */
+export interface ProjectedName {
+  id: number;
+  anchor: NameAnchor;
+}
+
+export interface ProjectedWorldPolitical {
+  cities: ProjectedWorldCity[];
+  borders: ProjectedBorder[];
+  routes: ProjectedWorldRoute[];
+  province_names: ProjectedName[];
+  realm_names: ProjectedName[];
+}
+
+export interface RegionalRealmSettings {
+  town_density: number;
+  village_density: number;
+  seed: number;
+}
+
+export type RegionalEdit =
+  | { kind: "rename"; settlement: number; name: string }
+  | { kind: "add"; tier: SettlementTier; lat_deg: number; lon_deg: number; name?: string | null }
+  | { kind: "move"; settlement: number; lat_deg: number; lon_deg: number }
+  | { kind: "remove"; settlement: number }
+  | { kind: "set_tier"; settlement: number; tier: SettlementTier };
+
+export interface RegionalRealmsMeta {
+  settings: RegionalRealmSettings;
+  outdated: boolean;
+  revision: number;
+  town_count: number;
+  village_count: number;
+  route_count: number;
+  fixed_count: number;
+  next_id: number;
+}
+
+export interface RegionRealmsView {
+  projected: ProjectedWorldPolitical;
+  settlements: RegionalSettlementView[];
+  routes: RegionalRouteView[];
+  settings: RegionalRealmSettings;
+  outdated: boolean;
+  revision: number;
+  has_generated: boolean;
+  undo_depth: number;
+  redo_depth: number;
+}
+
 /** A regional map to be made; mirrors `RegionSpec` in the engine. */
 export interface RegionSpec extends RegionFrame {
   name: string;
@@ -323,6 +658,8 @@ export interface RegionSpec extends RegionFrame {
   ruggedness: number;
   /** Working-cell budget that determines the cell size. */
   detail: RegionDetail;
+  /** Optional world province or realm this region was framed around. */
+  focus?: RegionFocus | null;
 }
 
 export interface RegionMeta extends RegionSpec {
@@ -336,6 +673,8 @@ export interface RegionMeta extends RegionSpec {
   height: number;
   /** Whether the world data in this region's snapshot has changed since it was made. */
   outdated: boolean;
+  /** Summary of saved regional towns, villages, and roads, if generated. */
+  realms_meta?: RegionalRealmsMeta | null;
 }
 
 /** Engine-enforced limits plus the slider step each control uses. */
@@ -830,12 +1169,14 @@ export const ERROR_CODES = {
   simulationRequired: "simulation_required",
   simulationOutdated: "simulation_outdated",
   noRegion: "no_region",
+  noRealms: "no_realms",
   unknownLayer: "unknown_layer",
   invalidImage: "invalid_image",
   invalidProject: "invalid_project",
   exportFailed: "export_failed",
   invalidPlates: "invalid_plates",
   noPlates: "no_plates",
+  invalidRealmEdit: "invalid_realm_edit",
   notImplemented: "not_implemented",
   // Shell (`CODE_*`).
   badRequest: "bad_request",
@@ -901,6 +1242,21 @@ export interface EngineBridge {
   getWorldMeta(): Promise<WorldMeta>;
   fetchLayerBinary(layer: LayerId, month?: number): Promise<LayerRaster>;
   fetchRiverNetwork(minDischargeM3ps?: number): Promise<RiverNetwork>;
+  /** Rejects with `no_realms` while the world has no political map. */
+  fetchPoliticalMap(): Promise<PoliticalMap>;
+  /** Makes a new political map from an up-to-date simulation. */
+  generateRealms(settings: RealmSettings, onProgress: RealmsProgressCb): Promise<WorldMeta>;
+  /** Redoes the political map on the current simulation, keeping its cities and realms. */
+  updateRealms(onProgress: RealmsProgressCb): Promise<WorldMeta>;
+  /** Changes the political map and fixes what it concerns. Edits that move land take a while and
+   * need an up-to-date simulation. Rejects with `invalid_realm_edit` if it makes no sense. */
+  editRealms(edit: RealmEdit, onProgress: RealmsProgressCb): Promise<WorldMeta>;
+  /** Takes back the last change to the political map, a generated one included. */
+  undoRealms(): Promise<WorldMeta>;
+  redoRealms(): Promise<WorldMeta>;
+  /** Stops a running `generateRealms`, `updateRealms`, or `editRealms`, which then rejects as cancelled and
+   * changes nothing. */
+  cancelRealms(): Promise<void>;
   applyBrush(stroke: BrushStroke): Promise<DirtyPatch>;
   undoTerrain(): Promise<DirtyPatch | null>;
   redoTerrain(): Promise<DirtyPatch | null>;
@@ -930,6 +1286,13 @@ export interface EngineBridge {
   fetchRegionCover(): Promise<LayerRaster>;
   fetchRegionRivers(): Promise<RegionRivers>;
   inspectRegionPoint(lat: number, lon: number): Promise<CellClimateReport>;
+  regionFrameFromFocus(focus: RegionFocus): Promise<RegionFrame>;
+  fetchRegionRealms(): Promise<RegionRealmsView | null>;
+  generateRegionRealms(settings?: RegionalRealmSettings): Promise<WorldMeta>;
+  updateRegionRealms(): Promise<WorldMeta>;
+  editRegionRealms(edit: RegionalEdit): Promise<WorldMeta>;
+  undoRegionRealms(): Promise<WorldMeta>;
+  redoRegionRealms(): Promise<WorldMeta>;
   importHeightmap(pngBytes: ArrayBuffer, cfg: HeightmapImportConfig): Promise<WorldMeta>;
   renameWorld(name: string): Promise<WorldMeta>;
   setBookmarks(bookmarks: ViewportBookmark[]): Promise<WorldMeta>;
@@ -1021,6 +1384,42 @@ export function decodeRegionRiversWire(frame: ArrayBuffer): RegionRivers {
     counts: new Uint32Array(frame, headerBytes, lines),
     points: new Float32Array(frame, pointsAt, 3 * points),
   };
+}
+
+/** Decodes the frame of `WorldState::realms_wire_bytes()` in Rust, sharing the bytes of all lines. */
+export function decodePoliticalMapWire(frame: ArrayBuffer): PoliticalMap {
+  const headerBytes = 8;
+  if (frame.byteLength < headerBytes) {
+    throw new Error(`Political map payload too small (${frame.byteLength} bytes)`);
+  }
+  const view = new DataView(frame);
+  const [lineBytes, infoBytes] = [view.getUint32(0, true), view.getUint32(4, true)];
+  const infoAt = headerBytes + lineBytes;
+  if (frame.byteLength !== infoAt + infoBytes) {
+    throw new Error(
+      `Political map length mismatch: ${frame.byteLength} bytes for ${lineBytes} + ${infoBytes}`,
+    );
+  }
+  const info = JSON.parse(
+    new TextDecoder().decode(new Uint8Array(frame, infoAt, infoBytes)),
+  ) as Omit<PoliticalMap, "borders" | "routes"> & {
+    borders: Omit<Border, "line">[];
+    routes: Omit<Route, "line">[];
+  };
+  let at = headerBytes;
+  const nextLine = (): LatLonLine => {
+    if (at >= infoAt) {
+      throw new Error("Political map has too few lines");
+    }
+    const points = view.getUint32(at, true);
+    const line = new Float32Array(frame, at + 4, 2 * points);
+    at += 4 + line.byteLength;
+    return line;
+  };
+  // The lines of all borders come before those of the routes.
+  const borders = info.borders.map((border) => ({ ...border, line: nextLine() }));
+  const routes = info.routes.map((route) => ({ ...route, line: nextLine() }));
+  return { ...info, borders, routes };
 }
 
 /** Decodes the frame of `generate_layout_preview_wire()` in Rust zero-copy. */

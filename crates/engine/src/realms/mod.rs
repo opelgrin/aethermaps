@@ -64,10 +64,12 @@ pub use archive::{
 };
 pub use borders::{Border, ProvinceFinder, ProvinceRow};
 pub use display::NameAnchor;
+pub(crate) use edit::EditEffect;
 pub use edit::{MAX_NAME_CHARS, RealmEdit};
 pub(crate) use fixed::ClosedLand;
 pub use fixed::{FixedCity, FixedProvince, FixedRealm, OverlordChoice, RealmEdits};
 pub use hash::realms_input_hash;
+pub(crate) use regional::province_at;
 pub use regional::{
     FixedRegionalSettlement, HAMLET_MAX_POPULATION, MAX_REGIONAL_LINE_BYTES, ProjectedBorder,
     ProjectedName, ProjectedWorldCity, ProjectedWorldPolitical, ProjectedWorldRoute,

@@ -230,7 +230,7 @@ impl WorldState {
             self.terrain_revision = self.terrain_revision.saturating_add(1);
             // A climate of continents that are no longer there is of no use to anyone.
             self.cache = None;
-            self.simulation_stale = true;
+            self.mark_simulation_stale();
         }
         self.plates = Some(after);
         Ok(self.meta())

@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+use aether_engine::realms::{
+    RealmEdit, RealmSettings, RegionFocus, RegionalEdit, RegionalRealmSettings,
+};
 use aether_engine::{
     BrushStroke, CLIMATE_ENGINE_25D_ID, CLIMATE_ENGINE_25D_VERSION, CODE_BAD_REQUEST,
     CODE_INTERNAL, CODE_NOT_FOUND, DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH, EngineError,
@@ -103,6 +106,12 @@ impl From<ErrorPayload> for ErrorBody {
             edit_index: payload.edit_index,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateRealmsRequest {
+    /// Defaults of the engine if missing.
+    settings: Option<RealmSettings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +285,20 @@ fn handle_request(mut request: Request, session: &Arc<WorldSession>) {
         return;
     }
 
+    if method == Method::Post && path == "/api/world/realms/generate" {
+        handle_generate_realms(request, session);
+        return;
+    }
+    if method == Method::Post && path == "/api/world/realms/update" {
+        stream_run(request, "meta", |on_progress| {
+            session.update_realms(on_progress)
+        });
+        return;
+    }
+    if method == Method::Post && path == "/api/world/realms/edit" {
+        handle_edit_realms(request, session);
+        return;
+    }
     if method == Method::Post && path == "/api/region/new" {
         handle_create_region(request, session);
         return;
@@ -332,6 +355,9 @@ fn route(
                 200,
                 &session.with_world(|w| w.river_network(min_q))?,
             ))
+        }
+        (_, p) if p.starts_with("/api/world/realms") => {
+            route_realms(method, &p["/api/world/realms".len()..], session)
         }
         (Method::Get, p) if p.starts_with("/api/world/layer/") => {
             handle_layer(&p["/api/world/layer/".len()..], query, session)
@@ -402,6 +428,24 @@ fn route(
     }
 }
 
+/// Endpoints of the political map.
+fn route_realms(method: &Method, path: &str, session: &WorldSession) -> HandlerResult {
+    match (method, path) {
+        (Method::Get, "") => Ok(binary_octet_response(
+            session.with_world(|w| w.realms_wire_bytes())?,
+        )),
+        (Method::Post, "/undo") => Ok(json_response(200, &session.undo_realms()?)),
+        (Method::Post, "/redo") => Ok(json_response(200, &session.redo_realms()?)),
+        (Method::Post, "/cancel") => {
+            session.cancel_realms();
+            Ok(json_response(200, &serde_json::json!({})))
+        }
+        _ => Err(HttpError::NotFound(format!(
+            "route not found: /api/world/realms{path}"
+        ))),
+    }
+}
+
 /// Endpoints of the open regional map.
 fn route_region(
     request: &mut Request,
@@ -427,9 +471,28 @@ fn route_region(
             let layer = LayerId::from_str(&p["layer/".len()..])?;
             let month = parse_optional_query::<usize>(query, "month")?;
             Ok(binary_octet_response(
-                session.with_region(|r| r.layer_wire_bytes(layer, month))?,
+                session.region_layer_wire_bytes(layer, month)?,
             ))
         }
+        (Method::Post, "frame-from-focus") => {
+            let body: RegionFocusRequest = read_json_body(request)?;
+            Ok(json_response(200, &session.frame_for_focus(body.focus)?))
+        }
+        (Method::Get, "realms") => Ok(json_response(200, &session.region_realms_view()?)),
+        (Method::Post, "realms/generate") => {
+            let body: GenerateRegionRealmsRequest = read_json_body(request)?;
+            Ok(json_response(
+                200,
+                &session.generate_region_realms(body.settings.unwrap_or_default())?,
+            ))
+        }
+        (Method::Post, "realms/update") => Ok(json_response(200, &session.update_region_realms()?)),
+        (Method::Post, "realms/edit") => {
+            let edit: RegionalEdit = read_json_body(request)?;
+            Ok(json_response(200, &session.edit_region_realms(edit)?))
+        }
+        (Method::Post, "realms/undo") => Ok(json_response(200, &session.undo_region_realms()?)),
+        (Method::Post, "realms/redo") => Ok(json_response(200, &session.redo_region_realms()?)),
         (Method::Post, "open") => {
             let body: RegionIdRequest = read_json_body(request)?;
             Ok(json_response(200, &session.open_region(&body.id)?))
@@ -562,6 +625,17 @@ fn handle_rebuild_plates(mut request: Request, session: &WorldSession) {
 }
 
 #[derive(Deserialize)]
+struct RegionFocusRequest {
+    focus: RegionFocus,
+}
+
+#[derive(Default, Deserialize)]
+struct GenerateRegionRealmsRequest {
+    #[serde(default)]
+    settings: Option<RegionalRealmSettings>,
+}
+
+#[derive(Deserialize)]
 struct RegionIdRequest {
     id: String,
 }
@@ -570,6 +644,26 @@ struct RegionIdRequest {
 struct RenameRegionRequest {
     id: String,
     name: String,
+}
+
+/// Makes a political map, streaming progress like [`handle_create_world`].
+fn handle_generate_realms(mut request: Request, session: &WorldSession) {
+    match read_json_body::<GenerateRealmsRequest>(&mut request) {
+        Ok(body) => stream_run(request, "meta", |on_progress| {
+            session.generate_realms(body.settings.unwrap_or_default(), on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
+}
+
+/// Applies an edit to the political map, streaming progress like [`handle_create_world`].
+fn handle_edit_realms(mut request: Request, session: &WorldSession) {
+    match read_json_body::<RealmEdit>(&mut request) {
+        Ok(edit) => stream_run(request, "meta", |on_progress| {
+            session.edit_realms(&edit, on_progress)
+        }),
+        Err(err) => respond(request, error_response(&err)),
+    }
 }
 
 /// Makes a regional map, streaming progress like [`handle_create_world`].
@@ -801,8 +895,8 @@ const fn engine_error_status(err: &EngineError) -> u16 {
         EngineError::SimulationRequired
         | EngineError::SimulationOutdated
         | EngineError::NoRegion
-        | EngineError::NoPlates
-        | EngineError::NoRealms => 409,
+        | EngineError::NoRealms
+        | EngineError::NoPlates => 409,
         EngineError::UnknownLayer { .. } | EngineError::RegionNotFound { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,

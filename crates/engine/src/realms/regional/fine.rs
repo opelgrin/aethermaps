@@ -135,7 +135,7 @@ pub(super) fn cell_clamped(region: &Region, east_m: f64, north_m: f64) -> (usize
 }
 
 /// Live province at a map position, or `None` in wilderness.
-pub(super) fn province_at(
+pub(crate) fn province_at(
     region: &Region,
     finder: &ProvinceFinder,
     (east_m, north_m): PointM,

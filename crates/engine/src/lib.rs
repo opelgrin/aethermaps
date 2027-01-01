@@ -21,10 +21,6 @@ pub mod noise;
 pub mod palette;
 pub mod params;
 pub mod project;
-#[expect(
-    dead_code,
-    reason = "world_state/realms (PR 4) and realms/regional (PR 7a) callers land higher in the stack"
-)]
 pub mod realms;
 pub mod regional;
 pub mod sculpt;
@@ -103,9 +99,11 @@ pub use world_build::{
 };
 pub use world_state::{
     CellClimateReport, ErosionRunResult, LAYER_WIRE_HEADER_BYTES, LayerId, LayoutPreviewRequest,
-    NewWorldSpec, NewWorldTerrain, PlateEditRequest, PlatePreviewRequest, RegionMap, RegionMeta,
-    RegionProgress, RegionSpec, SavedRegion, SimProgressEvent, SimSummary, TerrainPreviewRequest,
-    WorldMeta, WorldState, generate_layout_preview_wire, generate_terrain_preview_wire,
+    NewWorldSpec, NewWorldTerrain, PlateEditRequest, PlatePreviewRequest, RealmsMeta,
+    RealmsProgress, RegionMap, RegionMeta, RegionProgress, RegionRealmsView, RegionSpec,
+    RegionalRealmsMeta, RegionalRouteView, RegionalSettlementView, SavedRegion, SimProgressEvent,
+    SimSummary, TerrainPreviewRequest, WorldMeta, WorldState, generate_layout_preview_wire,
+    generate_terrain_preview_wire,
 };
 
 /// Default simulation grid width (`2 deg` longitude spacing).

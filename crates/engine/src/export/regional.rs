@@ -589,6 +589,7 @@ mod tests {
                     },
                     detail: RegionDetail::Draft,
                     settings: RegionSettings::default(),
+                    focus: None,
                 };
                 session.create_region(spec, |_| {}).expect("region");
                 session

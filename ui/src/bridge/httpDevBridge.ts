@@ -4,6 +4,7 @@ import {
   decodeLayerWire,
   decodeLayoutPreviewWire,
   decodePlatePreviewWire,
+  decodePoliticalMapWire,
   decodeRegionRiversWire,
   ERROR_CODES,
 } from "./types";
@@ -28,11 +29,21 @@ import type {
   PlateEditRequest,
   PlatePreview,
   PlatePreviewRequest,
+  PoliticalMap,
   ProgressCb,
+  RealmEdit,
+  RealmSettings,
+  RealmsProgress,
+  RealmsProgressCb,
+  RegionFocus,
+  RegionFrame,
   RegionProgress,
   RegionProgressCb,
+  RegionRealmsView,
   RegionRivers,
   RegionSpec,
+  RegionalEdit,
+  RegionalRealmSettings,
   RiverNetwork,
   SaveProjectOutcome,
   SimProgress,
@@ -147,6 +158,49 @@ export class HttpDevBridge implements EngineBridge {
     return (await resp.json()) as RiverNetwork;
   }
 
+  async fetchPoliticalMap(): Promise<PoliticalMap> {
+    return decodePoliticalMapWire(await this.getBytes("/api/world/realms"));
+  }
+
+  async generateRealms(settings: RealmSettings, onProgress: RealmsProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<RealmsProgress, { meta: WorldMeta }>(
+      "/api/world/realms/generate",
+      { settings },
+      onProgress,
+    );
+    return meta;
+  }
+
+  async updateRealms(onProgress: RealmsProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<RealmsProgress, { meta: WorldMeta }>(
+      "/api/world/realms/update",
+      {},
+      onProgress,
+    );
+    return meta;
+  }
+
+  async editRealms(edit: RealmEdit, onProgress: RealmsProgressCb): Promise<WorldMeta> {
+    const { meta } = await this.postStream<RealmsProgress, { meta: WorldMeta }>(
+      "/api/world/realms/edit",
+      edit,
+      onProgress,
+    );
+    return meta;
+  }
+
+  undoRealms(): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/world/realms/undo", {});
+  }
+
+  redoRealms(): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/world/realms/redo", {});
+  }
+
+  async cancelRealms(): Promise<void> {
+    await this.postJsonRaw("/api/world/realms/cancel", {});
+  }
+
   async applyBrush(stroke: BrushStroke): Promise<DirtyPatch> {
     const resp = await this.postJsonRaw("/api/world/brush", stroke);
     return decodeDirtyPatchWire(await resp.arrayBuffer());
@@ -252,6 +306,38 @@ export class HttpDevBridge implements EngineBridge {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/region/inspect${query}`);
     await assertOk(resp);
     return (await resp.json()) as CellClimateReport;
+  }
+
+  regionFrameFromFocus(focus: RegionFocus): Promise<RegionFrame> {
+    return this.postJson<RegionFrame>("/api/region/frame-from-focus", { focus });
+  }
+
+  async fetchRegionRealms(): Promise<RegionRealmsView | null> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/region/realms`);
+    await assertOk(resp);
+    return (await resp.json()) as RegionRealmsView | null;
+  }
+
+  generateRegionRealms(settings?: RegionalRealmSettings): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/realms/generate", {
+      settings: settings ?? null,
+    });
+  }
+
+  updateRegionRealms(): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/realms/update", {});
+  }
+
+  editRegionRealms(edit: RegionalEdit): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/realms/edit", edit);
+  }
+
+  undoRegionRealms(): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/realms/undo", {});
+  }
+
+  redoRegionRealms(): Promise<WorldMeta> {
+    return this.postJson<WorldMeta>("/api/region/realms/redo", {});
   }
 
   async importHeightmap(
