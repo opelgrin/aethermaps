@@ -1,7 +1,7 @@
 //! `region-preview`: regional maps next to the world they were made from, with agreement metrics.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aether_engine::regional::{
@@ -80,7 +80,7 @@ fn detail_parser() -> impl TypedValueParser<Value = RegionDetail> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum PreviewWorld {
+pub(crate) enum PreviewWorld {
     Cordillera,
     Supercontinent,
     Archipelago,
@@ -125,7 +125,8 @@ fn parse_frame(text: &str) -> Result<RegionFrame, String> {
 pub(crate) fn run(args: &RegionPreviewArgs) -> Result<()> {
     fs::create_dir_all(&args.out)
         .with_context(|| format!("failed to create {}", args.out.display()))?;
-    let world = load_world(args)?;
+    let size = (args.edit_width, args.edit_height);
+    let world = args.world.load(args.seed, size, &args.fixtures)?;
     let options = WorldSimOptions::new(SimConfig::default());
     let run = run_world(Instant::now(), &world, &PlanetParams::default(), &options)?;
     let frames = if args.gallery && args.world == PreviewWorld::Earth {
@@ -138,10 +139,7 @@ pub(crate) fn run(args: &RegionPreviewArgs) -> Result<()> {
         let named = |(i, &frame)| (format!("frame{}", i + 1), frame);
         args.frames.iter().enumerate().map(named).collect()
     };
-    let slug = args
-        .world
-        .to_possible_value()
-        .map_or_else(String::new, |v| v.get_name().to_string());
+    let slug = args.world.slug();
     let source = Source::new(run)?;
     let mut reports = Vec::new();
     for (name, frame) in frames {
@@ -153,31 +151,41 @@ pub(crate) fn run(args: &RegionPreviewArgs) -> Result<()> {
         .with_context(|| format!("failed to write {}", path.display()))
 }
 
-fn load_world(args: &RegionPreviewArgs) -> Result<WorldElevation> {
-    let (w, h) = (args.edit_width, args.edit_height);
-    let synthetic = |kind: SyntheticWorldKind| {
-        generate_synthetic_world(kind, w, h, args.seed.unwrap_or_else(|| kind.default_seed()))
-    };
-    Ok(match args.world {
-        PreviewWorld::Cordillera => synthetic(SyntheticWorldKind::Cordillera)?,
-        PreviewWorld::Supercontinent => synthetic(SyntheticWorldKind::Supercontinent)?,
-        PreviewWorld::Archipelago => synthetic(SyntheticWorldKind::Archipelago)?,
-        PreviewWorld::Procedural => generate_procedural_world(
-            w,
-            h,
-            args.seed.unwrap_or(1),
-            &CustomTerrainParams::default(),
-        )?,
-        PreviewWorld::Plates => {
-            let mut params = TectonicParams::default();
-            if let Some(seed) = args.seed {
-                params.layout_seed = seed;
-                params.detail_seed = seed;
+impl PreviewWorld {
+    /// Generates or loads this world. Earth keeps the size of its fixture.
+    pub(crate) fn load(
+        self,
+        seed: Option<u64>,
+        (w, h): (usize, usize),
+        fixtures: &Path,
+    ) -> Result<WorldElevation> {
+        let synthetic = |kind: SyntheticWorldKind| {
+            generate_synthetic_world(kind, w, h, seed.unwrap_or_else(|| kind.default_seed()))
+        };
+        Ok(match self {
+            Self::Cordillera => synthetic(SyntheticWorldKind::Cordillera)?,
+            Self::Supercontinent => synthetic(SyntheticWorldKind::Supercontinent)?,
+            Self::Archipelago => synthetic(SyntheticWorldKind::Archipelago)?,
+            Self::Procedural => {
+                generate_procedural_world(w, h, seed.unwrap_or(1), &CustomTerrainParams::default())?
             }
-            generate_tectonic_world(&params, w, h, &mut NoopWorldBuildObserver)?.0
-        }
-        PreviewWorld::Earth => EarthFixtures::load(&args.fixtures)?.elevation,
-    })
+            Self::Plates => {
+                let mut params = TectonicParams::default();
+                if let Some(seed) = seed {
+                    params.layout_seed = seed;
+                    params.detail_seed = seed;
+                }
+                generate_tectonic_world(&params, w, h, &mut NoopWorldBuildObserver)?.0
+            }
+            Self::Earth => EarthFixtures::load(fixtures)?.elevation,
+        })
+    }
+
+    /// Name on the command line and in file names.
+    pub(crate) fn slug(self) -> String {
+        self.to_possible_value()
+            .map_or_else(String::new, |v| v.get_name().to_string())
+    }
 }
 
 fn preview(

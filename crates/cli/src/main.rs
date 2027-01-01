@@ -4,6 +4,7 @@ mod fixtures;
 mod font;
 mod palette;
 mod palette_ts;
+mod realms_preview;
 mod region_preview;
 mod report;
 mod serve_dev;
@@ -246,6 +247,8 @@ enum Command {
     TectonicsPreview(tectonics_preview::TectonicsPreviewArgs),
     /// Generate regional maps and render them beside the world they were made from.
     RegionPreview(region_preview::RegionPreviewArgs),
+    /// Place cities, routes, provinces, and realms in simulated worlds and render them.
+    RealmsPreview(realms_preview::RealmsPreviewArgs),
 }
 
 #[derive(Debug, Args)]
@@ -412,6 +415,7 @@ fn main() -> Result<()> {
         } => run_erode_preview(&out, edit_width, edit_height),
         Command::TectonicsPreview(args) => tectonics_preview::run(&args),
         Command::RegionPreview(args) => region_preview::run(&args),
+        Command::RealmsPreview(args) => realms_preview::run(&args),
     }
 }
 
