@@ -1,5 +1,6 @@
 //! 2x3 visual atlas PNG composer and side-by-side diff heatmap renderer.
 
+pub(crate) mod realms;
 pub(crate) mod regional;
 pub(crate) mod tectonics;
 
