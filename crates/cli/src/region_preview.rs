@@ -4,6 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use aether_engine::realms::{
+    RealmEdits, RealmIdCounters, RealmSettings, RealmWorld, RegionalEdits, RegionalRealmSettings,
+    SavedRealms, SettlementTier, generate_realms, generate_regional_realms,
+};
 use aether_engine::regional::{
     MAX_REGION_KM, OverlapCheck, Region, RegionChecks, RegionDetail, RegionFrame, RegionSettings,
     RegionSnapshot, WorldClimate, generate_region,
@@ -20,11 +24,17 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
-use crate::atlas::regional::{Layer, WorldMaps, render_region_full, render_region_sheet};
+use crate::atlas::regional::{
+    Layer, WorldMaps, render_region_full, render_region_realms_png, render_region_sheet,
+};
 use crate::fixtures::EarthFixtures;
 use crate::{WorldRun, run_world};
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map naturally to independent booleans"
+)]
 pub(crate) struct RegionPreviewArgs {
     /// Output directory for map sheets and report.json.
     #[arg(long, default_value = "target/agent-reports/region-preview")]
@@ -67,6 +77,9 @@ pub(crate) struct RegionPreviewArgs {
     /// Maps are judged by eye on these. On Earth, they are places that people know.
     #[arg(long, conflicts_with = "frames")]
     gallery: bool,
+    /// Also generate world realms + regional towns, villages, urban footprints, and roads.
+    #[arg(long)]
+    realms: bool,
 }
 
 /// Accepts the ids of [`RegionDetail`].
@@ -140,7 +153,7 @@ pub(crate) fn run(args: &RegionPreviewArgs) -> Result<()> {
         args.frames.iter().enumerate().map(named).collect()
     };
     let slug = args.world.slug();
-    let source = Source::new(run)?;
+    let source = Source::new(run, args.realms)?;
     let mut reports = Vec::new();
     for (name, frame) in frames {
         let name = format!("{slug}_{name}");
@@ -242,6 +255,9 @@ fn preview(
             render_region_full(&region, layer, &path)?;
         }
     }
+    if let Some((saved_realms, world_density)) = &source.realms {
+        preview_realms(&args.out, name, &region, saved_realms, world_density)?;
+    }
     let overlap = if args.overlap {
         Some(check_overlap(&region, args.detail, settings, source)?)
     } else {
@@ -258,21 +274,179 @@ fn preview(
     })
 }
 
+fn preview_realms(
+    out: &Path,
+    name: &str,
+    region: &Region,
+    saved_realms: &SavedRealms,
+    world_density: &Grid<f32>,
+) -> Result<()> {
+    let r_start = Instant::now();
+    let (reg_map, _) = generate_regional_realms(
+        region,
+        &PlanetParams::default(),
+        saved_realms,
+        world_density,
+        None,
+        RegionalRealmSettings::default(),
+        &RegionalEdits::default(),
+        0,
+        &mut |_| Ok(()),
+    )?;
+    let r_ms = r_start.elapsed().as_secs_f64() * 1.0e3;
+    let towns = reg_map
+        .settlements
+        .iter()
+        .filter(|s| s.tier == SettlementTier::Town)
+        .count();
+    let villages = reg_map.settlements.len().saturating_sub(towns);
+    let fp_count = reg_map
+        .projected
+        .cities
+        .iter()
+        .filter(|c| c.footprint.is_some())
+        .count()
+        + reg_map.settlement_footprints.len();
+    let dry_boat_legs = reg_map
+        .routes
+        .iter()
+        .filter(|r| {
+            r.way == aether_engine::realms::RouteWay::Boat
+                && regional_boat_has_dry_interior(region, &r.line)
+        })
+        .count();
+    let realms_sub = format!(
+        "{} CITIES ({} FOOTPRINTS) | {} TOWNS | {} VILLAGES | {} REGIONAL ROUTES | {} FALLBACKS | {} DRY BOATS | {:.0} MS (S {:.0} P {:.0} PL {:.0})",
+        reg_map.projected.cities.len(),
+        fp_count,
+        towns,
+        villages,
+        reg_map.routes.len(),
+        reg_map.trace_fallbacks,
+        dry_boat_legs,
+        r_ms,
+        reg_map.timings.surface_ms,
+        reg_map.timings.project_ms,
+        reg_map.timings.placement_ms,
+    );
+    println!("  realms: {}", realms_sub.to_lowercase());
+    render_region_realms_png(
+        &format!("{} REALMS", name.to_uppercase().replace('_', " ")),
+        &realms_sub,
+        region,
+        &reg_map,
+        &out.join(format!("{name}_realms.png")),
+    )
+}
+
+fn regional_boat_has_dry_interior(region: &Region, line: &[[f32; 2]]) -> bool {
+    if line.len() <= 2 {
+        return false;
+    }
+    let proj = aether_engine::regional::Projection::new(
+        region.frame.center_lat_deg,
+        region.frame.center_lon_deg,
+    );
+    let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
+    let half_w = 0.5 * fw as f64 * region.cell_m;
+    let half_h = 0.5 * fh as f64 * region.cell_m;
+    // Regional travel grids downsample up to 500k cells; tolerate a 1-coarse-cell / <= 2-fine-cell
+    // river-meander smoothing offset around navigable channels while still catching true dry jumps.
+    let stride = {
+        let total = fw * fh;
+        let mut s = 1_usize;
+        while (fw / s) * (fh / s) > 500_000 || total / (s * s) > 500_000 {
+            s += 1;
+        }
+        s.max(2).cast_signed()
+    };
+    for &[lat, lon] in &line[1..line.len() - 1] {
+        let (e, n) = proj.lat_lon_to_map(f64::from(lat), f64::from(lon));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "fx and fy are clamped to valid grid indices"
+        )]
+        let (fx, fy) = (
+            ((e + half_w) / region.cell_m)
+                .floor()
+                .clamp(0.0, (fw - 1) as f64) as usize,
+            ((half_h - n) / region.cell_m)
+                .floor()
+                .clamp(0.0, (fh - 1) as f64) as usize,
+        );
+        let mut near_wet = false;
+        'search: for dy in -stride..=stride {
+            for dx in -stride..=stride {
+                let nx = fx.cast_signed() + dx;
+                let ny = fy.cast_signed() + dy;
+                if nx < 0 || ny < 0 || nx >= fw.cast_signed() || ny >= fh.cast_signed() {
+                    continue;
+                }
+                let idx = ny.cast_unsigned() * fw + nx.cast_unsigned();
+                let cover = region.cover.as_slice()[idx];
+                let is_water = matches!(
+                    aether_engine::regional::Cover::from_id(cover),
+                    Some(
+                        aether_engine::regional::Cover::Sea
+                            | aether_engine::regional::Cover::Lake
+                            | aether_engine::regional::Cover::ClosedLake
+                    )
+                );
+                if is_water || region.discharge_m3ps.as_slice()[idx] >= 150.0 {
+                    near_wet = true;
+                    break 'search;
+                }
+            }
+        }
+        if !near_wet {
+            return true;
+        }
+    }
+    false
+}
+
 /// A finished world to take regions from.
 struct Source {
     run: WorldRun,
     orographic_budget: OrographicBudget,
+    realms: Option<(SavedRealms, Grid<f32>)>,
 }
 
 impl Source {
-    fn new(run: WorldRun) -> Result<Self> {
+    fn new(run: WorldRun, with_realms: bool) -> Result<Self> {
         let orographic_budget = run
             .climate
             .moisture
             .orographic_budget(run.climate_elev_m())?;
+        let realms = if with_realms {
+            let params = PlanetParams::default();
+            let rw = RealmWorld {
+                elevation_m: &run.edit,
+                surface_elevation_m: run.climate_elev_m(),
+                hydrology: &run.hydro,
+                climate: &run.climate,
+                params: &params,
+            };
+            let settings = RealmSettings::default();
+            let map = generate_realms(&rw, &settings, &RealmEdits::default())?;
+            let density = map.people_per_km2.clone();
+            let saved = SavedRealms::from_generated(
+                settings,
+                RealmEdits::default(),
+                "preview".to_owned(),
+                RealmIdCounters::default(),
+                map,
+                1,
+            );
+            Some((saved, density))
+        } else {
+            None
+        };
         Ok(Self {
             run,
             orographic_budget,
+            realms,
         })
     }
 
