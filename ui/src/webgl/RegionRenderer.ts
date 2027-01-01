@@ -9,10 +9,25 @@ import {
   resolveUniforms,
   surfacePrograms,
   type SurfaceSampling,
+  type UniformLocations,
 } from "./glResources";
+import { POLITICAL_UNIFORMS, PoliticalLineLayer } from "./politicalLineLayer";
 import { kmPerPx, regionSizeKm, type RegionMapView } from "./regionCamera";
 import { buildRegionRivers, REGION_RIVER_STRIDE } from "./regionRivers";
-import { REGION_FRAG, REGION_RIVER_FRAG, REGION_RIVER_VERT, SURFACE_2D_VERT } from "./shaders";
+import {
+  createRibbonBuffer,
+  deleteRibbonBuffer,
+  uploadRibbons,
+  type RibbonBuffer,
+} from "./ribbons";
+import {
+  POLITICAL_LINE_FRAG,
+  POLITICAL_LINE_REGION_VERT,
+  REGION_FRAG,
+  REGION_RIVER_FRAG,
+  REGION_RIVER_VERT,
+  SURFACE_2D_VERT,
+} from "./shaders";
 import {
   SHARED_SURFACE_UNIFORMS,
   SurfaceTextures,
@@ -35,7 +50,9 @@ const SURFACE_UNIFORMS = [
   "u_frameBorderColor",
 ] as const;
 
-const RIVER_UNIFORMS = ["u_viewCenterKm", "u_viewHalfKm", "u_kmPerPx", "u_faintestM3ps"] as const;
+const VIEW_UNIFORMS = ["u_viewCenterKm", "u_viewHalfKm"] as const;
+const RIVER_UNIFORMS = [...VIEW_UNIFORMS, "u_kmPerPx", "u_faintestM3ps"] as const;
+const REGION_POLITICAL_UNIFORMS = [...VIEW_UNIFORMS, ...POLITICAL_UNIFORMS, "u_sizeKm"] as const;
 
 const GRATICULE_STEPS_DEG = [10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05] as const;
 /** Lines of the graticule that should cross the longer side of the map. */
@@ -52,17 +69,17 @@ function contourM(cellM: number): number {
   return cellM <= 200 ? 100 : cellM <= 500 ? 200 : 500;
 }
 
-/** Draws a regional map: its surface, and rivers as lines above it. */
+/** Draws a regional map: its surface, and rivers, borders, and routes as lines above it. */
 export class RegionRenderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly surface;
   private readonly riverProgram: WebGLProgram;
   private readonly riverLocs;
+  private readonly politicalProgram: WebGLProgram;
+  private readonly politicalLocs;
   private readonly quad;
-  private readonly riverVao: WebGLVertexArrayObject;
-  private readonly riverVbo: WebGLBuffer;
-  private readonly riverIbo: WebGLBuffer;
-  private riverIndexCount = 0;
+  private readonly rivers: RibbonBuffer;
+  private readonly political: PoliticalLineLayer;
   readonly textures: SurfaceTextures;
 
   constructor(canvas: HTMLCanvasElement, options?: { preserveDrawingBuffer?: boolean }) {
@@ -72,30 +89,11 @@ export class RegionRenderer {
     this.surface = surfacePrograms(gl, SURFACE_2D_VERT, REGION_FRAG, SURFACE_UNIFORMS);
     this.riverProgram = compileProgram(gl, REGION_RIVER_VERT, REGION_RIVER_FRAG);
     this.riverLocs = resolveUniforms(gl, this.riverProgram, RIVER_UNIFORMS);
+    this.politicalProgram = compileProgram(gl, POLITICAL_LINE_REGION_VERT, POLITICAL_LINE_FRAG);
+    this.politicalLocs = resolveUniforms(gl, this.politicalProgram, REGION_POLITICAL_UNIFORMS);
     this.quad = createQuad(gl);
-
-    const vao = gl.createVertexArray();
-    const vbo = gl.createBuffer();
-    const ibo = gl.createBuffer();
-    if (!vao || !vbo || !ibo) {
-      throw new Error("Failed to allocate WebGL2 river buffers");
-    }
-    this.riverVao = vao;
-    this.riverVbo = vbo;
-    this.riverIbo = ibo;
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    const strideBytes = REGION_RIVER_STRIDE * 4;
-    for (const [location, size, offset] of [
-      [0, 2, 0],
-      [1, 2, 2],
-      [2, 1, 4],
-    ] as const) {
-      gl.enableVertexAttribArray(location);
-      gl.vertexAttribPointer(location, size, gl.FLOAT, false, strideBytes, offset * 4);
-    }
-    gl.bindVertexArray(null);
+    this.rivers = createRibbonBuffer(gl, REGION_RIVER_STRIDE);
+    this.political = new PoliticalLineLayer(gl);
   }
 
   getGpuCapabilities(): GpuCapabilities {
@@ -103,14 +101,17 @@ export class RegionRenderer {
   }
 
   setRivers(rivers: RegionRivers): void {
-    const gl = this.gl;
-    const { vertices, indices } = buildRegionRivers(rivers);
-    gl.bindVertexArray(this.riverVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.riverVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
-    this.riverIndexCount = indices.length;
+    uploadRibbons(this.gl, this.rivers, buildRegionRivers(rivers));
+  }
+
+  /** Shows borders and routes; `null` removes them. */
+  setPoliticalLines(lines: Parameters<PoliticalLineLayer["setLines"]>[0]): void {
+    this.political.setLines(lines);
+  }
+
+  /** Shows the outline of the selected land; `null` removes it. */
+  setSelection(outline: Parameters<PoliticalLineLayer["setSelection"]>[0]): void {
+    this.political.setSelection(outline);
   }
 
   render(
@@ -127,7 +128,17 @@ export class RegionRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (!this.textures.hasElevation) return;
     this.drawSurface(view, overlays, theme, sampling);
-    if (overlays.rivers && this.riverIndexCount > 0) this.drawRivers(view);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    // Lines along the edge would reach beyond it.
+    this.clipToMap(view);
+    if (overlays.rivers && this.rivers.indexCount > 0) this.drawRivers(view);
+    if (this.political.isShown(overlays)) {
+      const pixelRatio = canvas.height / (sampling.supersampling ?? 1) / view.heightPx;
+      this.drawPoliticalLines(view, overlays, pixelRatio);
+    }
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
   }
 
@@ -137,9 +148,9 @@ export class RegionRenderer {
     gl.deleteProgram(this.riverProgram);
     gl.deleteVertexArray(this.quad.vao);
     gl.deleteBuffer(this.quad.vbo);
-    gl.deleteVertexArray(this.riverVao);
-    gl.deleteBuffer(this.riverVbo);
-    gl.deleteBuffer(this.riverIbo);
+    deleteRibbonBuffer(gl, this.rivers);
+    gl.deleteProgram(this.politicalProgram);
+    this.political.dispose();
     this.textures.dispose();
   }
 
@@ -150,7 +161,7 @@ export class RegionRenderer {
     sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
-    const { region, camera } = view;
+    const { region } = view;
     const { clear, frameBorder } = THEME_PALETTES[theme];
     const { widthKm, heightKm } = regionSizeKm(region);
     const scale = kmPerPx(view);
@@ -166,8 +177,7 @@ export class RegionRenderer {
     gl.uniform1f(locs.u_contourM, contourM(region.cell_m));
     // Powers of two, so that patterns stay still while the map is dragged and rarely change size.
     gl.uniform1f(locs.u_markKm, 2 ** Math.round(Math.log2(scale)));
-    gl.uniform2f(locs.u_viewCenterKm, camera.eastKm, camera.northKm);
-    gl.uniform2f(locs.u_viewHalfKm, (view.widthPx / 2) * scale, (view.heightPx / 2) * scale);
+    this.setView(locs, view);
     gl.uniform3f(locs.u_backdropColor, ...clear);
     gl.uniform3f(locs.u_frameBorderColor, ...frameBorder);
     gl.bindVertexArray(this.quad.vao);
@@ -176,31 +186,51 @@ export class RegionRenderer {
 
   private drawRivers(view: RegionMapView): void {
     const gl = this.gl;
-    const { widthKm, heightKm } = regionSizeKm(view.region);
     const scale = kmPerPx(view);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    // Banks of rivers that run along the edge would reach beyond it.
-    this.clipToMap(view, widthKm / scale, heightKm / scale);
     gl.useProgram(this.riverProgram);
-    gl.uniform2f(this.riverLocs.u_viewCenterKm, view.camera.eastKm, view.camera.northKm);
-    gl.uniform2f(
-      this.riverLocs.u_viewHalfKm,
-      (view.widthPx / 2) * scale,
-      (view.heightPx / 2) * scale,
-    );
+    this.setView(this.riverLocs, view);
     gl.uniform1f(this.riverLocs.u_kmPerPx, scale);
     gl.uniform1f(this.riverLocs.u_faintestM3ps, FAINTEST_RIVER_M3PS * scale ** FAINTEST_RIVER_POWER);
-    gl.bindVertexArray(this.riverVao);
-    gl.drawElements(gl.TRIANGLES, this.riverIndexCount, gl.UNSIGNED_INT, 0);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.disable(gl.BLEND);
+    gl.bindVertexArray(this.rivers.vao);
+    gl.drawElements(gl.TRIANGLES, this.rivers.indexCount, gl.UNSIGNED_INT, 0);
   }
 
-  /** Limits drawing to the map, which is `mapWidthPx x mapHeightPx` large on the screen. */
-  private clipToMap(view: RegionMapView, mapWidthPx: number, mapHeightPx: number): void {
+  private drawPoliticalLines(
+    view: RegionMapView,
+    overlays: OverlayOptions,
+    pixelRatio: number,
+  ): void {
+    const gl = this.gl;
+    const { widthKm, heightKm } = regionSizeKm(view.region);
+    gl.useProgram(this.politicalProgram);
+    this.setView(this.politicalLocs, view);
+    gl.uniform2f(this.politicalLocs.u_sizeKm, widthKm, heightKm);
+    const look = {
+      kmPerPx: kmPerPx(view) / pixelRatio,
+      pixelRatio,
+      hasLakes: this.textures.hasLakeMask,
+    };
+    this.political.draw(this.politicalLocs, overlays, look, (count) => {
+      gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
+    });
+  }
+
+  private setView(
+    locs: UniformLocations<typeof VIEW_UNIFORMS>,
+    view: RegionMapView,
+  ): void {
+    const { camera, widthPx, heightPx } = view;
+    const scale = kmPerPx(view);
+    this.gl.uniform2f(locs.u_viewCenterKm, camera.eastKm, camera.northKm);
+    this.gl.uniform2f(locs.u_viewHalfKm, (widthPx / 2) * scale, (heightPx / 2) * scale);
+  }
+
+  /** Limits drawing to the map. */
+  private clipToMap(view: RegionMapView): void {
     const gl = this.gl;
     const scale = kmPerPx(view);
+    const { widthKm, heightKm } = regionSizeKm(view.region);
+    const [mapWidthPx, mapHeightPx] = [widthKm / scale, heightKm / scale];
     const [toX, toY] = [
       gl.drawingBufferWidth / view.widthPx,
       gl.drawingBufferHeight / view.heightPx,

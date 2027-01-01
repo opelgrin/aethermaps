@@ -7,8 +7,10 @@ import {
   LAND_ELEVATION_STOPS,
   OCEAN_ELEVATION_STOPS,
   OCEAN_FILL_RGB,
+  PEOPLE_STOPS,
   PRECIP_ANNUAL_STOPS,
   PRECIP_MONTHLY_SCALE,
+  REALM_CLASS_COLORS,
   RUNOFF_PRECIP_SCALE,
   SEA_ICE_THRESHOLD_C,
   SOIL_MOISTURE_STOPS,
@@ -88,6 +90,10 @@ export function colorForValue(
       return KOPPEN_COLORS[value] ?? OCEAN_FILL_RGB;
     case "zone":
       return ZONE_COLORS[value] ?? OCEAN_FILL_RGB;
+    case "realms":
+      return REALM_CLASS_COLORS[value] ?? OCEAN_FILL_RGB;
+    case "population":
+      return sampleRamp(PEOPLE_STOPS, value);
     case "temperature":
       return sampleRamp(TEMPERATURE_STOPS, value);
     case "precipitation":

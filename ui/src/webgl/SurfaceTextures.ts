@@ -120,6 +120,11 @@ export class SurfaceTextures {
     this.uploadLut(this.layerParams);
   }
 
+  /** Whether lakes were uploaded, to texture unit 3 after `bind`. */
+  get hasLakeMask(): boolean {
+    return this.hasLakes;
+  }
+
   get hasElevation(): boolean {
     return this.hasElevationData;
   }

@@ -5,6 +5,8 @@ export interface SurfaceSampling {
   supersampling?: number;
   classification?: ClassificationMode;
   interactive?: boolean;
+  /** Pixels of the display for each CSS pixel. */
+  pixelRatio?: number;
 }
 
 export type UniformLocations<Names extends readonly string[]> = Record<

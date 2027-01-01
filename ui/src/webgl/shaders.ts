@@ -1,4 +1,4 @@
-import { REGION_COVER } from "../lib/engine.generated";
+import { REGION_COVER, RIVER_WIDTH_COEF_M } from "../lib/engine.generated";
 import {
   MARSH_RGB,
   OCEAN_FILL_RGB,
@@ -11,6 +11,7 @@ import {
   type Rgb,
   type Stop,
 } from "../lib/palette.generated";
+import { LINE_KINDS } from "./politicalLines";
 
 // Shared GLSL ES 3.00 surface compositor reused identically by the 2D equirectangular canvas
 // and the 3D WebGL globe preview, reading the exact same R32F / R8UI / LUT GPU textures.
@@ -665,7 +666,7 @@ out float v_halfWidthPx;
 out float v_alpha;
 
 // Width of a river in metres for a discharge of 1 m³/s; it grows with the square root.
-const float WIDTH_M = 8.0;
+const float WIDTH_M = ${glslFloat(RIVER_WIDTH_COEF_M)};
 const float EARTH_RADIUS_KM = 6371.0;
 const float KM_PER_DEG = EARTH_RADIUS_KM * 0.01745329252;
 
@@ -720,30 +721,156 @@ void main() {
 }
 `;
 
+/**
+ * Places lines right on the globe, where they meet what the surface shows also when seen from the
+ * side, but with the depth of a shell of `u_radius` above it, so that the ground never hides them.
+ */
+const GROUND_LINE_GLSL = /* glsl */ `
+uniform mat4 u_viewProj;
+uniform float u_radius;
+
+vec4 groundLinePosition(vec2 lonLat) {
+  float lon = radians(lonLat.x);
+  float lat = radians(clamp(lonLat.y, -89.5, 89.5));
+  vec3 ground = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+  vec4 at = u_viewProj * vec4(ground, 1.0);
+  vec4 above = u_viewProj * vec4(u_radius * ground, 1.0);
+  return vec4(at.xy, above.z / above.w * at.w, at.w);
+}
+`;
+
 export const WORLD_RIVER_3D_VERT = /* glsl */ `#version 300 es
 layout(location = 0) in vec2 a_lonLat;      // (lonDeg, latDeg)
 layout(location = 1) in vec2 a_perpDeg;     // unit ground-space bank normal in degrees
 layout(location = 2) in float a_dischargeM3ps;
 
-uniform mat4 u_viewProj;
-uniform float u_radius;
+${GROUND_LINE_GLSL}
 ${RIVER_RIBBON_GLSL}
-
-const float DEG_TO_RAD = 0.01745329252;
-
-vec3 spherePos(vec2 lonLat, float r) {
-  float lon = lonLat.x * DEG_TO_RAD;
-  float lat = clamp(lonLat.y, -89.5, 89.5) * DEG_TO_RAD;
-  float c = cos(lat);
-  return vec3(r * c * sin(lon), r * sin(lat), r * c * cos(lon));
-}
 
 void main() {
   float bank = gl_VertexID % 2 == 0 ? 1.0 : -1.0;
   float offsetPx = riverBankOffsetPx(a_dischargeM3ps, bank);
   float offsetDeg = offsetPx * u_kmPerPx / KM_PER_DEG;
   vec2 p = a_lonLat + a_perpDeg * offsetDeg;
-  gl_Position = u_viewProj * vec4(spherePos(p, u_radius), 1.0);
+  gl_Position = groundLinePosition(p);
+}
+`;
+
+/** Shared by the lines of the political map in 2D, on the globe, and on regional maps. */
+const POLITICAL_LINE_GLSL = /* glsl */ `
+#define LINE_KINDS ${LINE_KINDS.length}
+layout(location = 0) in vec2 a_at;          // east and north (deg, or km on a regional map)
+layout(location = 1) in vec2 a_across;      // unit ground-space normal in the same unit
+layout(location = 2) in vec2 a_lengthKind;  // way from the start (km), position in LINE_KINDS
+
+uniform float u_kmPerPx;
+uniform vec4 u_colors[LINE_KINDS];
+uniform vec2 u_shapes[LINE_KINDS];          // half-width (px), length of a dash with its gap (km)
+
+out vec2 v_uv;                              // place on the surface textures
+out float v_acrossPx;
+out float v_alongKm;
+flat out float v_halfWidthPx;
+flat out float v_dashKm;
+flat out vec4 v_color;
+
+const float KM_PER_DEG = 111.195;
+
+// Distance (km) of this vertex from the middle of the line.
+float lineOffsetKm() {
+  int kind = int(a_lengthKind.y + 0.5);
+  v_color = u_colors[kind];
+  v_halfWidthPx = u_shapes[kind].x;
+  v_dashKm = u_shapes[kind].y;
+  v_alongKm = a_lengthKind.x;
+  // Room for the soft edge.
+  v_acrossPx = (gl_VertexID % 2 == 0 ? 1.0 : -1.0) * (v_halfWidthPx + 0.75);
+  return v_acrossPx * u_kmPerPx;
+}
+
+vec2 lonLatUv(vec2 lonLat) {
+  return vec2(lonLat.x / 360.0 + 0.5, 0.5 - lonLat.y / 180.0);
+}
+`;
+
+export const POLITICAL_LINE_2D_VERT = /* glsl */ `#version 300 es
+${POLITICAL_LINE_GLSL}
+uniform vec2 u_centerDeg;
+uniform vec2 u_halfSpanDeg;
+uniform float u_lonShift;
+
+void main() {
+  float offsetDeg = lineOffsetKm() / KM_PER_DEG;
+  v_uv = lonLatUv(a_at);
+  // The normal on the map, where degrees of longitude are as long as those of latitude.
+  float cosLat = max(cos(radians(a_at.y)), 0.25);
+  vec2 perp = normalize(vec2(a_across.x * cosLat, a_across.y / cosLat));
+  vec2 at = vec2(a_at.x + u_lonShift, a_at.y) + perp * offsetDeg;
+  gl_Position = vec4((at - u_centerDeg) / u_halfSpanDeg, 0.0, 1.0);
+}
+`;
+
+export const POLITICAL_LINE_3D_VERT = /* glsl */ `#version 300 es
+${GROUND_LINE_GLSL}
+${POLITICAL_LINE_GLSL}
+void main() {
+  v_uv = lonLatUv(a_at);
+  gl_Position = groundLinePosition(a_at + a_across * lineOffsetKm() / KM_PER_DEG);
+}
+`;
+
+export const POLITICAL_LINE_REGION_VERT = /* glsl */ `#version 300 es
+${POLITICAL_LINE_GLSL}
+uniform vec2 u_viewCenterKm;
+uniform vec2 u_viewHalfKm;
+uniform vec2 u_sizeKm;
+
+void main() {
+  // Regional maps do not repeat, so the very edge belongs to the last cell.
+  v_uv = clamp(vec2(0.5, 0.5) + vec2(a_at.x, -a_at.y) / u_sizeKm, 0.0, 0.99999);
+  vec2 atKm = a_at + a_across * lineOffsetKm();
+  gl_Position = vec4((atKm - u_viewCenterKm) / u_viewHalfKm, 0.0, 1.0);
+}
+`;
+
+export const POLITICAL_LINE_FRAG = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2D;
+
+uniform float u_kmPerPx;
+uniform int u_landOnly;                     // hide lines on the sea and on lakes
+uniform sampler2D u_elevTex;
+uniform usampler2D u_lakeTex;
+uniform int u_hasLakes;
+
+in vec2 v_uv;
+in float v_acrossPx;
+in float v_alongKm;
+flat in float v_halfWidthPx;
+flat in float v_dashKm;
+flat in vec4 v_color;
+out vec4 fragColor;
+
+bool isWater() {
+  vec2 uv = vec2(fract(v_uv.x), clamp(v_uv.y, 0.0, 1.0));
+  if (textureLod(u_elevTex, uv, 0.0).r < 0.0) return true;
+  if (u_hasLakes == 0) return false;
+  ivec2 size = textureSize(u_lakeTex, 0);
+  uint cover = texelFetch(u_lakeTex, min(ivec2(uv * vec2(size)), size - 1), 0).r;
+  // Dry and wet ground, which only regional maps have, is land.
+  return cover != 0u && cover != ${REGION_COVER.pan}u && cover != ${REGION_COVER.marsh}u;
+}
+
+void main() {
+  if (u_landOnly == 1 && isWater()) discard;
+  float coverage = clamp(v_halfWidthPx + 0.5 - abs(v_acrossPx), 0.0, 1.0);
+  if (v_dashKm > 0.0) {
+    // Distance from the middle of the closest dash, which takes up 60% of its length.
+    float fromDashPx = abs(fract(v_alongKm / v_dashKm) - 0.5) * v_dashKm / u_kmPerPx;
+    coverage *= clamp(0.3 * v_dashKm / u_kmPerPx + 0.5 - fromDashPx, 0.0, 1.0);
+  }
+  fragColor = vec4(v_color.rgb, v_color.a * coverage);
 }
 `;
 
