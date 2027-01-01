@@ -29,7 +29,7 @@ use crate::hydrology::{
 };
 use crate::params::PlanetParams;
 use crate::water_balance::{
-    oudin_pet_month_mm, radiation_by_row_mj_m2_day, step_soil_bucket, step_soil_bucket_with_evap,
+    oudin_pet_month_mm, radiation_by_row_mj_m2_day, step_soil_bucket_with_evap,
 };
 
 /// Edit-grid classification and hydrology computed from one shared monthly downscale pass.
@@ -214,6 +214,14 @@ pub(crate) struct LandMonth {
     pub(crate) pet_mm: f64,
     /// Evaporation that rain and soil moisture allow.
     pub(crate) evap_mm: f64,
+}
+
+/// Where the water of a land cell goes in one month.
+#[derive(Debug, Clone, Copy)]
+struct SoilMonth {
+    runoff_mm: f64,
+    /// Soil moisture at the end of the month.
+    storage_mm: f64,
 }
 
 /// Evaluates `summarize` on the 12 months of every land cell, downscaled like the products of
@@ -434,26 +442,45 @@ impl<'a> CellEvaluator<'a> {
         cell: OrographicCellGeo,
         elev_m: f32,
     ) -> [LandMonth; MONTHS_PER_YEAR] {
+        let mut months = [LandMonth::default(); MONTHS_PER_YEAR];
+        self.for_each_land_month(y, cell, elev_m, |m, month, _, _| months[m] = month);
+        months
+    }
+
+    /// Calls `visit(m, month, sampled_precip_mm, soil)` for the 12 months of a land cell in row `y`.
+    /// Rain as sampled may be slightly negative, unlike that of `month`.
+    #[inline]
+    fn for_each_land_month(
+        &self,
+        y: usize,
+        cell: OrographicCellGeo,
+        elev_m: f32,
+        mut visit: impl FnMut(usize, LandMonth, f32, SoilMonth),
+    ) {
         let soil_params = self.cfg.soil_bucket_params();
         let mut storage_mm = self.spinup.seed_land_storage_stencil(cell.sim_stencil);
-        let mut months = [LandMonth::default(); MONTHS_PER_YEAR];
-        for (m, month) in months.iter_mut().enumerate() {
+        for (m, &radiation) in self.radiation_by_row[y].iter().enumerate() {
             let temp_c =
                 self.climate
                     .temperature
                     .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
-            let precip_mm = f64::from(self.precip_mm(m, cell)).max(0.0);
-            let pet_mm = oudin_pet_month_mm(f64::from(temp_c), self.radiation_by_row[y][m]);
-            let (_, evap_mm) =
+            let sampled_precip_mm = self.precip_mm(m, cell);
+            let precip_mm = f64::from(sampled_precip_mm).max(0.0);
+            let pet_mm = oudin_pet_month_mm(f64::from(temp_c), radiation);
+            let (runoff_mm, evap_mm) =
                 step_soil_bucket_with_evap(&mut storage_mm, precip_mm, pet_mm, soil_params);
-            *month = LandMonth {
+            let month = LandMonth {
                 temp_c,
                 precip_mm,
                 pet_mm,
                 evap_mm,
             };
+            let soil = SoilMonth {
+                runoff_mm,
+                storage_mm,
+            };
+            visit(m, month, sampled_precip_mm, soil);
         }
-        months
     }
 
     /// Evaluates edit-grid row `y`.
@@ -520,28 +547,18 @@ impl<'a> CellEvaluator<'a> {
         elev_m: f32,
         row: &mut PassRow<'_>,
     ) {
-        let soil_params = self.cfg.soil_bucket_params();
         let mut stats = SeasonalStats::default();
-        let mut storage_mm = self.spinup.seed_land_storage_stencil(cell.sim_stencil);
         let (mut sum_precip_mm, mut sum_pet_mm, mut sum_runoff_mm, mut sum_storage_mm) =
             (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
 
-        for (m, &radiation) in self.radiation_by_row[y].iter().enumerate() {
-            let temp_c =
-                self.climate
-                    .temperature
-                    .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
-            let precip_mm = self.precip_mm(m, cell);
-            row.keep_month(m, x, temp_c, precip_mm);
-            stats.push_month(m, temp_c, precip_mm);
-
-            let precip_mm = f64::from(precip_mm).max(0.0);
-            let pet_mm = oudin_pet_month_mm(f64::from(temp_c), radiation);
-            sum_runoff_mm += step_soil_bucket(&mut storage_mm, precip_mm, pet_mm, soil_params);
-            sum_precip_mm += precip_mm;
-            sum_pet_mm += pet_mm;
-            sum_storage_mm += storage_mm;
-        }
+        self.for_each_land_month(y, cell, elev_m, |m, month, sampled_precip_mm, soil| {
+            row.keep_month(m, x, month.temp_c, sampled_precip_mm);
+            stats.push_month(m, month.temp_c, sampled_precip_mm);
+            sum_runoff_mm += soil.runoff_mm;
+            sum_precip_mm += month.precip_mm;
+            sum_pet_mm += month.pet_mm;
+            sum_storage_mm += soil.storage_mm;
+        });
 
         let koppen = classify_koppen_from_stats(&stats);
         row.koppen[x] = koppen.id();
@@ -560,7 +577,7 @@ mod tests {
     use crate::climate::{NoopObserver, SimConfig};
     use crate::climate_25d::simulate_climate;
     use crate::terrain::{SyntheticWorldKind, generate_synthetic_world};
-    use crate::water_balance::extraterrestrial_radiation_mj_m2_day;
+    use crate::water_balance::{extraterrestrial_radiation_mj_m2_day, step_soil_bucket};
     use crate::{classify_biome, classify_koppen};
 
     /// Rebuilds every cell's products from whole-month rasters, without the

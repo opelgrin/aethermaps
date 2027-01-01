@@ -12,6 +12,7 @@ use crate::error::EngineError;
 use crate::palette::REALM_COLORS;
 
 use super::colors::{self, Contact};
+use super::growth::sovereigns;
 use super::names::{Named, Namer};
 use super::{City, Province, Realm, SavedRealms, SiteKind};
 
@@ -512,12 +513,7 @@ impl SavedRealms {
         let index_of: HashMap<u32, usize> =
             self.realms.iter().map(|r| r.id).zip(0_usize..).collect();
         let overlord = |r: usize| index_of.get(&self.realms[r].overlord?).copied();
-        let sovereigns: Vec<usize> = (0..self.realms.len())
-            .map(|r| {
-                let chain = std::iter::successors(Some(r), |&r| overlord(r));
-                chain.take(self.realms.len()).last().unwrap_or(r)
-            })
-            .collect();
+        let sovereigns = sovereigns(self.realms.len(), overlord);
         let chosen: HashMap<u32, u8> = self
             .edits
             .realms

@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::grid::to_f32;
 use crate::math::cell_u32;
-use crate::noise::SphericalNoise;
 
+use super::grid::{lat_lon_deg_at, mix, unit_at};
 use super::ground::Ground;
 use super::routes::Link;
+use super::travel::NAVIGABLE_M3PS;
 use super::{Route, RouteLevel, RouteWay, WaterSpan, WaterSpanKind};
 
 /// An undirected cell edge key `(min, max)`.
@@ -339,16 +340,14 @@ pub(super) fn smooth_line_sphere(
     start_lat_lon: (f64, f64),
     end_lat_lon: (f64, f64),
 ) -> Vec<[f32; 2]> {
-    let unit =
-        |(lat, lon): (f64, f64)| SphericalNoise::unit_sphere(lat.to_radians(), lon.to_radians());
     let mut points: Vec<([f64; 3], bool)> = cells
         .iter()
         .enumerate()
         .map(|(i, &cell)| {
             let p = if i == 0 {
-                unit(start_lat_lon)
+                unit_at(start_lat_lon)
             } else if i + 1 == cells.len() {
-                unit(end_lat_lon)
+                unit_at(end_lat_lon)
             } else {
                 ground.grid.unit(cell)
             };
@@ -367,16 +366,13 @@ pub(super) fn smooth_line_sphere(
     }
     points
         .into_iter()
-        .map(|([x, y, z], _)| {
-            let lat = z.clamp(-1.0, 1.0).asin().to_degrees();
-            let lon = y.atan2(x).to_degrees();
-            [to_f32(lat), to_f32(lon)]
+        .map(|(p, _)| {
+            let (lat_deg, lon_deg) = lat_lon_deg_at(p);
+            [to_f32(lat_deg), to_f32(lon_deg)]
         })
         .collect()
 }
 
-/// One pass of endpoint-preserving Chaikin smoothing checking both corner points and midpoints
-/// so sea legs never clip capes and road legs never dip into bays.
 fn push_unique_point(out: &mut Vec<([f64; 3], bool)>, point: [f64; 3], water: bool) {
     let same = out.last().is_some_and(|&(last, _)| {
         [0, 1, 2]
@@ -388,6 +384,8 @@ fn push_unique_point(out: &mut Vec<([f64; 3], bool)>, point: [f64; 3], water: bo
     }
 }
 
+/// One pass of endpoint-preserving Chaikin smoothing checking both corner points and midpoints
+/// so sea legs never clip capes and road legs never dip into bays.
 fn chaikin_sphere(
     ground: &Ground,
     points: &[([f64; 3], bool)],
@@ -403,14 +401,13 @@ fn chaikin_sphere(
             out.push((b, wb));
             continue;
         }
-        let q0 = mix_unit(a, b, corner);
-        let q1 = mix_unit(a, b, 1.0 - corner);
-        let mid = mix_unit(a, b, 0.5);
-        let navigable = super::TravelConfig::default().navigable_m3ps;
+        let q0 = mix(a, b, corner);
+        let q1 = mix(a, b, 1.0 - corner);
+        let mid = mix(a, b, 0.5);
         let ok = |p: [f64; 3], w: bool| {
             let cell = ground.grid.cell_containing(p);
             if is_pure_river {
-                ground.water[cell] || ground.discharge_m3ps[cell] >= navigable
+                ground.water[cell] || ground.discharge_m3ps[cell] >= NAVIGABLE_M3PS
             } else {
                 ground.water[cell] == w
             }
@@ -423,10 +420,4 @@ fn chaikin_sphere(
         push_unique_point(&mut out, last, lw);
     }
     out
-}
-
-fn mix_unit(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
-    let p = [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
-    let norm = p[0].hypot(p[1]).hypot(p[2]).max(f64::MIN_POSITIVE);
-    p.map(|v| v / norm)
 }

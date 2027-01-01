@@ -7,7 +7,7 @@ use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, Grid, to_f32};
 use crate::math::cell_u32;
 
-use super::grid::TravelGrid;
+use super::grid::{StepKind, TravelGrid, lat_lon_deg_at};
 use super::rivers::Rivers;
 
 /// Marks a cell without a river that leaves it.
@@ -94,6 +94,15 @@ pub(super) struct Ground {
 }
 
 impl Ground {
+    /// Whether the sea or a lake lies right beside `cell`.
+    pub(super) fn touches_water(&self, cell: usize) -> bool {
+        let mut touches = false;
+        self.grid.for_each_step(cell, |step| {
+            touches |= step.kind == StepKind::Side && self.water[step.to as usize];
+        });
+        touches
+    }
+
     pub(super) fn new(rasters: &GroundRasters<'_>) -> Result<Self, EngineError> {
         let grid = TravelGrid::globe(rasters.elevation_m);
         let geom = &grid.geom;
@@ -269,9 +278,9 @@ fn surroundings(
     for e in terrain.as_mut_slice() {
         *e = e.max(0.0);
     }
-    let sample = |[x, y, z]: [f64; 3]| {
-        let lat_deg = z.clamp(-1.0, 1.0).asin().to_degrees();
-        terrain.sample_bilinear(lat_deg, y.atan2(x).to_degrees())
+    let sample = |p: [f64; 3]| {
+        let (lat_deg, lon_deg) = lat_lon_deg_at(p);
+        terrain.sample_bilinear(lat_deg, lon_deg)
     };
     Ok((0..grid.len())
         .into_par_iter()
@@ -284,21 +293,27 @@ fn surroundings(
             let places = places_around(up, RELIEF_REACH_M / EARTH_RADIUS_M);
             let rise_m = places.map(|p| sample(p) - here_m);
             let on_land = places.iter().filter(|&&p| !water[grid.cell_containing(p)]);
-            let pass_m = (0..4)
-                .map(|k| {
-                    let ridge = rise_m[k].min(rise_m[k + 4]);
-                    let valley = rise_m[(k + 2) % 8].max(rise_m[(k + 6) % 8]);
-                    ridge.min(-valley)
-                })
-                .fold(0.0, f32::max);
-            let setting = Setting {
-                pass_m,
-                land_share: on_land.count() as f32 / 8.0,
-            };
-            let squares: f32 = rise_m.iter().map(|r| r * r).sum();
-            ((squares / 8.0).sqrt(), setting)
+            lie_of_land(rise_m, on_land.count())
         })
         .unzip())
+}
+
+/// Root mean square height difference (`m`), and the setting, of a place from how much higher
+/// (`m`) the eight places around it are and how many of them are on land.
+fn lie_of_land(rise_m: [f32; 8], on_land: usize) -> (f32, Setting) {
+    let pass_m = (0..4)
+        .map(|k| {
+            let ridge = rise_m[k].min(rise_m[k + 4]);
+            let valley = rise_m[(k + 2) % 8].max(rise_m[(k + 6) % 8]);
+            ridge.min(-valley)
+        })
+        .fold(0.0, f32::max);
+    let setting = Setting {
+        pass_m,
+        land_share: on_land as f32 / 8.0,
+    };
+    let squares: f32 = rise_m.iter().map(|r| r * r).sum();
+    ((squares / 8.0).sqrt(), setting)
 }
 
 /// Eight places in even directions around `up`, at a distance of `reach_rad`.
@@ -389,35 +404,13 @@ fn planar_surroundings(
             let (cx, cy) = ((c % w) as f64, (c / w) as f64);
             let here_m = elevation_m[c].max(0.0);
             let mut rise_m = [0.0_f32; 8];
-            let mut on_land = 0_u32;
+            let mut on_land = 0;
             for (k, &(dx, dy)) in dirs.iter().enumerate() {
                 let (px, py) = (cx + dx, cy + dy);
                 rise_m[k] = sample_elev(px, py) - here_m;
-                on_land += u32::from(!sample_water(px, py));
+                on_land += usize::from(!sample_water(px, py));
             }
-            let pass_m = (0..4)
-                .map(|k| {
-                    let ridge = rise_m[k].min(rise_m[k + 4]);
-                    let valley = rise_m[(k + 2) % 8].max(rise_m[(k + 6) % 8]);
-                    ridge.min(-valley)
-                })
-                .fold(0.0, f32::max);
-            let setting = Setting {
-                pass_m,
-                land_share: on_land as f32 / 8.0,
-            };
-            let squares: f32 = rise_m.iter().map(|r| r * r).sum();
-            ((squares / 8.0).sqrt(), setting)
+            lie_of_land(rise_m, on_land)
         })
         .unzip()
-}
-
-/// Share of the year with ice on the sea, from monthly fractions on the simulation grid.
-pub(super) fn yearly_ice_share(monthly: &[Grid<f32>]) -> Result<Grid<f32>, EngineError> {
-    let first = &monthly[0];
-    let inverse = 1.0 / monthly.len() as f64;
-    Grid::from_fn(first.width(), first.height(), |x, y| {
-        let sum: f64 = monthly.iter().map(|m| f64::from(*m.get(x, y))).sum();
-        to_f32(sum * inverse)
-    })
 }

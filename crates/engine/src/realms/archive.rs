@@ -340,7 +340,7 @@ fn validate_saved_entities(
     provinces: &[Province],
     realms: &[Realm],
     edits: &RealmEdits,
-    mut next_ids: RealmIdCounters,
+    next_ids: RealmIdCounters,
 ) -> Result<RealmIdCounters, EngineError> {
     let mut city_ids = HashSet::with_capacity(cities.len());
     for city in cities {
@@ -354,7 +354,6 @@ fn validate_saved_entities(
                 detail: format!("duplicate city id {} in realms/index.json", city.id),
             });
         }
-        next_ids.city = next_ids.city.max(city.id.saturating_add(1));
     }
     let mut prov_ids = HashSet::with_capacity(provinces.len());
     for prov in provinces {
@@ -368,7 +367,6 @@ fn validate_saved_entities(
                 detail: format!("duplicate province id {} in realms/index.json", prov.id),
             });
         }
-        next_ids.province = next_ids.province.max(prov.id.saturating_add(1));
     }
     let mut realm_ids = HashSet::with_capacity(realms.len());
     for realm in realms {
@@ -377,18 +375,13 @@ fn validate_saved_entities(
                 detail: format!("duplicate realm id {} in realms/index.json", realm.id),
             });
         }
-        next_ids.realm = next_ids.realm.max(realm.id.saturating_add(1));
     }
-    for city in &edits.cities {
-        next_ids.city = next_ids.city.max(city.id.saturating_add(1));
-    }
-    for prov in &edits.provinces {
-        next_ids.province = next_ids.province.max(prov.id.saturating_add(1));
-    }
-    for realm in &edits.realms {
-        next_ids.realm = next_ids.realm.max(realm.id.saturating_add(1));
-    }
-    Ok(next_ids)
+    let next_ids = next_ids.past(
+        cities.iter().map(|c| c.id),
+        provinces.iter().map(|p| p.id),
+        realms.iter().map(|r| r.id),
+    );
+    Ok(edits.first_free_ids(next_ids))
 }
 
 #[cfg(test)]

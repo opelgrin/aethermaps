@@ -6,10 +6,11 @@ use super::*;
 use crate::classification::KoppenClass;
 use crate::grid::wrap_lon_deg;
 use crate::hydrology::{HydrologyMaps, HydrologyStats};
+use crate::realms::RealmEdits;
 use crate::realms::grid::{great_circle_km, unit_at};
 use crate::realms::settlements::cell_at;
 use crate::realms::tests::{H, Plain, W, continent, divide, even, generate_with_seed};
-use crate::realms::{NOBODY, RealmEdits};
+use crate::realms::travel::NOBODY;
 
 /// Height of a raster cell (`km`).
 const CELL_KM: f64 = 20_015.0 / H as f64;

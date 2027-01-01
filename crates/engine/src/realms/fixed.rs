@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{City, Province, ProvinceFinder, Realm, SavedRealms};
+use super::grid::TravelGrid;
+use super::{City, Province, ProvinceFinder, Realm, RealmIdCounters, SavedRealms};
 
 /// What the user fixed. Every run respects it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -26,6 +28,17 @@ pub struct RealmEdits {
     /// Realms that stay as they are, with all their cities and provinces.
     #[serde(default)]
     pub locked: BTreeSet<u32>,
+}
+
+impl RealmEdits {
+    /// The first IDs from `floor` on that come after those of everything fixed.
+    pub(super) fn first_free_ids(&self, floor: RealmIdCounters) -> RealmIdCounters {
+        floor.past(
+            self.cities.iter().map(|c| c.id),
+            self.provinces.iter().map(|p| p.id),
+            self.realms.iter().map(|r| r.id),
+        )
+    }
 }
 
 /// A city that stays where it is.
@@ -87,10 +100,19 @@ pub(crate) struct ClosedLand {
 }
 
 impl ClosedLand {
-    pub(super) fn holds(&self, (lat_deg, lon_deg): (f64, f64)) -> bool {
-        self.finder
-            .at(lat_deg, lon_deg)
-            .is_some_and(|id| self.provinces.contains(&id))
+    /// Whether each cell of a grid of the globe lies in this land.
+    pub(super) fn cells(&self, grid: &TravelGrid) -> Vec<bool> {
+        (0..grid.geom.h)
+            .into_par_iter()
+            .flat_map_iter(|y| {
+                let (start, count) = grid.geom.row_span(y);
+                let along = self.finder.row(grid.lat_lon_deg(start).0);
+                (start..start + count).map(move |cell| {
+                    let province = along.at(grid.lat_lon_deg(cell).1);
+                    province.is_some_and(|id| self.provinces.contains(&id))
+                })
+            })
+            .collect()
     }
 }
 

@@ -8,7 +8,7 @@ use crate::grid::{EARTH_RADIUS_KM, to_f32};
 use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 
-use super::grid::{StepKind, TravelGrid, floor_index};
+use super::grid::{StepKind, TravelGrid, floor_index, unit_at};
 use super::travel::{Direction, Search, Travel};
 use super::{Progress, RealmSettings, SiteKind};
 
@@ -33,6 +33,9 @@ const SHELTERED_LAND: f32 = 0.6;
 
 /// Finished share of the work once every site has been assessed.
 const ASSESSED: f64 = 0.15;
+/// Parts that the candidates are split into for each thread. Some parts have much more land around
+/// them than others.
+const CHUNKS_PER_THREAD: usize = 4;
 /// Smallest step of the progress that is worth telling.
 const PROGRESS_STEP: f64 = 0.01;
 
@@ -109,6 +112,8 @@ pub(super) struct Site {
 
 struct Candidate {
     cell: usize,
+    /// Center of the cell on the unit sphere.
+    unit: [f64; 3],
     kind: SiteKind,
     /// Worth of the location beyond the people around it.
     bonus: f64,
@@ -149,7 +154,7 @@ pub(super) fn place_at_with(
     let mut sites = Vec::with_capacity(cells.len());
     for &cell in cells {
         let people = people_near(travel, cell, remaining, market_days, &mut search);
-        take_people(travel, cell, remaining, market_days, &mut search);
+        take_reached(&search, remaining, market_days);
         sites.push(Site {
             cell,
             kind: scorer(travel, cell).0,
@@ -213,7 +218,7 @@ pub(super) fn place_with_config(
     for (i, &near) in initial_people.iter().enumerate() {
         // Rural `remaining` only ever decreases, so a candidate below `fewest_people` during the
         // initial assessment can never become viable later.
-        if !candidates[i].blocked && near >= cfg.fewest_people {
+        if near >= cfg.fewest_people {
             let score = near * candidates[i].bonus;
             best_score = best_score.max(score);
             queue.push(to_f32(-score), cell_u32(i));
@@ -222,17 +227,9 @@ pub(super) fn place_with_config(
     let mut sites = Vec::new();
     let mut settle =
         |site: Site, candidates: &mut [Candidate], remaining: &mut [f64], s: &mut _| {
-            take_people(travel, site.cell, remaining, cfg.market_days, s);
-            block_neighbors_with(
-                travel,
-                site.cell,
-                cfg.spacing_days,
-                cfg.closest_share,
-                cfg.influence_km,
-                &|_, _| true,
-                candidates,
-                s,
-            );
+            // `s` has just counted the people around the site.
+            take_reached(s, remaining, cfg.market_days);
+            block_neighbors(travel, site.cell, cfg, candidates, s);
             sites.push(site);
         };
     for &cell in fixed {
@@ -329,7 +326,7 @@ fn market_share(days: f32, market_days: f32) -> f64 {
     f64::from(1.0 - days / market_days.max(f32::MIN_POSITIVE)).max(0.0)
 }
 
-/// People who would bring food to `cell`.
+/// People who would bring food to `cell`. [`take_reached`] hands them out afterwards.
 pub(super) fn people_near(
     travel: &Travel<'_>,
     cell: usize,
@@ -345,7 +342,7 @@ pub(super) fn people_near(
         .sum()
 }
 
-pub(super) fn take_people(
+fn take_people(
     travel: &Travel<'_>,
     cell: usize,
     remaining: &mut [f64],
@@ -353,6 +350,11 @@ pub(super) fn take_people(
     search: &mut Search,
 ) {
     search.run(travel, [cell], Direction::Inbound, market_days, |_| true);
+    take_reached(search, remaining, market_days);
+}
+
+/// Hands out the people whom the last [`people_near`] counted with `search`.
+pub(super) fn take_reached(search: &Search, remaining: &mut [f64], market_days: f32) {
     for &n in search.reached() {
         let n = n as usize;
         if n < remaining.len() {
@@ -372,25 +374,51 @@ fn mark_blocked(
     blocked: &mut [bool],
     search: &mut Search,
 ) {
-    let ground = travel.ground;
-    let grid = &ground.grid;
-    let spacing_days = spacing_days.max(0.0);
-    let max_km = f64::from(spacing_days * travel.land_km_per_day());
-    let min_km = closest_share * max_km;
-    search.run_terrain(travel, [cell], Direction::RoundTrip, spacing_days, |n| {
-        let at = travel.cell_of(n);
-        !ground.water[at] && grid.distance_km(cell, at) <= max_km
-    });
+    let spacing = Spacing::around(travel, cell, spacing_days, closest_share, search);
     for &node in search.reached() {
         let n = travel.cell_of(node as usize);
         if n >= blocked.len() || blocked[n] {
             continue;
         }
-        let km = grid.distance_km(cell, n);
-        let reachable = search.days(n) < spacing_days;
-        if (km < min_km || (km < max_km && reachable)) && can_block(cell, n) {
-            blocked[n] = true;
+        let km = travel.ground.grid.distance_km(cell, n);
+        blocked[n] = spacing.rules_out(km, search.days(n)) && can_block(cell, n);
+    }
+}
+
+/// How much room a settlement needs.
+struct Spacing {
+    days: f32,
+    /// Smallest distance to others (`km`), and the one from which they never are in the way.
+    min_km: f64,
+    max_km: f64,
+}
+
+impl Spacing {
+    /// Runs `search` over the land around `cell` that is close enough to matter.
+    fn around(
+        travel: &Travel<'_>,
+        cell: usize,
+        spacing_days: f32,
+        closest_share: f64,
+        search: &mut Search,
+    ) -> Self {
+        let ground = travel.ground;
+        let days = spacing_days.max(0.0);
+        let max_km = f64::from(days * travel.land_km_per_day());
+        search.run_terrain(travel, [cell], Direction::RoundTrip, days, |n| {
+            let at = travel.cell_of(n);
+            !ground.water[at] && ground.grid.distance_km(cell, at) <= max_km
+        });
+        Self {
+            days,
+            min_km: closest_share * max_km,
+            max_km,
         }
+    }
+
+    /// Whether a place at a distance of `km`, `days` away, is too close.
+    fn rules_out(&self, km: f64, days: f32) -> bool {
+        km < self.min_km || (km < self.max_km && days < self.days)
     }
 }
 
@@ -400,36 +428,24 @@ fn mark_blocked(
 /// so fast riverboats do not over-block while rugged terrain and mountain passes naturally allow
 /// closer valley settlements. Sea and lake cells are not traversed, so islands across a strait can
 /// each host a settlement down to the physical floor.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper shared by pre-seeded anchors and placed settlements"
-)]
-fn block_neighbors_with(
+fn block_neighbors(
     travel: &Travel<'_>,
     cell: usize,
-    spacing_days: f32,
-    closest_share: f64,
-    influence_km: f64,
-    can_block: &(dyn Fn(usize, usize) -> bool + Sync),
+    cfg: PlacementConfig,
     candidates: &mut [Candidate],
     search: &mut Search,
 ) {
-    let ground = travel.ground;
-    let grid = &ground.grid;
-    let spacing_days = spacing_days.max(0.0);
-    let max_km = f64::from(spacing_days * travel.land_km_per_day());
-    let min_km = closest_share * max_km;
-    search.run_terrain(travel, [cell], Direction::RoundTrip, spacing_days, |n| {
-        let at = travel.cell_of(n);
-        !ground.water[at] && grid.distance_km(cell, at) <= max_km
-    });
+    let spacing = Spacing::around(travel, cell, cfg.spacing_days, cfg.closest_share, search);
+    let grid = &travel.ground.grid;
+    let here = (cell, grid.unit(cell));
+    let reach_km = cfg.influence_km.max(spacing.max_km);
     for candidate in candidates.iter_mut().filter(|c| !c.blocked) {
-        let km = grid.distance_km(cell, candidate.cell);
-        candidate.stale |= km < influence_km;
-        let reachable = search.days(candidate.cell) < spacing_days;
-        if (km < min_km || (km < max_km && reachable)) && can_block(cell, candidate.cell) {
-            candidate.blocked = true;
-        }
+        let there = (candidate.cell, candidate.unit);
+        let Some(km) = grid.distance_within_km(here, there, reach_km) else {
+            continue;
+        };
+        candidate.stale |= km < cfg.influence_km;
+        candidate.blocked = spacing.rules_out(km, search.days(candidate.cell));
     }
 }
 
@@ -440,24 +456,17 @@ fn assess_all(
     market_days: f32,
     candidates: &[Candidate],
 ) -> Vec<f64> {
-    // A search has large buffers, so there is one for each thread and not one for each task.
-    let chunk = candidates
-        .len()
-        .div_ceil(rayon::current_num_threads())
-        .max(1);
+    // A search has large buffers, so there are only a few for each thread and not one for each
+    // candidate.
+    let chunks = CHUNKS_PER_THREAD * rayon::current_num_threads();
+    let chunk = candidates.len().div_ceil(chunks).max(1);
     candidates
         .par_chunks(chunk)
         .flat_map_iter(|chunk| {
             let mut search = Search::new(travel);
             chunk
                 .iter()
-                .map(|c| {
-                    if c.blocked {
-                        0.0
-                    } else {
-                        people_near(travel, c.cell, people, market_days, &mut search)
-                    }
-                })
+                .map(|c| people_near(travel, c.cell, people, market_days, &mut search))
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -491,6 +500,7 @@ fn find_candidates(
             let density = people[cell] / grid.area_km2(cell);
             let candidate = Candidate {
                 cell,
+                unit,
                 kind,
                 bonus,
                 stale: false,
@@ -649,8 +659,5 @@ const fn whole(x: f64) -> usize {
 
 /// Cell of the grid that contains a place.
 pub(super) fn cell_at(grid: &TravelGrid, lat_deg: f64, lon_deg: f64) -> usize {
-    grid.cell_containing(SphericalNoise::unit_sphere(
-        lat_deg.to_radians(),
-        lon_deg.to_radians(),
-    ))
+    grid.cell_containing(unit_at((lat_deg, lon_deg)))
 }

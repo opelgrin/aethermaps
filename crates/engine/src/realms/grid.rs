@@ -224,17 +224,9 @@ impl TravelGrid {
                 let (sin_lon, cos_lon) = self.lon_deg(cell).to_radians().sin_cos();
                 [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
             }
-            GridKind::Planar {
-                projection,
-                cell_m,
-                west_m,
-                north_m,
-                ..
-            } => {
-                let (x, y) = (cell % self.geom.w, cell / self.geom.w);
-                let east_m = west_m + (x as f64 + 0.5) * cell_m;
-                let north = north_m - (y as f64 + 0.5) * cell_m;
-                projection.to_globe(east_m, north)
+            GridKind::Planar { projection, .. } => {
+                let (east_m, north_m) = self.cell_center_m(cell).unwrap_or_default();
+                projection.to_globe(east_m, north_m)
             }
         }
     }
@@ -269,6 +261,28 @@ impl TravelGrid {
         }
     }
 
+    /// Distance between two cells with these centers on the unit sphere (`km`), or `None` if it is
+    /// certainly more than `max_km`. This is much cheaper than [`Self::distance_km`] for cells far
+    /// apart on a globe.
+    #[inline]
+    pub(super) fn distance_within_km(
+        &self,
+        (a, unit_a): (usize, [f64; 3]),
+        (b, unit_b): (usize, [f64; 3]),
+        max_km: f64,
+    ) -> Option<f64> {
+        match self.kind {
+            GridKind::Globe { .. } => {
+                // The straight line through the globe is shorter than the way around it.
+                let squares = [0, 1, 2].map(|i| (unit_a[i] - unit_b[i]).powi(2));
+                let most = max_km / EARTH_RADIUS_KM;
+                (squares.iter().sum::<f64>() <= most * most)
+                    .then(|| great_circle_km(unit_a, unit_b))
+            }
+            GridKind::Planar { .. } => Some(self.distance_km(a, b)),
+        }
+    }
+
     /// Cell that contains a point of the unit sphere (clamped to bounds on a planar map).
     pub(super) fn cell_containing(&self, p: [f64; 3]) -> usize {
         match self.kind {
@@ -279,17 +293,9 @@ impl TravelGrid {
                 let east = p[1].atan2(p[0]) / std::f64::consts::TAU + 0.5;
                 start + floor_index(east * count as f64, count)
             }
-            GridKind::Planar {
-                projection,
-                cell_m,
-                west_m,
-                north_m,
-                ..
-            } => {
-                let (east_m, north) = projection.to_map(p);
-                let x = floor_index((east_m - west_m) / cell_m, self.geom.w);
-                let y = floor_index((north_m - north) / cell_m, self.geom.h);
-                y * self.geom.w + x
+            GridKind::Planar { projection, .. } => {
+                let (east_m, north_m) = projection.to_map(p);
+                self.cell_near_map(east_m, north_m).unwrap_or_default()
             }
         }
     }
@@ -317,24 +323,7 @@ impl TravelGrid {
                     cell_u32((start.cast_signed() + dy * count + x).cast_unsigned())
                 };
                 for (i, (&(dx, dy), &km)) in OFFSETS.iter().zip(lengths).enumerate() {
-                    let (kind, via) = match i {
-                        0..4 => (StepKind::Side, [cell_u32(cell); 2]),
-                        4..8 => (StepKind::Corner, [at(dx, 0), at(0, dy)]),
-                        _ if dx.abs() == 2 => {
-                            let half = dx / 2;
-                            (StepKind::Long, [at(half, 0), at(half, dy)])
-                        }
-                        _ => {
-                            let half = dy / 2;
-                            (StepKind::Long, [at(0, half), at(dx, half)])
-                        }
-                    };
-                    visit(Step {
-                        to: at(dx, dy),
-                        via,
-                        km,
-                        kind,
-                    });
+                    visit(regular_step(cell, i, (dx, dy), km, at));
                 }
             }
             GridKind::Planar { lengths_km, .. } => {
@@ -350,24 +339,7 @@ impl TravelGrid {
                     if nx < 0 || ny < 0 || nx >= w || ny >= h {
                         continue;
                     }
-                    let (kind, via) = match i {
-                        0..4 => (StepKind::Side, [cell_u32(cell); 2]),
-                        4..8 => (StepKind::Corner, [at(dx, 0), at(0, dy)]),
-                        _ if dx.abs() == 2 => {
-                            let half = dx / 2;
-                            (StepKind::Long, [at(half, 0), at(half, dy)])
-                        }
-                        _ => {
-                            let half = dy / 2;
-                            (StepKind::Long, [at(0, half), at(dx, half)])
-                        }
-                    };
-                    visit(Step {
-                        to: at(dx, dy),
-                        via,
-                        km,
-                        kind,
-                    });
+                    visit(regular_step(cell, i, (dx, dy), km, at));
                 }
             }
         }
@@ -529,6 +501,35 @@ impl TravelGrid {
     }
 }
 
+/// The step from `cell` at index `i` of [`OFFSETS`], where `at(dx, dy)` finds the cells around it.
+#[inline]
+fn regular_step(
+    cell: usize,
+    i: usize,
+    (dx, dy): (isize, isize),
+    km: f32,
+    at: impl Fn(isize, isize) -> u32,
+) -> Step {
+    let (kind, via) = match i {
+        0..4 => (StepKind::Side, [cell_u32(cell); 2]),
+        4..8 => (StepKind::Corner, [at(dx, 0), at(0, dy)]),
+        _ if dx.abs() == 2 => {
+            let half = dx / 2;
+            (StepKind::Long, [at(half, 0), at(half, dy)])
+        }
+        _ => {
+            let half = dy / 2;
+            (StepKind::Long, [at(0, half), at(dx, half)])
+        }
+    };
+    Step {
+        to: at(dx, dy),
+        via,
+        km,
+        kind,
+    }
+}
+
 /// Point of the unit sphere at a latitude and longitude (`deg`).
 pub(super) fn unit_at((lat_deg, lon_deg): (f64, f64)) -> [f64; 3] {
     let (sin_lat, cos_lat) = lat_deg.to_radians().sin_cos();
@@ -550,9 +551,9 @@ pub(super) fn great_circle_km(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// Point a share `t` of the way from `a` to `b`, which are close to each other.
-fn mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+pub(super) fn mix(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     let p = [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
-    let norm = p[0].hypot(p[1]).hypot(p[2]);
+    let norm = p[0].hypot(p[1]).hypot(p[2]).max(f64::MIN_POSITIVE);
     p.map(|v| v / norm)
 }
 

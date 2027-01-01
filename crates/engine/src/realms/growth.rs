@@ -1,7 +1,7 @@
 //! Grows realms from their capitals, one whole province at a time, then lets dominant empires draw
 //! exposed small neighbours into vassalage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::d8::FloodQueue;
 use crate::grid::to_f32;
@@ -10,8 +10,11 @@ use crate::noise::SphericalNoise;
 
 use super::RealmSettings;
 use super::grid::great_circle_km;
+use super::neighbors::{Borders, Link, Neighbor, join_neighbors};
 use super::travel::NOBODY;
 
+/// Speed (`km/day`) across borders that no route crosses.
+const WILD_KM_PER_DAY: f64 = 15.0;
 /// Provinces for each realm when their number is not set.
 const PROVINCES_PER_REALM: usize = 8;
 /// Most realms without a wish of the user.
@@ -44,6 +47,8 @@ const VASSAL_BORDER_SHARE: f64 = 0.25;
 /// Longest capital-to-capital travel (`days`) for an empire to hold a land or maritime vassal.
 const MAX_VASSAL_CAPITAL_DAYS: f64 = 35.0;
 const MAX_MARITIME_VASSAL_DAYS: f64 = 25.0;
+/// Maximum provinces for a realm to become a vassal across the sea.
+const MAX_MARITIME_VASSAL_PROVINCES: usize = 2;
 
 /// What realms need to know about a province.
 #[derive(Debug, Clone)]
@@ -54,15 +59,6 @@ pub(super) struct Territory {
     pub(super) area_km2: f64,
     /// Whether this province borders unprovinced wilderness land.
     pub(super) frontier: bool,
-}
-
-/// Trade and travel link between two distinct provinces.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ProvinceLink {
-    pub(super) provinces: [usize; 2],
-    pub(super) days: f64,
-    pub(super) traffic: f64,
-    pub(super) is_sea: bool,
 }
 
 /// Fixed overlord rule for a fixed realm, by realm index.
@@ -89,9 +85,6 @@ pub(super) struct Decisions {
     pub(super) keep_only_capitals: bool,
 }
 
-/// Neighbouring territories with the length of their common border (`km`).
-pub(super) type Borders = BTreeMap<(u32, u32), f64>;
-
 pub(super) struct Realms {
     /// Province index of the capital of each realm.
     pub(super) capitals: Vec<usize>,
@@ -101,22 +94,15 @@ pub(super) struct Realms {
     pub(super) overlord_of: Vec<Option<usize>>,
 }
 
-struct Neighbor {
-    province: usize,
-    border_km: f64,
-    days: f64,
-    /// Trade between the two provinces, from 0 to 1.
-    trade: f64,
-}
-
 pub(super) fn grow(
     territories: &[Territory],
     borders: &Borders,
-    links: &[ProvinceLink],
+    links: &[Link],
     settings: &RealmSettings,
     decisions: &Decisions,
 ) -> Realms {
-    let neighbors = find_neighbors(territories, borders, links);
+    let units: Vec<[f64; 3]> = territories.iter().map(|t| t.unit).collect();
+    let neighbors = join_neighbors(&units, borders, links, WILD_KM_PER_DAY, f64::INFINITY);
     let capitals = choose_capitals(territories, settings, decisions);
     let mut realms = Realms {
         realm_of: vec![NOBODY; territories.len()],
@@ -140,9 +126,17 @@ pub(super) fn grow(
         .map(|(t, _)| t.area_km2)
         .sum();
     let reach = reach_of_capitals(territories, &realms.capitals, decisions);
-    while let Some(claim) =
-        easiest_claim(territories, &neighbors, &realms, &days, &reach, decisions)
-    {
+    let open: Vec<usize> = (0..territories.len())
+        .filter(|province| !decisions.provinces.contains_key(province))
+        .collect();
+    while let Some(claim) = easiest_claim(
+        open.iter().copied(),
+        territories,
+        &neighbors,
+        &realms,
+        &days,
+        &reach,
+    ) {
         claimed_km2 += territories[claim.province].area_km2;
         if claimed_km2 > limit_km2 {
             break;
@@ -190,8 +184,8 @@ fn close_interior_holes(
             touches_frontier |= territories[p].frontier;
             has_fixed |= decisions.provinces.contains_key(&p);
             for n in neighbors[p].iter().filter(|n| n.border_km > 0.0) {
-                if realms.realm_of[n.province] == NOBODY {
-                    stack.push(n.province);
+                if realms.realm_of[n.index] == NOBODY {
+                    stack.push(n.index);
                 } else {
                     touches_realm = true;
                 }
@@ -200,9 +194,14 @@ fn close_interior_holes(
         if pocket.len() > MAX_HOLE_PROVINCES || touches_frontier || has_fixed || !touches_realm {
             continue;
         }
-        while let Some(claim) =
-            easiest_claim_in(&pocket, territories, neighbors, realms, days, reach)
-        {
+        while let Some(claim) = easiest_claim(
+            pocket.iter().copied(),
+            territories,
+            neighbors,
+            realms,
+            days,
+            reach,
+        ) {
             days[claim.province] = claim.days;
             realms.realm_of[claim.province] = cell_u32(claim.realm);
         }
@@ -239,31 +238,7 @@ fn assign_overlords(
         has_vassals[*overlord] = true;
     }
 
-    // Realm-to-realm land border lengths (`km`) and sea connectivity.
-    let mut shared_km: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    let mut sea_linked: BTreeMap<(usize, usize), bool> = BTreeMap::new();
-    let mut total_border_km = vec![0.0_f64; count];
-    for (p, near) in neighbors.iter().enumerate() {
-        let ra = realms.realm_of[p];
-        if ra == NOBODY {
-            continue;
-        }
-        let ra = ra as usize;
-        for n in near {
-            let rb = realms.realm_of[n.province];
-            if rb == NOBODY || rb as usize == ra {
-                continue;
-            }
-            let rb = rb as usize;
-            if n.border_km > 0.0 {
-                *shared_km.entry((ra, rb)).or_default() += n.border_km;
-                total_border_km[ra] += n.border_km;
-            } else {
-                sea_linked.insert((ra, rb), true);
-            }
-        }
-    }
-
+    let contacts = Contacts::new(neighbors, &realms.realm_of, count);
     let cap_days: Vec<Vec<f64>> = realms
         .capitals
         .iter()
@@ -286,23 +261,14 @@ fn assign_overlords(
         }
         let mut best: Option<(f64, usize)> = None;
         for o in 0..count {
+            let days = cap_days[o][realms.capitals[v]];
             if o == v
                 || realms.overlord_of[o].is_some()
                 || prov_count[o] < MIN_EMPIRE_PROVINCES
                 || pop[o] < VASSAL_POWER_RATIO * pop[v]
+                || days > MAX_VASSAL_CAPITAL_DAYS
+                || !contacts.is_exposed(v, o, days, prov_count[v])
             {
-                continue;
-            }
-            let days = cap_days[o][realms.capitals[v]];
-            if days > MAX_VASSAL_CAPITAL_DAYS {
-                continue;
-            }
-            let border = shared_km.get(&(v, o)).copied().unwrap_or(0.0);
-            let sea = sea_linked.contains_key(&(v, o));
-            let exposed_land =
-                total_border_km[v] > 0.0 && border >= VASSAL_BORDER_SHARE * total_border_km[v];
-            let exposed_sea = sea && prov_count[v] <= 2 && days <= MAX_MARITIME_VASSAL_DAYS;
-            if !exposed_land && !exposed_sea {
                 continue;
             }
             let pull = pop[o] / (1.0 + days);
@@ -315,6 +281,67 @@ fn assign_overlords(
             has_vassals[overlord] = true;
         }
     }
+}
+
+/// Where realms meet.
+struct Contacts {
+    /// Common land border (`km`) of each pair of realms, in both orders.
+    shared_km: BTreeMap<(usize, usize), f64>,
+    /// Land border (`km`) of each realm with all others.
+    total_km: Vec<f64>,
+    /// Pairs that a sea route joins, in both orders.
+    by_sea: BTreeSet<(usize, usize)>,
+}
+
+impl Contacts {
+    fn new(neighbors: &[Vec<Neighbor>], realm_of: &[u32], realms: usize) -> Self {
+        let mut contacts = Self {
+            shared_km: BTreeMap::new(),
+            total_km: vec![0.0; realms],
+            by_sea: BTreeSet::new(),
+        };
+        for (near, &a) in neighbors.iter().zip(realm_of) {
+            for n in near {
+                let b = realm_of[n.index];
+                if a == NOBODY || b == NOBODY || a == b {
+                    continue;
+                }
+                let (a, b) = (a as usize, b as usize);
+                if n.border_km > 0.0 {
+                    *contacts.shared_km.entry((a, b)).or_default() += n.border_km;
+                    contacts.total_km[a] += n.border_km;
+                } else {
+                    contacts.by_sea.insert((a, b));
+                }
+            }
+        }
+        contacts
+    }
+
+    /// Whether `realm`, with this number of provinces, lies open to an `empire` whose capital is
+    /// `days` from its own.
+    fn is_exposed(&self, realm: usize, empire: usize, days: f64, provinces: usize) -> bool {
+        let pair = (realm, empire);
+        let border_km = self.shared_km.get(&pair).copied().unwrap_or(0.0);
+        let total_km = self.total_km[realm];
+        let by_land = total_km > 0.0 && border_km >= VASSAL_BORDER_SHARE * total_km;
+        let by_sea = self.by_sea.contains(&pair)
+            && provinces <= MAX_MARITIME_VASSAL_PROVINCES
+            && days <= MAX_MARITIME_VASSAL_DAYS;
+        by_land || by_sea
+    }
+}
+
+/// Index of the realm at the top of each realm's chain of overlords, or of itself. Overlords never
+/// form a cycle, but a damaged project must not hang the app.
+pub(super) fn sovereigns(count: usize, overlord_of: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+    let top = |realm: usize| {
+        std::iter::successors(Some(realm), |&r| overlord_of(r))
+            .take(count)
+            .last()
+            .unwrap_or(realm)
+    };
+    (0..count).map(top).collect()
 }
 
 const fn creates_cycle(overlord_of: &[Option<usize>], vassal: usize, mut candidate: usize) -> bool {
@@ -345,17 +372,18 @@ fn province_distances(start: usize, neighbors: &[Vec<Neighbor>], limit_days: f64
         }
         for n in &neighbors[p] {
             let next = d + n.days;
-            if next <= limit_days && next < dist[n.province] {
-                dist[n.province] = next;
-                queue.push(to_f32(next), cell_u32(n.province));
+            if next <= limit_days && next < dist[n.index] {
+                dist[n.index] = next;
+                queue.push(to_f32(next), cell_u32(n.index));
             }
         }
     }
     dist
 }
 
-fn easiest_claim_in(
-    provinces: &[usize],
+/// The cheapest claim of any realm to one of `provinces` that nobody rules.
+fn easiest_claim(
+    provinces: impl IntoIterator<Item = usize>,
     territories: &[Territory],
     neighbors: &[Vec<Neighbor>],
     realms: &Realms,
@@ -363,7 +391,7 @@ fn easiest_claim_in(
     reach: &[Option<f64>],
 ) -> Option<Claim> {
     let mut best: Option<(f64, Claim)> = None;
-    for &province in provinces {
+    for province in provinces {
         if realms.realm_of[province] != NOBODY {
             continue;
         }
@@ -391,35 +419,6 @@ struct Claim {
     realm: usize,
     /// Days from the capital.
     days: f64,
-}
-
-fn easiest_claim(
-    territories: &[Territory],
-    neighbors: &[Vec<Neighbor>],
-    realms: &Realms,
-    days: &[f64],
-    reach: &[Option<f64>],
-    decisions: &Decisions,
-) -> Option<Claim> {
-    let mut best: Option<(f64, Claim)> = None;
-    for (province, near) in neighbors.iter().enumerate() {
-        if realms.realm_of[province] != NOBODY || decisions.provinces.contains_key(&province) {
-            continue;
-        }
-        for (realm, way_days) in offers_for(near, &realms.realm_of, days) {
-            let Some(reach) = reach[realm] else { continue };
-            let cost = (way_days + harshness(&territories[province])) / reach;
-            if best.as_ref().is_none_or(|(least, _)| cost < *least) {
-                let claim = Claim {
-                    province,
-                    realm,
-                    days: way_days,
-                };
-                best = Some((cost, claim));
-            }
-        }
-    }
-    best.map(|(_, claim)| claim)
 }
 
 /// How much farther each realm reaches than one with an average province as its capital, or `None`
@@ -453,62 +452,19 @@ fn harshness(territory: &Territory) -> f64 {
 fn offers_for(neighbors: &[Neighbor], realm_of: &[u32], days: &[f64]) -> BTreeMap<usize, f64> {
     let around_km: f64 = neighbors.iter().map(|n| n.border_km).sum();
     let mut common_km: BTreeMap<usize, f64> = BTreeMap::new();
-    for n in neighbors.iter().filter(|n| realm_of[n.province] != NOBODY) {
-        *common_km.entry(realm_of[n.province] as usize).or_default() += n.border_km;
+    for n in neighbors.iter().filter(|n| realm_of[n.index] != NOBODY) {
+        *common_km.entry(realm_of[n.index] as usize).or_default() += n.border_km;
     }
     let mut offers = BTreeMap::new();
-    for n in neighbors.iter().filter(|n| realm_of[n.province] != NOBODY) {
-        let realm = realm_of[n.province] as usize;
+    for n in neighbors.iter().filter(|n| realm_of[n.index] != NOBODY) {
+        let realm = realm_of[n.index] as usize;
         let compact = common_km[&realm] / around_km.max(1.0);
         let last = n.days * (1.0 - TRADE_BONUS * n.trade) * (1.0 - COMPACT_BONUS * compact);
-        let way = days[n.province] + last;
+        let way = days[n.index] + last;
         let slot = offers.entry(realm).or_insert(way);
         *slot = slot.min(way);
     }
     offers
-}
-
-/// Provinces that touch by land, or that a sea route joins.
-fn find_neighbors(
-    territories: &[Territory],
-    borders: &Borders,
-    links: &[ProvinceLink],
-) -> Vec<Vec<Neighbor>> {
-    /// Speed (`km/day`) across borders that no route crosses.
-    const WILD_KM_PER_DAY: f64 = 15.0;
-    let mut traffic: Vec<f64> = links.iter().map(|l| l.traffic).collect();
-    traffic.sort_unstable_by(f64::total_cmp);
-    let typical = traffic.get(traffic.len() / 2).copied().unwrap_or(1.0);
-    let mut joined: BTreeMap<(usize, usize), (f64, f64, f64)> = BTreeMap::new();
-    for (&(a, b), &km) in borders {
-        let (a, b) = (a as usize, b as usize);
-        let apart_km = great_circle_km(territories[a].unit, territories[b].unit);
-        joined.insert((a, b), (km, apart_km / WILD_KM_PER_DAY, 0.0));
-    }
-    for link in links {
-        let trade = link.traffic / (link.traffic + typical.max(f64::MIN_POSITIVE));
-        let pair = (link.provinces[0], link.provinces[1]);
-        if !link.is_sea && !joined.contains_key(&pair) {
-            // The way leads through land that belongs to nobody.
-            continue;
-        }
-        let slot = joined.entry(pair).or_insert((0.0, link.days, trade));
-        slot.1 = slot.1.min(link.days);
-        slot.2 = slot.2.max(trade);
-    }
-    let mut neighbors: Vec<Vec<Neighbor>> = Vec::new();
-    neighbors.resize_with(territories.len(), Vec::new);
-    for ((a, b), (border_km, days, trade)) in joined {
-        for (from, to) in [(a, b), (b, a)] {
-            neighbors[from].push(Neighbor {
-                province: to,
-                border_km,
-                days,
-                trade,
-            });
-        }
-    }
-    neighbors
 }
 
 /// Large provincial capitals far from one another. The user's capitals come first.

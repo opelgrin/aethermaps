@@ -10,7 +10,7 @@ use crate::grid::wrap_lon_deg;
 use crate::math::cell_u32;
 
 use super::ground::GroundRasters;
-use super::travel::TravelConfig;
+use super::travel::NAVIGABLE_M3PS;
 
 /// A raster cell with a river.
 #[derive(Debug, Clone, Copy)]
@@ -37,12 +37,11 @@ impl Rivers {
         let discharge = rasters.discharge_m3ps.as_slice();
         let directions = rasters.flow_dir.as_slice();
         let (elevation, lakes) = (rasters.elevation_m.as_slice(), rasters.lake_mask.as_slice());
-        let least_m3ps = TravelConfig::default().navigable_m3ps;
         let (w, h) = (geom.w, geom.h);
         let cells: Vec<usize> = (0..w * h)
             .into_par_iter()
             .filter(|&i| {
-                discharge[i] >= least_m3ps
+                discharge[i] >= NAVIGABLE_M3PS
                     && usize::from(directions[i]) < D8_OFFSETS.len()
                     && elevation[i] >= 0.0
                     && lakes[i] == 0

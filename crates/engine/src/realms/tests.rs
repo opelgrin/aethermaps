@@ -1,10 +1,11 @@
 //! Travel, provinces, and realms on small plain worlds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::grid::great_circle_km;
+use super::grid::{StepKind, great_circle_km};
+use super::provinces::Division;
 use super::settlements::cell_at;
-use super::travel::{Direction, Search};
+use super::travel::{Direction, NOBODY, Search, Travel};
 use super::*;
 use crate::hydrology::FLOW_DIR_SINK;
 
@@ -368,7 +369,7 @@ pub(super) fn continent() -> (Ground, Vec<f32>) {
     (ground, density)
 }
 
-fn populated(ground: &Ground, people_per_km2: f32) -> Vec<f32> {
+pub(super) fn populated(ground: &Ground, people_per_km2: f32) -> Vec<f32> {
     let density = |&water: &bool| if water { 0.0 } else { people_per_km2 };
     ground.water.iter().map(density).collect()
 }
@@ -383,8 +384,7 @@ pub(super) fn generate_with_seed(
         ..RealmSettings::default()
     };
     let run = RunMode {
-        keep_only_existing: false,
-        user_fixed_cities: None,
+        existing: None,
         closed: None,
         id_floor: RealmIdCounters::default(),
     };

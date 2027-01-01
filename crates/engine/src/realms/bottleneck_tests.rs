@@ -1,9 +1,13 @@
 //! Synthetic physics tests for pure-mode routes, waterway continuity, trade sustenance,
 //! Step B port & corridor bottlenecks, and edit/lock rules.
 
+use std::collections::HashMap;
+
 use super::settlements::cell_at;
 use super::tests::{Plain, generate_with_seed};
+use super::travel::Travel;
 use super::*;
+use crate::math::cell_u32;
 
 /// Verifies every boat route connects two ports with no dry interior, and every road stays on land.
 fn assert_pure_modes(ground: &Ground, map: &PoliticalMap) {
@@ -75,49 +79,51 @@ fn pure_modes_hold_on_continent_and_archipelago() {
         }
     })
     .ground();
-    let density: Vec<f32> = islands
-        .water
-        .iter()
-        .map(|&w| if w { 0.0 } else { 50.0 })
-        .collect();
-    let island_map = generate_with_seed(&(islands, density), 1, &RealmEdits::default());
+    let density = tests::populated(&islands, 50.0);
+    let world = (islands, density);
+    let island_map = generate_with_seed(&world, 1, &RealmEdits::default());
     assert!(!island_map.routes.is_empty(), "expected island routes");
-    let check_ground = Plain::new(|lat, lon| {
-        if (lon.abs() - 3.5).hypot(lat) < 2.2 {
-            50.0
-        } else {
-            -1_000.0
-        }
-    })
-    .ground();
-    assert_pure_modes(&check_ground, &island_map);
+    assert_pure_modes(&world.0, &island_map);
 }
 
-#[test]
-fn inland_city_behind_empty_coast_spawns_trade_port() {
-    // Mainland occupies lon -10..0, sea occupies lon 0..2.2, rich island occupies lon 2.2..6.
-    // Coastal strip lon -2.2..0 is barren (0 people) so Step A places a city inland and one on
-    // the island port, leaving the mainland coast empty until Step B discovers the bottleneck.
+/// `people_per_km2` on the land where `is_fertile(lat, lon)`, and nobody elsewhere.
+fn density_where(
+    ground: &Ground,
+    people_per_km2: f32,
+    is_fertile: impl Fn(f64, f64) -> bool,
+) -> Vec<f32> {
+    (0..ground.grid.len())
+        .map(|c| {
+            let (lat, lon) = ground.grid.lat_lon_deg(c);
+            if !ground.water[c] && is_fertile(lat, lon) {
+                people_per_km2
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Mainland at longitudes -10..0, sea at 0..2.2, and a rich island at 2.2..6. The coastal strip at
+/// -2.2..0 is barren, so Step A places a city inland and one on the island port, leaving the
+/// mainland coast empty until Step B discovers the bottleneck.
+fn strait_world() -> (Ground, Vec<f32>) {
     let ground = Plain::new(|lat, lon| {
         let mainland = (-10.0..0.0).contains(&lon) && lat.abs() < 6.0;
         let island = (2.2..6.0).contains(&lon) && lat.abs() < 3.5;
         if mainland || island { 50.0 } else { -200.0 }
     })
     .ground();
-    let density: Vec<f32> = (0..ground.grid.len())
-        .map(|c| {
-            let (lat, lon) = ground.grid.lat_lon_deg(c);
-            let fertile = ((-7.5..-2.2).contains(&lon) && lat.abs() < 4.5)
-                || ((2.2..5.5).contains(&lon) && lat.abs() < 3.0);
-            if ground.water[c] || !fertile {
-                0.0
-            } else {
-                80.0
-            }
-        })
-        .collect();
+    let density = density_where(&ground, 80.0, |lat, lon| {
+        ((-7.5..-2.2).contains(&lon) && lat.abs() < 4.5)
+            || ((2.2..5.5).contains(&lon) && lat.abs() < 3.0)
+    });
+    (ground, density)
+}
 
-    let map = generate_with_seed(&(ground, density), 1, &RealmEdits::default());
+#[test]
+fn inland_city_behind_empty_coast_spawns_trade_port() {
+    let map = generate_with_seed(&strait_world(), 1, &RealmEdits::default());
     let barren_ports: Vec<&City> = map
         .cities
         .iter()
@@ -162,18 +168,9 @@ fn narrow_isthmus_with_heavy_trade_gets_ports_on_both_seas() {
         }
     })
     .ground();
-    let density: Vec<f32> = (0..ground.grid.len())
-        .map(|c| {
-            let (lat, lon) = ground.grid.lat_lon_deg(c);
-            let fertile =
-                ((-7.0..-3.0).contains(&lon) || (3.0..7.0).contains(&lon)) && lat.abs() < 3.0;
-            if ground.water[c] || !fertile {
-                0.0
-            } else {
-                120.0
-            }
-        })
-        .collect();
+    let density = density_where(&ground, 120.0, |lat, lon| {
+        ((-7.0..-3.0).contains(&lon) || (3.0..7.0).contains(&lon)) && lat.abs() < 3.0
+    });
     let map = generate_with_seed(&(ground, density), 1, &RealmEdits::default());
     let west_ports = map
         .cities
@@ -208,18 +205,9 @@ fn desert_corridor_spawns_trade_hub_between_rich_cities_only() {
             }
         })
         .ground();
-        let density: Vec<f32> = (0..ground.grid.len())
-            .map(|c| {
-                let (lat, lon) = ground.grid.lat_lon_deg(c);
-                if ground.water[c] {
-                    0.0
-                } else if (lon.abs() - 3.5).abs() < 0.8 && lat.abs() < 1.2 {
-                    people_per_km2
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+        let density = density_where(&ground, people_per_km2, |lat, lon| {
+            (lon.abs() - 3.5).abs() < 0.8 && lat.abs() < 1.2
+        });
         let edits = RealmEdits {
             cities: vec![
                 FixedCity {
@@ -301,7 +289,8 @@ fn boat_route_crosses_river_to_sea_to_river_with_all_spans() {
     travel.harbour[b] = true;
     assert!(bottlenecks::is_port_cell(&travel, a));
     assert!(bottlenecks::is_port_cell(&travel, b));
-    let links = routes::connect(&travel, &[a, b], &[true, true], &[120_000.0, 120_000.0]);
+    let candidates = routes::find_candidates(&travel, &[a, b], &[true, true]);
+    let links = routes::connect(&travel, &[a, b], candidates, &[120_000.0, 120_000.0]);
     assert_eq!(links.len(), 1);
     let link = &links[0];
     assert_eq!(link.way, RouteWay::Boat);
@@ -326,25 +315,8 @@ fn boat_route_crosses_river_to_sea_to_river_with_all_spans() {
 
 #[test]
 fn recompute_keeps_removed_trade_port_absent() {
-    let ground = Plain::new(|lat, lon| {
-        let mainland = (-10.0..0.0).contains(&lon) && lat.abs() < 6.0;
-        let island = (2.2..6.0).contains(&lon) && lat.abs() < 3.5;
-        if mainland || island { 50.0 } else { -200.0 }
-    })
-    .ground();
-    let density: Vec<f32> = (0..ground.grid.len())
-        .map(|c| {
-            let (lat, lon) = ground.grid.lat_lon_deg(c);
-            let fertile = ((-7.5..-2.2).contains(&lon) && lat.abs() < 4.5)
-                || ((2.2..5.5).contains(&lon) && lat.abs() < 3.0);
-            if ground.water[c] || !fertile {
-                0.0
-            } else {
-                80.0
-            }
-        })
-        .collect();
-    let generated = generate_with_seed(&(ground, density), 1, &RealmEdits::default());
+    let world = strait_world();
+    let generated = generate_with_seed(&world, 1, &RealmEdits::default());
     let keep_edits = RealmEdits {
         cities: generated
             .cities
@@ -362,33 +334,14 @@ fn recompute_keeps_removed_trade_port_absent() {
         ..RealmEdits::default()
     };
     let count_before = keep_edits.cities.len();
-    let ground2 = Plain::new(|lat, lon| {
-        let mainland = (-10.0..0.0).contains(&lon) && lat.abs() < 6.0;
-        let island = (2.2..6.0).contains(&lon) && lat.abs() < 3.5;
-        if mainland || island { 50.0 } else { -200.0 }
-    })
-    .ground();
-    let density2: Vec<f32> = (0..ground2.grid.len())
-        .map(|c| {
-            let (lat, lon) = ground2.grid.lat_lon_deg(c);
-            let fertile = ((-7.5..-2.2).contains(&lon) && lat.abs() < 4.5)
-                || ((2.2..5.5).contains(&lon) && lat.abs() < 3.0);
-            if ground2.water[c] || !fertile {
-                0.0
-            } else {
-                80.0
-            }
-        })
-        .collect();
     let run = RunMode {
-        keep_only_existing: true,
-        user_fixed_cities: None,
+        existing: Some(&HashSet::new()),
         closed: None,
         id_floor: RealmIdCounters::default(),
     };
     let recomputed = generate(
-        &ground2,
-        &density2,
+        &world.0,
+        &world.1,
         &RealmSettings::default(),
         &keep_edits,
         &run,
