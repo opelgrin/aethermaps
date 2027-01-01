@@ -1,6 +1,6 @@
 import type { LayerId } from "../bridge";
 import { colorForValue } from "../lib/colorscales";
-import { DISCHARGE_LOG10_MAX, SEA_ICE_THRESHOLD_C } from "../lib/palette.generated";
+import { DISCHARGE_LOG10_MAX, PEOPLE_STOPS, SEA_ICE_THRESHOLD_C } from "../lib/palette.generated";
 import {
   dischargeUnit,
   formatDischarge,
@@ -43,7 +43,7 @@ function layerRange(layer: LayerId, isMonthly: boolean): { minVal: number; maxVa
     case "realms":
       return { minVal: 0, maxVal: 255 };
     case "population":
-      return { minVal: 0, maxVal: 200 };
+      return { minVal: 0, maxVal: PEOPLE_STOPS.at(-1)?.[0] ?? 0 };
     case "precipitation":
       return { minVal: 0, maxVal: isMonthly ? 300 : 3600 };
     case "soil_moisture":

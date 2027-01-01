@@ -186,7 +186,7 @@ export class MapRenderer {
     gl.bindVertexArray(null);
 
     this.riverBuf = createRibbonBuffer(gl, REGION_RIVER_STRIDE);
-    this.political = new PoliticalLineLayer(gl);
+    this.political = new PoliticalLineLayer(gl, this.textures);
     this.windBuf = createOverlayBuffer(gl);
     this.oceanBuf = createOverlayBuffer(gl);
     this.plateBuf = createOverlayBuffer(gl);
@@ -213,12 +213,7 @@ export class MapRenderer {
   }
 
   setRivers(network: RiverNetwork | null): void {
-    const gl = this.gl;
-    if (!network || network.polylines.length === 0) {
-      uploadRibbons(gl, this.riverBuf, EMPTY_MESH);
-      return;
-    }
-    uploadRibbons(gl, this.riverBuf, buildWorldRiverMesh(network));
+    uploadRibbons(this.gl, this.riverBuf, network ? buildWorldRiverMesh(network) : EMPTY_MESH);
   }
 
   /** Shows the borders and routes of a political map; `null` removes them. */
@@ -356,6 +351,7 @@ export class MapRenderer {
   ): void {
     const gl = this.gl;
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam.zoom);
+    const kmPerPx = ((2 * halfLatDeg) / Math.max(displayHeight, 1)) * KM_PER_DEG;
     const palette = THEME_PALETTES[theme];
 
     gl.disable(gl.DEPTH_TEST);
@@ -387,7 +383,6 @@ export class MapRenderer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
     if (overlays.rivers && this.riverBuf.indexCount > 0) {
-      const kmPerPx = ((2 * halfLatDeg) / Math.max(displayHeight, 1)) * KM_PER_DEG;
       gl.useProgram(this.river2DProg);
       gl.uniform2f(this.river2DLocs.u_centerDeg, cam.centerLon, cam.centerLat);
       gl.uniform2f(this.river2DLocs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
@@ -408,8 +403,7 @@ export class MapRenderer {
       gl.useProgram(this.political2DProg);
       gl.uniform2f(locs.u_centerDeg, cam.centerLon, cam.centerLat);
       gl.uniform2f(locs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
-      const kmPerPx = ((2 * halfLatDeg) / Math.max(displayHeight, 1)) * KM_PER_DEG;
-      const look = { kmPerPx, pixelRatio: sampling.pixelRatio ?? 1, hasLakes: this.textures.hasLakeMask };
+      const look = { kmPerPx, pixelRatio: sampling.pixelRatio ?? 1 };
       this.political.draw(locs, overlays, look, (count) => {
         for (const shift of [-360, 0, 360]) {
           gl.uniform1f(locs.u_lonShift, shift);
@@ -453,6 +447,7 @@ export class MapRenderer {
     const gl = this.gl;
     const viewProj = buildViewProjMatrix3D(aspect, cam);
     const eye = cameraPosition3D(cam);
+    const kmPerPx = degreesPerPixel3D(displayHeight, cam.distance) * KM_PER_DEG;
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -476,7 +471,6 @@ export class MapRenderer {
     gl.depthMask(false);
 
     if (overlays.rivers && this.riverBuf.indexCount > 0) {
-      const kmPerPx = degreesPerPixel3D(displayHeight, cam.distance) * KM_PER_DEG;
       gl.useProgram(this.river3DProg);
       gl.uniformMatrix4fv(this.river3DLocs.u_viewProj, false, viewProj);
       gl.uniform1f(this.river3DLocs.u_radius, 1.003);
@@ -494,8 +488,7 @@ export class MapRenderer {
       gl.useProgram(this.political3DProg);
       gl.uniformMatrix4fv(locs.u_viewProj, false, viewProj);
       gl.uniform1f(locs.u_radius, 1.0035);
-      const kmPerPx = degreesPerPixel3D(displayHeight, cam.distance) * KM_PER_DEG;
-      const look = { kmPerPx, pixelRatio: sampling.pixelRatio ?? 1, hasLakes: this.textures.hasLakeMask };
+      const look = { kmPerPx, pixelRatio: sampling.pixelRatio ?? 1 };
       this.political.draw(locs, overlays, look, (count) => {
         gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
       });

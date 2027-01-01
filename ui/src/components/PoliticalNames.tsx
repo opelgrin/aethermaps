@@ -1,15 +1,8 @@
 import { useEffect, useImperativeHandle, useMemo, useRef } from "react";
 
+import { CITY_SYMBOL_RGB, FLOODED_CITY_RGB } from "../lib/citySymbols";
 import { cssRgb } from "../lib/colorscales";
-import {
-  CAPITAL_RGB,
-  CITY_OUTLINE_RGB,
-  CITY_RGB,
-  SEAT_RGB,
-  SELECTION_HALO_RGB,
-  SELECTION_RGB,
-  type Rgb,
-} from "../lib/palette.generated";
+import { CITY_RGB, SELECTION_HALO_RGB, SELECTION_RGB } from "../lib/palette.generated";
 import {
   layoutLabels,
   layoutScale,
@@ -41,27 +34,16 @@ const TEXT: Record<LabelStyle, { weight: string; family: string; ink: string; sp
 };
 /** Size at which names are measured (px). */
 const MEASURED_PX = 100;
-const HALO = "rgb(250 246 236 / 0.82)";
+const HALO = `rgb(${CITY_RGB.join(" ")} / 0.82)`;
 const HALO_PX = 3;
-const CITY_FILL: Record<CityRole, Rgb> = {
-  capital: CAPITAL_RGB,
-  seat: SEAT_RGB,
-  city: CITY_RGB,
-  town: CITY_RGB,
-  village: CITY_OUTLINE_RGB,
-  hamlet: CITY_OUTLINE_RGB,
+const CITY_EDGE_PX: Record<CityRole, number> = {
+  capital: 1.2,
+  seat: 1.2,
+  city: 0.9,
+  town: 0.9,
+  village: 0.8,
+  hamlet: 0.6,
 };
-/** Edges of symbols: dark around light ones, and the other way round. */
-const CITY_EDGE: Record<CityRole, { rgb: Rgb; widthPx: number }> = {
-  capital: { rgb: CITY_OUTLINE_RGB, widthPx: 1.2 },
-  seat: { rgb: CITY_OUTLINE_RGB, widthPx: 1.2 },
-  city: { rgb: CITY_OUTLINE_RGB, widthPx: 0.9 },
-  town: { rgb: CITY_OUTLINE_RGB, widthPx: 0.9 },
-  village: { rgb: CITY_RGB, widthPx: 0.8 },
-  hamlet: { rgb: CITY_RGB, widthPx: 0.6 },
-};
-/** Drowned cities are hollow rings in the colour of water. */
-const FLOODED_INK = "rgb(20 92 150)";
 
 function fontOf(style: LabelStyle, sizePx: number): string {
   const { weight, family } = TEXT[style];
@@ -101,15 +83,16 @@ function drawCity(
     ctx.strokeStyle = HALO;
     ctx.lineWidth = 3;
     ctx.stroke();
-    ctx.strokeStyle = FLOODED_INK;
+    ctx.strokeStyle = cssRgb(FLOODED_CITY_RGB);
     ctx.lineWidth = 1.4;
     ctx.stroke();
     return;
   }
-  ctx.fillStyle = cssRgb(CITY_FILL[place.role]);
+  const { fill, edge } = CITY_SYMBOL_RGB[place.role];
+  ctx.fillStyle = cssRgb(fill);
   ctx.fill();
-  ctx.strokeStyle = cssRgb(CITY_EDGE[place.role].rgb);
-  ctx.lineWidth = CITY_EDGE[place.role].widthPx;
+  ctx.strokeStyle = cssRgb(edge);
+  ctx.lineWidth = CITY_EDGE_PX[place.role];
   ctx.stroke();
 }
 
@@ -130,8 +113,9 @@ function drawRing(ctx: CanvasRenderingContext2D, radiusPx: number, { x, y }: Scr
 
 /** Calls a function for every copy of a place on the screen that reaches into the view: a flat map
  * repeats sideways, and so does everything on it. */
-function screenCopies({ widthPx, periodPx }: NamesView) {
+function screenCopies({ widthPx, heightPx, periodPx }: NamesView) {
   return (at: ScreenPoint, reachPx: number, visit: (copy: ScreenPoint) => void) => {
+    if (at.y <= -reachPx || at.y >= heightPx + reachPx) return;
     for (const shift of periodPx === null ? [0] : [-periodPx, 0, periodPx]) {
       const x = at.x + shift;
       if (x > -reachPx && x < widthPx + reachPx) visit({ x, y: at.y });
@@ -224,24 +208,15 @@ export function PoliticalNames({
   const { layoutAt } = view;
   const flatScale = layoutAt && layoutScale(view.kmPerPx);
   // On a flat map, names only change with the scale, not while it moves.
-  const flatLabels = useMemo(
-    () =>
-      layoutAt === null || flatScale === null
-        ? null
-        : layoutLabels(
-            places,
-            layoutAt(flatScale),
-            measure,
-            { cities: showCities, labels: showLabels },
-            selected,
-          ),
-    [places, measure, layoutAt, flatScale, showCities, showLabels, selected],
+  const flatLayout = useMemo(
+    () => (layoutAt && flatScale !== null ? layoutAt(flatScale) : null),
+    [layoutAt, flatScale],
   );
+  const layout = flatLayout ?? view;
   const labels = useMemo(
     () =>
-      flatLabels ??
-      layoutLabels(places, view, measure, { cities: showCities, labels: showLabels }, selected),
-    [flatLabels, places, view, measure, showCities, showLabels, selected],
+      layoutLabels(places, layout, measure, { cities: showCities, labels: showLabels }, selected),
+    [places, layout, measure, showCities, showLabels, selected],
   );
   useImperativeHandle(ref, () => ({ placeAt: (pointer) => placeAt(view, labels, pointer) }), [
     view,

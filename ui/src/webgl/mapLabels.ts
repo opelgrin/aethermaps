@@ -1,7 +1,7 @@
 import type { PoliticalMap } from "../bridge";
 import { KM_PER_DEG, type LatLon } from "../lib/globe";
-import { closeness, detail } from "./politicalLines";
 import type { ScreenPoint } from "./mapView";
+import { closeness, detail } from "./zoomScale";
 
 /** What the names on a map stand for; each has its own look. */
 export type LabelStyle = "realm" | "province" | CityRole;
@@ -26,7 +26,7 @@ export interface LandPlace {
   radiusKm: number;
 }
 
-/** Everything on a political map that has a name, the most important of each kind first. */
+/** Everything on a political map that has a name: the widest lands and the largest cities first. */
 export interface NamedPlaces {
   realms: LandPlace[];
   provinces: LandPlace[];
@@ -75,15 +75,6 @@ export interface MapLabels {
 /** Measures the width of a text in its style, relative to the size of the font. */
 export type MeasureText = (text: string, style: LabelStyle) => number;
 
-const byImportance: Record<CityRole, number> = {
-  capital: 0,
-  seat: 1,
-  city: 2,
-  town: 3,
-  village: 4,
-  hamlet: 5,
-};
-
 /** Tells what a city of the world governs. */
 export function cityRoles(map: PoliticalMap): (id: number) => CityRole {
   const capitals = new Set(map.realms.map((realm) => realm.capital));
@@ -112,8 +103,7 @@ export function namedPlaces(map: PoliticalMap): NamedPlaces {
         role: role(city.id),
         isFlooded: city.is_flooded,
         name: city.name,
-      }))
-      .sort((a, b) => byImportance[a.role] - byImportance[b.role]),
+      })),
   };
 }
 
@@ -203,8 +193,19 @@ class TakenSpace {
     return true;
   }
 
+  /** The copies of taken boxes are stored too, so one look at the box itself is enough. */
   isFree(box: Box): boolean {
-    return !this.copies(box).some((copy) => this.isTaken(copy));
+    let free = true;
+    this.forTiles(box, (key) => {
+      free &&= !(this.tiles.get(key) ?? []).some(
+        (other) =>
+          box.left < other.right &&
+          other.left < box.right &&
+          box.top < other.bottom &&
+          other.top < box.bottom,
+      );
+    });
+    return free;
   }
 
   /** A box beside the edge of the map also covers space on the other side. */
@@ -216,20 +217,6 @@ class TakenSpace {
       left: box.left + shift,
       right: box.right + shift,
     }));
-  }
-
-  private isTaken(box: Box): boolean {
-    let taken = false;
-    this.forTiles(box, (key) => {
-      taken ||= (this.tiles.get(key) ?? []).some(
-        (other) =>
-          box.left < other.right &&
-          other.left < box.right &&
-          box.top < other.bottom &&
-          other.top < box.bottom,
-      );
-    });
-    return taken;
   }
 
   private forTiles(box: Box, visit: (key: string) => void): void {
@@ -248,6 +235,131 @@ function isSmall(role: CityRole): role is keyof typeof SETTLEMENTS_TO_KM_PER_PX 
   return role in SETTLEMENTS_TO_KM_PER_PX;
 }
 
+/** Places symbols and names one after another, each where the ones before left room. */
+class LabelLayout {
+  readonly cities: PlacedCity[] = [];
+  readonly labels: PlacedLabel[] = [];
+  private readonly projection: LabelProjection;
+  private readonly measure: MeasureText;
+  private readonly taken: TakenSpace;
+  /** Symbols keep a distance from each other, but not from names. */
+  private readonly aroundSymbols: TakenSpace;
+  private readonly near: number;
+  private readonly close: number;
+
+  constructor(projection: LabelProjection, measure: MeasureText) {
+    this.projection = projection;
+    this.measure = measure;
+    this.taken = new TakenSpace(projection.periodPx);
+    this.aroundSymbols = new TakenSpace(projection.periodPx);
+    this.near = closeness(projection.kmPerPx);
+    this.close = detail(projection.kmPerPx);
+  }
+
+  /** Places the symbols of all cities of a kind that fit. */
+  placeCities(cities: readonly CityPlace[], role: CityRole): void {
+    const { kmPerPx, project } = this.projection;
+    if (isSmall(role) && kmPerPx > SETTLEMENTS_TO_KM_PER_PX[role].symbol) return;
+    const radiusPx = this.symbolRadiusPx(role);
+    const reachPx = 0.5 * CITY_SPACING_PX[role];
+    for (const place of cities) {
+      if (place.role !== role) continue;
+      const px = project(place.at);
+      if (!px || !this.isOnMap(px)) continue;
+      const symbol = boxAround(px, radiusPx + 1, radiusPx + 1);
+      if (this.taken.isFree(symbol) && this.aroundSymbols.claim(boxAround(px, reachPx, reachPx))) {
+        this.taken.claim(symbol);
+        this.cities.push({ place, radiusPx });
+      }
+    }
+  }
+
+  /** Places a city in any case, with its name and room for the ring around it. */
+  placeSelected(place: CityPlace): void {
+    const px = this.projection.project(place.at);
+    if (!px) return;
+    const radiusPx = this.symbolRadiusPx(place.role);
+    const ringPx = radiusPx + SELECTED_RING_PX;
+    this.taken.claim(boxAround(px, ringPx, ringPx));
+    this.nameCity(place, px, ringPx);
+    this.cities.push({ place, radiusPx });
+  }
+
+  /** Names the cities of a kind that have a symbol, except the selected one, which has its name. */
+  nameCities(role: CityRole, selected: PlaceId | null): void {
+    const isNamed = isSmall(role)
+      ? this.projection.kmPerPx <= SETTLEMENTS_TO_KM_PER_PX[role].name
+      : this.near >= CITY_NAMES_FROM[role];
+    if (!isNamed) return;
+    for (const { place, radiusPx } of this.cities) {
+      if (place.role !== role || place.id === selected) continue;
+      const px = this.projection.project(place.at);
+      if (px) this.nameCity(place, px, radiusPx);
+    }
+  }
+
+  nameLands(lands: readonly LandPlace[], style: "realm" | "province"): void {
+    const { sizePerRadius, minPx, maxPx, widthPerRadius } = LAND_NAMES[style];
+    for (const { at, name, radiusKm } of lands) {
+      const radiusPx = radiusKm / this.projection.kmPerPx;
+      const sizePx = Math.max(minPx, Math.min(maxPx, sizePerRadius * radiusPx));
+      const [widthPx, heightPx] = [sizePx * this.measure(name, style), sizePx * LINE_HEIGHT];
+      if (widthPx > widthPerRadius * radiusPx) continue;
+      const px = this.projection.project(at);
+      if (!px) continue;
+      const offsets = LINES.map((line) => ({ x: 0, y: line * heightPx })).filter(
+        ({ y }) => Math.abs(y) <= radiusPx,
+      );
+      const label = { at, text: name, style, sizePx };
+      this.placeName(label, px, offsets, 0.5 * widthPx + LABEL_SPACING_PX, 0.5 * heightPx);
+    }
+  }
+
+  private nameCity({ at, name, role }: CityPlace, px: ScreenPoint, radiusPx: number): void {
+    const [nearPx, closePx] = CITY_NAME_SIZE_PX[role];
+    const sizePx = nearPx + (closePx - nearPx) * this.close;
+    const halfWidth = 0.5 * sizePx * this.measure(name, role);
+    const halfHeight = 0.5 * LINE_HEIGHT * sizePx;
+    const reachPx = radiusPx + SYMBOL_GAP_PX;
+    const offsets = SIDES.map(([right, down]) => ({
+      x: right * (halfWidth + reachPx),
+      y: down * (halfHeight + reachPx),
+    }));
+    this.placeName({ at, text: name, style: role, sizePx }, px, offsets, halfWidth, halfHeight);
+  }
+
+  /** Places a name at the first offset from `px` where it is on the map and nothing is in its way. */
+  private placeName(
+    label: Omit<PlacedLabel, "offset">,
+    px: ScreenPoint,
+    offsets: readonly ScreenPoint[],
+    halfWidth: number,
+    halfHeight: number,
+  ): void {
+    const offset = offsets.find(({ x, y }) => {
+      const box = boxAround({ x: px.x + x, y: px.y + y }, halfWidth, halfHeight);
+      return (
+        this.isOnMap({ x: box.left, y: box.top }) &&
+        this.isOnMap({ x: box.right, y: box.bottom }) &&
+        this.taken.claim(box)
+      );
+    });
+    if (offset) this.labels.push({ ...label, offset });
+  }
+
+  private isOnMap({ x, y }: ScreenPoint): boolean {
+    const { bounds } = this.projection;
+    return (
+      !bounds || (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom)
+    );
+  }
+
+  private symbolRadiusPx(role: CityRole): number {
+    const [farPx, nearPx, closePx] = CITY_RADIUS_PX[role];
+    return farPx + (nearPx - farPx) * this.near + (closePx - nearPx) * this.close;
+  }
+}
+
 /**
  * Chooses the cities and names that fit on a map: the most important ones first, and never on top
  * of each other. Closer views have room for more. The city `selected` always has its symbol and name.
@@ -259,117 +371,32 @@ export function layoutLabels(
   show: { cities: boolean; labels: boolean },
   selected: PlaceId | null = null,
 ): MapLabels {
-  const taken = new TakenSpace(projection.periodPx);
-  const { bounds, kmPerPx } = projection;
-  const isOnMap = ({ x, y }: ScreenPoint) =>
-    !bounds || (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom);
-  /** Takes the space of a name if it is free and on the map. */
-  const claimName = (box: Box) =>
-    isOnMap({ x: box.left, y: box.top }) &&
-    isOnMap({ x: box.right, y: box.bottom }) &&
-    taken.claim(box);
-  // Symbols keep a distance from each other, but not from names.
-  const aroundSymbols = new TakenSpace(projection.periodPx);
-  const [near, close] = [closeness(kmPerPx), detail(kmPerPx)];
-  const labels: PlacedLabel[] = [];
-  const cities: (PlacedCity & { px: ScreenPoint })[] = [];
-
-  const symbolRadiusPx = (role: CityRole) => {
-    const [farPx, nearPx, closePx] = CITY_RADIUS_PX[role];
-    return farPx + (nearPx - farPx) * near + (closePx - nearPx) * close;
-  };
-  const placeCities = (role: CityRole) => {
-    if (!show.cities) return;
-    if (isSmall(role) && kmPerPx > SETTLEMENTS_TO_KM_PER_PX[role].symbol) return;
-    const radiusPx = symbolRadiusPx(role);
-    const reachPx = 0.5 * CITY_SPACING_PX[role];
-    for (const place of places.cities) {
-      if (place.role !== role || place.id === selected) continue;
-      const px = projection.project(place.at);
-      if (!px || !isOnMap(px)) continue;
-      const symbol = boxAround(px, radiusPx + 1, radiusPx + 1);
-      if (taken.isFree(symbol) && aroundSymbols.claim(boxAround(px, reachPx, reachPx))) {
-        taken.claim(symbol);
-        cities.push({ place, radiusPx, px });
-      }
-    }
-  };
-  const nameCity = ({ place, radiusPx, px }: (typeof cities)[number]) => {
-    const [nearPx, closePx] = CITY_NAME_SIZE_PX[place.role];
-    const sizePx = nearPx + (closePx - nearPx) * close;
-    const heightPx = LINE_HEIGHT * sizePx;
-    const widthPx = sizePx * measure(place.name, place.role);
-    const reachPx = radiusPx + SYMBOL_GAP_PX;
-    for (const [right, down] of SIDES) {
-      const offset = {
-        x: right * (0.5 * widthPx + reachPx),
-        y: down * (0.5 * heightPx + reachPx),
-      };
-      const middle = { x: px.x + offset.x, y: px.y + offset.y };
-      const box = boxAround(middle, 0.5 * widthPx, 0.5 * heightPx);
-      if (claimName(box)) {
-        labels.push({ at: place.at, text: place.name, style: place.role, sizePx, offset });
-        break;
-      }
-    }
-  };
+  const layout = new LabelLayout(projection, measure);
+  const selectedPlace = places.cities.find(({ id }) => id === selected);
+  const others = show.cities ? places.cities.filter(({ id }) => id !== selected) : [];
+  const placeCities = (role: CityRole) => layout.placeCities(others, role);
   const nameCities = (role: CityRole) => {
-    const isNamed = isSmall(role)
-      ? kmPerPx <= SETTLEMENTS_TO_KM_PER_PX[role].name
-      : near >= CITY_NAMES_FROM[role];
-    if (!show.labels || !isNamed) return;
-    for (const city of cities) {
-      if (city.place.role === role && city.place.id !== selected) nameCity(city);
-    }
+    if (show.labels) layout.nameCities(role, selected);
   };
-  const placeSelected = () => {
-    const place = places.cities.find(({ id }) => id === selected);
-    const px = place && projection.project(place.at);
-    if (!place || !px) return;
-    // Room for the ring around it.
-    const radiusPx = symbolRadiusPx(place.role) + SELECTED_RING_PX;
-    taken.claim(boxAround(px, radiusPx, radiusPx));
-    nameCity({ place, radiusPx, px });
-    cities.push({ place, radiusPx: radiusPx - SELECTED_RING_PX, px });
-  };
-  const nameLands = (style: "realm" | "province") => {
-    if (!show.labels) return;
-    for (const { at, name, radiusKm } of places[style === "realm" ? "realms" : "provinces"]) {
-      const radiusPx = radiusKm / kmPerPx;
-      const { sizePerRadius, minPx, maxPx, widthPerRadius } = LAND_NAMES[style];
-      const sizePx = Math.max(minPx, Math.min(maxPx, sizePerRadius * radiusPx));
-      const [widthPx, heightPx] = [sizePx * measure(name, style), sizePx * LINE_HEIGHT];
-      if (widthPx > widthPerRadius * radiusPx) continue;
-      const px = projection.project(at);
-      if (!px) continue;
-      for (const line of LINES) {
-        const offset = { x: 0, y: line * heightPx };
-        if (Math.abs(offset.y) > radiusPx) continue;
-        const middle = { x: px.x, y: px.y + offset.y };
-        const box = boxAround(middle, 0.5 * widthPx + LABEL_SPACING_PX, 0.5 * heightPx);
-        if (claimName(box)) {
-          labels.push({ at, text: name, style, sizePx, offset });
-          break;
-        }
-      }
-    }
+  const nameLands = (lands: readonly LandPlace[], style: "realm" | "province") => {
+    if (show.labels) layout.nameLands(lands, style);
   };
 
-  placeSelected();
+  if (selectedPlace) layout.placeSelected(selectedPlace);
   // Names of realms move aside for their capitals, and everything else for both.
   placeCities("capital");
-  nameLands("realm");
+  nameLands(places.realms, "realm");
   nameCities("capital");
   placeCities("seat");
   nameCities("seat");
   placeCities("city");
   nameCities("city");
-  nameLands("province");
+  nameLands(places.provinces, "province");
   for (const role of ["town", "village", "hamlet"] as const) {
     placeCities(role);
     nameCities(role);
   }
-  return { cities: cities.map(({ place, radiusPx }) => ({ place, radiusPx })), labels };
+  return { cities: layout.cities, labels: layout.labels };
 }
 
 /** Steps for each doubling of the zoom at which names of a flat map are chosen again. */

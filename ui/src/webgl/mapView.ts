@@ -6,6 +6,7 @@ import {
   globePositionFromLatLon,
   latLonToScreen2D,
   latLonToScreen3D,
+  projectToScreen,
   screenToLatLon2D,
   screenToLatLon3D,
   worldHalfSpan2D,
@@ -71,15 +72,8 @@ export function screenProjector(view: MapView): (point: LatLon) => ScreenPoint |
     const toEye = [eye[0] - x, eye[1] - y, eye[2] - z] as const;
     const facing = (x * toEye[0] + y * toEye[1] + z * toEye[2]) / Math.hypot(...toEye);
     if (facing < MIN_FACING) return null;
-    const row = (i: 0 | 1 | 3) =>
-      (viewProj[i] ?? 0) * x +
-      (viewProj[4 + i] ?? 0) * y +
-      (viewProj[8 + i] ?? 0) * z +
-      (viewProj[12 + i] ?? 0);
-    const w = row(3);
-    const at = { x: (0.5 + (0.5 * row(0)) / w) * widthPx, y: (0.5 - (0.5 * row(1)) / w) * heightPx };
-    const inView = at.x >= 0 && at.x <= widthPx && at.y >= 0 && at.y <= heightPx;
-    return inView ? at : null;
+    const { nx, ny, visible } = projectToScreen(viewProj, [x, y, z]);
+    return visible ? { x: nx * widthPx, y: ny * heightPx } : null;
   };
 }
 

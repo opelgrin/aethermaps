@@ -1,12 +1,15 @@
 import type { UniformLocations } from "./glResources";
-import { lineUniforms, POLITICAL_LINE_STRIDE, type LineMesh } from "./politicalLines";
+import { lineUniforms } from "./politicalLineStyles";
+import { POLITICAL_LINE_STRIDE, type PoliticalLines } from "./politicalLines";
 import {
   createRibbonBuffer,
   deleteRibbonBuffer,
   EMPTY_MESH,
   uploadRibbons,
   type RibbonBuffer,
+  type RibbonMesh,
 } from "./ribbons";
+import { WATER_UNIFORMS, type SurfaceTextures } from "./SurfaceTextures";
 import type { OverlayOptions } from "./types";
 
 /** Uniforms of `POLITICAL_LINE_FRAG` and of all vertex shaders that go with it. */
@@ -15,9 +18,7 @@ export const POLITICAL_UNIFORMS = [
   "u_colors",
   "u_shapes",
   "u_landOnly",
-  "u_elevTex",
-  "u_lakeTex",
-  "u_hasLakes",
+  ...WATER_UNIFORMS,
 ] as const;
 
 interface LineLook {
@@ -25,30 +26,31 @@ interface LineLook {
   kmPerPx: number;
   /** Pixels of the display for each CSS pixel. */
   pixelRatio: number;
-  hasLakes: boolean;
 }
 
 /** Borders, routes, and the outline of the selection, drawn alike on every kind of map. */
 export class PoliticalLineLayer {
   private readonly gl: WebGL2RenderingContext;
+  private readonly textures: SurfaceTextures;
   private readonly borders: RibbonBuffer;
   private readonly routes: RibbonBuffer;
   private readonly selection: RibbonBuffer;
 
-  constructor(gl: WebGL2RenderingContext) {
+  constructor(gl: WebGL2RenderingContext, textures: SurfaceTextures) {
     this.gl = gl;
+    this.textures = textures;
     this.borders = createRibbonBuffer(gl, POLITICAL_LINE_STRIDE);
     this.routes = createRibbonBuffer(gl, POLITICAL_LINE_STRIDE);
     this.selection = createRibbonBuffer(gl, POLITICAL_LINE_STRIDE);
   }
 
   /** Shows borders and routes; `null` removes them. */
-  setLines(lines: { borders: LineMesh; routes: LineMesh } | null): void {
+  setLines(lines: PoliticalLines | null): void {
     uploadRibbons(this.gl, this.borders, lines?.borders ?? EMPTY_MESH);
     uploadRibbons(this.gl, this.routes, lines?.routes ?? EMPTY_MESH);
   }
 
-  setSelection(outline: LineMesh | null): void {
+  setSelection(outline: RibbonMesh | null): void {
     uploadRibbons(this.gl, this.selection, outline ?? EMPTY_MESH);
   }
 
@@ -67,15 +69,13 @@ export class PoliticalLineLayer {
   draw(
     locs: UniformLocations<typeof POLITICAL_UNIFORMS>,
     overlays: OverlayOptions,
-    { kmPerPx, pixelRatio, hasLakes }: LineLook,
+    { kmPerPx, pixelRatio }: LineLook,
     draw: (indexCount: number) => void,
   ): void {
     const gl = this.gl;
     const { lines, edges } = lineUniforms(kmPerPx * pixelRatio, pixelRatio);
     gl.uniform1f(locs.u_kmPerPx, kmPerPx);
-    gl.uniform1i(locs.u_elevTex, 0);
-    gl.uniform1i(locs.u_lakeTex, 3);
-    gl.uniform1i(locs.u_hasLakes, hasLakes && overlays.lakes ? 1 : 0);
+    this.textures.setWaterUniforms(locs, overlays.lakes);
     for (const [shown, buf, landOnly, looks] of [
       [overlays.borders, this.borders, 1, [lines]],
       [overlays.routes, this.routes, 0, [edges, lines]],

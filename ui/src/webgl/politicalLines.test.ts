@@ -5,12 +5,9 @@ import {
   buildPoliticalLines,
   buildRegionalLines,
   buildSelectionOutline,
-  dashLengthKm,
-  LINE_KINDS,
-  lineStyles,
-  lineUniforms,
   POLITICAL_LINE_STRIDE,
 } from "./politicalLines";
+import { dashLengthKm, LINE_KINDS, lineStyles, lineUniforms } from "./politicalLineStyles";
 
 function routesOf(...lines: [RouteWay, RouteLevel, number[]][]) {
   const map: PoliticalMap = {

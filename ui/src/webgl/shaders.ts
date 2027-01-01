@@ -1,4 +1,5 @@
 import { REGION_COVER, RIVER_WIDTH_COEF_M } from "../lib/engine.generated";
+import { KM_PER_DEG } from "../lib/globe";
 import {
   MARSH_RGB,
   OCEAN_FILL_RGB,
@@ -11,7 +12,7 @@ import {
   type Rgb,
   type Stop,
 } from "../lib/palette.generated";
-import { LINE_KINDS } from "./politicalLines";
+import { LINE_KINDS } from "./politicalLineStyles";
 
 // Shared GLSL ES 3.00 surface compositor reused identically by the 2D equirectangular canvas
 // and the 3D WebGL globe preview, reading the exact same R32F / R8UI / LUT GPU textures.
@@ -667,8 +668,7 @@ out float v_alpha;
 
 // Width of a river in metres for a discharge of 1 m³/s; it grows with the square root.
 const float WIDTH_M = ${glslFloat(RIVER_WIDTH_COEF_M)};
-const float EARTH_RADIUS_KM = 6371.0;
-const float KM_PER_DEG = EARTH_RADIUS_KM * 0.01745329252;
+const float KM_PER_DEG = ${glslFloat(KM_PER_DEG)};
 
 float riverBankOffsetPx(float dischargeM3ps, float bank) {
   float strength = log(max(dischargeM3ps, 1e-3) / u_faintestM3ps) / log(10.0);
@@ -698,26 +698,36 @@ void main() {
 }
 `;
 
+/**
+ * Places lines on the flat map, beside their middle by `offsetDeg`. Its degrees of longitude are as
+ * long as those of latitude, so normals on the ground are turned into normals on the map; otherwise
+ * lines to the north and south would flare wider at high latitudes.
+ */
+const FLAT_LINE_GLSL = /* glsl */ `
+uniform vec2 u_centerDeg;
+uniform vec2 u_halfSpanDeg;
+uniform float u_lonShift;
+
+vec4 flatLinePosition(vec2 lonLat, vec2 across, float offsetDeg) {
+  float cosLat = max(cos(radians(lonLat.y)), 0.25);
+  vec2 perp = normalize(vec2(across.x * cosLat, across.y / cosLat));
+  vec2 at = vec2(lonLat.x + u_lonShift, lonLat.y) + perp * offsetDeg;
+  return vec4((at - u_centerDeg) / u_halfSpanDeg, 0.0, 1.0);
+}
+`;
+
 export const WORLD_RIVER_2D_VERT = /* glsl */ `#version 300 es
 layout(location = 0) in vec2 a_lonLat;      // (lonDeg, latDeg)
 layout(location = 1) in vec2 a_perpDeg;     // unit ground-space bank normal in degrees
 layout(location = 2) in float a_dischargeM3ps;
 
-uniform vec2 u_centerDeg;
-uniform vec2 u_halfSpanDeg;
-uniform float u_lonShift;
+${FLAT_LINE_GLSL}
 ${RIVER_RIBBON_GLSL}
 
 void main() {
   float bank = gl_VertexID % 2 == 0 ? 1.0 : -1.0;
   float offsetPx = riverBankOffsetPx(a_dischargeM3ps, bank);
-  // Convert the spherical bank normal into a uniform equirectangular degree-space normal so
-  // high-latitude north-south rivers do not flare wider on screen.
-  float cosLat = max(cos(radians(a_lonLat.y)), 0.25);
-  vec2 eqPerp = normalize(vec2(a_perpDeg.x * cosLat, a_perpDeg.y / cosLat));
-  float offsetDeg = offsetPx * u_kmPerPx / KM_PER_DEG;
-  vec2 shifted = vec2(a_lonLat.x + u_lonShift, a_lonLat.y) + eqPerp * offsetDeg;
-  gl_Position = vec4((shifted - u_centerDeg) / u_halfSpanDeg, 0.0, 1.0);
+  gl_Position = flatLinePosition(a_lonLat, a_perpDeg, offsetPx * u_kmPerPx / KM_PER_DEG);
 }
 `;
 
@@ -774,7 +784,7 @@ flat out float v_halfWidthPx;
 flat out float v_dashKm;
 flat out vec4 v_color;
 
-const float KM_PER_DEG = 111.195;
+const float KM_PER_DEG = ${glslFloat(KM_PER_DEG)};
 
 // Distance (km) of this vertex from the middle of the line.
 float lineOffsetKm() {
@@ -783,8 +793,9 @@ float lineOffsetKm() {
   v_halfWidthPx = u_shapes[kind].x;
   v_dashKm = u_shapes[kind].y;
   v_alongKm = a_lengthKind.x;
-  // Room for the soft edge.
-  v_acrossPx = (gl_VertexID % 2 == 0 ? 1.0 : -1.0) * (v_halfWidthPx + 0.75);
+  // Room for the soft edge; lines that cannot be seen cover nothing.
+  float reachPx = v_color.a > 0.0 ? v_halfWidthPx + 0.75 : 0.0;
+  v_acrossPx = (gl_VertexID % 2 == 0 ? 1.0 : -1.0) * reachPx;
   return v_acrossPx * u_kmPerPx;
 }
 
@@ -794,19 +805,11 @@ vec2 lonLatUv(vec2 lonLat) {
 `;
 
 export const POLITICAL_LINE_2D_VERT = /* glsl */ `#version 300 es
+${FLAT_LINE_GLSL}
 ${POLITICAL_LINE_GLSL}
-uniform vec2 u_centerDeg;
-uniform vec2 u_halfSpanDeg;
-uniform float u_lonShift;
-
 void main() {
-  float offsetDeg = lineOffsetKm() / KM_PER_DEG;
   v_uv = lonLatUv(a_at);
-  // The normal on the map, where degrees of longitude are as long as those of latitude.
-  float cosLat = max(cos(radians(a_at.y)), 0.25);
-  vec2 perp = normalize(vec2(a_across.x * cosLat, a_across.y / cosLat));
-  vec2 at = vec2(a_at.x + u_lonShift, a_at.y) + perp * offsetDeg;
-  gl_Position = vec4((at - u_centerDeg) / u_halfSpanDeg, 0.0, 1.0);
+  gl_Position = flatLinePosition(a_at, a_across, lineOffsetKm() / KM_PER_DEG);
 }
 `;
 

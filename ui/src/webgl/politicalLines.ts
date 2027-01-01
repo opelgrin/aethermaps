@@ -3,59 +3,19 @@ import type {
   LatLonLine,
   PoliticalMap,
   RegionRealmsView,
+  Route,
   RouteLevel,
   RouteWay,
   WaterSpan,
   WaterSpanKind,
 } from "../bridge";
 import { KM_PER_DEG } from "../lib/globe";
-import {
-  CITY_RGB,
-  MAIN_ROAD_RGB,
-  REALM_BORDER_RGB,
-  RIVER_ROUTE_RGB,
-  ROAD_RGB,
-  SEA_ROUTE_RGB,
-  SELECTION_HALO_RGB,
-  SELECTION_RGB,
-  type Rgb,
-} from "../lib/palette.generated";
-import { borderRank, indexPoliticalMap, type BorderRank } from "../lib/politicalMap";
+import { borderRank, indexPoliticalMap } from "../lib/politicalMap";
 import { wrapLonDeg } from "./camera";
+import { LINE_KINDS, type LineKind } from "./politicalLineStyles";
+import type { RibbonMesh } from "./ribbons";
 
 const DEG_TO_RAD = Math.PI / 180;
-
-/** Kinds of lines on a political map, in drawing order; the position is the id in the mesh. */
-export const LINE_KINDS = [
-  "province",
-  "realm",
-  "sovereign",
-  "sea_minor",
-  "sea",
-  "sea_main",
-  "river_minor",
-  "river",
-  "river_main",
-  "track",
-  "road",
-  "main_road",
-  "selection_halo",
-  "selection",
-] as const satisfies readonly (
-  | BorderRank
-  | "sea_minor"
-  | "sea"
-  | "sea_main"
-  | "river_minor"
-  | "river"
-  | "river_main"
-  | "track"
-  | "road"
-  | "main_road"
-  | "selection_halo"
-  | "selection"
-)[];
-type LineKind = (typeof LINE_KINDS)[number];
 
 /** Floats per vertex: position east and north, unit normal to one side (all `deg` on the globe and
  * `km` on a regional map), way from the start of the line (`km`), and the position in
@@ -83,10 +43,15 @@ const GLOBE: Ground = {
 };
 const REGIONAL_MAP: Ground = { kmPerUnit: 1, east: (from, to) => to - from, eastScale: () => 1 };
 
-export interface LineMesh {
-  /** Two vertices per point, one for each side. */
-  vertices: Float32Array;
-  indices: Uint32Array;
+export interface PoliticalLines {
+  borders: RibbonMesh;
+  routes: RibbonMesh;
+}
+
+/** Part of a line that looks the same all along. */
+interface LineSegment {
+  kind: LineKind;
+  path: number[];
 }
 
 /** Points of a line as longitude and latitude in turn. Longitudes go on past 180° instead of
@@ -122,7 +87,7 @@ function regionalPath(lineM: readonly (readonly [number, number])[]): number[] {
 }
 
 /** Ribbons along lines, each given as its coordinates to the east and north in turn. */
-function buildLines(lines: readonly { kind: LineKind; path: number[] }[], ground: Ground): LineMesh {
+function buildLines(lines: readonly LineSegment[], ground: Ground): RibbonMesh {
   // Strong lines go on top of weak ones.
   const paths = lines
     .map(({ kind, path }) => ({ rank: LINE_KINDS.indexOf(kind), path }))
@@ -179,87 +144,62 @@ function routeLineKind(way: RouteWay, level: RouteLevel, waterKind: WaterSpanKin
   return level === "main" ? "sea_main" : level === "common" ? "sea" : "sea_minor";
 }
 
-interface RouteSegment {
-  kind: LineKind;
-  path: number[];
-}
-
-/** Splits a route polyline at `water_spans` boundaries for multi-span `boat` legs. */
+/** Splits a route of `count` points where the kind of water below it changes. */
 function splitRouteSpans(
-  way: RouteWay,
-  level: RouteLevel,
-  waterSpans: readonly WaterSpan[] | undefined,
-  pathOf: (startIdx: number, endIdx: number) => number[],
-  vertexCount: number,
-): RouteSegment[] {
-  if (vertexCount < 2) return [];
-  if (way === "road" || !waterSpans || waterSpans.length === 0) {
-    const wk: WaterSpanKind = waterSpans?.[0]?.kind ?? "open_water";
-    const path = pathOf(0, vertexCount);
-    return path.length >= 4 ? [{ kind: routeLineKind(way, level, wk), path }] : [];
-  }
-  const out: RouteSegment[] = [];
-  for (let i = 0; i < waterSpans.length; i++) {
-    const span = waterSpans[i];
-    if (!span) continue;
-    const start = Math.max(0, Math.min(vertexCount - 1, span.start));
-    const nextStart = waterSpans[i + 1]?.start ?? vertexCount - 1;
+  { way, level, water_spans }: Pick<Route, "way" | "level" | "water_spans">,
+  count: number,
+  pathOf: (start: number, end: number) => number[],
+): LineSegment[] {
+  const spans: readonly WaterSpan[] =
+    way === "road" || !water_spans?.length ? [{ kind: "open_water", start: 0 }] : water_spans;
+  return spans.map((span, i) => {
+    const start = Math.max(0, Math.min(count - 1, span.start));
+    const nextStart = spans[i + 1]?.start ?? count - 1;
     // Include the transition vertex so adjacent spans meet with no gap.
-    const end = Math.min(vertexCount, Math.max(start + 2, nextStart + 1));
-    const path = pathOf(start, end);
-    if (path.length >= 4) {
-      out.push({ kind: routeLineKind(way, level, span.kind), path });
-    }
-  }
-  return out;
+    const end = Math.min(count, Math.max(start + 2, nextStart + 1));
+    return { kind: routeLineKind(way, level, span.kind), path: pathOf(start, end) };
+  });
 }
 
-/** Deduplicates identical undirected coordinate segments across overlapping routes, keeping the
- * highest-ranked `LineKind` so shared stretches render once without double-line overdraw. */
-function deduplicateRouteSegments(segments: readonly RouteSegment[]): RouteSegment[] {
-  const ptKey = (x: number, y: number) => `${Math.round(x * 1e4)},${Math.round(y * 1e4)}`;
-  const edges = new Map<string, { rank: number; x0: number; y0: number; x1: number; y1: number }>();
-  for (const { kind, path } of segments) {
-    const rank = LINE_KINDS.indexOf(kind);
-    for (let i = 2; i + 1 < path.length; i += 2) {
-      const [x0, y0] = [path[i - 2] ?? 0, path[i - 1] ?? 0];
-      const [x1, y1] = [path[i] ?? 0, path[i + 1] ?? 0];
-      const [k0, k1] = [ptKey(x0, y0), ptKey(x1, y1)];
-      if (k0 === k1) continue;
-      const key = k0 < k1 ? `${k0}|${k1}` : `${k1}|${k0}`;
-      const existing = edges.get(key);
-      if (!existing || rank > existing.rank) {
-        edges.set(key, { rank, x0, y0, x1, y1 });
-      }
-    }
-  }
-  // Keep original segment runs when unshared; only split where a lower-rank edge was shadowed.
-  const out: RouteSegment[] = [];
-  const emitted = new Set<string>();
-  for (const { kind, path } of segments) {
-    const rank = LINE_KINDS.indexOf(kind);
+/** More points than a map has, so that the ids of two of them fit into one exact number. */
+const MAX_POINTS = 2 ** 26;
+
+/** Draws stretches that routes share only once, as the strongest `LineKind` on them. */
+function deduplicateRouteSegments(segments: readonly LineSegment[]): LineSegment[] {
+  const pointIds = new Map<string, number>();
+  const pointId = (x: number, y: number) => {
+    const key = `${Math.round(x * 1e4)},${Math.round(y * 1e4)}`;
+    const id = pointIds.get(key) ?? pointIds.size;
+    pointIds.set(key, id);
+    return id;
+  };
+  const strongestFirst = [...segments].sort(
+    (a, b) => LINE_KINDS.indexOf(b.kind) - LINE_KINDS.indexOf(a.kind),
+  );
+  const drawn = new Set<number>();
+  const out: LineSegment[] = [];
+  for (const { kind, path } of strongestFirst) {
     let current: number[] = [];
     const flush = () => {
-      if (current.length >= 4) out.push({ kind, path: current });
+      if (current.length > 0) out.push({ kind, path: current });
       current = [];
     };
+    let [x0, y0] = [path[0] ?? 0, path[1] ?? 0];
+    let from = pointId(x0, y0);
     for (let i = 2; i + 1 < path.length; i += 2) {
-      const [x0, y0] = [path[i - 2] ?? 0, path[i - 1] ?? 0];
       const [x1, y1] = [path[i] ?? 0, path[i + 1] ?? 0];
-      const [k0, k1] = [ptKey(x0, y0), ptKey(x1, y1)];
-      if (k0 === k1) continue;
-      const key = k0 < k1 ? `${k0}|${k1}` : `${k1}|${k0}`;
-      const winner = edges.get(key);
-      if (winner && winner.rank === rank && !emitted.has(key)) {
-        emitted.add(key);
-        if (current.length === 0) {
-          current.push(x0, y0, x1, y1);
+      const to = pointId(x1, y1);
+      if (from !== to) {
+        const edge = Math.min(from, to) * MAX_POINTS + Math.max(from, to);
+        if (drawn.has(edge)) {
+          flush();
         } else {
+          drawn.add(edge);
+          if (current.length === 0) current.push(x0, y0);
           current.push(x1, y1);
         }
-      } else {
-        flush();
       }
+      [x0, y0, from] = [x1, y1, to];
     }
     flush();
   }
@@ -267,15 +207,11 @@ function deduplicateRouteSegments(segments: readonly RouteSegment[]): RouteSegme
 }
 
 /** Ribbons along the borders and routes of a map; the shader gives them their width. */
-export function buildPoliticalLines(map: PoliticalMap): { borders: LineMesh; routes: LineMesh } {
+export function buildPoliticalLines(map: PoliticalMap): PoliticalLines {
   const index = indexPoliticalMap(map);
-  const segments = map.routes.flatMap(({ way, level, water_spans, line }) =>
-    splitRouteSpans(
-      way,
-      level,
-      water_spans,
-      (start, end) => continuousPath(line.subarray(2 * start, 2 * end)),
-      line.length / 2,
+  const segments = map.routes.flatMap((route) =>
+    splitRouteSpans(route, route.line.length / 2, (start, end) =>
+      continuousPath(route.line.subarray(2 * start, 2 * end)),
     ),
   );
   return {
@@ -294,28 +230,13 @@ export function buildPoliticalLines(map: PoliticalMap): { borders: LineMesh; rou
 export function buildRegionalLines(
   { projected, routes }: Pick<RegionRealmsView, "projected" | "routes">,
   world: PoliticalMap,
-): { borders: LineMesh; routes: LineMesh } {
+): PoliticalLines {
   const index = indexPoliticalMap(world);
-  const segments = [
-    ...projected.routes.flatMap(({ way, level, water_spans, line_m }) =>
-      splitRouteSpans(
-        way,
-        level,
-        water_spans,
-        (start, end) => regionalPath(line_m.slice(start, end)),
-        line_m.length,
-      ),
+  const segments = [...projected.routes, ...routes].flatMap((route) =>
+    splitRouteSpans(route, route.line_m.length, (start, end) =>
+      regionalPath(route.line_m.slice(start, end)),
     ),
-    ...routes.flatMap(({ way, level, water_spans, line_m }) =>
-      splitRouteSpans(
-        way,
-        level,
-        water_spans,
-        (start, end) => regionalPath(line_m.slice(start, end)),
-        line_m.length,
-      ),
-    ),
-  ];
+  );
   return {
     borders: buildLines(
       projected.borders.map((border) => ({
@@ -338,7 +259,7 @@ function bordersAround<B extends Pick<Border, "provinces">>(
   return borders.filter(({ provinces: [left, right] }) => isInside(left) !== isInside(right));
 }
 
-function buildOutline(paths: readonly number[][], ground: Ground): LineMesh {
+function buildOutline(paths: readonly number[][], ground: Ground): RibbonMesh {
   const kinds = ["selection_halo", "selection"] as const;
   return buildLines(
     paths.flatMap((path) => kinds.map((kind) => ({ kind, path }))),
@@ -347,7 +268,7 @@ function buildOutline(paths: readonly number[][], ground: Ground): LineMesh {
 }
 
 /** Outline of all given provinces together, their waters included. */
-export function buildSelectionOutline(map: PoliticalMap, provinces: readonly number[]): LineMesh {
+export function buildSelectionOutline(map: PoliticalMap, provinces: readonly number[]): RibbonMesh {
   const around = bordersAround(map.borders, provinces);
   return buildOutline(around.map(({ line }) => continuousPath(line)), GLOBE);
 }
@@ -356,137 +277,7 @@ export function buildSelectionOutline(map: PoliticalMap, provinces: readonly num
 export function buildRegionalOutline(
   { borders }: Pick<RegionRealmsView["projected"], "borders">,
   provinces: readonly number[],
-): LineMesh {
+): RibbonMesh {
   const around = bordersAround(borders, provinces);
   return buildOutline(around.map(({ line_m }) => regionalPath(line_m)), REGIONAL_MAP);
-}
-
-export interface LineStyle {
-  rgb: Rgb;
-  alpha: number;
-  widthPx: number;
-  /** Length of one dash and the gap behind it; `0` for solid lines. */
-  dashPx: number;
-  /** Edge on both sides, which sets a line apart from ground of a similar colour. */
-  edge?: { rgb: Rgb; alpha: number; widthPx: number };
-}
-
-/** How far a scale is on the way between two scales: `0` at `far` and beyond, `1` at `near`. */
-function share(kmPerPx: number, far: number, near: number): number {
-  return Math.max(0, Math.min(1, Math.log(far / kmPerPx) / Math.log(far / near)));
-}
-
-/** How far a view is zoomed in: `0` when it shows the whole world, `1` when it shows a country. */
-export function closeness(kmPerPx: number): number {
-  return share(kmPerPx, 26, 5);
-}
-
-/** How far a view is zoomed in beyond that: `1` when it shows a town and the villages around it. */
-export function detail(kmPerPx: number): number {
-  return share(kmPerPx, 1.5, 0.15);
-}
-
-/** Scales between which village tracks fade in (`km` for each CSS pixel). */
-const TRACKS_KM_PER_PX = { far: 1.2, near: 0.3 };
-/** How much wider lines are in the closest views than in those of a country. */
-const DETAIL_WIDTH = 2;
-
-/**
- * Looks of all lines on ground of `kmPerPx` kilometres for each CSS pixel. Far away, only the
- * borders between realms stand out; provinces and roads show up while zooming in, and village
- * tracks only on regional maps.
- */
-export function lineStyles(kmPerPx: number): Record<LineKind, LineStyle> {
-  const near = closeness(kmPerPx);
-  const mix = (far: number, close: number) => far + (close - far) * near;
-  const scale = 1 + (DETAIL_WIDTH - 1) * detail(kmPerPx);
-  const tracks = share(kmPerPx, TRACKS_KM_PER_PX.far, TRACKS_KM_PER_PX.near);
-  const border = (alpha: number, widthPx: number) => ({
-    rgb: REALM_BORDER_RGB,
-    alpha,
-    widthPx: scale * widthPx,
-    dashPx: 0,
-  });
-  const route = (rgb: Rgb, alpha: number, widthPx: number, dashPx = 0) => ({
-    rgb,
-    alpha,
-    widthPx: scale * widthPx,
-    dashPx,
-  });
-  // Land has every shade between forest and ice: roads are dark, and light along their edges, so
-  // that one of both always stands out.
-  const roadEdge = { rgb: CITY_RGB, alpha: mix(0.15, 0.7), widthPx: mix(0.5, 0.9) };
-  // Shallow water is as light as the lines on it.
-  const seaEdge = { rgb: RIVER_ROUTE_RGB, alpha: mix(0.1, 0.7), widthPx: 0.8 };
-  const road = (rgb: Rgb, alpha: number, widthPx: number) => ({
-    ...route(rgb, alpha, widthPx),
-    edge: roadEdge,
-  });
-  return {
-    province: border(mix(0.18, 0.5), mix(0.7, 1)),
-    realm: border(mix(0.5, 0.75), mix(0.9, 1.5)),
-    sovereign: border(mix(0.8, 0.9), mix(1.3, 2.4)),
-    sea_minor: {
-      ...route(SEA_ROUTE_RGB, 0.85 * tracks, 0.7, 7),
-      edge: { ...seaEdge, alpha: 0.6 * seaEdge.alpha * tracks },
-    },
-    sea: { ...route(SEA_ROUTE_RGB, mix(0.28, 0.85), mix(0.75, 1.1), 9), edge: seaEdge },
-    sea_main: { ...route(SEA_ROUTE_RGB, mix(0.45, 0.95), mix(0.95, 1.5), 11), edge: seaEdge },
-    river_minor: route(RIVER_ROUTE_RGB, 0.8 * tracks, 0.75),
-    river: route(RIVER_ROUTE_RGB, mix(0.28, 0.85), mix(0.75, 1.35)),
-    river_main: route(RIVER_ROUTE_RGB, mix(0.42, 0.92), mix(0.95, 1.85)),
-    track: {
-      ...route(ROAD_RGB, 0.9 * tracks, 0.8, 5),
-      edge: { ...roadEdge, alpha: 0.6 * roadEdge.alpha * tracks },
-    },
-    road: road(ROAD_RGB, mix(0.25, 0.82), mix(0.6, 1.1)),
-    main_road: road(MAIN_ROAD_RGB, mix(0.45, 0.88), mix(0.8, 1.7)),
-    selection_halo: route(SELECTION_HALO_RGB, 0.95, mix(5.8, 7.2)),
-    selection: route(SELECTION_RGB, 1, mix(2.4, 3.2)),
-  };
-}
-
-/**
- * Length on the ground of a dash of about `dashPx`. It only takes steps of two, so that dashes
- * stay in place while zooming.
- */
-export function dashLengthKm(dashPx: number, kmPerPx: number): number {
-  return dashPx > 0 ? 2 ** Math.round(Math.log2(dashPx * kmPerPx)) : 0;
-}
-
-/** Style uniforms of the line shader: colour with opacity, and half-width (px) with dash (km). */
-export interface LineUniforms {
-  colors: Float32Array;
-  shapes: Float32Array;
-}
-
-/** Style uniforms of all lines, and of their edges, which are drawn below all of them. */
-export function lineUniforms(
-  kmPerCssPx: number,
-  pixelRatio: number,
-): { lines: LineUniforms; edges: LineUniforms } {
-  const styles = lineStyles(kmPerCssPx);
-  const pack = (looks: readonly { rgb: Rgb; alpha: number; widthPx: number }[]) => ({
-    colors: new Float32Array(
-      looks.flatMap(({ rgb, alpha }) => [...rgb.map((channel) => channel / 255), alpha]),
-    ),
-    shapes: new Float32Array(
-      looks.flatMap(({ widthPx }, i) => {
-        const kind = LINE_KINDS[i];
-        const dashPx = kind ? styles[kind].dashPx : 0;
-        return [0.5 * widthPx * pixelRatio, dashLengthKm(dashPx, kmPerCssPx)];
-      }),
-    ),
-  });
-  return {
-    lines: pack(LINE_KINDS.map((kind) => styles[kind])),
-    edges: pack(
-      LINE_KINDS.map((kind) => {
-        const { rgb, widthPx, edge } = styles[kind];
-        return edge
-          ? { ...edge, widthPx: widthPx + 2 * edge.widthPx }
-          : { rgb, alpha: 0, widthPx: 0 };
-      }),
-    ),
-  };
 }

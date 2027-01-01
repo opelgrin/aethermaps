@@ -26,15 +26,17 @@ export interface GpuCapabilities {
   floatLinearSupported: boolean;
 }
 
+/** Uniforms that tell water from land; see `setWaterUniforms`. */
+export const WATER_UNIFORMS = ["u_elevTex", "u_lakeTex", "u_hasLakes"] as const;
+type WaterUniforms = UniformLocations<typeof WATER_UNIFORMS>;
+
 export const SHARED_SURFACE_UNIFORMS = [
-  "u_elevTex",
+  ...WATER_UNIFORMS,
   "u_elevSize",
   "u_dataFloatTex",
   "u_dataUintTex",
   "u_dataSize",
-  "u_lakeTex",
   "u_lakeSize",
-  "u_hasLakes",
   "u_lutTex",
   "u_layerMode",
   "u_minVal",
@@ -118,11 +120,6 @@ export class SurfaceTextures {
 
     this.layerParams = buildLayerLut("elevation", false);
     this.uploadLut(this.layerParams);
-  }
-
-  /** Whether lakes were uploaded, to texture unit 3 after `bind`. */
-  get hasLakeMask(): boolean {
-    return this.hasLakes;
   }
 
   get hasElevation(): boolean {
@@ -293,6 +290,14 @@ export class SurfaceTextures {
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
   }
 
+  /** Sets the uniforms that tell water from land, for any program drawn above the surface. */
+  setWaterUniforms(locs: WaterUniforms, showLakes: boolean): void {
+    const gl = this.gl;
+    gl.uniform1i(locs.u_elevTex, 0);
+    gl.uniform1i(locs.u_lakeTex, 3);
+    gl.uniform1i(locs.u_hasLakes, this.hasLakes && showLakes ? 1 : 0);
+  }
+
   /** Sets the uniforms that all maps share. */
   setUniforms(
     locs: SharedSurfaceUniforms,
@@ -300,14 +305,12 @@ export class SurfaceTextures {
     sampling: SurfaceSampling,
   ): void {
     const gl = this.gl;
-    gl.uniform1i(locs.u_elevTex, 0);
+    this.setWaterUniforms(locs, true);
     gl.uniform2i(locs.u_elevSize, this.elevSize[0], this.elevSize[1]);
     gl.uniform1i(locs.u_dataFloatTex, 1);
     gl.uniform1i(locs.u_dataUintTex, 2);
     gl.uniform2i(locs.u_dataSize, this.dataSize[0], this.dataSize[1]);
-    gl.uniform1i(locs.u_lakeTex, 3);
     gl.uniform2i(locs.u_lakeSize, this.lakeSize[0], this.lakeSize[1]);
-    gl.uniform1i(locs.u_hasLakes, this.hasLakes ? 1 : 0);
     gl.uniform1i(locs.u_lutTex, 4);
 
     gl.uniform1i(locs.u_layerMode, this.layerParams.mode);

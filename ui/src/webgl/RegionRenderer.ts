@@ -12,6 +12,7 @@ import {
   type UniformLocations,
 } from "./glResources";
 import { POLITICAL_UNIFORMS, PoliticalLineLayer } from "./politicalLineLayer";
+import type { PoliticalLines } from "./politicalLines";
 import { kmPerPx, regionSizeKm, type RegionMapView } from "./regionCamera";
 import { buildRegionRivers, REGION_RIVER_STRIDE } from "./regionRivers";
 import {
@@ -19,6 +20,7 @@ import {
   deleteRibbonBuffer,
   uploadRibbons,
   type RibbonBuffer,
+  type RibbonMesh,
 } from "./ribbons";
 import {
   POLITICAL_LINE_FRAG,
@@ -93,7 +95,7 @@ export class RegionRenderer {
     this.politicalLocs = resolveUniforms(gl, this.politicalProgram, REGION_POLITICAL_UNIFORMS);
     this.quad = createQuad(gl);
     this.rivers = createRibbonBuffer(gl, REGION_RIVER_STRIDE);
-    this.political = new PoliticalLineLayer(gl);
+    this.political = new PoliticalLineLayer(gl, this.textures);
   }
 
   getGpuCapabilities(): GpuCapabilities {
@@ -105,12 +107,12 @@ export class RegionRenderer {
   }
 
   /** Shows borders and routes; `null` removes them. */
-  setPoliticalLines(lines: Parameters<PoliticalLineLayer["setLines"]>[0]): void {
+  setPoliticalLines(lines: PoliticalLines | null): void {
     this.political.setLines(lines);
   }
 
   /** Shows the outline of the selected land; `null` removes it. */
-  setSelection(outline: Parameters<PoliticalLineLayer["setSelection"]>[0]): void {
+  setSelection(outline: RibbonMesh | null): void {
     this.political.setSelection(outline);
   }
 
@@ -205,11 +207,7 @@ export class RegionRenderer {
     gl.useProgram(this.politicalProgram);
     this.setView(this.politicalLocs, view);
     gl.uniform2f(this.politicalLocs.u_sizeKm, widthKm, heightKm);
-    const look = {
-      kmPerPx: kmPerPx(view) / pixelRatio,
-      pixelRatio,
-      hasLakes: this.textures.hasLakeMask,
-    };
+    const look = { kmPerPx: kmPerPx(view) / pixelRatio, pixelRatio };
     this.political.draw(this.politicalLocs, overlays, look, (count) => {
       gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
     });
