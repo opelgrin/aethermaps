@@ -1,15 +1,10 @@
 import type { RegionRivers, RiverNetwork } from "../bridge";
+import { EMPTY_MESH, type RibbonMesh } from "./ribbons";
 
 /** Floats per vertex: position (`km` or `lon/lat deg`), unit bank normal, discharge (`m³/s`). */
 export const REGION_RIVER_STRIDE = 5;
 
 const DEG_TO_RAD = Math.PI / 180;
-
-export interface RiverMesh {
-  /** Two vertices per river point, one for each bank. */
-  vertices: Float32Array;
-  indices: Uint32Array;
-}
 
 /** Shared stride-5 indexed ribbon writer for both regional (`km`) and world (`deg`) rivers. */
 function writeRiverPoint(
@@ -44,7 +39,7 @@ function writeRiverPoint(
 }
 
 /** Ribbons along regional rivers. Their width depends on the zoom, so the shader spreads them out. */
-export function buildRegionRivers({ counts, points }: RegionRivers): RiverMesh {
+export function buildRegionRivers({ counts, points }: RegionRivers): RibbonMesh {
   const total = points.length / 3;
   const vertices = new Float32Array(total * 2 * REGION_RIVER_STRIDE);
   const segments = counts.reduce((sum, count) => sum + Math.max(0, count - 1), 0);
@@ -82,7 +77,7 @@ export function buildRegionRivers({ counts, points }: RegionRivers): RiverMesh {
  * Indexed ribbons for global [`RiverNetwork`] polylines using the same stride-5 layout and
  * zoom-dependent shader sizing as regional rivers.
  */
-export function buildWorldRiverMesh(network: RiverNetwork): RiverMesh {
+export function buildWorldRiverMesh(network: RiverNetwork): RibbonMesh {
   let total = 0;
   let segments = 0;
   for (const poly of network.polylines) {
@@ -95,9 +90,7 @@ export function buildWorldRiverMesh(network: RiverNetwork): RiverMesh {
       if (a && b && Math.abs(b[0] - a[0]) <= 180) segments += 1;
     }
   }
-  if (segments === 0) {
-    return { vertices: new Float32Array(0), indices: new Uint32Array(0) };
-  }
+  if (segments === 0) return EMPTY_MESH;
 
   const vertices = new Float32Array(total * 2 * REGION_RIVER_STRIDE);
   const indices = new Uint32Array(segments * 6);

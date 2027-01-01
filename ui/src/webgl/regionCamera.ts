@@ -109,14 +109,24 @@ export function regionCellAt(region: RegionMeta, at: MapPoint): RegionCell | nul
   return { x, y, ...new RegionProjection(frameCenter(region)).toGlobe(at) };
 }
 
-/** Where the map shows a place on the globe. */
-export function regionPointOnScreen(view: RegionMapView, point: LatLon): ScreenPoint {
-  const { eastKm, northKm } = new RegionProjection(frameCenter(view.region)).toMap(point);
+/** Where the map shows a position on it. */
+export function mapPointOnScreen(view: RegionMapView, { eastKm, northKm }: MapPoint): ScreenPoint {
   const scale = kmPerPx(view);
   return {
     x: view.widthPx / 2 + (eastKm - view.camera.eastKm) / scale,
     y: view.heightPx / 2 - (northKm - view.camera.northKm) / scale,
   };
+}
+
+/** Returns where the map shows places on the globe. */
+export function regionProjector(view: RegionMapView): (point: LatLon) => ScreenPoint {
+  const projection = new RegionProjection(frameCenter(view.region));
+  return (point) => mapPointOnScreen(view, projection.toMap(point));
+}
+
+/** Where the map shows a place on the globe. */
+export function regionPointOnScreen(view: RegionMapView, point: LatLon): ScreenPoint {
+  return regionProjector(view)(point);
 }
 
 /** Direction to the north pole in the middle of the view, clockwise from the top (`deg`). */

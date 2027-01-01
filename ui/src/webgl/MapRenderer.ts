@@ -1,4 +1,4 @@
-import type { RiverNetwork } from "../bridge";
+import type { PoliticalMap, RiverNetwork } from "../bridge";
 import { rasterAsFloat32 } from "../bridge";
 import { FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER } from "../lib/engine.generated";
 import { KM_PER_DEG } from "../lib/globe";
@@ -19,6 +19,8 @@ import {
   type UniformLocations,
 } from "./glResources";
 import { buildGlobeSphereMesh } from "./globeMesh";
+import { POLITICAL_UNIFORMS, PoliticalLineLayer } from "./politicalLineLayer";
+import { buildPoliticalLines, buildSelectionOutline } from "./politicalLines";
 import { buildWorldRiverMesh, REGION_RIVER_STRIDE } from "./regionRivers";
 import {
   GLOBE_3D_FRAG,
@@ -26,12 +28,22 @@ import {
   OVERLAY_2D_VERT,
   OVERLAY_3D_VERT,
   OVERLAY_FRAG,
+  POLITICAL_LINE_2D_VERT,
+  POLITICAL_LINE_3D_VERT,
+  POLITICAL_LINE_FRAG,
   REGION_RIVER_FRAG,
   SURFACE_2D_FRAG,
   SURFACE_2D_VERT,
   WORLD_RIVER_2D_VERT,
   WORLD_RIVER_3D_VERT,
 } from "./shaders";
+import {
+  createRibbonBuffer,
+  deleteRibbonBuffer,
+  EMPTY_MESH,
+  uploadRibbons,
+  type RibbonBuffer,
+} from "./ribbons";
 import { buildStreamlineGeometry, OVERLAY_VERTEX_STRIDE } from "./streamlines";
 import {
   SHARED_SURFACE_UNIFORMS,
@@ -45,13 +57,6 @@ interface OverlayBuffer {
   vao: WebGLVertexArrayObject;
   vbo: WebGLBuffer;
   vertexCount: number;
-}
-
-interface RiverBuffer {
-  vao: WebGLVertexArrayObject;
-  vbo: WebGLBuffer;
-  ibo: WebGLBuffer;
-  indexCount: number;
 }
 
 const SURFACE_2D_UNIFORMS = [
@@ -78,11 +83,20 @@ const RIVER_2D_UNIFORMS = [
   "u_faintestM3ps",
 ] as const;
 const RIVER_3D_UNIFORMS = ["u_viewProj", "u_radius", "u_kmPerPx", "u_faintestM3ps"] as const;
+const POLITICAL_2D_UNIFORMS = [
+  ...POLITICAL_UNIFORMS,
+  "u_centerDeg",
+  "u_halfSpanDeg",
+  "u_lonShift",
+] as const;
+const POLITICAL_3D_UNIFORMS = [...POLITICAL_UNIFORMS, "u_viewProj", "u_radius"] as const;
 
 type Overlay2DUniforms = UniformLocations<typeof OVERLAY_2D_UNIFORMS>;
 type Overlay3DUniforms = UniformLocations<typeof OVERLAY_3D_UNIFORMS>;
 type River2DUniforms = UniformLocations<typeof RIVER_2D_UNIFORMS>;
 type River3DUniforms = UniformLocations<typeof RIVER_3D_UNIFORMS>;
+type Political2DUniforms = UniformLocations<typeof POLITICAL_2D_UNIFORMS>;
+type Political3DUniforms = UniformLocations<typeof POLITICAL_3D_UNIFORMS>;
 
 /**
  * Single-context WebGL2 renderer powering both the seamless-wrap 2D equirectangular editor
@@ -98,11 +112,15 @@ export class MapRenderer {
   private readonly overlay3DProg: WebGLProgram;
   private readonly river2DProg: WebGLProgram;
   private readonly river3DProg: WebGLProgram;
+  private readonly political2DProg: WebGLProgram;
+  private readonly political3DProg: WebGLProgram;
 
   private readonly overlay2DLocs: Overlay2DUniforms;
   private readonly overlay3DLocs: Overlay3DUniforms;
   private readonly river2DLocs: River2DUniforms;
   private readonly river3DLocs: River3DUniforms;
+  private readonly political2DLocs: Political2DUniforms;
+  private readonly political3DLocs: Political3DUniforms;
 
   private readonly quadVao: WebGLVertexArrayObject;
   private readonly quadVbo: WebGLBuffer;
@@ -112,7 +130,8 @@ export class MapRenderer {
   private readonly globeIbo: WebGLBuffer;
   private readonly globeIndexCount: number;
 
-  private readonly riverBuf: RiverBuffer;
+  private readonly riverBuf: RibbonBuffer;
+  private readonly political: PoliticalLineLayer;
   private readonly windBuf: OverlayBuffer;
   private readonly oceanBuf: OverlayBuffer;
   private readonly plateBuf: OverlayBuffer;
@@ -128,11 +147,15 @@ export class MapRenderer {
     this.overlay3DProg = compileProgram(gl, OVERLAY_3D_VERT, OVERLAY_FRAG);
     this.river2DProg = compileProgram(gl, WORLD_RIVER_2D_VERT, REGION_RIVER_FRAG);
     this.river3DProg = compileProgram(gl, WORLD_RIVER_3D_VERT, REGION_RIVER_FRAG);
+    this.political2DProg = compileProgram(gl, POLITICAL_LINE_2D_VERT, POLITICAL_LINE_FRAG);
+    this.political3DProg = compileProgram(gl, POLITICAL_LINE_3D_VERT, POLITICAL_LINE_FRAG);
 
     this.overlay2DLocs = resolveUniforms(gl, this.overlay2DProg, OVERLAY_2D_UNIFORMS);
     this.overlay3DLocs = resolveUniforms(gl, this.overlay3DProg, OVERLAY_3D_UNIFORMS);
     this.river2DLocs = resolveUniforms(gl, this.river2DProg, RIVER_2D_UNIFORMS);
     this.river3DLocs = resolveUniforms(gl, this.river3DProg, RIVER_3D_UNIFORMS);
+    this.political2DLocs = resolveUniforms(gl, this.political2DProg, POLITICAL_2D_UNIFORMS);
+    this.political3DLocs = resolveUniforms(gl, this.political3DProg, POLITICAL_3D_UNIFORMS);
 
     const quad = createQuad(gl);
     this.quadVao = quad.vao;
@@ -162,7 +185,8 @@ export class MapRenderer {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
     gl.bindVertexArray(null);
 
-    this.riverBuf = createRiverBuffer(gl);
+    this.riverBuf = createRibbonBuffer(gl, REGION_RIVER_STRIDE);
+    this.political = new PoliticalLineLayer(gl, this.textures);
     this.windBuf = createOverlayBuffer(gl);
     this.oceanBuf = createOverlayBuffer(gl);
     this.plateBuf = createOverlayBuffer(gl);
@@ -189,13 +213,19 @@ export class MapRenderer {
   }
 
   setRivers(network: RiverNetwork | null): void {
-    const gl = this.gl;
-    if (!network || network.polylines.length === 0) {
-      uploadRiverMesh(gl, this.riverBuf, new Float32Array(0), new Uint32Array(0));
-      return;
-    }
-    const { vertices, indices } = buildWorldRiverMesh(network);
-    uploadRiverMesh(gl, this.riverBuf, vertices, indices);
+    uploadRibbons(this.gl, this.riverBuf, network ? buildWorldRiverMesh(network) : EMPTY_MESH);
+  }
+
+  /** Shows the borders and routes of a political map; `null` removes them. */
+  setPoliticalMap(map: PoliticalMap | null): void {
+    this.political.setLines(map && buildPoliticalLines(map));
+  }
+
+  /** Outlines the given provinces of a political map together. */
+  setSelectedProvinces(map: PoliticalMap | null, provinces: readonly number[]): void {
+    this.political.setSelection(
+      map && provinces.length > 0 ? buildSelectionOutline(map, provinces) : null,
+    );
   }
 
   setWindField(
@@ -293,6 +323,8 @@ export class MapRenderer {
     gl.deleteProgram(this.overlay3DProg);
     gl.deleteProgram(this.river2DProg);
     gl.deleteProgram(this.river3DProg);
+    gl.deleteProgram(this.political2DProg);
+    gl.deleteProgram(this.political3DProg);
 
     gl.deleteVertexArray(this.quadVao);
     gl.deleteBuffer(this.quadVbo);
@@ -302,7 +334,8 @@ export class MapRenderer {
 
     this.textures.dispose();
 
-    deleteRiverBuffer(gl, this.riverBuf);
+    deleteRibbonBuffer(gl, this.riverBuf);
+    this.political.dispose();
     deleteOverlayBuffer(gl, this.windBuf);
     deleteOverlayBuffer(gl, this.oceanBuf);
     deleteOverlayBuffer(gl, this.plateBuf);
@@ -318,6 +351,7 @@ export class MapRenderer {
   ): void {
     const gl = this.gl;
     const { halfLonDeg, halfLatDeg } = worldHalfSpan2D(aspect, cam.zoom);
+    const kmPerPx = ((2 * halfLatDeg) / Math.max(displayHeight, 1)) * KM_PER_DEG;
     const palette = THEME_PALETTES[theme];
 
     gl.disable(gl.DEPTH_TEST);
@@ -349,7 +383,6 @@ export class MapRenderer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
     if (overlays.rivers && this.riverBuf.indexCount > 0) {
-      const kmPerPx = ((2 * halfLatDeg) / Math.max(displayHeight, 1)) * KM_PER_DEG;
       gl.useProgram(this.river2DProg);
       gl.uniform2f(this.river2DLocs.u_centerDeg, cam.centerLon, cam.centerLat);
       gl.uniform2f(this.river2DLocs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
@@ -363,6 +396,20 @@ export class MapRenderer {
         gl.uniform1f(this.river2DLocs.u_lonShift, shift);
         gl.drawElements(gl.TRIANGLES, this.riverBuf.indexCount, gl.UNSIGNED_INT, 0);
       }
+    }
+
+    if (this.political.isShown(overlays)) {
+      const locs = this.political2DLocs;
+      gl.useProgram(this.political2DProg);
+      gl.uniform2f(locs.u_centerDeg, cam.centerLon, cam.centerLat);
+      gl.uniform2f(locs.u_halfSpanDeg, halfLonDeg, halfLatDeg);
+      const look = { kmPerPx, pixelRatio: sampling.pixelRatio ?? 1 };
+      this.political.draw(locs, overlays, look, (count) => {
+        for (const shift of [-360, 0, 360]) {
+          gl.uniform1f(locs.u_lonShift, shift);
+          gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
+        }
+      });
     }
 
     gl.useProgram(this.overlay2DProg);
@@ -400,6 +447,7 @@ export class MapRenderer {
     const gl = this.gl;
     const viewProj = buildViewProjMatrix3D(aspect, cam);
     const eye = cameraPosition3D(cam);
+    const kmPerPx = degreesPerPixel3D(displayHeight, cam.distance) * KM_PER_DEG;
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -423,7 +471,6 @@ export class MapRenderer {
     gl.depthMask(false);
 
     if (overlays.rivers && this.riverBuf.indexCount > 0) {
-      const kmPerPx = degreesPerPixel3D(displayHeight, cam.distance) * KM_PER_DEG;
       gl.useProgram(this.river3DProg);
       gl.uniformMatrix4fv(this.river3DLocs.u_viewProj, false, viewProj);
       gl.uniform1f(this.river3DLocs.u_radius, 1.003);
@@ -434,6 +481,17 @@ export class MapRenderer {
       );
       gl.bindVertexArray(this.riverBuf.vao);
       gl.drawElements(gl.TRIANGLES, this.riverBuf.indexCount, gl.UNSIGNED_INT, 0);
+    }
+
+    if (this.political.isShown(overlays)) {
+      const locs = this.political3DLocs;
+      gl.useProgram(this.political3DProg);
+      gl.uniformMatrix4fv(locs.u_viewProj, false, viewProj);
+      gl.uniform1f(locs.u_radius, 1.0035);
+      const look = { kmPerPx, pixelRatio: sampling.pixelRatio ?? 1 };
+      this.political.draw(locs, overlays, look, (count) => {
+        gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 0);
+      });
     }
 
     gl.useProgram(this.overlay3DProg);
@@ -457,49 +515,6 @@ export class MapRenderer {
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
   }
-}
-
-function createRiverBuffer(gl: WebGL2RenderingContext): RiverBuffer {
-  const vao = gl.createVertexArray();
-  const vbo = gl.createBuffer();
-  const ibo = gl.createBuffer();
-  if (!vao || !vbo || !ibo) {
-    throw new Error("Failed to allocate WebGL2 river VAO/VBO/IBO");
-  }
-  const strideBytes = REGION_RIVER_STRIDE * 4;
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-  for (const [location, size, offset] of [
-    [0, 2, 0],
-    [1, 2, 2],
-    [2, 1, 4],
-  ] as const) {
-    gl.enableVertexAttribArray(location);
-    gl.vertexAttribPointer(location, size, gl.FLOAT, false, strideBytes, offset * 4);
-  }
-  gl.bindVertexArray(null);
-  return { vao, vbo, ibo, indexCount: 0 };
-}
-
-function uploadRiverMesh(
-  gl: WebGL2RenderingContext,
-  buf: RiverBuffer,
-  vertices: Float32Array,
-  indices: Uint32Array,
-): void {
-  gl.bindVertexArray(buf.vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
-  gl.bindVertexArray(null);
-  buf.indexCount = indices.length;
-}
-
-function deleteRiverBuffer(gl: WebGL2RenderingContext, buf: RiverBuffer): void {
-  gl.deleteVertexArray(buf.vao);
-  gl.deleteBuffer(buf.vbo);
-  gl.deleteBuffer(buf.ibo);
 }
 
 function createOverlayBuffer(gl: WebGL2RenderingContext): OverlayBuffer {

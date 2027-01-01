@@ -1,7 +1,12 @@
-import { courseTo, destination, type GlobePath, type LatLon } from "../lib/globe";
+import { courseTo, destination, KM_PER_DEG, type GlobePath, type LatLon } from "../lib/globe";
 import {
+  buildViewProjMatrix3D,
+  cameraPosition3D,
+  degreesPerPixel,
+  globePositionFromLatLon,
   latLonToScreen2D,
   latLonToScreen3D,
+  projectToScreen,
   screenToLatLon2D,
   screenToLatLon3D,
   worldHalfSpan2D,
@@ -22,6 +27,9 @@ export interface ScreenPoint {
   x: number;
   y: number;
 }
+
+/** Cosine of the steepest angle at which places on the globe are still marked. */
+const MIN_FACING = 0.22;
 
 /** Position on the screen, and whether the point can be seen there. */
 function project(view: MapView, { lat, lon }: LatLon): { at: ScreenPoint; visible: boolean } {
@@ -48,6 +56,35 @@ export function fromScreen(view: MapView, { x, y }: ScreenPoint): LatLon | null 
   }
   const { lat, lon, hit } = screenToLatLon3D(nx, ny, aspect, view.cam3d);
   return hit ? { lat, lon } : null;
+}
+
+/**
+ * `toScreen` for many places at once. On the globe, places close to its edge are left out, where
+ * the ground is too steep to read anything on it.
+ */
+export function screenProjector(view: MapView): (point: LatLon) => ScreenPoint | null {
+  if (view.viewMode === "2d") return (point) => toScreen(view, point);
+  const { widthPx, heightPx, cam3d } = view;
+  const viewProj = buildViewProjMatrix3D(widthPx / heightPx, cam3d);
+  const eye = cameraPosition3D(cam3d);
+  return ({ lat, lon }) => {
+    const [x, y, z] = globePositionFromLatLon(lat, lon, 1);
+    const toEye = [eye[0] - x, eye[1] - y, eye[2] - z] as const;
+    const facing = (x * toEye[0] + y * toEye[1] + z * toEye[2]) / Math.hypot(...toEye);
+    if (facing < MIN_FACING) return null;
+    const { nx, ny, visible } = projectToScreen(viewProj, [x, y, z]);
+    return visible ? { x: nx * widthPx, y: ny * heightPx } : null;
+  };
+}
+
+/** Kilometres on the ground for each pixel in the middle of the view. */
+export function kmPerPixel({ viewMode, widthPx, heightPx, cam2d, cam3d }: MapView): number {
+  return degreesPerPixel(viewMode, widthPx, heightPx, cam2d, cam3d) * KM_PER_DEG;
+}
+
+/** Width of the whole world on a flat map, after which it repeats. */
+export function worldWidthPx(view: MapView): number {
+  return 360 * pxPerLonDeg2D(view);
 }
 
 function pxPerLonDeg2D(view: MapView): number {
@@ -81,7 +118,7 @@ function visiblePath(path: readonly (ScreenPoint | null)[]): string {
 
 /** The map repeats sideways, and so does everything on it: `path` where each copy shows it. */
 function mapCopies(view: MapView, path: readonly (ScreenPoint | null)[]): (ScreenPoint | null)[][] {
-  const worldPx = 360 * pxPerLonDeg2D(view);
+  const worldPx = worldWidthPx(view);
   return [-worldPx, 0, worldPx].map((shift) => path.map((p) => p && { x: p.x + shift, y: p.y }));
 }
 

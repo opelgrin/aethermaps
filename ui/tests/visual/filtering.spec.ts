@@ -44,11 +44,16 @@ for (const manual of [false, true]) {
             hillshade,
             coastlines: false,
             graticule: false,
+            plateBoundaries: false,
             lakes: false,
             rivers: false,
             winds: false,
             oceanCurrents: false,
             isolines: false,
+            borders: false,
+            routes: false,
+            cities: false,
+            labels: false,
           },
         );
         const rgba = new Uint8Array(4 * 16);

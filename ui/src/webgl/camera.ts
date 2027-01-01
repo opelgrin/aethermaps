@@ -319,7 +319,14 @@ export function latLonToScreen3D(
   if (!facing) {
     return { nx: -1, ny: -1, visible: false };
   }
-  const vp = buildViewProjMatrix3D(aspect, cam);
+  return projectToScreen(buildViewProjMatrix3D(aspect, cam), pos);
+}
+
+/** Normalized screen coordinates of a point in space, and whether they are within the view. */
+export function projectToScreen(
+  vp: Float32Array,
+  pos: readonly [number, number, number],
+): { nx: number; ny: number; visible: boolean } {
   const cx = (vp[0] ?? 0) * pos[0] + (vp[4] ?? 0) * pos[1] + (vp[8] ?? 0) * pos[2] + (vp[12] ?? 0);
   const cy = (vp[1] ?? 0) * pos[0] + (vp[5] ?? 0) * pos[1] + (vp[9] ?? 0) * pos[2] + (vp[13] ?? 0);
   const cw = (vp[3] ?? 0) * pos[0] + (vp[7] ?? 0) * pos[1] + (vp[11] ?? 0) * pos[2] + (vp[15] ?? 0);

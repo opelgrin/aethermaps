@@ -33,6 +33,19 @@ describe("cartographic colorscales and GPU LUT generation", () => {
     expect(sstLut.seaIceHighlight).toBe(true);
   });
 
+  it("colors realms by class and people by density", () => {
+    const realms = buildLayerLut("realms", false);
+    expect(realms.mode).toBe(2);
+    expect(Array.from(realms.lutRgba.slice(4 * 2, 4 * 2 + 3))).toEqual(
+      colorForValue("realms", 2, false),
+    );
+    const people = buildLayerLut("population", false);
+    expect(people.maskOcean).toBe(true);
+    expect(colorForValue("population", 200, false)).not.toEqual(colorForValue("population", 0, false));
+    expect(getLayerLegendLabels("population", false, "metric").maxLabel).toBe("200+ people/km²");
+    expect(getLayerLegendLabels("population", false, "imperial").maxLabel).toBe("518+ people/mi²");
+  });
+
   // `GOLDEN_SAMPLES` is evaluated by the Rust engine palette (the exact functions behind PNG
   // exports), so this fails if the TypeScript sampler diverges from it.
   const goldenCases: [string, (value: number) => Rgb][] = [

@@ -1,9 +1,10 @@
 import type { LayerId } from "../bridge";
 import { colorForValue } from "../lib/colorscales";
-import { DISCHARGE_LOG10_MAX, SEA_ICE_THRESHOLD_C } from "../lib/palette.generated";
+import { DISCHARGE_LOG10_MAX, PEOPLE_STOPS, SEA_ICE_THRESHOLD_C } from "../lib/palette.generated";
 import {
   dischargeUnit,
   formatDischarge,
+  formatDensity,
   formatElevation,
   formatPrecip,
   formatTemp,
@@ -39,7 +40,10 @@ function layerRange(layer: LayerId, isMonthly: boolean): { minVal: number; maxVa
     case "biome":
     case "koppen":
     case "zone":
+    case "realms":
       return { minVal: 0, maxVal: 255 };
+    case "population":
+      return { minVal: 0, maxVal: PEOPLE_STOPS.at(-1)?.[0] ?? 0 };
     case "precipitation":
       return { minVal: 0, maxVal: isMonthly ? 300 : 3600 };
     case "soil_moisture":
@@ -75,6 +79,10 @@ export function getLayerLegendLabels(
       return { minLabel: "14 Climate Zones", maxLabel: "Categorical" };
     case "koppen":
       return { minLabel: "30 Köppen Classes", maxLabel: "Categorical" };
+    case "realms":
+      return { minLabel: "Realms & Vassals", maxLabel: "Categorical" };
+    case "population":
+      return { minLabel: `${minVal}`, maxLabel: formatDensity(maxVal, 1, unitSystem, { plus: true }) };
     case "precipitation":
     case "runoff": {
       const suffix = layer === "precipitation" && isMonthly ? "/mo" : "/yr";
@@ -146,7 +154,7 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
     };
   }
 
-  if (layer === "biome" || layer === "koppen" || layer === "zone") {
+  if (layer === "biome" || layer === "koppen" || layer === "zone" || layer === "realms") {
     for (let id = 0; id < LUT_WIDTH; id++) {
       const rgb = colorForValue(layer, id, false);
       writeLutTexel(lutRgba, id, rgb);
@@ -164,7 +172,11 @@ export function buildLayerLut(layer: LayerId, isMonthly: boolean): LayerShaderPa
   }
 
   const logScale = layer === "discharge";
-  const maskOcean = layer === "soil_moisture" || layer === "runoff" || layer === "discharge";
+  const maskOcean =
+    layer === "soil_moisture" ||
+    layer === "runoff" ||
+    layer === "discharge" ||
+    layer === "population";
   const maskLand = layer === "sst";
   const seaIceHighlight = layer === "sst";
 

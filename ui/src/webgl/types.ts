@@ -37,6 +37,12 @@ export interface OverlayOptions {
   winds: boolean;
   oceanCurrents: boolean;
   graticule: boolean;
+  plateBoundaries: boolean;
+  /** Lines and names of the political map. */
+  borders: boolean;
+  routes: boolean;
+  cities: boolean;
+  labels: boolean;
 }
 
 export const DEFAULT_CAMERA_2D: Camera2D = {
@@ -60,4 +66,9 @@ export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
   winds: false,
   oceanCurrents: false,
   graticule: true,
+  plateBoundaries: false,
+  borders: true,
+  routes: true,
+  cities: true,
+  labels: true,
 };
