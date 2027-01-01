@@ -232,13 +232,13 @@ impl Projection {
     }
 
     /// Map position (`m` east, `m` north) of a point on the unit sphere.
-    pub(super) fn to_map(self, p: Vec3) -> (f64, f64) {
+    pub(crate) fn to_map(self, p: Vec3) -> (f64, f64) {
         let scale = EARTH_RADIUS_M * (2.0 / (1.0 + dot(p, self.center)).max(1.0e-9)).sqrt();
         (scale * dot(p, self.east), scale * dot(p, self.north))
     }
 
     /// Point on the unit sphere at a map position (`m`).
-    pub(super) fn to_globe(self, east_m: f64, north_m: f64) -> Vec3 {
+    pub(crate) fn to_globe(self, east_m: f64, north_m: f64) -> Vec3 {
         let (x, y) = (east_m / EARTH_RADIUS_M, north_m / EARTH_RADIUS_M);
         let r2 = x * x + y * y;
         let along = (1.0 - 0.25 * r2).max(0.0).sqrt();

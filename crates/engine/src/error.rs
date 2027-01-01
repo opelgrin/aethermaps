@@ -111,6 +111,14 @@ pub enum EngineError {
     #[error("no regional map is open")]
     NoRegion,
 
+    /// No political map has been generated for the open world.
+    #[error("no political map has been generated yet")]
+    NoRealms,
+
+    /// Change to the political map that makes no sense there.
+    #[error("{detail}")]
+    InvalidRealmEdit { detail: String },
+
     /// Requested a saved regional map that does not exist.
     #[error("regional map `{id}` was not found")]
     RegionNotFound { id: String },
@@ -171,6 +179,8 @@ impl EngineError {
             Self::SimulationRequired => "simulation_required",
             Self::SimulationOutdated => "simulation_outdated",
             Self::NoRegion => "no_region",
+            Self::NoRealms => "no_realms",
+            Self::InvalidRealmEdit { .. } => "invalid_realm_edit",
             Self::RegionNotFound { .. } => "region_not_found",
             Self::UnknownLayer { .. } => "unknown_layer",
             Self::InvalidImage { .. } => "invalid_image",
@@ -249,6 +259,11 @@ mod tests {
             (EngineError::SimulationRequired, "simulation_required"),
             (EngineError::SimulationOutdated, "simulation_outdated"),
             (EngineError::NoRegion, "no_region"),
+            (EngineError::NoRealms, "no_realms"),
+            (
+                EngineError::InvalidRealmEdit { detail: "d".into() },
+                "invalid_realm_edit",
+            ),
             (
                 EngineError::RegionNotFound {
                     id: "region-1".to_string(),

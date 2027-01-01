@@ -288,6 +288,12 @@ impl OceanClimate {
     pub fn annual_mean_sst_c(&self) -> Grid<f32> {
         mean_monthly_grid(&self.sst_monthly_c)
     }
+
+    /// Share of the year with ice on the sea, on the simulation grid.
+    #[must_use]
+    pub(crate) fn annual_mean_sea_ice_fraction(&self) -> Grid<f32> {
+        mean_monthly_grid(&self.sea_ice_fraction_monthly)
+    }
 }
 
 /// Solver-agnostic seasonal surface pressure and near-surface wind fields on the simulation grid.

@@ -2,6 +2,7 @@
 //! upstream-to-downstream order, and drainage area.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use rayon::prelude::*;
 
@@ -173,6 +174,27 @@ impl D8Geometry {
     pub(crate) fn cell_at(&self, idx: usize) -> (usize, usize) {
         let row = &self.rows[idx / self.w];
         (row.start + idx % self.w / row.merged, row.merged)
+    }
+
+    /// Raster row of merged cell `cell`.
+    #[inline]
+    pub(crate) fn row_of(&self, cell: usize) -> usize {
+        usize::from(self.row_of_cell[cell])
+    }
+
+    /// Index of the first merged cell of row `y`, and the number of merged cells in the row.
+    #[inline]
+    pub(crate) fn row_span(&self, y: usize) -> (usize, usize) {
+        (self.rows[y].start, self.rows[y].count)
+    }
+
+    /// Raster cells that merged cell `cell` spans.
+    #[inline]
+    pub(crate) fn raster_span(&self, cell: usize) -> Range<usize> {
+        let y = self.row_of(cell);
+        let row = &self.rows[y];
+        let first = y * self.w + (cell - row.start) * row.merged;
+        first..first + row.merged
     }
 
     /// Raster cell in the middle of merged cell `cell`.

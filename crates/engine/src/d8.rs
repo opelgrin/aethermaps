@@ -171,6 +171,11 @@ impl FloodQueue {
         self.0.clear();
     }
 
+    /// Empties the queue and returns the indices that were left, in no particular order.
+    pub(crate) fn drain_indices(&mut self) -> impl Iterator<Item = u32> + '_ {
+        self.0.drain(..).map(|entry| FloodEntry(entry).unpack().1)
+    }
+
     #[inline]
     pub(crate) fn push(&mut self, elev_m: f32, idx: u32) {
         let entry = FloodEntry::new(elev_m, idx).0;
