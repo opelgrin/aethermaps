@@ -24,6 +24,15 @@ import { platesOverlays, usePlateCanvasView } from "./components/plates/usePlate
 import { PreferencesModal } from "./components/PreferencesModal";
 import type { RegionCanvasHandle } from "./components/regions/RegionMapCanvas";
 import { REGION_PANEL_WIDTH_PX, RegionSetupPanel } from "./components/regions/RegionSetupPanel";
+import { RealmsOptionsBar } from "./components/realms/RealmsOptionsBar";
+import { REALMS_PANEL_WIDTH_PX, RealmsPanel } from "./components/realms/RealmsPanel";
+import { RealmsToolRail } from "./components/realms/RealmsToolRail";
+import {
+  locatePick,
+  pickedProvinces,
+  type RealmsPick,
+  type RegionalPick,
+} from "./lib/realmSelection";
 import { RegionView } from "./components/regions/RegionView";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TelemetryFooter } from "./components/TelemetryFooter";
@@ -36,7 +45,9 @@ import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { useActiveHistory, usePlateMode } from "./hooks/usePlateMode";
+import { usePlateSnapshot } from "./hooks/usePlateSnapshot";
 import { usePanelLayout } from "./hooks/usePanelLayout";
+import { useRealmsMode } from "./hooks/useRealmsMode";
 import { useRegionMap } from "./hooks/useRegionMap";
 import { useRegionMode } from "./hooks/useRegionMode";
 import { useTheme } from "./hooks/useTheme";
@@ -176,6 +187,7 @@ export function App() {
     putDownBrush();
   }, [closeLayersPopover, putDownBrush, setTimelinePlaying]);
   const regions = useRegionMode({
+    bridge,
     session,
     onShowToast: showToast,
     onLeaveTools: putDownTools,
@@ -187,13 +199,48 @@ export function App() {
     region: viewedRegion,
     worldCount: session.worldCount,
     worldLayer: session.activeLayer,
+    worldRealmsRevision: session.meta?.realms?.revision ?? 0,
+    worldPolitical: session.politicalMap,
+    onApplyMeta: session.applyRegionRealmsMeta,
+    onEditWorldRealm: (edit) => session.handleEditRealms(edit, () => {}),
     onOpenInspector: openInspectorPanel,
     onError: session.reportError,
   });
+  const handleSelectPoint = useCallback(
+    (lat: number, lon: number) => {
+      void handleInspectPoint(lat, lon);
+    },
+    [handleInspectPoint],
+  );
+  const [platesLayerActive, setPlatesLayerActive] = useState(false);
+  const realms = useRealmsMode({
+    bridge,
+    session,
+    onShowToast: showToast,
+    onLeaveTools: putDownTools,
+    onOpenInspector: openInspectorPanel,
+    onInspectCell: handleSelectPoint,
+    suppressPoliticalLayer: platesLayerActive,
+  });
+  const { active: realmsOpen, leave: leaveRealms, toggle: toggleRealmsMode, clearInspected: clearInspectedRealm } = realms;
+  const realmsBlock = realms.blocks;
+  /** Goes back to the tools of the world map; `false` while something is made from it. */
+  const leaveTasks = useCallback(
+    (): boolean => leaveRegions() && leaveRealms(),
+    [leaveRealms, leaveRegions],
+  );
+  const toggleRegionPicking = regions.toggle;
+  const toggleRegionTool = useCallback(() => {
+    if (leaveRealms()) toggleRegionPicking();
+  }, [leaveRealms, toggleRegionPicking]);
+  const toggleRealms = useCallback(() => {
+    setPlatesLayerActive(false);
+    if (leaveRegions()) toggleRealmsMode();
+  }, [leaveRegions, toggleRealmsMode]);
   const leaveTerrain = useCallback(() => {
-    leaveRegions();
+    leaveTasks();
     putDownTools();
-  }, [leaveRegions, putDownTools]);
+  }, [leaveTasks, putDownTools]);
   const plates = usePlateMode({
     bridge,
     session,
@@ -203,20 +250,21 @@ export function App() {
   });
   const { active: editingPlates, blocks: plateEditsBlock, editor: plateEditor } = plates;
   const plateMap = usePlateCanvasView(plateEditor, plates.rebuilding);
-  const history = useActiveHistory(plates, session);
+  const worldHistory = useActiveHistory(plates, realms.history, session);
+  const history = viewedRegion ? regionMap.history : worldHistory;
   /** Holds back actions on the whole project while something is being made from it. */
   const projectBlocked = useCallback(
-    () => plateEditsBlock() || regionBlocks(),
-    [plateEditsBlock, regionBlocks],
+    () => plateEditsBlock() || regionBlocks() || realmsBlock(),
+    [plateEditsBlock, realmsBlock, regionBlocks],
   );
 
   /** Holds back work on the world while it is out of sight or something is being made from it. */
   const worldBlocked = useCallback(
-    () => plateEditsBlock() || regionBlocksWorld(),
-    [plateEditsBlock, regionBlocksWorld],
+    () => plateEditsBlock() || regionBlocksWorld() || realmsBlock(),
+    [plateEditsBlock, realmsBlock, regionBlocksWorld],
   );
   /** Something at work keeps the plates from being edited. */
-  const platesBusy = plates.busy || regions.busy;
+  const platesBusy = plates.busy || regions.busy || realms.busy;
 
   const handleToggleShowWelcome = useCallback((show: boolean) => {
     setShowWelcomeOnStartup(show);
@@ -245,11 +293,11 @@ export function App() {
   /** Takes up a tool, or puts it down if it is already in hand. */
   const selectTool = useCallback(
     (tool: ActiveTool) => {
-      if (!leaveRegions()) return;
+      if (!leaveTasks()) return;
       setActiveTool((current) => (current === tool ? "inspect" : tool));
       if (tool !== "inspect") setLastBrush(tool);
     },
-    [leaveRegions],
+    [leaveTasks],
   );
 
   const handleSelectMonthStopped = useCallback(
@@ -268,13 +316,6 @@ export function App() {
   const handleHover = useCallback((sample: HoverSample | null) => {
     telemetryFooterRef.current?.setHoverSample(sample);
   }, []);
-
-  const handleSelectPoint = useCallback(
-    (lat: number, lon: number) => {
-      void handleInspectPoint(lat, lon);
-    },
-    [handleInspectPoint],
-  );
 
   // Stable handlers for memoized chrome (inline arrows would defeat their React.memo)
   const openNewProject = useCallback(() => {
@@ -322,22 +363,50 @@ export function App() {
     [handleRunGlobalErosion],
   );
   const toggleErosionPopover = useCallback(() => {
-    if (!leaveRegions()) return;
+    if (!leaveTasks()) return;
     setErosionPopoverOpen((open) => {
       const next = !open;
       if (next) closeLayersPopover();
       return next;
     });
-  }, [closeLayersPopover, leaveRegions]);
+  }, [closeLayersPopover, leaveTasks]);
   const closeErosionPopover = useCallback(() => setErosionPopoverOpen(false), []);
   const handleToggleLayersPopover = useCallback(() => {
     setErosionPopoverOpen(false);
     toggleLayersPopover();
   }, [toggleLayersPopover]);
   const selectLayer = useCallback(
-    (layer: LayerId) => void handleSelectLayer(layer),
+    (layer: LayerId) => {
+      setPlatesLayerActive(false);
+      void handleSelectLayer(layer);
+    },
     [handleSelectLayer],
   );
+  const selectPlatesLayer = useCallback(() => {
+    clearInspectedRealm();
+    setPlatesLayerActive(true);
+  }, [clearInspectedRealm]);
+  const plateSnapshot = usePlateSnapshot({
+    bridge,
+    worldCount: session.worldCount,
+    hasPlates: plates.available,
+    rebuilding: plates.rebuilding,
+    enabled: !editingPlates && (platesLayerActive || session.overlays.plateBoundaries),
+    onError: session.reportError,
+  });
+  const viewingPlatesLayer =
+    !editingPlates && plates.available && platesLayerActive && plateSnapshot !== null;
+  const plateOverlay = useMemo(() => {
+    if (editingPlates || !plates.available || !plateSnapshot) return null;
+    const showBoundaries = session.overlays.plateBoundaries;
+    if (!platesLayerActive && !showBoundaries) return null;
+    return {
+      lut: platesLayerActive ? plateSnapshot.lut : null,
+      boundaries: showBoundaries ? plateSnapshot.boundaries : null,
+      plates: plateSnapshot.preview.plates,
+      showBoundaryKey: showBoundaries,
+    };
+  }, [editingPlates, plateSnapshot, plates.available, platesLayerActive, session.overlays.plateBoundaries]);
 
   const handleJumpToBookmark = useCallback((bm: ViewportBookmark) => {
     setViewMode("2d");
@@ -348,18 +417,46 @@ export function App() {
     (frame: RegionFrame) => canvasHandleRef.current?.showFrame(frame),
     [],
   );
-  /** The inspector and the settings of a new regional map share a place. */
+  const locateRealmPick = useCallback(
+    (pick: RealmsPick) => {
+      if (!realms.guide) return;
+      const target = locatePick(realms.guide, pick);
+      if (target) canvasHandleRef.current?.jumpToBookmark(target);
+    },
+    [realms.guide],
+  );
+  const locateInRegion = useCallback(
+    (pick: RegionalPick) => {
+      const provinces =
+        regionMap.guide && pick.kind !== "settlement" ? pickedProvinces(regionMap.guide, pick) : [];
+      regionCanvasRef.current?.locate(pick, provinces);
+    },
+    [regionMap.guide],
+  );
+  const editRealmOnWorld = realms.edit;
+  const editOnWorldMap = useCallback(
+    (pick: RealmsPick) => {
+      if (!leaveRegions()) return;
+      setPlatesLayerActive(false);
+      editRealmOnWorld(pick);
+      locateRealmPick(pick);
+    },
+    [editRealmOnWorld, leaveRegions, locateRealmPick],
+  );
+  /** A task whose panel takes the place of the inspector. */
+  const taskPanelOpen = pickingRegion || realmsOpen;
   const toggleInspector = useCallback(() => {
-    if (!pickingRegion) toggleRightPanel();
-    else if (leaveRegions()) openInspectorPanel();
-  }, [leaveRegions, openInspectorPanel, pickingRegion, toggleRightPanel]);
+    if (!taskPanelOpen) toggleRightPanel();
+    else if (leaveTasks()) openInspectorPanel();
+  }, [leaveTasks, openInspectorPanel, taskPanelOpen, toggleRightPanel]);
 
   const terrainHotkeys: ToolHotkeys = {
     selectTool,
     editPlates: plates.available && !platesBusy ? () => void plates.start() : undefined,
-    toggleRegionTool: regions.available ? regions.toggle : undefined,
+    toggleRegionTool: regions.available ? toggleRegionTool : undefined,
+    toggleRealms: realms.available ? toggleRealms : undefined,
     toggleLastBrush: () => {
-      if (leaveRegions()) setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
+      if (leaveTasks()) setActiveTool((prev) => (prev === "inspect" ? lastBrush : "inspect"));
     },
     adjustBrushRadius: (scale) =>
       setBrushSettings((prev) => ({
@@ -383,16 +480,36 @@ export function App() {
   const regionHotkeys: ToolHotkeys = {
     selectTool: noop,
     toggleRegionTool: leaveRegions,
+    toggleRealms: session.politicalMap ? regionMap.toggleEditRealms : undefined,
+    selectRealmTool: regionMap.editingRealms
+      ? (tool) => {
+          if (tool === "select") regionMap.setTool("inspect");
+          else if (tool === "add")
+            regionMap.setTool(regionMap.tool === "add_town" ? "inspect" : "add_town");
+          else if (tool === "hand_over")
+            regionMap.setTool(regionMap.tool === "add_village" ? "inspect" : "add_village");
+          else if (tool === "move")
+            regionMap.setTool(regionMap.tool === "move" ? "inspect" : "move");
+        }
+      : undefined,
     toggleLastBrush: noop,
     adjustBrushRadius: noop,
     toggleZenMode,
     toggleErosionPopover: noop,
     toggleLayersPopover,
-    toggleRightPanel,
+    toggleRightPanel: () => {
+      if (regionMap.editingRealms) {
+        regionMap.leaveEditRealms();
+        openInspectorPanel();
+      } else {
+        toggleRightPanel();
+      }
+    },
     togglePlayTimeline: regionMap.togglePlaying,
     stepMonth: (delta) => regionMap.pickMonth(((regionMap.month ?? 0) + delta + 12) % 12),
   };
-  const toolHotkeys = plates.hotkeys ?? (viewedRegion ? regionHotkeys : terrainHotkeys);
+  const worldHotkeys = realms.hotkeysOver(terrainHotkeys) ?? terrainHotkeys;
+  const toolHotkeys = plates.hotkeys ?? (viewedRegion ? regionHotkeys : worldHotkeys);
 
   /** Closes the topmost of whatever is open, or puts down what is in hand. */
   const stepBack = () => {
@@ -407,8 +524,11 @@ export function App() {
     else if (plates.escape()) return;
     else if (erosionPopoverOpen) setErosionPopoverOpen(false);
     else if (layersPopoverOpen) closeLayersPopover();
+    else if (viewedRegion && regionMap.escape()) return;
     else if (regions.escape()) return;
-    else putDownBrush();
+    // A brush in hand goes first; while editing realms, there is none.
+    else if (showBrushBar) putDownBrush();
+    else realms.escape();
   };
 
   const commands: AppCommands = {
@@ -418,8 +538,8 @@ export function App() {
     saveProject: () => handleSaveProject(false),
     saveProjectAs: () => handleSaveProject(true),
     exportPack: openExport,
-    undo: viewedRegion ? noop : history.undo,
-    redo: viewedRegion ? noop : history.redo,
+    undo: history.undo,
+    redo: history.redo,
     simulate,
     toggleViewMode: () => {
       if (!viewedRegion) setViewMode((m) => (m === "2d" ? "3d" : "2d"));
@@ -500,18 +620,35 @@ export function App() {
     [editingPlates, handleSelectMonthStopped, hasSimulation, selectedMonth, timelinePlaying, toggleTimelinePlaying, viewedRegion],
   );
 
+  const hasRealms = Boolean(session.meta?.realms);
+
   const layerPopoverElement = useMemo(
     () => (
       <LayerSwitcherPopover
         hasSimulation={hasSimulation}
         activeLayer={session.activeLayer}
         overlays={session.overlays}
+        hasRealms={hasRealms}
+        hasPlates={plates.available}
+        platesLayerActive={platesLayerActive && plates.available}
+        onSelectPlatesLayer={selectPlatesLayer}
         onSelectLayer={selectLayer}
         onToggleOverlay={session.toggleOverlay}
         onClose={closeLayersPopover}
       />
     ),
-    [closeLayersPopover, hasSimulation, selectLayer, session.activeLayer, session.overlays, session.toggleOverlay],
+    [
+      closeLayersPopover,
+      hasRealms,
+      hasSimulation,
+      plates.available,
+      platesLayerActive,
+      selectLayer,
+      selectPlatesLayer,
+      session.activeLayer,
+      session.overlays,
+      session.toggleOverlay,
+    ],
   );
 
   // Not on `plateMap` itself: that changes with every drag, and new overlays redraw the whole map.
@@ -524,7 +661,9 @@ export function App() {
     ? PLATE_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
     : pickingRegion
       ? REGION_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
-      : layout.hudInsetRightPx;
+      : realmsOpen
+        ? REALMS_PANEL_WIDTH_PX + 2 * PANEL_GAP_PX
+        : layout.hudInsetRightPx;
 
   return (
     <UnitSystemContext value={unitSystem}>
@@ -577,6 +716,7 @@ export function App() {
         onOpenWelcome={openWelcome}
         onOpenShortcuts={openShortcuts}
         onRenameWorld={renameWorld}
+        showsHistory={!viewedRegion || regionMap.editingRealms}
         onUndo={history.undo}
         onRedo={history.redo}
         onSetViewMode={setViewMode}
@@ -616,20 +756,42 @@ export function App() {
             month={session.loadedRaster?.month ?? null}
             editWidth={plateMap?.width ?? session.elevation?.width ?? 0}
             editHeight={plateMap?.height ?? session.elevation?.height ?? 0}
-            dataWidth={plateMap?.width ?? session.loadedRaster?.width ?? 0}
-            dataHeight={plateMap?.height ?? session.loadedRaster?.height ?? 0}
+            dataWidth={
+              plateMap?.width ??
+              (viewingPlatesLayer && plateSnapshot ? plateSnapshot.preview.width : (session.loadedRaster?.width ?? 0))
+            }
+            dataHeight={
+              plateMap?.height ??
+              (viewingPlatesLayer && plateSnapshot ? plateSnapshot.preview.height : (session.loadedRaster?.height ?? 0))
+            }
             elevationBuffer={plateMap?.elevation ?? session.elevation?.bytes ?? null}
-            dataBuffer={plateMap?.classIds ?? session.loadedRaster?.bytes ?? null}
+            dataBuffer={
+              plateMap?.classIds ??
+              (viewingPlatesLayer && plateSnapshot ? plateSnapshot.classIds : (session.loadedRaster?.bytes ?? null))
+            }
             lakeMaskBuffer={plateMap ? null : (session.lakeMask?.bytes ?? null)}
             plateView={plateMap?.view}
+            plateOverlay={plateOverlay}
             regionView={regions.canvasView}
+            realmsView={realms.canvasView}
             rivers={session.rivers}
             windField={session.windField}
             oceanCurrentField={session.oceanCurrentField}
+            politicalMap={showsPlates ? null : session.politicalMap}
             overlays={mapOverlays}
-            pinnedPoint={editingPlates || pickingRegion ? null : session.pinnedPoint}
+            pinnedPoint={
+              editingPlates || pickingRegion || realmsOpen || realms.inspected
+                ? null
+                : session.pinnedPoint
+            }
             hudInsetLeftPx={layout.hudInsetLeftPx}
-            hudInsetRightPx={editingPlates || pickingRegion ? PANEL_GAP_PX : layout.hudInsetRightPx}
+            hudInsetRightPx={
+              realmsOpen
+                ? topInsetRightPx
+                : editingPlates || pickingRegion
+                  ? PANEL_GAP_PX
+                  : layout.hudInsetRightPx
+            }
             hudTransitionDisabled={layout.resizing}
             layerPopoverOpen={layersPopoverOpen && !viewedRegion}
             layerPopoverContent={layerPopoverElement}
@@ -647,6 +809,7 @@ export function App() {
             canvasRef={regionCanvasRef}
             region={viewedRegion}
             map={regionMap}
+            worldPolitical={session.politicalMap}
             layout={layout}
             overlays={session.overlays}
             theme={theme}
@@ -654,6 +817,8 @@ export function App() {
             onToggleOverlay={session.toggleOverlay}
             onHover={handleHover}
             onLeave={leaveRegions}
+            onLocate={locateInRegion}
+            onEditOnWorldMap={editOnWorldMap}
             onOpenShortcuts={openShortcuts}
           />
         )}
@@ -669,20 +834,32 @@ export function App() {
                   onToggleTool={plateEditor.toggleTool}
                   onOpenShortcuts={openShortcuts}
                 />
+              ) : realmsOpen && realms.saved ? (
+                <RealmsToolRail
+                  editor={realms.editor}
+                  disabled={realms.busy}
+                  layersPopoverOpen={layersPopoverOpen}
+                  onToggleLayersPopover={handleToggleLayersPopover}
+                  onOpenShortcuts={openShortcuts}
+                />
               ) : (
                 <ToolRail
                   viewMode={viewMode}
                   activeTool={activeTool}
                   erosionPopoverOpen={erosionPopoverOpen}
                   layersPopoverOpen={layersPopoverOpen}
-                  rightPanelOpen={layout.rightPanelOpen && !pickingRegion}
+                  rightPanelOpen={layout.rightPanelOpen && !taskPanelOpen}
                   onSelectTool={selectTool}
                   onToggleErosionPopover={toggleErosionPopover}
                   onToggleLayersPopover={handleToggleLayersPopover}
                   onToggleRightPanel={toggleInspector}
                   pickingRegion={pickingRegion}
                   regionDisabled={!regions.available}
-                  onToggleRegionTool={regions.toggle}
+                  onToggleRegionTool={toggleRegionTool}
+                  realmsOpen={realmsOpen}
+                  realmsDisabled={!realms.available}
+                  realmsOutdated={realms.isOutdated}
+                  onToggleRealms={toggleRealms}
                   onOpenShortcuts={openShortcuts}
                   onEditPlates={plates.available ? plates.start : undefined}
                   editPlatesDisabled={platesBusy}
@@ -729,6 +906,15 @@ export function App() {
                   onCancelBuild={session.handleCancelCreateWorld}
                 />
               )}
+              {realmsOpen && realms.saved && (
+                <RealmsOptionsBar
+                  editor={realms.editor}
+                  guide={realms.guide}
+                  selection={realms.selection}
+                  disabled={realms.busy}
+                  onDone={realms.leave}
+                />
+              )}
               {session.simRunning && <SimProgressCard progress={session.simProgress} />}
             </div>
 
@@ -749,12 +935,30 @@ export function App() {
             {pickingRegion && (
               <RegionSetupPanel mode={regions} onShowFrame={showFrame} />
             )}
-            {layout.rightPanelOpen && !editingPlates && !pickingRegion && (
+            {realmsOpen && (
+              <RealmsPanel mode={realms} onLocate={locateRealmPick} />
+            )}
+            {layout.rightPanelOpen && !editingPlates && !taskPanelOpen && (
               <CellInspectorPanel
                 widthPx={layout.rightPanelWidth}
                 resizing={layout.resizing}
                 tab={layout.rightTab}
                 inspection={session.inspection}
+                political={
+                  realms.guide && realms.inspected
+                    ? {
+                        guide: realms.guide,
+                        selection: realms.inspected,
+                        climate: realms.climate,
+                        onSelect: realms.selectInspected,
+                        onLocate: locateRealmPick,
+                        onEditRealms: toggleRealms,
+                        onCreateRegion: (focus, label) => {
+                          if (leaveRealms()) void regions.startFromFocus(focus, label, showFrame);
+                        },
+                      }
+                    : null
+                }
                 selectedMonth={selectedMonth}
                 lastSelectedMonth={session.lastSelectedMonth}
                 params={session.params}
@@ -786,8 +990,13 @@ export function App() {
         renderedLayer={renderedLayer}
         showBrushBar={showBrushBar}
         editingPlates={showsPlates}
+        viewingPlates={viewingPlatesLayer}
         region={viewedRegion ? "view" : pickingRegion ? "pick" : null}
+        showsRealms={realmsOpen}
+        realmTool={realmsOpen && realms.saved ? realms.editor.tool : null}
         meta={session.meta}
+        politicalMap={session.politicalMap}
+        provinceOf={viewedRegion ? regionMap.provinceOf : null}
         runtimeMode={runtimeMode}
       />
 

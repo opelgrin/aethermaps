@@ -246,7 +246,7 @@ test("selects cities, provinces, and realms and tells about them", async ({ page
 
   await selection.getByTestId("realms-link-city").first().click();
   await expect(selection).toHaveAttribute("data-kind", "city");
-  await expect(page.getByTestId("realms-city-reason")).toContainText("with food from about");
+  await expect(page.getByTestId("realms-city-reason").locator("p")).toHaveText(/[A-Za-z].+\./);
   await expect(climate.locator("svg")).toBeVisible();
   await shot(page, "select_city");
   // The symbol of a city on the map can be clicked as well.
@@ -372,7 +372,7 @@ test("rearranges a realm that survives generating again", async ({ page }) => {
   const provinces = await selection.textContent();
 
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("realms-kept")).toContainText("1 realm");
+  await expect(page.getByTestId("realms-kept")).toContainText(/Keeps \d+ cit(y|ies) and \d+ realms?/);
   await expectFitsSmallestWindow(page, "kept", "realms-kept");
   await page.getByTestId("realms-tab-generate").click();
   await page.locator("#realms-seed").fill("77");

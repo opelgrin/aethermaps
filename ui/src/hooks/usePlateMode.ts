@@ -122,15 +122,19 @@ export function usePlateMode(args: UsePlateModeArgs) {
 
 export type PlateMode = ReturnType<typeof usePlateMode>;
 
-interface EditHistory {
+export interface EditHistory {
   canUndo: boolean;
   canRedo: boolean;
   undo: () => void;
   redo: () => void;
 }
 
-/** The history that undo and redo act on: that of the plates while they are edited. */
-export function useActiveHistory({ editor, active, rebuilding }: PlateMode, session: WorldSession): EditHistory {
+/** The history that undo and redo act on: that of the plates or realms while they are edited. */
+export function useActiveHistory(
+  { editor, active, rebuilding }: PlateMode,
+  realms: EditHistory | null,
+  session: WorldSession,
+): EditHistory {
   const { undo: undoPlates, redo: redoPlates } = editor;
   const { handleUndo: undoTerrain, handleRedo: redoTerrain } = session;
   const undo = useCallback(() => {
@@ -141,6 +145,7 @@ export function useActiveHistory({ editor, active, rebuilding }: PlateMode, sess
     if (!active) redoTerrain();
     else if (!rebuilding) redoPlates();
   }, [active, rebuilding, redoPlates, redoTerrain]);
+  if (realms) return realms;
   return {
     canUndo: active ? editor.canUndo && !rebuilding : session.canUndo,
     canRedo: active ? editor.canRedo && !rebuilding : session.canRedo,

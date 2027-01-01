@@ -1,32 +1,34 @@
 import { memo } from "react";
 import { X } from "lucide-react";
 
-import type { CellClimateReport, RegionMeta } from "../../bridge";
+import type { RegionMeta } from "../../bridge";
+import type { RegionMap } from "../../hooks/useRegionMap";
 import { useUnitSystem } from "../../hooks/useUnitSystem";
+import type { RealmsPick, RegionalPick } from "../../lib/realmSelection";
 import { formatCellSize, formatFrameSize } from "../../lib/units";
 import { CellReport } from "../CellReport";
+import { RegionPoliticalInspector } from "./RegionPoliticalInspector";
 
 interface RegionInspectorPanelProps {
   widthPx: number;
   region: RegionMeta;
-  report: CellClimateReport | null;
-  month: number | null;
-  lastMonth: number;
-  onSelectMonth: (month: number | null) => void;
+  map: RegionMap;
+  onLocate: (pick: RegionalPick) => void;
+  onEditOnWorldMap: (pick: RealmsPick) => void;
   onClose: () => void;
 }
 
-/** Facts about a regional map and the cell the user clicked. */
+/** Read-only facts about a regional map, and about the selection or else the clicked cell. */
 export const RegionInspectorPanel = memo(function RegionInspectorPanel({
   widthPx,
   region,
-  report,
-  month,
-  lastMonth,
-  onSelectMonth,
+  map,
+  onLocate,
+  onEditOnWorldMap,
   onClose,
 }: RegionInspectorPanelProps) {
   const units = useUnitSystem();
+  const { guide, regionRealms, selection, report, month, pickMonth } = map;
   return (
     <aside
       aria-label="Regional map inspector"
@@ -52,17 +54,32 @@ export const RegionInspectorPanel = memo(function RegionInspectorPanel({
         </button>
       </div>
       <div style={{ scrollbarGutter: "stable" }} className="min-h-0 flex-1 overflow-y-auto p-3">
-        {report ? (
+        {guide && regionRealms && selection ? (
+          <RegionPoliticalInspector
+            guide={guide}
+            realms={regionRealms}
+            selection={selection}
+            climate={report}
+            selectedMonth={month}
+            onSelectMonth={pickMonth}
+            onSelect={map.select}
+            onLocate={onLocate}
+            onEditSettlements={map.enterEditRealms}
+            onEditOnWorldMap={onEditOnWorldMap}
+          />
+        ) : report ? (
           <CellReport
             regional
             inspection={report}
             selectedMonth={month}
-            lastSelectedMonth={lastMonth}
-            onSelectMonth={onSelectMonth}
+            lastSelectedMonth={map.lastMonth}
+            onSelectMonth={pickMonth}
           />
         ) : (
           <p className="leading-relaxed text-ink-muted">
-            Click anywhere on the map to see the height, climate, and water of that place.
+            {map.isPoliticalLayer
+              ? "Click a city or settlement to see what it is, or land to see its realm, and then its province."
+              : "Click a city or settlement to see what it is, or anywhere else to see the height, climate, and water of that place."}
           </p>
         )}
       </div>

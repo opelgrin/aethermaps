@@ -14,18 +14,12 @@ import {
   formatCellSize,
   formatFrameSize,
 } from "../../lib/units";
+import { BuildProgress } from "../ui/BuildProgress";
+import { FIELD, PRIMARY_BUTTON } from "../ui/controlStyles";
 import { SeedField } from "../ui/SeedField";
-import { ProgressBar } from "../ui/ProgressBar";
 import { StudioSlider } from "../ui/StudioSlider";
 
 export const REGION_PANEL_WIDTH_PX = 272;
-
-const FIELD =
-  "w-full min-w-0 rounded-sm border border-line-strong bg-sunken px-2 py-1.5 text-ink placeholder:text-ink-subtle focus:border-brass focus:outline-none disabled:opacity-60 aria-invalid:border-danger";
-const SECONDARY_BUTTON =
-  "inline-flex items-center justify-center gap-1.5 rounded-sm border border-line-strong bg-panel-raised px-2.5 py-1.5 font-medium text-ink transition hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50";
-const PRIMARY_BUTTON =
-  "inline-flex items-center justify-center gap-1.5 rounded-sm bg-ink px-2.5 py-1.5 font-semibold text-ink-on-solid transition hover:bg-ink/90 disabled:cursor-not-allowed disabled:opacity-50";
 
 const DETAILS = Object.keys(REGION_DETAIL_TIERS) as RegionDetail[];
 
@@ -76,44 +70,6 @@ function SideField({
         }}
         className={`${FIELD} font-mono`}
       />
-    </div>
-  );
-}
-
-/** Progress of a map being made or updated. */
-function BuildProgress({
-  fraction,
-  label = "Making the map",
-  onCancel,
-}: {
-  fraction: number;
-  label?: string;
-  onCancel: () => void;
-}) {
-  const [cancelling, setCancelling] = useState(false);
-  const percent = Math.round(100 * fraction);
-  return (
-    <div data-testid="region-progress" className="flex flex-col gap-2">
-      <div className="flex items-center gap-2">
-        <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin text-brass" />
-        <span role="status" className="flex-1 font-medium text-ink">
-          {cancelling ? "Cancelling…" : label}
-        </span>
-        <span className="font-mono text-[10px] text-ink-muted tabular-nums">{percent}%</span>
-      </div>
-      <ProgressBar label="Regional map progress" percent={percent} />
-      <button
-        type="button"
-        data-testid="region-cancel-build"
-        disabled={cancelling}
-        onClick={() => {
-          setCancelling(true);
-          onCancel();
-        }}
-        className={SECONDARY_BUTTON}
-      >
-        Cancel
-      </button>
     </div>
   );
 }
@@ -392,6 +348,7 @@ function SavedRegionRow({ region, mode, disabled }: SavedRegionProps) {
         className="rounded-sm border border-line-strong bg-sunken px-2 py-2"
       >
         <BuildProgress
+          testId="region"
           fraction={mode.updating.fraction}
           label={`Updating ${region.name}`}
           onCancel={mode.cancelBuild}
@@ -489,7 +446,12 @@ export function RegionSetupPanel({ mode, onShowFrame }: RegionSetupPanelProps) {
         <>
           <FrameSettings mode={mode} frame={frame} cellM={cellM} onShowFrame={onShowFrame} />
           {build ? (
-            <BuildProgress fraction={build.fraction} onCancel={mode.cancelBuild} />
+            <BuildProgress
+              testId="region"
+              fraction={build.fraction}
+              label="Making the map"
+              onCancel={mode.cancelBuild}
+            />
           ) : (
             <CreateButton mode={mode} />
           )}

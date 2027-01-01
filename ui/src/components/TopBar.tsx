@@ -56,6 +56,8 @@ interface TopBarProps {
   onOpenWelcome: () => void;
   onOpenShortcuts: () => void;
   onRenameWorld: (name: string) => void;
+  /** Whether what is on show can be edited, and so undone. */
+  showsHistory: boolean;
   onUndo: () => void;
   onRedo: () => void;
   onSetViewMode: (mode: ViewMode) => void;
@@ -141,6 +143,7 @@ export const TopBar = memo(function TopBar({
   onOpenWelcome,
   onOpenShortcuts,
   onRenameWorld,
+  showsHistory,
   onUndo,
   onRedo,
   onSetViewMode,
@@ -350,13 +353,13 @@ export const TopBar = memo(function TopBar({
           </div>
         )}
 
-        {regionName === null && (
+        {showsHistory && (
           <div className="flex items-center gap-0.5 border-l border-line pl-2">
             <button
               type="button"
               data-testid="undo-btn"
               disabled={!canUndo}
-              title={`Undo terrain edit (${shortcutLabel("edit.undo")})`}
+              title={`Undo (${shortcutLabel("edit.undo")})`}
               onClick={onUndo}
               className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
@@ -366,7 +369,7 @@ export const TopBar = memo(function TopBar({
               type="button"
               data-testid="redo-btn"
               disabled={!canRedo}
-              title={`Redo terrain edit (${shortcutLabel("edit.redo")})`}
+              title={`Redo (${shortcutLabel("edit.redo")})`}
               onClick={onRedo}
               className="rounded-sm p-1 text-ink-muted transition hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
