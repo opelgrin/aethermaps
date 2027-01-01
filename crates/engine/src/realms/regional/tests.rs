@@ -1272,7 +1272,7 @@ fn regional_roads_reuse_existing_bridge_instead_of_fording_parallel() {
     let (tw, th) = (surface.ground.grid.geom.w, surface.ground.grid.geom.h);
     let br_y = (bridge_y / surface.stride).min(th - 1);
     for x in 0..tw {
-        travel.road[br_y * tw + x] = true;
+        travel.mark_main_road_cell(br_y * tw + x);
     }
     let start_y = (fh / 2) / surface.stride;
     let start = start_y * tw + (mid_x / surface.stride).saturating_sub(14);

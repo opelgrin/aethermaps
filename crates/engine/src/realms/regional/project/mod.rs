@@ -110,13 +110,7 @@ pub(super) fn project_world<'w>(
         footprint_blocked[anchor.cell] = true;
         city.footprint = footprint;
     }
-    for c in 0..grid.len() {
-        if main_road_cells[c] || footprint_blocked[c] {
-            travel.road[c] = true;
-        } else if world_road_cells[c] {
-            travel.regional_road[c] = true;
-        }
-    }
+    travel.mark_road_masks(&main_road_cells, &footprint_blocked, &world_road_cells);
 
     let (province_names, realm_names) = place_names(&surface.ground, &world_cells.province, world);
     ProjectedContext {

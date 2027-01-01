@@ -60,17 +60,33 @@ pub(super) struct Travel<'a> {
     /// Cells with a harbour.
     pub(super) harbour: Vec<bool>,
     /// Cells on a main road.
-    pub(super) road: Vec<bool>,
+    road: Vec<bool>,
     /// Cells on a regional road (slower than a main road, faster than cross-country).
-    pub(super) regional_road: Vec<bool>,
+    regional_road: Vec<bool>,
     /// Adjacent river discharge (`m³/s`) on dry regional bank cells (`0.0` in river channels).
     /// When non-empty, `Travel` applies the river-valley foot bonus on dry banks rather than
     /// inside river-channel cells.
     bank_discharge: Vec<f32>,
+    /// Precomputed 16-direction planar step durations (`days`) for `WITH_CLIMATE == true`.
+    /// Finite `>= 0.0` values are same-medium steps; finite `< 0.0` values encode `-(km * ends)`
+    /// for cardinal shore transitions so `harbour` stays dynamic; `INFINITY` means blocked/OOB.
+    planar_edges: Vec<[f32; 16]>,
+    /// Flat index deltas matching [`super::grid::OFFSETS`] on planar grids.
+    planar_deltas: Option<[isize; 16]>,
 }
 
 impl<'a> Travel<'a> {
     pub(super) fn new(ground: &'a Ground, cfg: TravelConfig) -> Self {
+        Self::with_bank_discharge(ground, cfg, Vec::new())
+    }
+
+    /// Builds a [`Travel`] graph with optional dry-bank river discharges for regional maps,
+    /// constructing the planar edge-weight cache once.
+    pub(super) fn with_bank_discharge(
+        ground: &'a Ground,
+        cfg: TravelConfig,
+        bank_discharge: Vec<f32>,
+    ) -> Self {
         let n = ground.grid.len();
         let noise = SphericalNoise::new(UNEVEN_SEED);
         let pace = (0..n)
@@ -103,7 +119,8 @@ impl<'a> Travel<'a> {
                 boat_cells.push(cell_u32(c));
             }
         }
-        Self {
+        let planar_deltas = ground.grid.planar_deltas();
+        let mut travel = Self {
             ground,
             cfg,
             pace,
@@ -113,13 +130,19 @@ impl<'a> Travel<'a> {
             harbour: vec![false; n],
             road: vec![false; n],
             regional_road: vec![false; n],
-            bank_discharge: Vec::new(),
+            bank_discharge,
+            planar_edges: Vec::new(),
+            planar_deltas,
+        };
+        if travel.planar_deltas.is_some() {
+            travel.rebuild_planar_edges();
         }
+        travel
     }
 
-    /// Moves the river-valley foot bonus onto dry bank cells bordering wide rivers (regional maps).
-    pub(super) fn set_bank_discharge(&mut self, bank_discharge: Vec<f32>) {
-        self.bank_discharge = bank_discharge;
+    /// Whether any cell on the grid has a navigable river boat node.
+    pub(super) const fn has_navigable_rivers(&self) -> bool {
+        !self.boat_cells.is_empty()
     }
 
     pub(super) const fn node_count(&self) -> usize {
@@ -153,16 +176,86 @@ impl<'a> Travel<'a> {
         self.cfg.land_km_per_day
     }
 
+    /// Marks a single cell as part of a main road and refreshes any affected cached planar edges.
+    #[cfg(test)]
+    pub(super) fn mark_main_road_cell(&mut self, cell: usize) {
+        if !self.road[cell] {
+            self.road[cell] = true;
+            self.refresh_planar_edges_around(&[cell]);
+        }
+    }
+
+    /// Marks cells from boolean masks as main or regional roads and refreshes affected cached
+    /// planar edges in one pass.
+    pub(super) fn mark_road_masks(
+        &mut self,
+        main_roads: &[bool],
+        footprint_blocked: &[bool],
+        world_roads: &[bool],
+    ) {
+        let mut changed = Vec::new();
+        for c in 0..self.road.len() {
+            if main_roads[c] || footprint_blocked[c] {
+                if !self.road[c] {
+                    self.road[c] = true;
+                    changed.push(c);
+                }
+            } else if world_roads[c] && !self.regional_road[c] {
+                self.regional_road[c] = true;
+                changed.push(c);
+            }
+        }
+        self.refresh_planar_edges_around(&changed);
+    }
+
     /// Marks `from`, `to`, and any intermediate `via` cells of a `StepKind::Long` step as
     /// regional road so highway speed bonuses apply to 16-direction steps too.
     pub(super) fn mark_regional_road_step(&mut self, from: usize, to: usize) {
-        mark_step(self.ground, &mut self.regional_road, from, to);
+        let mut changed = Vec::new();
+        mark_step(self.ground, &mut self.regional_road, from, to, &mut changed);
+        self.refresh_planar_edges_around(&changed);
     }
 
     /// Marks `from`, `to`, and any intermediate `via` cells of a `StepKind::Long` step as main
     /// road so highway speed bonuses apply to 16-direction steps too.
     pub(super) fn mark_main_road_step(&mut self, from: usize, to: usize) {
-        mark_step(self.ground, &mut self.road, from, to);
+        let mut changed = Vec::new();
+        mark_step(self.ground, &mut self.road, from, to, &mut changed);
+        self.refresh_planar_edges_around(&changed);
+    }
+
+    fn rebuild_planar_edges(&mut self) {
+        let n = self.pace.len();
+        self.planar_edges = (0..n)
+            .into_par_iter()
+            .map(|cell| self.compute_planar_cell_edges(cell))
+            .collect();
+    }
+
+    /// Recomputes cached planar edges for every cell within `±2` of `changed` (the maximum reach
+    /// of [`super::grid::OFFSETS`] and its `via` cells).
+    fn refresh_planar_edges_around(&mut self, changed: &[usize]) {
+        if self.planar_edges.is_empty() || changed.is_empty() {
+            return;
+        }
+        let (w, h) = (self.ground.grid.geom.w, self.ground.grid.geom.h);
+        if changed.len() * 25 >= self.planar_edges.len() {
+            self.rebuild_planar_edges();
+            return;
+        }
+        for &center in changed {
+            let (cx, cy) = (center % w, center / w);
+            let y0 = cy.saturating_sub(2);
+            let y1 = (cy + 2).min(h - 1);
+            let x0 = cx.saturating_sub(2);
+            let x1 = (cx + 2).min(w - 1);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let cell = y * w + x;
+                    self.planar_edges[cell] = self.compute_planar_cell_edges(cell);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -191,9 +284,15 @@ impl<'a> Travel<'a> {
     }
 }
 
-/// Marks the land cells of the step between two cells, and those that a long step passes.
-fn mark_step(ground: &Ground, road: &mut [bool], from: usize, to: usize) {
-    let mut mark = |cell: usize| road[cell] |= !ground.water[cell];
+/// Marks the land cells of the step between two cells, and those that a long step passes,
+/// recording any cells whose road flag changed.
+fn mark_step(ground: &Ground, road: &mut [bool], from: usize, to: usize, changed: &mut Vec<usize>) {
+    let mut mark = |cell: usize| {
+        if !ground.water[cell] && !road[cell] {
+            road[cell] = true;
+            changed.push(cell);
+        }
+    };
     mark(from);
     mark(to);
     ground.grid.for_each_step(from, |step| {
@@ -226,4 +325,88 @@ fn pace(ground: &Ground, cfg: &TravelConfig, cell: usize) -> f32 {
         cfg.cliff_drag
     };
     (1.0 + (cfg.mountain_drag - 1.0) * relief) * cliff * ground.drag[cell] / cfg.land_km_per_day
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realms::grid::TravelGrid;
+    use crate::realms::ground::PlanarGroundInput;
+    use crate::regional::Projection;
+
+    #[test]
+    fn planar_edge_cache_matches_uncached_steps_across_roads_and_harbours() {
+        let (w, h) = (12, 10);
+        let n = w * h;
+        let grid = TravelGrid::planar(w, h, 1_000.0, Projection::new(40.0, 10.0));
+        let mut elevation_m = vec![100.0_f32; n];
+        let mut water = vec![false; n];
+        let mut buildable = vec![true; n];
+        let mut discharge_m3ps = vec![0.0_f32; n];
+        let mut receiver = vec![NO_RECEIVER; n];
+        for y in 0..h {
+            for x in 0..w {
+                let c = y * w + x;
+                if x < 3 {
+                    water[c] = true;
+                    buildable[c] = false;
+                    elevation_m[c] = -50.0;
+                } else {
+                    elevation_m[c] = 50.0 + (x * 15 + y * 5) as f32;
+                }
+                if x == 6 && y + 1 < h {
+                    discharge_m3ps[c] = 400.0;
+                    receiver[c] = cell_u32((y + 1) * w + x);
+                }
+            }
+        }
+        let ground = Ground::from_planar(PlanarGroundInput {
+            grid,
+            elevation_m,
+            water,
+            buildable,
+            discharge_m3ps,
+            receiver,
+            drag: vec![1.2; n],
+            ice_share: vec![0.0; n],
+            relief_reach_m: 5_000.0,
+        });
+        let bank_q: Vec<f32> = (0..n)
+            .map(|c| if c % w == 5 { 400.0 } else { 0.0 })
+            .collect();
+        let mut cached =
+            Travel::with_bank_discharge(&ground, TravelConfig::regional(5_000.0), bank_q.clone());
+        let mut uncached =
+            Travel::with_bank_discharge(&ground, TravelConfig::regional(5_000.0), bank_q);
+        uncached.planar_edges.clear();
+
+        // Mark harbour, main road, and regional road steps; verify incremental refresh stays exact.
+        cached.harbour[4 * w + 3] = true;
+        uncached.harbour[4 * w + 3] = true;
+        for t in [&mut cached, &mut uncached] {
+            t.mark_main_road_step(5 * w + 4, 5 * w + 6);
+            t.mark_regional_road_step(2 * w + 4, 3 * w + 6);
+        }
+        uncached.planar_edges.clear();
+
+        for mode in [
+            TravelMode::LandOnly,
+            TravelMode::WaterOnly,
+            TravelMode::Mixed,
+        ] {
+            for node in 0..cached.node_count() {
+                let mut a = Vec::new();
+                let mut b = Vec::new();
+                cached.for_each_way_with_mode(node, Direction::RoundTrip, mode, |to, d| {
+                    a.push((to, d.to_bits()));
+                });
+                uncached.for_each_way_with_mode(node, Direction::RoundTrip, mode, |to, d| {
+                    b.push((to, d.to_bits()));
+                });
+                a.sort_unstable();
+                b.sort_unstable();
+                assert_eq!(a, b, "mismatch for mode={mode:?} node={node}");
+            }
+        }
+    }
 }

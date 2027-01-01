@@ -64,12 +64,46 @@ impl Travel<'_> {
         }
     }
 
+    /// Computes the 16 cached outgoing step durations (`days`) for a planar cell (`WITH_CLIMATE`).
+    pub(super) fn compute_planar_cell_edges(&self, cell: usize) -> [f32; 16] {
+        let mut out = [f32::INFINITY; 16];
+        let water = &self.ground.water;
+        let from_water = water[cell];
+        self.ground.grid.for_each_planar_step(cell, |i, step| {
+            let to = step.to as usize;
+            if from_water == water[to] {
+                out[i] = self.step_days(cell, &step, true);
+            } else if step.kind == StepKind::Side {
+                let ends = f32::midpoint(self.pace[cell], self.pace[to]);
+                let base = step.km * ends;
+                if base.is_finite() {
+                    // Negative finite sentinel: caller adds dynamic `boarding_days(land)`.
+                    out[i] = -base;
+                }
+            }
+        });
+        out
+    }
+
     #[inline]
     fn visit_land_steps<const WITH_CLIMATE: bool>(
         &self,
         cell: usize,
         visit: &mut impl FnMut(u32, f32),
     ) {
+        if WITH_CLIMATE
+            && let Some(deltas) = self.planar_deltas
+            && !self.planar_edges.is_empty()
+        {
+            let edges = &self.planar_edges[cell];
+            for i in 0..16 {
+                let d = edges[i];
+                if d >= 0.0 && d.is_finite() {
+                    visit(cell_u32(cell.wrapping_add_signed(deltas[i])), d);
+                }
+            }
+            return;
+        }
         self.ground.grid.for_each_step(cell, |step| {
             if !self.ground.water[step.to as usize] {
                 self.visit_step::<WITH_CLIMATE>(cell, &step, visit);
@@ -97,12 +131,51 @@ impl Travel<'_> {
             if self.boats[cell] != 0 {
                 visit(self.boats[cell], self.river_boarding_days(cell));
             }
+            if WITH_CLIMATE
+                && let Some(deltas) = self.planar_deltas
+                && !self.planar_edges.is_empty()
+            {
+                let edges = &self.planar_edges[cell];
+                let board = self.boarding_days(cell);
+                for i in 0..4 {
+                    let d = edges[i];
+                    if d < 0.0 && d.is_finite() {
+                        visit(cell_u32(cell.wrapping_add_signed(deltas[i])), -d + board);
+                    }
+                }
+                return;
+            }
             self.ground.grid.for_each_step(cell, |step| {
                 let to = step.to as usize;
                 if step.kind == StepKind::Side && self.ground.water[to] {
                     self.visit_step::<WITH_CLIMATE>(cell, &step, visit);
                 }
             });
+            return;
+        }
+        if !on_river
+            && WITH_CLIMATE
+            && let Some(deltas) = self.planar_deltas
+            && !self.planar_edges.is_empty()
+        {
+            let edges = &self.planar_edges[cell];
+            for i in 0..16 {
+                let d = edges[i];
+                if !d.is_finite() {
+                    continue;
+                }
+                let to = cell.wrapping_add_signed(deltas[i]);
+                if d >= 0.0 {
+                    visit(cell_u32(to), d);
+                } else if self.harbour[to] {
+                    visit(cell_u32(to), -d + self.boarding_days(to));
+                }
+            }
+            if self.has_navigable_rivers() {
+                self.ground.grid.for_each_step(cell, |step| {
+                    self.visit_river_step(cell, false, &step, direction, visit);
+                });
+            }
             return;
         }
         self.ground.grid.for_each_step(cell, |step| {
@@ -132,6 +205,34 @@ impl Travel<'_> {
             visit(cell_u32(cell), self.river_boarding_days(cell));
         } else if self.boats[cell] != 0 {
             visit(self.boats[cell], self.river_boarding_days(cell));
+        }
+        if !on_river
+            && WITH_CLIMATE
+            && let Some(deltas) = self.planar_deltas
+            && !self.planar_edges.is_empty()
+        {
+            let edges = &self.planar_edges[cell];
+            let from_water = self.ground.water[cell];
+            for i in 0..16 {
+                let d = edges[i];
+                if !d.is_finite() {
+                    continue;
+                }
+                let to = cell.wrapping_add_signed(deltas[i]);
+                let days = if d >= 0.0 {
+                    d
+                } else {
+                    let land = if from_water { to } else { cell };
+                    -d + self.boarding_days(land)
+                };
+                visit(cell_u32(to), days);
+            }
+            if from_water && self.has_navigable_rivers() {
+                self.ground.grid.for_each_step(cell, |step| {
+                    self.visit_river_step(cell, false, &step, direction, visit);
+                });
+            }
+            return;
         }
         self.ground.grid.for_each_step(cell, |step| {
             let to = step.to as usize;

@@ -210,7 +210,9 @@ pub(super) fn place_with_config(
         return Ok(Vec::new());
     }
     let mut candidates = find_candidates(travel, remaining, cfg, hooks, &pre_blocked);
-    let initial_people = assess_all(travel, remaining, cfg.market_days, &candidates);
+    let pool_len = rayon::current_num_threads().clamp(1, candidates.len().max(1));
+    let mut pool = Vec::with_capacity(pool_len);
+    let initial_people = assess_all(travel, remaining, cfg.market_days, &candidates, &mut pool);
     progress(ASSESSED)?;
     let mut told = ASSESSED;
     let mut best_score = cfg.fewest_people;
@@ -240,14 +242,29 @@ pub(super) fn place_with_config(
         };
         settle(site, &mut candidates, remaining, &mut search);
     }
+    let batch_limit = pool.len();
     while let Some((negative_score, i)) = queue.pop() {
-        let candidate = &mut candidates[i as usize];
-        if candidate.blocked {
+        if candidates[i as usize].blocked {
             continue;
         }
+        if candidates[i as usize].stale && batch_limit >= 2 {
+            let batch = pop_stale_batch(&mut queue, &candidates, (negative_score, i), batch_limit);
+            if batch.len() >= 2 {
+                reassess_batch(
+                    travel,
+                    remaining,
+                    cfg,
+                    &mut candidates,
+                    &mut queue,
+                    &batch,
+                    &mut pool,
+                );
+                continue;
+            }
+        }
+        let candidate = &mut candidates[i as usize];
         // Only viable (`>= fewest_people`) candidates ever enter `queue`, so re-checking here
-        // costs milliseconds while keeping populations exact even across fast river corridors
-        // beyond `influence_km`.
+        // keeps populations exact even across fast river corridors beyond `influence_km`.
         let near = people_near(
             travel,
             candidate.cell,
@@ -259,7 +276,9 @@ pub(super) fn place_with_config(
             candidate.stale = false;
             let score = to_f32(-near * candidate.bonus);
             if score > negative_score {
-                queue.push(score, i);
+                if near >= cfg.fewest_people {
+                    queue.push(score, i);
+                }
                 continue;
             }
         }
@@ -280,6 +299,66 @@ pub(super) fn place_with_config(
         }
     }
     Ok(sites)
+}
+
+/// Drains up to `limit` consecutive unblocked `stale` candidates from the top of `queue`, starting
+/// with `first`. Stops and restores the first non-stale candidate encountered.
+fn pop_stale_batch(
+    queue: &mut FloodQueue,
+    candidates: &[Candidate],
+    first: (f32, u32),
+    limit: usize,
+) -> Vec<(f32, u32)> {
+    let mut batch = Vec::with_capacity(limit);
+    batch.push(first);
+    while batch.len() < limit {
+        let Some(entry) = queue.pop() else {
+            break;
+        };
+        let cand = &candidates[entry.1 as usize];
+        if cand.blocked {
+            continue;
+        }
+        if !cand.stale {
+            queue.push(entry.0, entry.1);
+            break;
+        }
+        batch.push(entry);
+    }
+    batch
+}
+
+/// Recomputes `people_near` for a batch of top-of-heap stale candidates in parallel against the
+/// current read-only `remaining` slice, reusing `pool` searches, and re-inserts viable candidates.
+fn reassess_batch(
+    travel: &Travel<'_>,
+    remaining: &[f64],
+    cfg: PlacementConfig,
+    candidates: &mut [Candidate],
+    queue: &mut FloodQueue,
+    batch: &[(f32, u32)],
+    pool: &mut [Search],
+) {
+    let results: Vec<f64> = batch
+        .par_iter()
+        .zip(pool.par_iter_mut())
+        .map(|(&(_, idx), search)| {
+            people_near(
+                travel,
+                candidates[idx as usize].cell,
+                remaining,
+                cfg.market_days,
+                search,
+            )
+        })
+        .collect();
+    for (&(_, idx), near) in batch.iter().zip(results) {
+        let cand = &mut candidates[idx as usize];
+        cand.stale = false;
+        if near >= cfg.fewest_people {
+            queue.push(to_f32(-near * cand.bonus), idx);
+        }
+    }
 }
 
 fn apply_pre_seeded(
@@ -387,6 +466,10 @@ fn mark_blocked(
         return;
     }
     let grid = &travel.ground.grid;
+    if let Some(cell_m) = grid.cell_m() {
+        mark_blocked_planar(grid, cell, cell_m, spacing.min_km, can_block, blocked);
+        return;
+    }
     let here = (cell, grid.unit(cell));
     for (n, is_blocked) in blocked.iter_mut().enumerate() {
         if *is_blocked {
@@ -398,6 +481,49 @@ fn mark_blocked(
             && can_block(cell, n)
         {
             *is_blocked = true;
+        }
+    }
+}
+
+/// Marks planar cells strictly within `min_km` of `cell` by scanning only its bounding box.
+fn mark_blocked_planar(
+    grid: &TravelGrid,
+    cell: usize,
+    cell_m: f64,
+    min_km: f64,
+    can_block: &(dyn Fn(usize, usize) -> bool + Sync),
+    blocked: &mut [bool],
+) {
+    let (w, h) = (grid.geom.w, grid.geom.h);
+    let (cx, cy) = (cell % w, cell / w);
+    let max_cells = min_km * 1.0e3 / cell_m;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped positive cell radius bounded by grid dimensions"
+    )]
+    let radius = max_cells.ceil().min(w.max(h) as f64) as usize;
+    let y0 = cy.saturating_sub(radius);
+    let y1 = (cy + radius).min(h - 1);
+    let x0 = cx.saturating_sub(radius);
+    let x1 = (cx + radius).min(w - 1);
+    let scale_km = cell_m * 1.0e-3;
+    for y in y0..=y1 {
+        let dy = y as f64 - cy as f64;
+        let dy_sq = dy * dy;
+        for x in x0..=x1 {
+            let n = y * w + x;
+            if blocked[n] {
+                continue;
+            }
+            let dx = x as f64 - cx as f64;
+            let dist_sq = dx * dx + dy_sq;
+            if dist_sq <= max_cells * max_cells
+                && dist_sq.sqrt() * scale_km < min_km
+                && can_block(cell, n)
+            {
+                blocked[n] = true;
+            }
         }
     }
 }
@@ -466,27 +592,50 @@ fn block_neighbors(
     }
 }
 
-/// Worth of all candidates before any settlement is placed.
+/// Worth of all candidates before any settlement is placed, populating `pool` with reusable
+/// per-worker [`Search`] buffers for subsequent parallel batch reassessments.
 fn assess_all(
     travel: &Travel<'_>,
     people: &[f64],
     market_days: f32,
     candidates: &[Candidate],
+    pool: &mut Vec<Search>,
 ) -> Vec<f64> {
-    // A search has large buffers, so there are only a few for each thread and not one for each
-    // candidate.
-    let chunks = CHUNKS_PER_THREAD * rayon::current_num_threads();
-    let chunk = candidates.len().div_ceil(chunks).max(1);
-    candidates
-        .par_chunks(chunk)
-        .flat_map_iter(|chunk| {
-            let mut search = Search::new(travel);
-            chunk
-                .iter()
-                .map(|c| people_near(travel, c.cell, people, market_days, &mut search))
-                .collect::<Vec<_>>()
+    let pool_len = rayon::current_num_threads().clamp(1, candidates.len().max(1));
+    pool.resize_with(pool_len, || Search::new(travel));
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // Work-steal dynamic chunks across the pre-allocated per-worker `Search` pool so uneven
+    // coastal/mountain regions stay load-balanced without allocating extra `Search` buffers.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let chunk = candidates
+        .len()
+        .div_ceil(CHUNKS_PER_THREAD * pool_len)
+        .max(1);
+    let mut results = vec![0.0_f64; candidates.len()];
+    let parts: Vec<Vec<(usize, f64)>> = pool
+        .par_iter_mut()
+        .map(|search| {
+            let mut local = Vec::new();
+            loop {
+                let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                if start >= candidates.len() {
+                    break;
+                }
+                let end = (start + chunk).min(candidates.len());
+                for (offset, c) in candidates[start..end].iter().enumerate() {
+                    let near = people_near(travel, c.cell, people, market_days, search);
+                    local.push((start + offset, near));
+                }
+            }
+            local
         })
-        .collect()
+        .collect();
+    for (idx, near) in parts.into_iter().flatten() {
+        results[idx] = near;
+    }
+    results
 }
 
 /// The best open site in every patch of inhabited land.

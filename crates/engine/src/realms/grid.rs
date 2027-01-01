@@ -35,7 +35,7 @@ pub(super) struct Step {
 }
 
 /// Column and row offsets of the sixteen steps between rows with equally many cells.
-const OFFSETS: [(isize, isize); 16] = [
+pub(super) const OFFSETS: [(isize, isize); 16] = [
     (0, -1),
     (1, 0),
     (0, 1),
@@ -157,6 +157,45 @@ impl TravelGrid {
         }
     }
 
+    /// Flat index deltas matching [`OFFSETS`] on a planar grid, or `None` on a globe.
+    pub(super) const fn planar_deltas(&self) -> Option<[isize; 16]> {
+        match self.kind {
+            GridKind::Planar { .. } => {
+                let w = self.geom.w.cast_signed();
+                let mut deltas = [0_isize; 16];
+                let mut i = 0;
+                while i < 16 {
+                    let (dx, dy) = OFFSETS[i];
+                    deltas[i] = dy * w + dx;
+                    i += 1;
+                }
+                Some(deltas)
+            }
+            GridKind::Globe { .. } => None,
+        }
+    }
+
+    /// Calls `visit(offset_index, step)` for every valid planar step leaving `cell`.
+    #[inline]
+    pub(super) fn for_each_planar_step(&self, cell: usize, mut visit: impl FnMut(usize, Step)) {
+        let GridKind::Planar { lengths_km, .. } = &self.kind else {
+            return;
+        };
+        let (w, h) = (self.geom.w.cast_signed(), self.geom.h.cast_signed());
+        let (cx, cy) = (
+            (cell % self.geom.w).cast_signed(),
+            (cell / self.geom.w).cast_signed(),
+        );
+        let at = |dx: isize, dy: isize| cell_u32(((cy + dy) * w + (cx + dx)).cast_unsigned());
+        for (i, (&(dx, dy), &km)) in OFFSETS.iter().zip(lengths_km).enumerate() {
+            let (nx, ny) = (cx + dx, cy + dy);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                continue;
+            }
+            visit(i, regular_step(cell, i, (dx, dy), km, at));
+        }
+    }
+
     /// Centre of `cell` on a planar grid (`m` east and north of the frame centre).
     #[inline]
     pub(super) fn cell_center_m(&self, cell: usize) -> Option<(f64, f64)> {
@@ -268,14 +307,19 @@ impl TravelGrid {
                 let w = self.geom.w;
                 let dx = (a % w) as f64 - (b % w) as f64;
                 let dy = (a / w) as f64 - (b / w) as f64;
-                dx.hypot(dy) * cell_m * 1.0e-3
+                #[expect(
+                    clippy::imprecise_flops,
+                    reason = "planar grid coordinates are bounded (<= 4096) so sum-of-squares cannot overflow or underflow and avoids libm hypot"
+                )]
+                let cells = (dx * dx + dy * dy).sqrt();
+                cells * cell_m * 1.0e-3
             }
         }
     }
 
     /// Distance between two cells with these centers on the unit sphere (`km`), or `None` if it is
     /// certainly more than `max_km`. This is much cheaper than [`Self::distance_km`] for cells far
-    /// apart on a globe.
+    /// apart on a globe or planar map.
     #[inline]
     pub(super) fn distance_within_km(
         &self,
@@ -291,7 +335,14 @@ impl TravelGrid {
                 (squares.iter().sum::<f64>() <= most * most)
                     .then(|| great_circle_km(unit_a, unit_b))
             }
-            GridKind::Planar { .. } => Some(self.distance_km(a, b)),
+            GridKind::Planar { cell_m, .. } => {
+                let w = self.geom.w;
+                let dx = (a % w) as f64 - (b % w) as f64;
+                let dy = (a / w) as f64 - (b / w) as f64;
+                let dist_sq = dx * dx + dy * dy;
+                let max_cells = max_km * 1.0e3 / cell_m;
+                (dist_sq <= max_cells * max_cells).then(|| dist_sq.sqrt() * cell_m * 1.0e-3)
+            }
         }
     }
 
