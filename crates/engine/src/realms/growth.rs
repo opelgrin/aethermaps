@@ -3,14 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::d8::FloodQueue;
-use crate::grid::to_f32;
 use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 
 use super::RealmSettings;
 use super::grid::great_circle_km;
 use super::neighbors::{Borders, Link, Neighbor, join_neighbors};
+use super::shortest::shorten_days;
 use super::travel::NOBODY;
 
 /// Speed (`km/day`) across borders that no route crosses.
@@ -359,25 +358,12 @@ const fn creates_cycle(overlord_of: &[Option<usize>], vassal: usize, mut candida
     true
 }
 
+/// Days from `start` to every province within `limit_days`, infinite to all others.
 fn province_distances(start: usize, neighbors: &[Vec<Neighbor>], limit_days: f64) -> Vec<f64> {
     let mut dist = vec![f64::INFINITY; neighbors.len()];
-    let mut queue = FloodQueue::default();
-    dist[start] = 0.0;
-    queue.push(0.0, cell_u32(start));
-    while let Some((d, node)) = queue.pop() {
-        let p = node as usize;
-        let d = f64::from(d);
-        if d > dist[p] {
-            continue;
-        }
-        for n in &neighbors[p] {
-            let next = d + n.days;
-            if next <= limit_days && next < dist[n.index] {
-                dist[n.index] = next;
-                queue.push(to_f32(next), cell_u32(n.index));
-            }
-        }
-    }
+    shorten_days(start, None, limit_days, &mut dist, |p| {
+        neighbors[p].iter().map(|n| (n.index, n.days))
+    });
     dist
 }
 
@@ -513,4 +499,17 @@ fn default_count(provinces: usize) -> usize {
     provinces
         .div_ceil(PROVINCES_PER_REALM)
         .clamp(1, MOST_REALMS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::neighbors::chain;
+    use super::*;
+
+    #[test]
+    fn capital_distances_pass_through_days_that_round_up() {
+        // 0.1 is larger as `f32` than as `f64`.
+        let dist = province_distances(0, &chain(4, 0.1), 0.25);
+        assert_eq!(dist, [0.0, 0.1, 0.2, f64::INFINITY]);
+    }
 }

@@ -1,13 +1,8 @@
 //! Which ways between places stay, and how important they are.
 
-use std::collections::HashMap;
-
 use rayon::prelude::*;
 
-use crate::d8::FloodQueue;
-use crate::grid::to_f32;
-use crate::math::cell_u32;
-
+use super::super::shortest::shorten_days;
 use super::super::{RouteLevel, RouteWay};
 use super::trade::{edges_by_place, fastest};
 use super::{Leg, LevelAnchor, Link, LockedLeg, RouteConfig, median, quantile};
@@ -100,27 +95,11 @@ fn reachable_within(
     [start, goal]: [usize; 2],
     limit_days: f64,
 ) -> bool {
-    let mut best = HashMap::from([(start, 0.0_f64)]);
-    let mut queue = FloodQueue::default();
-    queue.push(0.0, cell_u32(start));
-    while let Some((days, node)) = queue.pop() {
-        let city = node as usize;
-        let days = f64::from(days);
-        if city == goal {
-            return true;
-        }
-        if days > best.get(&city).copied().unwrap_or(f64::INFINITY) {
-            continue;
-        }
-        for &(other, step_days) in &near[city] {
-            let total = days + step_days;
-            if total <= limit_days && total < best.get(&other).copied().unwrap_or(f64::INFINITY) {
-                best.insert(other, total);
-                queue.push(to_f32(total), cell_u32(other));
-            }
-        }
-    }
-    false
+    let mut days = vec![f64::INFINITY; near.len()];
+    shorten_days(start, Some(goal), limit_days, &mut days, |city| {
+        near[city].iter().copied()
+    });
+    days[goal].is_finite()
 }
 
 /// City that stands for the group of `city`; shortens the way there for the next time.
@@ -175,5 +154,18 @@ pub(super) fn rank_levels(
                 || (anchored > 0.0 && link.traffic >= anchored);
             link.level = if stands_out { higher } else { lower };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detours_pass_through_days_that_round_up() {
+        // 0.1 is larger as `f32` than as `f64`.
+        let near = [vec![(1, 0.1)], vec![(0, 0.1), (2, 0.1)], vec![(1, 0.1)]];
+        assert!(reachable_within(&near, [0, 2], 0.2));
+        assert!(!reachable_within(&near, [0, 2], 0.19));
     }
 }

@@ -9,6 +9,7 @@
 //! - `habitability`: how many people the land feeds
 //! - `settlements`, `routes`, `provinces`, `growth`: the stages of the political map, in this order
 //! - `borders`, `rivers`: the lines between provinces, and the rivers that some of them follow
+//! - `neighbors`, `shortest`: which lands are neighbours, and travel times between them
 //! - `names`, `colors`: what the finished map calls its cities and lands, and how it paints them
 //! - `fixed`, `edit`: what the user fixed, and the changes that they make to a finished map
 //! - `pipeline`, `catchments`, `decisions`, `view`: run the stages, and carry results between them
@@ -38,6 +39,7 @@ mod provinces;
 mod rivers;
 mod routes;
 mod settlements;
+mod shortest;
 mod stretches;
 #[cfg(test)]
 mod tests;

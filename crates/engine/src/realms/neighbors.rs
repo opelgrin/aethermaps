@@ -74,3 +74,20 @@ pub(super) fn join_neighbors(
     }
     neighbors
 }
+
+/// Nodes `0..count` in a row, each `days` from the next.
+#[cfg(test)]
+pub(super) fn chain(count: usize, days: f64) -> Vec<Vec<Neighbor>> {
+    let mut neighbors = vec![Vec::new(); count];
+    for a in 1..count {
+        for (from, index) in [(a - 1, a), (a, a - 1)] {
+            neighbors[from].push(Neighbor {
+                index,
+                border_km: 1.0,
+                days,
+                trade: 0.0,
+            });
+        }
+    }
+    neighbors
+}

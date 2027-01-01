@@ -3,15 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::d8::FloodQueue;
-use crate::grid::to_f32;
-use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 
 use super::grid::great_circle_km;
 use super::growth::Territory;
 use super::neighbors::{Borders, Link, Neighbor, join_neighbors};
 use super::pockets::Claims;
+use super::shortest::shorten_days;
 use super::travel::{Direction, Search, Travel};
 
 /// Farthest that a city rules (`days`).
@@ -236,23 +234,9 @@ fn choose_seats(
 
 /// Updates shortest city-graph distances from any chosen seat up to [`SEAT_SPACING_DAYS`].
 fn relax_seat_distances(seat: usize, neighbors: &[Vec<Neighbor>], dist: &mut [f64]) {
-    let mut queue = FloodQueue::default();
-    dist[seat] = 0.0;
-    queue.push(0.0, cell_u32(seat));
-    while let Some((d, node)) = queue.pop() {
-        let city = node as usize;
-        let d = f64::from(d);
-        if d > dist[city] {
-            continue;
-        }
-        for n in &neighbors[city] {
-            let next = d + n.days;
-            if next < SEAT_SPACING_DAYS && next < dist[n.index] {
-                dist[n.index] = next;
-                queue.push(to_f32(next), cell_u32(n.index));
-            }
-        }
-    }
+    shorten_days(seat, None, SEAT_SPACING_DAYS, dist, |city| {
+        neighbors[city].iter().map(|n| (n.index, n.days))
+    });
 }
 
 /// Finds the un-owned catchment easiest to absorb into an adjacent province within limits.
@@ -323,4 +307,21 @@ fn aggregate_territories(
         t.frontier |= catchment.frontier;
     }
     territories
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::neighbors::chain;
+    use super::*;
+
+    #[test]
+    fn seat_distances_pass_through_days_that_round_up() {
+        // 0.1 is larger as `f32` than as `f64`.
+        let neighbors = chain(5, 0.1);
+        let mut dist = vec![f64::INFINITY; 5];
+        relax_seat_distances(0, &neighbors, &mut dist);
+        assert_eq!(dist, [0.0, 0.1, 0.2, 0.1 + 0.2, 0.1 + 0.2 + 0.1]);
+        relax_seat_distances(4, &neighbors, &mut dist);
+        assert_eq!(dist, [0.0, 0.1, 0.2, 0.1, 0.0]);
+    }
 }
