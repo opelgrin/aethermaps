@@ -1,0 +1,656 @@
+//! Places cities one after another, best site first.
+
+use rayon::prelude::*;
+
+use crate::d8::FloodQueue;
+use crate::error::EngineError;
+use crate::grid::{EARTH_RADIUS_KM, to_f32};
+use crate::math::cell_u32;
+use crate::noise::SphericalNoise;
+
+use super::grid::{StepKind, TravelGrid, floor_index};
+use super::travel::{Direction, Search, Travel};
+use super::{Progress, RealmSettings, SiteKind};
+
+/// Farthest that people bring food to a city (`days`). The share they bring falls evenly to zero.
+pub(super) const MARKET_DAYS: f32 = 6.0;
+/// Fewest people around a site that support a city.
+pub(super) const FEWEST_PEOPLE: f64 = 65_000.0;
+/// One candidate is considered in each patch of land of about this width (`km`).
+const PATCH_KM: f64 = 60.0;
+/// Smallest distance between cities relative to the flat-plain spacing, even across a ridge or
+/// strait, so two world-scale cities do not stack on neighbouring cells.
+pub(super) const CLOSEST_SHARE: f64 = 0.4;
+/// Distance (`km`) at which a new city can no longer change what another site is worth.
+const INFLUENCE_KM: f64 = 1_000.0;
+
+/// Discharge (`m³/s`) from which a river mouth is worth most.
+const GREAT_RIVER_M3PS: f32 = 10_000.0;
+/// Depth of a pass between the heights beside it and the valleys it joins (`m`).
+const PASS_M: f32 = 100.0;
+/// Share of land around a coast that shelters it from the open sea.
+const SHELTERED_LAND: f32 = 0.6;
+
+/// Finished share of the work once every site has been assessed.
+const ASSESSED: f64 = 0.15;
+/// Smallest step of the progress that is worth telling.
+const PROGRESS_STEP: f64 = 0.01;
+
+/// How much the seed changes the worth of a site, and over what distance (`km`).
+const CHANCE: f64 = 0.25;
+const CHANCE_KM: f64 = 600.0;
+const CHANCE_SALT: u64 = 0x6369_7479;
+
+/// Parameters controlling greedy settlement placement at world or regional scale.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlacementConfig {
+    /// Farthest that people bring food to a settlement (`days`).
+    pub(super) market_days: f32,
+    /// Fewest weighted people around a site that support a settlement.
+    pub(super) fewest_people: f64,
+    /// Candidate patch width (`km`).
+    pub(super) patch_km: f64,
+    /// Travel-time spacing between settlements on land and rivers (`days`).
+    pub(super) spacing_days: f32,
+    /// Smallest physical spacing relative to the flat-plain spacing.
+    pub(super) closest_share: f64,
+    /// Distance (`km`) within which placing a settlement invalidates nearby cached scores.
+    pub(super) influence_km: f64,
+    /// Amplitude of site-quality seed variation.
+    pub(super) chance: f64,
+    /// Wavelength of site-quality seed variation (`km`).
+    pub(super) chance_km: f64,
+    pub(super) chance_salt: u64,
+    pub(super) seed: u64,
+}
+
+impl PlacementConfig {
+    pub(super) const fn world(settings: &RealmSettings) -> Self {
+        Self {
+            market_days: MARKET_DAYS,
+            fewest_people: FEWEST_PEOPLE,
+            patch_km: PATCH_KM,
+            spacing_days: settings.city_spacing_days,
+            closest_share: CLOSEST_SHARE,
+            influence_km: INFLUENCE_KM,
+            chance: CHANCE,
+            chance_km: CHANCE_KM,
+            chance_salt: CHANCE_SALT,
+            seed: settings.seed,
+        }
+    }
+}
+
+/// An existing higher-tier settlement that depletes local rural catchment and blocks nearby sites
+/// before a finer tier is placed.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PreSeeded {
+    pub(super) cell: usize,
+    pub(super) market_days: f32,
+    pub(super) block_days: f32,
+}
+
+/// Optional hooks customizing site scoring and anchor blocking during placement.
+pub(super) struct PlacementHooks<'a> {
+    pub(super) is_closed: &'a (dyn Fn(usize) -> bool + Sync),
+    pub(super) scorer: &'a (dyn Fn(&Travel<'_>, usize) -> (SiteKind, f64) + Sync),
+    /// Returns whether an anchor at `from_cell` blocks a candidate at `to_cell`.
+    pub(super) can_block: &'a (dyn Fn(usize, usize) -> bool + Sync),
+}
+
+/// A chosen place for a city.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Site {
+    pub(super) cell: usize,
+    pub(super) kind: SiteKind,
+    /// People who brought food here when the city was placed, weighted by how near they are.
+    pub(super) people: f64,
+}
+
+struct Candidate {
+    cell: usize,
+    kind: SiteKind,
+    /// Worth of the location beyond the people around it.
+    bonus: f64,
+    /// Whether a city was placed nearby since the site was last assessed.
+    stale: bool,
+    blocked: bool,
+}
+
+/// Places only the given cells, scoring each site's kind and nearby people without adding new ones.
+pub(super) fn place_at(travel: &Travel<'_>, people: &[f64], cells: &[usize]) -> Vec<Site> {
+    let mut remaining = people.to_vec();
+    place_at_with(travel, &mut remaining, cells, MARKET_DAYS, &[], &site_kind)
+}
+
+/// Like [`place_at`], with a custom market radius (`days`) and site scorer.
+///
+/// Hands out people exactly as [`place_with_config`] does, first to `pre_seeded` and then to
+/// `cells` in their order, so settlements that are kept also keep their populations. `remaining`
+/// is left for the next finer tier.
+pub(super) fn place_at_with(
+    travel: &Travel<'_>,
+    remaining: &mut [f64],
+    cells: &[usize],
+    market_days: f32,
+    pre_seeded: &[PreSeeded],
+    scorer: &(dyn Fn(&Travel<'_>, usize) -> (SiteKind, f64) + Sync),
+) -> Vec<Site> {
+    let mut search = Search::new(travel);
+    for anchor in pre_seeded.iter().filter(|a| a.market_days > 0.0) {
+        take_people(
+            travel,
+            anchor.cell,
+            remaining,
+            anchor.market_days,
+            &mut search,
+        );
+    }
+    let mut sites = Vec::with_capacity(cells.len());
+    for &cell in cells {
+        let people = people_near(travel, cell, remaining, market_days, &mut search);
+        take_people(travel, cell, remaining, market_days, &mut search);
+        sites.push(Site {
+            cell,
+            kind: scorer(travel, cell).0,
+            people,
+        });
+    }
+    sites
+}
+
+/// Chooses all city sites. Cells in `fixed` come first and ignore every rule, and no others are
+/// chosen where `is_closed` holds. `progress` receives the finished share of this work.
+pub(super) fn place(
+    travel: &Travel<'_>,
+    remaining: &mut [f64],
+    settings: &RealmSettings,
+    fixed: &[usize],
+    is_closed: &(dyn Fn(usize) -> bool + Sync),
+    progress: Progress<'_>,
+) -> Result<Vec<Site>, EngineError> {
+    let hooks = PlacementHooks {
+        is_closed,
+        scorer: &site_kind,
+        can_block: &|_, _| true,
+    };
+    place_with_config(
+        travel,
+        remaining,
+        PlacementConfig::world(settings),
+        &[],
+        fixed,
+        &hooks,
+        progress,
+    )
+}
+
+/// Generalized greedy settlement placement used by both world cities and regional towns/villages.
+///
+/// Mutates `remaining` in place so a subsequent finer tier (e.g. villages after towns) automatically
+/// draws from the unconsumed rural catchment.
+pub(super) fn place_with_config(
+    travel: &Travel<'_>,
+    remaining: &mut [f64],
+    cfg: PlacementConfig,
+    pre_seeded: &[PreSeeded],
+    fixed: &[usize],
+    hooks: &PlacementHooks<'_>,
+    progress: Progress<'_>,
+) -> Result<Vec<Site>, EngineError> {
+    let mut search = Search::new(travel);
+    let pre_blocked = apply_pre_seeded(travel, remaining, pre_seeded, cfg, hooks, &mut search);
+    if fixed.is_empty() && remaining.iter().sum::<f64>() < cfg.fewest_people {
+        progress(1.0)?;
+        return Ok(Vec::new());
+    }
+    let mut candidates = find_candidates(travel, remaining, cfg, hooks, &pre_blocked);
+    let initial_people = assess_all(travel, remaining, cfg.market_days, &candidates);
+    progress(ASSESSED)?;
+    let mut told = ASSESSED;
+    let mut best_score = cfg.fewest_people;
+    let mut queue = FloodQueue::default();
+    for (i, &near) in initial_people.iter().enumerate() {
+        // Rural `remaining` only ever decreases, so a candidate below `fewest_people` during the
+        // initial assessment can never become viable later.
+        if !candidates[i].blocked && near >= cfg.fewest_people {
+            let score = near * candidates[i].bonus;
+            best_score = best_score.max(score);
+            queue.push(to_f32(-score), cell_u32(i));
+        }
+    }
+    let mut sites = Vec::new();
+    let mut settle =
+        |site: Site, candidates: &mut [Candidate], remaining: &mut [f64], s: &mut _| {
+            take_people(travel, site.cell, remaining, cfg.market_days, s);
+            block_neighbors_with(
+                travel,
+                site.cell,
+                cfg.spacing_days,
+                cfg.closest_share,
+                cfg.influence_km,
+                &|_, _| true,
+                candidates,
+                s,
+            );
+            sites.push(site);
+        };
+    for &cell in fixed {
+        let site = Site {
+            cell,
+            kind: (hooks.scorer)(travel, cell).0,
+            people: people_near(travel, cell, remaining, cfg.market_days, &mut search),
+        };
+        settle(site, &mut candidates, remaining, &mut search);
+    }
+    while let Some((negative_score, i)) = queue.pop() {
+        let candidate = &mut candidates[i as usize];
+        if candidate.blocked {
+            continue;
+        }
+        // Only viable (`>= fewest_people`) candidates ever enter `queue`, so re-checking here
+        // costs milliseconds while keeping populations exact even across fast river corridors
+        // beyond `influence_km`.
+        let near = people_near(
+            travel,
+            candidate.cell,
+            remaining,
+            cfg.market_days,
+            &mut search,
+        );
+        if candidate.stale {
+            candidate.stale = false;
+            let score = to_f32(-near * candidate.bonus);
+            if score > negative_score {
+                queue.push(score, i);
+                continue;
+            }
+        }
+        if near < cfg.fewest_people {
+            continue;
+        }
+        let site = Site {
+            cell: candidate.cell,
+            kind: candidate.kind,
+            people: near,
+        };
+        settle(site, &mut candidates, remaining, &mut search);
+        let score = f64::from(-negative_score);
+        let done = ASSESSED + (1.0 - ASSESSED) * placed_share(best_score, score, cfg.fewest_people);
+        if done >= told + PROGRESS_STEP {
+            told = done;
+            progress(done)?;
+        }
+    }
+    Ok(sites)
+}
+
+fn apply_pre_seeded(
+    travel: &Travel<'_>,
+    remaining: &mut [f64],
+    pre_seeded: &[PreSeeded],
+    cfg: PlacementConfig,
+    hooks: &PlacementHooks<'_>,
+    search: &mut Search,
+) -> Vec<bool> {
+    let mut pre_blocked = vec![false; travel.ground.grid.len()];
+    for anchor in pre_seeded {
+        if anchor.market_days > 0.0 {
+            take_people(travel, anchor.cell, remaining, anchor.market_days, search);
+        }
+        if anchor.block_days > 0.0 {
+            mark_blocked(
+                travel,
+                anchor.cell,
+                anchor.block_days,
+                cfg.closest_share,
+                hooks.can_block,
+                &mut pre_blocked,
+                search,
+            );
+        }
+    }
+    pre_blocked
+}
+
+/// Finished share of placing cities when the best site left has a score of `score`. Scores fall
+/// by about the same factor with each city until too few people are left.
+fn placed_share(best_score: f64, score: f64, fewest_people: f64) -> f64 {
+    let whole = (best_score / fewest_people.max(1.0)).ln();
+    if whole > 0.0 {
+        ((best_score / score.max(1.0)).ln() / whole).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Share of the food that people `days` away bring to a settlement.
+fn market_share(days: f32, market_days: f32) -> f64 {
+    f64::from(1.0 - days / market_days.max(f32::MIN_POSITIVE)).max(0.0)
+}
+
+/// People who would bring food to `cell`.
+pub(super) fn people_near(
+    travel: &Travel<'_>,
+    cell: usize,
+    remaining: &[f64],
+    market_days: f32,
+    search: &mut Search,
+) -> f64 {
+    search.run(travel, [cell], Direction::Inbound, market_days, |_| true);
+    let nodes = search.reached().iter().map(|&n| n as usize);
+    nodes
+        .filter(|&n| n < remaining.len())
+        .map(|n| remaining[n] * market_share(search.days(n), market_days))
+        .sum()
+}
+
+pub(super) fn take_people(
+    travel: &Travel<'_>,
+    cell: usize,
+    remaining: &mut [f64],
+    market_days: f32,
+    search: &mut Search,
+) {
+    search.run(travel, [cell], Direction::Inbound, market_days, |_| true);
+    for &n in search.reached() {
+        let n = n as usize;
+        if n < remaining.len() {
+            remaining[n] *= 1.0 - market_share(search.days(n), market_days);
+        }
+    }
+}
+
+/// Marks cells blocked by a pre-seeded anchor before candidate discovery so a patch never wastes
+/// its sole candidate slot on a cell the anchor immediately excludes (e.g. across a border river).
+fn mark_blocked(
+    travel: &Travel<'_>,
+    cell: usize,
+    spacing_days: f32,
+    closest_share: f64,
+    can_block: &(dyn Fn(usize, usize) -> bool + Sync),
+    blocked: &mut [bool],
+    search: &mut Search,
+) {
+    let ground = travel.ground;
+    let grid = &ground.grid;
+    let spacing_days = spacing_days.max(0.0);
+    let max_km = f64::from(spacing_days * travel.land_km_per_day());
+    let min_km = closest_share * max_km;
+    search.run_terrain(travel, [cell], Direction::RoundTrip, spacing_days, |n| {
+        let at = travel.cell_of(n);
+        !ground.water[at] && grid.distance_km(cell, at) <= max_km
+    });
+    for &node in search.reached() {
+        let n = travel.cell_of(node as usize);
+        if n >= blocked.len() || blocked[n] {
+            continue;
+        }
+        let km = grid.distance_km(cell, n);
+        let reachable = search.days(n) < spacing_days;
+        if (km < min_km || (km < max_km && reachable)) && can_block(cell, n) {
+            blocked[n] = true;
+        }
+    }
+}
+
+/// Rules out candidates too close to the new settlement at `cell`, and marks those it affects.
+///
+/// Spacing is measured in travel duration on land and rivers, capped at the flat-plain distance
+/// so fast riverboats do not over-block while rugged terrain and mountain passes naturally allow
+/// closer valley settlements. Sea and lake cells are not traversed, so islands across a strait can
+/// each host a settlement down to the physical floor.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by pre-seeded anchors and placed settlements"
+)]
+fn block_neighbors_with(
+    travel: &Travel<'_>,
+    cell: usize,
+    spacing_days: f32,
+    closest_share: f64,
+    influence_km: f64,
+    can_block: &(dyn Fn(usize, usize) -> bool + Sync),
+    candidates: &mut [Candidate],
+    search: &mut Search,
+) {
+    let ground = travel.ground;
+    let grid = &ground.grid;
+    let spacing_days = spacing_days.max(0.0);
+    let max_km = f64::from(spacing_days * travel.land_km_per_day());
+    let min_km = closest_share * max_km;
+    search.run_terrain(travel, [cell], Direction::RoundTrip, spacing_days, |n| {
+        let at = travel.cell_of(n);
+        !ground.water[at] && grid.distance_km(cell, at) <= max_km
+    });
+    for candidate in candidates.iter_mut().filter(|c| !c.blocked) {
+        let km = grid.distance_km(cell, candidate.cell);
+        candidate.stale |= km < influence_km;
+        let reachable = search.days(candidate.cell) < spacing_days;
+        if (km < min_km || (km < max_km && reachable)) && can_block(cell, candidate.cell) {
+            candidate.blocked = true;
+        }
+    }
+}
+
+/// Worth of all candidates before any settlement is placed.
+fn assess_all(
+    travel: &Travel<'_>,
+    people: &[f64],
+    market_days: f32,
+    candidates: &[Candidate],
+) -> Vec<f64> {
+    // A search has large buffers, so there is one for each thread and not one for each task.
+    let chunk = candidates
+        .len()
+        .div_ceil(rayon::current_num_threads())
+        .max(1);
+    candidates
+        .par_chunks(chunk)
+        .flat_map_iter(|chunk| {
+            let mut search = Search::new(travel);
+            chunk
+                .iter()
+                .map(|c| {
+                    if c.blocked {
+                        0.0
+                    } else {
+                        people_near(travel, c.cell, people, market_days, &mut search)
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The best open site in every patch of inhabited land.
+fn find_candidates(
+    travel: &Travel<'_>,
+    people: &[f64],
+    cfg: PlacementConfig,
+    hooks: &PlacementHooks<'_>,
+    pre_blocked: &[bool],
+) -> Vec<Candidate> {
+    let grid = &travel.ground.grid;
+    let patches = Patches::for_grid(grid, cfg.patch_km);
+    let chance = SphericalNoise::new(cfg.seed ^ cfg.chance_salt);
+    let sites: Vec<Option<(usize, f64, Candidate)>> = (0..grid.len())
+        .into_par_iter()
+        .map(|cell| {
+            if pre_blocked[cell]
+                || people[cell] <= 0.0
+                || !travel.ground.buildable[cell]
+                || (hooks.is_closed)(cell)
+            {
+                return None;
+            }
+            let (kind, bonus) = (hooks.scorer)(travel, cell);
+            let unit = grid.unit(cell);
+            let luck = chance.fbm_sphere(unit, EARTH_RADIUS_KM / cfg.chance_km, 2, 2.0, 0.5);
+            let bonus = bonus * (1.0 + cfg.chance * luck);
+            let density = people[cell] / grid.area_km2(cell);
+            let candidate = Candidate {
+                cell,
+                kind,
+                bonus,
+                stale: false,
+                blocked: false,
+            };
+            // Fields at the gates matter less than the location.
+            Some((
+                patches.of(cell, unit),
+                bonus * (density + 1.0).powf(0.25),
+                candidate,
+            ))
+        })
+        .collect();
+    let mut best: Vec<Option<(f64, Candidate)>> = Vec::new();
+    best.resize_with(patches.count(), || None);
+    for (patch, worth, candidate) in sites.into_iter().flatten() {
+        let slot = &mut best[patch];
+        if slot.as_ref().is_none_or(|(best, _)| worth > *best) {
+            *slot = Some((worth, candidate));
+        }
+    }
+    best.into_iter().flatten().map(|(_, c)| c).collect()
+}
+
+/// Why a city would stand at `cell`, and how much the location adds to its worth.
+pub(super) fn site_kind(travel: &Travel<'_>, cell: usize) -> (SiteKind, f64) {
+    let ground = travel.ground;
+    let mut best = (SiteKind::Plain, 1.0);
+    let mut offer = |kind, bonus| {
+        if bonus > best.1 {
+            best = (kind, bonus);
+        }
+    };
+    if ground.setting[cell].pass_m >= PASS_M {
+        offer(SiteKind::Pass, 1.55);
+    }
+    let (mut on_sea, mut on_lake, mut tributaries) = (false, false, 0);
+    ground.grid.for_each_step(cell, |step| {
+        let to = step.to as usize;
+        if step.kind == StepKind::Side && ground.water[to] {
+            // Lakes have their bed above the sea or lie far below their banks.
+            on_lake |= ground.elevation_m[to] >= 0.0;
+            on_sea |= ground.elevation_m[to] < 0.0;
+        }
+        let joins = step.kind != StepKind::Long && ground.receiver[to] as usize == cell;
+        tributaries += u32::from(joins && travel.is_navigable(to));
+    });
+    if on_sea {
+        offer(SiteKind::Coast, 1.15);
+        if ground.setting[cell].land_share >= SHELTERED_LAND {
+            offer(SiteKind::ShelteredCoast, 1.35);
+        }
+    }
+    if on_lake {
+        offer(SiteKind::LakeShore, 1.25);
+    }
+    if travel.is_navigable(cell) {
+        offer(SiteKind::River, 1.25);
+        if tributaries == 0 {
+            offer(SiteKind::HeadOfNavigation, 1.3);
+        }
+        if tributaries > 1 {
+            offer(SiteKind::Confluence, 1.45);
+        }
+        if ground.water[ground.receiver[cell] as usize] {
+            let size = (ground.discharge_m3ps[cell] / GREAT_RIVER_M3PS)
+                .min(1.0)
+                .sqrt();
+            offer(SiteKind::RiverMouth, 1.4 + 0.4 * f64::from(size));
+        }
+    }
+    best
+}
+
+/// Patches of land of roughly equal size, either spherical bands or planar tiles.
+enum Patches {
+    Globe {
+        /// First patch and number of patches in each band.
+        bands: Vec<(usize, usize)>,
+        count: usize,
+    },
+    Planar {
+        grid_w: usize,
+        cols: usize,
+        rows: usize,
+        patch_cells: f64,
+    },
+}
+
+impl Patches {
+    fn for_grid(grid: &TravelGrid, patch_km: f64) -> Self {
+        if let Some(cell_m) = grid.cell_m() {
+            let patch_cells = (patch_km * 1.0e3 / cell_m).max(1.0);
+            let cols = whole(grid.geom.w as f64 / patch_cells);
+            let rows = whole(grid.geom.h as f64 / patch_cells);
+            return Self::Planar {
+                grid_w: grid.geom.w,
+                cols,
+                rows,
+                patch_cells,
+            };
+        }
+        let band_count = whole(std::f64::consts::PI * EARTH_RADIUS_KM / patch_km);
+        let mut count = 0;
+        let bands = (0..band_count)
+            .map(|b| {
+                let colatitude = (b as f64 + 0.5) / band_count as f64 * std::f64::consts::PI;
+                let around_km = std::f64::consts::TAU * EARTH_RADIUS_KM * colatitude.sin();
+                let band = (count, whole(around_km / patch_km));
+                count += band.1;
+                band
+            })
+            .collect();
+        Self::Globe { bands, count }
+    }
+
+    const fn count(&self) -> usize {
+        match *self {
+            Self::Globe { count, .. } => count,
+            Self::Planar { cols, rows, .. } => cols * rows,
+        }
+    }
+
+    fn of(&self, cell: usize, [x, y, z]: [f64; 3]) -> usize {
+        match self {
+            Self::Globe { bands, .. } => {
+                let south = z.clamp(-1.0, 1.0).acos() / std::f64::consts::PI;
+                let (first, count) = bands[floor_index(south * bands.len() as f64, bands.len())];
+                let east = y.atan2(x) / std::f64::consts::TAU + 0.5;
+                first + floor_index(east * count as f64, count)
+            }
+            &Self::Planar {
+                grid_w,
+                cols,
+                rows,
+                patch_cells,
+            } => {
+                let px = floor_index((cell % grid_w) as f64 / patch_cells, cols);
+                let py = floor_index((cell / grid_w) as f64 / patch_cells, rows);
+                py * cols + px
+            }
+        }
+    }
+}
+
+/// Rounds to a count of at least one.
+const fn whole(x: f64) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "counts are small and positive"
+    )]
+    let count = x.round().max(1.0) as usize;
+    count
+}
+
+/// Cell of the grid that contains a place.
+pub(super) fn cell_at(grid: &TravelGrid, lat_deg: f64, lon_deg: f64) -> usize {
+    grid.cell_containing(SphericalNoise::unit_sphere(
+        lat_deg.to_radians(),
+        lon_deg.to_radians(),
+    ))
+}

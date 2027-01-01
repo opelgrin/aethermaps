@@ -28,7 +28,9 @@ use crate::hydrology::{
     WaterBalanceSpinup, route_hydrology_from_water_balance,
 };
 use crate::params::PlanetParams;
-use crate::water_balance::{oudin_pet_month_mm, radiation_by_row_mj_m2_day, step_soil_bucket};
+use crate::water_balance::{
+    oudin_pet_month_mm, radiation_by_row_mj_m2_day, step_soil_bucket, step_soil_bucket_with_evap,
+};
 
 /// Edit-grid classification and hydrology computed from one shared monthly downscale pass.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,30 +193,7 @@ fn run_edit_pass(
         edit_effective_elev_m.width(),
         edit_effective_elev_m.height(),
     );
-    let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
-    let orographic_budget = climate.moisture.orographic_budget(edit_effective_elev_m)?;
-    let columns: Vec<_> = (0..w)
-        .map(|x| {
-            OrographicColumn::new(
-                &climate.sim_elevation_m,
-                orographic_budget.month(0),
-                edit_effective_elev_m.lon_deg(x),
-            )
-        })
-        .collect();
-    let evaluator = CellEvaluator {
-        climate,
-        edit_effective_elev_m,
-        orographic: OrographicContext::for_edit_grid(
-            edit_effective_elev_m,
-            climate.moisture.orographic_params,
-        ),
-        orographic_budget,
-        cfg,
-        inv_soil_norm: 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0)),
-        radiation_by_row: radiation_by_row_mj_m2_day(h, &spinup.dec_by_month),
-        spinup,
-    };
+    let (evaluator, columns) = CellEvaluator::new(climate, edit_effective_elev_m, params, cfg)?;
     let mut rasters = PassRasters::new(w * h, keep_months);
     rasters
         .rows_mut(w)
@@ -224,6 +203,41 @@ fn run_edit_pass(
 
     let open_water = OpenWaterClimate::new(climate, evaluator.radiation_by_row);
     rasters.into_pass(w, h, open_water, evaluator.orographic_budget, *cfg)
+}
+
+/// Climate and water balance of one land cell in one month.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LandMonth {
+    pub(crate) temp_c: f32,
+    pub(crate) precip_mm: f64,
+    /// Potential evaporation.
+    pub(crate) pet_mm: f64,
+    /// Evaporation that rain and soil moisture allow.
+    pub(crate) evap_mm: f64,
+}
+
+/// Evaluates `summarize` on the 12 months of every land cell, downscaled like the products of
+/// [`stream_edit_climate`]. Sea cells get `sea`.
+pub(crate) fn map_land_months<T: Clone + Send + Sync>(
+    climate: &SimClimate,
+    surface_elev_m: &Grid<f32>,
+    params: &PlanetParams,
+    sea: T,
+    summarize: impl Fn(&[LandMonth; MONTHS_PER_YEAR]) -> T + Sync,
+) -> Result<Grid<T>, EngineError> {
+    let cfg = HydrologyConfig::default();
+    let (evaluator, columns) = CellEvaluator::new(climate, surface_elev_m, params, &cfg)?;
+    let (w, h) = (surface_elev_m.width(), surface_elev_m.height());
+    Grid::from_par_rows(w, h, sea, |y, row| {
+        let geo = evaluator.row_geo(y);
+        for (x, (&column, out)) in columns.iter().zip(row).enumerate() {
+            let elev_m = *surface_elev_m.get(x, y);
+            if elev_m >= 0.0 {
+                let cell = geo.cell(column, f64::from(elev_m));
+                *out = summarize(&evaluator.land_months(y, cell, elev_m));
+            }
+        }
+    })
 }
 
 /// Output rasters of the edit pass, filled one row at a time in parallel.
@@ -366,14 +380,85 @@ struct CellEvaluator<'a> {
     spinup: WaterBalanceSpinup,
 }
 
-impl CellEvaluator<'_> {
-    /// Evaluates edit-grid row `y`.
-    fn eval_row(&self, y: usize, columns: &[OrographicColumn], row: &mut PassRow<'_>) {
-        let geo = OrographicRow::new(
+impl<'a> CellEvaluator<'a> {
+    /// Evaluator of a grid, and what its columns have in common.
+    fn new(
+        climate: &'a SimClimate,
+        edit_effective_elev_m: &'a Grid<f32>,
+        params: &PlanetParams,
+        cfg: &'a HydrologyConfig,
+    ) -> Result<(Self, Vec<OrographicColumn>), EngineError> {
+        let spinup = WaterBalanceSpinup::new(climate, params, cfg)?;
+        let orographic_budget = climate.moisture.orographic_budget(edit_effective_elev_m)?;
+        let columns = (0..edit_effective_elev_m.width())
+            .map(|x| {
+                OrographicColumn::new(
+                    &climate.sim_elevation_m,
+                    orographic_budget.month(0),
+                    edit_effective_elev_m.lon_deg(x),
+                )
+            })
+            .collect();
+        let evaluator = Self {
+            climate,
+            edit_effective_elev_m,
+            orographic: OrographicContext::for_edit_grid(
+                edit_effective_elev_m,
+                climate.moisture.orographic_params,
+            ),
+            orographic_budget,
+            cfg,
+            inv_soil_norm: 1.0 / (MONTHS_PER_YEAR as f64 * cfg.soil_capacity_mm.max(1.0)),
+            radiation_by_row: radiation_by_row_mj_m2_day(
+                edit_effective_elev_m.height(),
+                &spinup.dec_by_month,
+            ),
+            spinup,
+        };
+        Ok((evaluator, columns))
+    }
+
+    /// What the cells of row `y` have in common.
+    fn row_geo(&self, y: usize) -> OrographicRow {
+        OrographicRow::new(
             &self.climate.sim_elevation_m,
             self.orographic_budget.month(0),
             self.edit_effective_elev_m.lat_deg(y),
-        );
+        )
+    }
+
+    /// The 12 months of a land cell in row `y`.
+    fn land_months(
+        &self,
+        y: usize,
+        cell: OrographicCellGeo,
+        elev_m: f32,
+    ) -> [LandMonth; MONTHS_PER_YEAR] {
+        let soil_params = self.cfg.soil_bucket_params();
+        let mut storage_mm = self.spinup.seed_land_storage_stencil(cell.sim_stencil);
+        let mut months = [LandMonth::default(); MONTHS_PER_YEAR];
+        for (m, month) in months.iter_mut().enumerate() {
+            let temp_c =
+                self.climate
+                    .temperature
+                    .sample_point_stencil_c(m, cell.sim_stencil, elev_m);
+            let precip_mm = f64::from(self.precip_mm(m, cell)).max(0.0);
+            let pet_mm = oudin_pet_month_mm(f64::from(temp_c), self.radiation_by_row[y][m]);
+            let (_, evap_mm) =
+                step_soil_bucket_with_evap(&mut storage_mm, precip_mm, pet_mm, soil_params);
+            *month = LandMonth {
+                temp_c,
+                precip_mm,
+                pet_mm,
+                evap_mm,
+            };
+        }
+        months
+    }
+
+    /// Evaluates edit-grid row `y`.
+    fn eval_row(&self, y: usize, columns: &[OrographicColumn], row: &mut PassRow<'_>) {
+        let geo = self.row_geo(y);
         for (x, &column) in columns.iter().enumerate() {
             let elev_m = *self.edit_effective_elev_m.get(x, y);
             let cell = geo.cell(column, f64::from(elev_m));

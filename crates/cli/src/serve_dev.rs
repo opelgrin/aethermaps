@@ -801,7 +801,8 @@ const fn engine_error_status(err: &EngineError) -> u16 {
         EngineError::SimulationRequired
         | EngineError::SimulationOutdated
         | EngineError::NoRegion
-        | EngineError::NoPlates => 409,
+        | EngineError::NoPlates
+        | EngineError::NoRealms => 409,
         EngineError::UnknownLayer { .. } | EngineError::RegionNotFound { .. } => 404,
         EngineError::NotImplemented { .. } => 501,
         EngineError::Cancelled => 499,
@@ -813,6 +814,7 @@ const fn engine_error_status(err: &EngineError) -> u16 {
         | EngineError::InvalidImage { .. }
         | EngineError::InvalidProject { .. }
         | EngineError::InvalidPlates { .. }
+        | EngineError::InvalidRealmEdit { .. }
         | EngineError::ExportFailed { .. } => 400,
         EngineError::SolverNotConverged { .. } | EngineError::SessionPoisoned => 500,
     }

@@ -20,6 +20,19 @@ export const LAYOUT_COAST_BLEND = 0.6;
 export const PAN_RGB: Rgb = [226, 218, 200];
 export const MARSH_RGB: Rgb = [64, 132, 150];
 
+/** Borders, cities, and routes of the political map. */
+export const REALM_BORDER_RGB: Rgb = [70, 48, 44];
+export const CITY_OUTLINE_RGB: Rgb = [32, 26, 28];
+export const CITY_RGB: Rgb = [250, 246, 236];
+export const SEAT_RGB: Rgb = [244, 200, 96];
+export const CAPITAL_RGB: Rgb = [214, 48, 44];
+export const MAIN_ROAD_RGB: Rgb = [176, 40, 30];
+export const ROAD_RGB: Rgb = [112, 66, 28];
+export const RIVER_ROUTE_RGB: Rgb = [20, 92, 150];
+export const SEA_ROUTE_RGB: Rgb = [150, 208, 240];
+export const SELECTION_RGB: Rgb = [255, 250, 235];
+export const SELECTION_HALO_RGB: Rgb = [24, 18, 20];
+
 export const OCEAN_TINT_STOPS: readonly Stop[] = [
   [-6000, [11, 27, 56]],
   [-3000, [17, 46, 86]],
@@ -95,6 +108,16 @@ export const SST_STOPS: readonly Stop[] = [
   [32, [138, 18, 42]],
 ];
 
+export const PEOPLE_STOPS: readonly Stop[] = [
+  [0, [232, 226, 212]],
+  [1, [236, 220, 176]],
+  [5, [240, 200, 128]],
+  [20, [232, 158, 84]],
+  [50, [208, 100, 64]],
+  [100, [156, 48, 60]],
+  [200, [88, 18, 58]],
+];
+
 /** Indexed by class id; id 0 is the ocean fill. */
 export const BIOME_COLORS: readonly Rgb[] = [
   [22, 34, 52], // 0
@@ -166,6 +189,36 @@ export const ZONE_COLORS: readonly Rgb[] = [
   [42, 118, 138], // 12
   [168, 176, 184], // 13
   [236, 242, 248], // 14
+];
+
+/** Indexed by class id; id 0 is the ocean fill. */
+export const REALM_CLASS_COLORS: readonly Rgb[] = [
+  [22, 34, 52], // 0
+  [226, 220, 206], // 1
+  [214, 146, 124], // 2
+  [168, 188, 126], // 3
+  [224, 194, 122], // 4
+  [176, 150, 188], // 5
+  [140, 184, 160], // 6
+  [222, 166, 176], // 7
+  [190, 164, 126], // 8
+  [150, 160, 116], // 9
+  [206, 178, 158], // 10
+  [160, 134, 148], // 11
+  [206, 208, 156], // 12
+  [184, 122, 110], // 13
+  [218, 173, 154], // 14
+  [189, 200, 155], // 15
+  [225, 203, 152], // 16
+  [194, 175, 194], // 17
+  [171, 197, 177], // 18
+  [223, 185, 187], // 19
+  [203, 184, 155], // 20
+  [177, 182, 148], // 21
+  [213, 193, 175], // 22
+  [184, 165, 169], // 23
+  [213, 212, 174], // 24
+  [199, 157, 145], // 25
 ];
 
 /** Plate layout preview colours, in engine order. */

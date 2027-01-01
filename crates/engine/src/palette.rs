@@ -287,6 +287,101 @@ pub const BOUNDARY_COLORS: [[u8; 3]; 3] = [
     [226, 232, 240], // Sliding or slow
 ];
 
+/// Colours of realms, muted like those of a printed atlas and unlike the blue of the sea.
+pub const REALM_COLORS: [[u8; 3]; 12] = [
+    [214, 146, 124], // Terracotta
+    [168, 188, 126], // Olive
+    [224, 194, 122], // Straw
+    [176, 150, 188], // Lilac
+    [140, 184, 160], // Sage
+    [222, 166, 176], // Rose
+    [190, 164, 126], // Sand
+    [150, 160, 116], // Moss
+    [206, 178, 158], // Clay
+    [160, 134, 148], // Mauve
+    [206, 208, 156], // Lime
+    [184, 122, 110], // Brick
+];
+
+/// Land that no realm claims.
+pub const EMPTY_LAND_RGB: [u8; 3] = [226, 220, 206];
+/// Share (`%`) of [`EMPTY_LAND_RGB`] in the lands of vassals, which otherwise have the colour of
+/// their overlord.
+const VASSAL_FADE_PERCENT: u16 = 36;
+const REALM_COLOR_COUNT: usize = REALM_COLORS.len();
+
+/// Colours of the realms layer by class: `0` for no class, `1` for land that nobody claims, then
+/// all of [`REALM_COLORS`] for sovereign realms, and once more for their vassals.
+pub const REALM_CLASS_COLORS: [[u8; 3]; 2 + 2 * REALM_COLOR_COUNT] = {
+    let mut table = [EMPTY_LAND_RGB; 2 + 2 * REALM_COLOR_COUNT];
+    table[0] = OCEAN_FILL_RGB;
+    let mut i = 0;
+    while i < REALM_COLOR_COUNT {
+        table[2 + i] = REALM_COLORS[i];
+        table[2 + REALM_COLOR_COUNT + i] = fade_to_empty_land(REALM_COLORS[i]);
+        i += 1;
+    }
+    table
+};
+/// Class of land that no realm claims in [`REALM_CLASS_COLORS`].
+pub const UNCLAIMED_CLASS: u8 = 1;
+
+const fn fade_to_empty_land(rgb: [u8; 3]) -> [u8; 3] {
+    let mut out = rgb;
+    let mut k = 0;
+    while k < 3 {
+        let sum = rgb[k] as u16 * (100 - VASSAL_FADE_PERCENT)
+            + EMPTY_LAND_RGB[k] as u16 * VASSAL_FADE_PERCENT;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "weighted average of two u8 channels stays in 0..=255"
+        )]
+        {
+            out[k] = ((sum + 50) / 100) as u8;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Class in [`REALM_CLASS_COLORS`] of a realm with an index into [`REALM_COLORS`].
+#[must_use]
+pub const fn realm_class(color: u8, is_vassal: bool) -> u8 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "there are far fewer than 256 colours"
+    )]
+    let count = REALM_COLOR_COUNT as u8;
+    2 + color % count + if is_vassal { count } else { 0 }
+}
+
+pub const REALM_BORDER_RGB: [u8; 3] = [70, 48, 44];
+pub const CITY_OUTLINE_RGB: [u8; 3] = [32, 26, 28];
+pub const CITY_RGB: [u8; 3] = [250, 246, 236];
+/// City that governs a province.
+pub const SEAT_RGB: [u8; 3] = [244, 200, 96];
+/// City that governs a realm.
+pub const CAPITAL_RGB: [u8; 3] = [214, 48, 44];
+pub const MAIN_ROAD_RGB: [u8; 3] = [176, 40, 30];
+pub const ROAD_RGB: [u8; 3] = [112, 66, 28];
+pub const RIVER_ROUTE_RGB: [u8; 3] = [20, 92, 150];
+pub const SEA_ROUTE_RGB: [u8; 3] = [150, 208, 240];
+/// Outline of whatever is selected on the political map.
+pub const SELECTION_RGB: [u8; 3] = [255, 250, 235];
+/// Dark edge that keeps the selection visible on light ground.
+pub const SELECTION_HALO_RGB: [u8; 3] = [24, 18, 20];
+
+/// People that the land feeds (`people/km²`).
+pub const PEOPLE_STOPS: [Stop; 7] = [
+    (0.0, [232, 226, 212]),
+    (1.0, [236, 220, 176]),
+    (5.0, [240, 200, 128]),
+    (20.0, [232, 158, 84]),
+    (50.0, [208, 100, 64]),
+    (100.0, [156, 48, 60]),
+    (200.0, [88, 18, 58]),
+];
+
 /// Colour that plates fade towards under water, so that continents stay readable.
 pub const PLATE_SEA_RGB: [u8; 3] = [14, 24, 44];
 /// Share of [`PLATE_SEA_RGB`] in plates under water.
@@ -318,7 +413,7 @@ pub const LAYOUT_TABLES: [(&str, &[[u8; 3]]); 3] = [
 ];
 
 /// Every continuous ramp, by the name used in the generated UI module.
-pub const RAMPS: [(&str, &[Stop]); 8] = [
+pub const RAMPS: [(&str, &[Stop]); 9] = [
     ("OCEAN_TINT_STOPS", &OCEAN_TINT_STOPS),
     ("OCEAN_ELEVATION_STOPS", &OCEAN_ELEVATION_STOPS),
     ("LAND_ELEVATION_STOPS", &LAND_ELEVATION_STOPS),
@@ -327,13 +422,31 @@ pub const RAMPS: [(&str, &[Stop]); 8] = [
     ("SOIL_MOISTURE_STOPS", &SOIL_MOISTURE_STOPS),
     ("DISCHARGE_STOPS", &DISCHARGE_STOPS),
     ("SST_STOPS", &SST_STOPS),
+    ("PEOPLE_STOPS", &PEOPLE_STOPS),
 ];
 
 /// Every categorical table, by the name used in the generated UI module.
-pub const CATEGORICAL_TABLES: [(&str, &[[u8; 3]]); 3] = [
+pub const CATEGORICAL_TABLES: [(&str, &[[u8; 3]]); 4] = [
     ("BIOME_COLORS", &BIOME_COLORS),
     ("KOPPEN_COLORS", &KOPPEN_COLORS),
     ("ZONE_COLORS", &ZONE_COLORS),
+    ("REALM_CLASS_COLORS", &REALM_CLASS_COLORS),
+];
+
+/// Colours of borders, cities, routes, and the selection on the political map, by the name used in the generated
+/// UI module.
+pub const POLITICAL_COLORS: [(&str, [u8; 3]); 11] = [
+    ("REALM_BORDER_RGB", REALM_BORDER_RGB),
+    ("CITY_OUTLINE_RGB", CITY_OUTLINE_RGB),
+    ("CITY_RGB", CITY_RGB),
+    ("SEAT_RGB", SEAT_RGB),
+    ("CAPITAL_RGB", CAPITAL_RGB),
+    ("MAIN_ROAD_RGB", MAIN_ROAD_RGB),
+    ("ROAD_RGB", ROAD_RGB),
+    ("RIVER_ROUTE_RGB", RIVER_ROUTE_RGB),
+    ("SEA_ROUTE_RGB", SEA_ROUTE_RGB),
+    ("SELECTION_RGB", SELECTION_RGB),
+    ("SELECTION_HALO_RGB", SELECTION_HALO_RGB),
 ];
 
 /// Looks up `id` in a categorical table; ids past the end fall back to [`OCEAN_FILL_RGB`].

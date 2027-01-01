@@ -21,6 +21,11 @@ pub mod noise;
 pub mod palette;
 pub mod params;
 pub mod project;
+#[expect(
+    dead_code,
+    reason = "world_state/realms (PR 4) and realms/regional (PR 7a) callers land higher in the stack"
+)]
+pub mod realms;
 pub mod regional;
 pub mod sculpt;
 pub mod session;
