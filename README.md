@@ -148,6 +148,7 @@ aethermaps/
 | `bench` | Run repeatable 2K/4K timing and peak-RSS benchmarks |
 | `export` | Run headless Creator & Game-Dev Export Pack generation |
 | `region-preview` | Generate regional maps beside their parent world (`--gallery`, `--overlap`) |
+| `realms-preview` | Draw habitability, cities, routes, provinces, and realms of a world (`--world`, `--seeds`, `--view`) |
 | `serve-dev` | Serve `WorldState` over localhost binary HTTP for browser dev & Playwright |
 | `palette-ts` | Regenerate TypeScript palette, class name, and parameter modules from `crates/engine` |
 

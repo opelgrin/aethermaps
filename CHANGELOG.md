@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Cities and Realms:** Generate cities, roads, river and sea routes, provinces, and realms for a simulated world with the **Realms** tool (`K`), all with names. Choose population, travel time between cities, wilderness, number of realms, and seed, and cancel or update a map at any time. Click a city, province, or realm to see its facts, neighbours, and climate. New **Realms** and **Population** layers, plus **Borders**, **Routes**, **Cities**, and **Names** overlays that go over any layer, on the 2D map and the 3D globe. The map is saved with the project and marked outdated when the world changes.
 - **Regional Maps:** Turn any part of a simulated world into a detailed local map with **New Regional Map** (`R`), featuring local relief, rivers, lakes, marshes, dry pans, climate, and biomes. Choose a detail tier (`Draft`, `Standard`, or `Detailed`) and keep multiple saved regions per project, marked outdated when their underlying world area changes.
 - **Regional Map Exports:** Export an open regional map as a visual PNG (or 12-month sequence), 16-bit heightmap, categorical masks, or game data bundle with projection, center, and cell-size metadata.
 - **Regions in Project Files:** `.aether` files now save regional maps alongside their world. Earlier projects still open normally, and older versions skip the new region entries.
@@ -17,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **World-Map River Width:** Widest rivers on the world map are drawn narrower for cleaner proportions.
 
 ### Fixed
+- **Rivers on the Globe:** Rivers no longer drift away from the terrain when seen from the side.
 - **Rain at Coasts behind Mountains:** Rain shadows now continue over the sea instead of ending abruptly at the coast, slightly shifting nearby coastal rainfall.
 
 ## [0.6.0] - 2026-12-30

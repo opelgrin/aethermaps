@@ -20,7 +20,10 @@ mod trunks;
 mod warp;
 mod water;
 
-pub use crate::hydrology::{FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, faintest_river_m3ps};
+pub use crate::hydrology::{
+    FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RIVER_WIDTH_COEF_M, faintest_river_m3ps,
+    river_half_width_m, river_width_m,
+};
 pub use checks::{OverlapCheck, RegionChecks, RiverCheck};
 pub use climate::WorldClimate;
 #[cfg(test)]
