@@ -1721,6 +1721,28 @@ fn river_into_sea_world_route_projects_with_zero_fallbacks() {
     );
 }
 
+#[test]
+fn travel_cells_line_up_with_the_fine_cells_they_are_made_of() {
+    let region = build_wide_river_region();
+    let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
+    // At least one of these leaves fine columns over, which must not shift the travel cells.
+    let strides = [2, 4, 7, 8];
+    assert!(strides.iter().any(|s| fw % s != 0 && fh % s != 0));
+    for stride in strides {
+        let grid = surface::travel_grid(&region, stride);
+        let (tw, th) = (fw / stride, fh / stride);
+        for (fx, fy) in (0..th * stride).flat_map(|y| (0..tw * stride).map(move |x| (x, y))) {
+            let (e, n) = fine::center_m(&region, fx, fy);
+            let block = fy / stride * tw + fx / stride;
+            assert_eq!(
+                grid.cell_at_map(e, n),
+                Some(block),
+                "fine cell {fx},{fy} at stride {stride}"
+            );
+        }
+    }
+}
+
 fn build_wide_river_region() -> Region {
     let frame = RegionFrame {
         center_lat_deg: 28.0,

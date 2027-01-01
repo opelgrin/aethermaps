@@ -21,7 +21,7 @@ use super::super::ground::{Ground, NO_RECEIVER, PlanarGroundInput};
 use super::super::habitability::{self, LandClimate};
 use super::super::travel::{Travel, TravelConfig};
 use super::banks::WettedChannelMask;
-use super::fine::FineGrid;
+use super::fine::{FineGrid, half_m};
 
 /// Maximum cell count of the downsampled regional political travel grid (`500k` cells).
 const MAX_TRAVEL_CELLS: usize = 500_000;
@@ -86,10 +86,9 @@ impl RegionalSurface {
     ) -> Result<Self, EngineError> {
         let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
         let stride = choose_stride(fw, fh);
-        let (tw, th) = (fw / stride, fh / stride);
+        let grid = travel_grid(region, stride);
+        let (tw, th) = (grid.geom.w, grid.geom.h);
         let cell_m = region.cell_m * stride as f64;
-        let projection = region.projection();
-        let grid = TravelGrid::planar(tw, th, cell_m, projection);
 
         let banks = WettedChannelMask::build(region, TravelConfig::default().navigable_m3ps);
         let down = downsample_rasters(region, &banks, tw, th, stride);
@@ -205,6 +204,16 @@ const fn choose_stride(w: usize, h: usize) -> usize {
         stride *= 2;
     }
     stride
+}
+
+/// Grid of travel cells, each a block of `stride × stride` fine cells counted from the top-left
+/// corner of the map. Up to `stride - 1` fine columns and rows are left over at the other edges.
+pub(super) fn travel_grid(region: &Region, stride: usize) -> TravelGrid {
+    let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
+    let cell_m = region.cell_m * stride as f64;
+    let (half_w_m, half_h_m) = half_m(region);
+    TravelGrid::planar(fw / stride, fh / stride, cell_m, region.projection())
+        .with_corner_m((-half_w_m, half_h_m))
 }
 
 struct Downsampled {
