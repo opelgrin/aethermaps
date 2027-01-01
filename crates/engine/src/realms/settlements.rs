@@ -383,6 +383,23 @@ fn mark_blocked(
         let km = travel.ground.grid.distance_km(cell, n);
         blocked[n] = spacing.rules_out(km, search.days(n)) && can_block(cell, n);
     }
+    if spacing.min_km <= 0.0 {
+        return;
+    }
+    let grid = &travel.ground.grid;
+    let here = (cell, grid.unit(cell));
+    for (n, is_blocked) in blocked.iter_mut().enumerate() {
+        if *is_blocked {
+            continue;
+        }
+        let there = (n, grid.unit(n));
+        if let Some(km) = grid.distance_within_km(here, there, spacing.min_km)
+            && km < spacing.min_km
+            && can_block(cell, n)
+        {
+            *is_blocked = true;
+        }
+    }
 }
 
 /// How much room a settlement needs.
@@ -660,4 +677,66 @@ const fn whole(x: f64) -> usize {
 /// Cell of the grid that contains a place.
 pub(super) fn cell_at(grid: &TravelGrid, lat_deg: f64, lon_deg: f64) -> usize {
     grid.cell_containing(unit_at((lat_deg, lon_deg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::Plain;
+    use super::super::travel::TravelConfig;
+    use super::*;
+
+    #[test]
+    fn pre_seeded_anchor_blocks_within_min_km_across_water() {
+        // Two land masses separated by a one-column strait just west of the prime meridian.
+        let ground = Plain::new(|_, lon| {
+            if (-0.3..0.0).contains(&lon) {
+                -10.0
+            } else {
+                10.0
+            }
+        })
+        .ground();
+        let travel = Travel::new(&ground, TravelConfig::default());
+        let west = cell_at(&ground.grid, 0.0, -0.53);
+        let east = cell_at(&ground.grid, 0.0, 0.18);
+        assert!(!ground.water[west] && !ground.water[east]);
+        // At 1024x512 near the equator, 1 deg ~ 111 km; 9 days * 30 km/day * 0.4 = 108 km.
+        let min_km = CLOSEST_SHARE * 9.0 * f64::from(travel.land_km_per_day());
+        assert!(ground.grid.distance_km(west, east) < min_km);
+
+        let mut search = Search::new(&travel);
+        let mut blocked = vec![false; ground.grid.len()];
+        mark_blocked(
+            &travel,
+            west,
+            9.0,
+            CLOSEST_SHARE,
+            &|_, _| true,
+            &mut blocked,
+            &mut search,
+        );
+        assert!(
+            !search.days(east).is_finite(),
+            "east shore must not be reached over land"
+        );
+        assert!(
+            blocked[east],
+            "cell across narrow strait within min_km must be blocked"
+        );
+
+        let mut exempt = vec![false; ground.grid.len()];
+        mark_blocked(
+            &travel,
+            west,
+            9.0,
+            CLOSEST_SHARE,
+            &|_, n| n != east,
+            &mut exempt,
+            &mut search,
+        );
+        assert!(
+            !exempt[east],
+            "can_block must still be able to exempt cells across water"
+        );
+    }
 }

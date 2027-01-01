@@ -112,19 +112,30 @@ pub(super) fn grow(
     for (realm, &capital) in realms.capitals.iter().enumerate() {
         realms.realm_of[capital] = cell_u32(realm);
     }
+    let reach = reach_of_capitals(territories, &realms.capitals, decisions);
+    let mut pinned_by_realm: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (&province, &realm) in &decisions.provinces {
         if let Some(realm) = realm.filter(|_| realms.realm_of[province] == NOBODY) {
             realms.realm_of[province] = cell_u32(realm);
+            if reach[realm].is_some() {
+                pinned_by_realm.entry(realm).or_default().push(province);
+            }
         }
     }
+    for (realm, provinces) in pinned_by_realm {
+        let dist = province_distances(realms.capitals[realm], &neighbors, f64::INFINITY);
+        for province in provinces {
+            days[province] = dist[province];
+        }
+    }
+    let wilderness = f64::from(settings.wilderness.clamp(0.0, 1.0));
     let total_km2: f64 = territories.iter().map(|t| t.area_km2).sum();
-    let limit_km2 = (1.0 - f64::from(settings.wilderness.clamp(0.0, 1.0))) * total_km2;
+    let limit_km2 = (1.0 - wilderness) * total_km2;
     let ruled = territories.iter().zip(&realms.realm_of);
     let mut claimed_km2: f64 = ruled
         .filter(|&(_, &realm)| realm != NOBODY)
         .map(|(t, _)| t.area_km2)
         .sum();
-    let reach = reach_of_capitals(territories, &realms.capitals, decisions);
     let open: Vec<usize> = (0..territories.len())
         .filter(|province| !decisions.provinces.contains_key(province))
         .collect();
@@ -137,7 +148,7 @@ pub(super) fn grow(
         &reach,
     ) {
         claimed_km2 += territories[claim.province].area_km2;
-        if claimed_km2 > limit_km2 {
+        if wilderness > 0.0 && claimed_km2 > limit_km2 {
             break;
         }
         days[claim.province] = claim.days;
@@ -382,6 +393,9 @@ fn easiest_claim(
             continue;
         }
         for (realm, way_days) in offers_for(&neighbors[province], &realms.realm_of, days) {
+            if !way_days.is_finite() {
+                continue;
+            }
             let Some(reach) = reach[realm] else { continue };
             let cost = (way_days + harshness(&territories[province])) / reach;
             if best.as_ref().is_none_or(|(least, _)| cost < *least) {
@@ -474,13 +488,18 @@ fn choose_capitals(
             t.city_population * (CHANCE * 2.0 * luck).exp()
         })
         .collect();
+    let mut is_capital = vec![false; territories.len()];
+    for &c in &decisions.capitals {
+        is_capital[c] = true;
+    }
     let mut order: Vec<usize> = (0..territories.len())
-        .filter(|prov| !decisions.provinces.contains_key(prov))
+        .filter(|&prov| !decisions.provinces.contains_key(&prov) && !is_capital[prov])
         .collect();
     order.sort_unstable_by(|&a, &b| worth[b].total_cmp(&worth[a]).then(a.cmp(&b)));
     let land_km2: f64 = territories.iter().map(|t| t.area_km2).sum();
     let mut spacing_km = CAPITAL_SPACING * (land_km2 / count.max(1) as f64).sqrt();
-    while capitals.len() < count.min(order.len()) && spacing_km > 1.0 {
+    let target = count.min(capitals.len() + order.len());
+    while capitals.len() < target && spacing_km > 1.0 {
         for &prov in &order {
             let unit = territories[prov].unit;
             let apart = capitals
@@ -506,10 +525,145 @@ mod tests {
     use super::super::neighbors::chain;
     use super::*;
 
+    fn territory(lon_deg: f64, area_km2: f64) -> Territory {
+        let (s, c) = lon_deg.to_radians().sin_cos();
+        Territory {
+            unit: [c, s, 0.0],
+            city_population: 100_000.0,
+            population: 100_000.0,
+            area_km2,
+            frontier: true,
+        }
+    }
+
+    fn settings(realms: Option<u32>, wilderness: f32) -> RealmSettings {
+        RealmSettings {
+            realms,
+            wilderness,
+            ..RealmSettings::default()
+        }
+    }
+
     #[test]
     fn capital_distances_pass_through_days_that_round_up() {
         // 0.1 is larger as `f32` than as `f64`.
         let dist = province_distances(0, &chain(4, 0.1), 0.25);
         assert_eq!(dist, [0.0, 0.1, 0.2, f64::INFINITY]);
+    }
+
+    #[test]
+    fn fixed_capitals_do_not_crowd_out_new_realms() {
+        let territories: Vec<Territory> = (0..5)
+            .map(|i| territory(f64::from(i) * 15.0, 100.0))
+            .collect();
+        let decisions = Decisions {
+            capitals: vec![0, 1, 2],
+            provinces: [(0, Some(0)), (1, Some(1)), (2, Some(2))]
+                .into_iter()
+                .collect(),
+            closed: vec![true, true, true],
+            ..Decisions::default()
+        };
+        let capitals = choose_capitals(&territories, &settings(Some(5), 0.0), &decisions);
+        assert_eq!(capitals.len(), 5);
+        assert_eq!(&capitals[..3], &[0, 1, 2]);
+
+        // Fixed but unlocked capitals are not in `decisions.provinces`; they must not be counted
+        // as extra eligible provinces either.
+        let unlocked = Decisions {
+            capitals: vec![0, 1, 2],
+            ..Decisions::default()
+        };
+        let capitals = choose_capitals(&territories, &settings(Some(5), 0.0), &unlocked);
+        assert_eq!(capitals.len(), 5);
+        let unique: BTreeSet<usize> = capitals.iter().copied().collect();
+        assert_eq!(unique.len(), 5);
+    }
+
+    #[test]
+    fn wilderness_zero_claims_all_reachable_provinces_despite_rounding() {
+        // Summing in index order yields `1e16` (`(1e16 + 1.0) + 1.0 == 1e16`), while claiming the
+        // two `1.0` provinces before `1e16` rounds up to `1e16 + 2.0 > limit_km2`.
+        let territories = vec![
+            Territory {
+                city_population: 500_000.0,
+                ..territory(0.0, 1.0)
+            },
+            territory(2.0, 1.0),
+            territory(4.0, 1.0e16),
+        ];
+        let mut borders = Borders::new();
+        borders.insert((0, 1), 100.0);
+        borders.insert((1, 2), 100.0);
+        let decisions = Decisions {
+            capitals: vec![0],
+            keep_only_capitals: true,
+            ..Decisions::default()
+        };
+        let realms = grow(
+            &territories,
+            &borders,
+            &[],
+            &settings(Some(1), 0.0),
+            &decisions,
+        );
+        assert_eq!(realms.realm_of, [0, 0, 0]);
+    }
+
+    #[test]
+    fn pinned_provinces_keep_distance_from_capital_and_exclaves_do_not_grow() {
+        // Provinces 0-1-2-3 in a line; 4-5 is a disconnected island.
+        let territories = vec![
+            territory(0.0, 100.0),
+            territory(5.0, 100.0),
+            territory(10.0, 100.0),
+            territory(15.0, 100.0),
+            territory(40.0, 100.0),
+            territory(42.0, 100.0),
+        ];
+        let mut borders = Borders::new();
+        borders.insert((0, 1), 100.0);
+        borders.insert((1, 2), 100.0);
+        borders.insert((2, 3), 100.0);
+        borders.insert((4, 5), 100.0);
+        // Set travel days explicitly via links (sea/road links override wild time when shorter).
+        let links = vec![
+            Link {
+                ends: [0, 1],
+                days: 25.0,
+                traffic: 0.0,
+                is_sea: false,
+            },
+            Link {
+                ends: [1, 2],
+                days: 5.0,
+                traffic: 0.0,
+                is_sea: false,
+            },
+            Link {
+                ends: [2, 3],
+                days: 8.0,
+                traffic: 0.0,
+                is_sea: false,
+            },
+        ];
+        let decisions = Decisions {
+            capitals: vec![0, 3],
+            provinces: [(1, Some(0)), (4, Some(0))].into_iter().collect(),
+            keep_only_capitals: true,
+            ..Decisions::default()
+        };
+        let realms = grow(
+            &territories,
+            &borders,
+            &links,
+            &settings(Some(2), 0.0),
+            &decisions,
+        );
+        // Realm 1 (8 days from 3) beats realm 0 (~30 days via pinned province 1).
+        assert_eq!(realms.realm_of[2], 1);
+        // Unreachable pinned exclave 4 stays pinned to realm 0, but does not absorb 5.
+        assert_eq!(realms.realm_of[4], 0);
+        assert_eq!(realms.realm_of[5], NOBODY);
     }
 }

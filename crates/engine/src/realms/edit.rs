@@ -426,7 +426,8 @@ impl SavedRealms {
             color: 0,
         });
         self.province_mut(province)?.realm = Some(id);
-        self.settle_colors(&[id]);
+        let split = (province != home).then_some((province, home));
+        self.settle_colors_for(&[id], split);
         self.pin(|pins| pins.realm_of_province(province));
         Ok(effect)
     }
@@ -510,6 +511,12 @@ impl SavedRealms {
     /// Gives the color of their overlord to all vassals without one that the user chose, and
     /// colors unlike those of their neighbours to the realms in `fresh`.
     fn settle_colors(&mut self, fresh: &[u32]) {
+        self.settle_colors_for(fresh, None);
+    }
+
+    /// Like [`Self::settle_colors`], treating a newly split `(child, parent)` province pair as
+    /// adjacent to the parent province and its border neighbours before borders are recomputed.
+    fn settle_colors_for(&mut self, fresh: &[u32], split: Option<(u32, u32)>) {
         let index_of: HashMap<u32, usize> =
             self.realms.iter().map(|r| r.id).zip(0_usize..).collect();
         let overlord = |r: usize| index_of.get(&self.realms[r].overlord?).copied();
@@ -528,7 +535,8 @@ impl SavedRealms {
                 chosen.get(&r.id).copied().or(current)
             })
             .collect();
-        let colors = colors::choose(&self.domain_contacts(&index_of, &sovereigns), &kept);
+        let contacts = self.domain_contacts(&index_of, &sovereigns, split);
+        let colors = colors::choose(&contacts, &kept);
         for (realm, sovereign) in self.realms.iter_mut().zip(sovereigns) {
             realm.color = chosen.get(&realm.id).copied().unwrap_or(colors[sovereign]);
         }
@@ -539,6 +547,7 @@ impl SavedRealms {
         &self,
         index_of: &HashMap<u32, usize>,
         sovereigns: &[usize],
+        split: Option<(u32, u32)>,
     ) -> Vec<BTreeMap<u32, Contact>> {
         let domain_of: HashMap<u32, usize> = self
             .provinces
@@ -546,15 +555,37 @@ impl SavedRealms {
             .filter_map(|p| Some((p.id, sovereigns[*index_of.get(&p.realm?)?])))
             .collect();
         let mut contacts = vec![BTreeMap::new(); sovereigns.len()];
+        let mut connect = |a: usize, b: usize| {
+            if a == b {
+                return;
+            }
+            for (from, to) in [(a, b), (b, a)] {
+                // The lines do not tell land from coastal waters, so all of them count alike.
+                contacts[from].insert(crate::math::cell_u32(to), Contact { on_land: true });
+            }
+        };
+        let split_domain = split.and_then(|(child, _)| domain_of.get(&child).copied());
+        let parent_prov = split.map(|(_, parent)| parent);
+        if let (Some(child), Some(parent)) = (
+            split_domain,
+            parent_prov.and_then(|p| domain_of.get(&p).copied()),
+        ) {
+            connect(child, parent);
+        }
         for border in &self.borders {
-            let beside = border.provinces.map(|p| domain_of.get(&p?).copied());
-            if let [Some(a), Some(b)] = beside
-                && a != b
-            {
-                for (from, to) in [(a, b), (b, a)] {
-                    let to = crate::math::cell_u32(to);
-                    // The lines do not tell land from coastal waters, so all of them count alike.
-                    contacts[from].insert(to, Contact { on_land: true });
+            let beside = border
+                .provinces
+                .map(|p| p.and_then(|id| domain_of.get(&id).copied()));
+            if let [Some(a), Some(b)] = beside {
+                connect(a, b);
+            }
+            if let (Some(child), Some(parent)) = (split_domain, parent_prov) {
+                for (here, there) in [(0, 1), (1, 0)] {
+                    if border.provinces[here] == Some(parent)
+                        && let Some(other) = beside[there]
+                    {
+                        connect(child, other);
+                    }
                 }
             }
         }
@@ -586,4 +617,101 @@ fn check_place(
         return Err(invalid("cities stand on dry land"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realms::{Border, RealmEdits, RealmIdCounters, RealmSettings};
+
+    #[test]
+    fn create_realm_from_non_capital_avoids_parent_and_neighbor_colors() {
+        let count = REALM_COLORS.len();
+        let realms: Vec<Realm> = (0..count)
+            .map(|i| Realm {
+                id: u32::try_from(i).unwrap(),
+                capital: u32::try_from(i).unwrap(),
+                name: format!("Realm {i}"),
+                overlord: None,
+                color: u8::try_from(i).unwrap(),
+            })
+            .collect();
+        let mut cities: Vec<City> = (0..count)
+            .map(|i| City {
+                id: u32::try_from(i).unwrap(),
+                lat_deg: 0.0,
+                lon_deg: f64::from(u32::try_from(i).unwrap()),
+                name: format!("City {i}"),
+                population: 10_000.0,
+                trade_population: 0.0,
+                province: u32::try_from(i).unwrap(),
+                site: SiteKind::Plain,
+                people_nearby: 50_000.0,
+                is_port: false,
+                is_fixed: false,
+                is_flooded: false,
+            })
+            .collect();
+        let count_id = u32::try_from(count).unwrap();
+        let non_capital_id = count_id;
+        cities.push(City {
+            id: non_capital_id,
+            lat_deg: 0.5,
+            lon_deg: 0.0,
+            name: "Splitburg".to_string(),
+            population: 5_000.0,
+            trade_population: 0.0,
+            province: 0,
+            site: SiteKind::Plain,
+            people_nearby: 25_000.0,
+            is_port: false,
+            is_fixed: false,
+            is_flooded: false,
+        });
+        let provinces: Vec<Province> = (0..count)
+            .map(|i| Province {
+                id: u32::try_from(i).unwrap(),
+                capital: u32::try_from(i).unwrap(),
+                name: format!("Prov {i}"),
+                realm: Some(u32::try_from(i).unwrap()),
+                area_km2: 100_000.0,
+                population: 50_000.0,
+            })
+            .collect();
+        // Province 0 borders province 1 (color 1). With all 12 colors used once, the new domain
+        // (index 12) would otherwise pick `(12 * 5) % 12 = 0`, matching parent realm 0.
+        let borders = vec![Border {
+            provinces: [Some(0), Some(1)],
+            line: vec![[0.0, 0.5], [1.0, 0.5]],
+        }];
+        let mut saved = SavedRealms {
+            settings: RealmSettings::default(),
+            edits: RealmEdits::default(),
+            input_hash: String::new(),
+            outdated: false,
+            revision: 0,
+            next_ids: RealmIdCounters {
+                city: non_capital_id + 1,
+                province: count_id,
+                realm: count_id,
+            },
+            cities,
+            provinces,
+            realms,
+            borders,
+            routes: Vec::new(),
+        };
+        let effect = saved
+            .apply_edit(
+                &RealmEdit::CreateRealm {
+                    city: non_capital_id,
+                },
+                |_, _| true,
+            )
+            .unwrap();
+        assert_eq!(effect, EditEffect::MovesLand);
+        let new_realm = saved.realms.iter().find(|r| r.id == count_id).unwrap();
+        assert_ne!(new_realm.color, 0, "must not match parent realm color");
+        assert_ne!(new_realm.color, 1, "must not match parent neighbor color");
+    }
 }

@@ -40,8 +40,6 @@ pub struct Border {
     pub line: Vec<[f32; 2]>,
 }
 
-/// Attempts with fewer and fewer rivers to follow, if borders along them cross others.
-const RIVER_ROUNDS: usize = 4;
 /// Attempts with less and less smoothing.
 const SMOOTH_ROUNDS: usize = 5;
 
@@ -54,20 +52,12 @@ pub(super) fn draw(
     id: impl Fn(usize) -> u32,
 ) -> Vec<Border> {
     let arcs = trace::trace(province_of, &ground.grid.geom);
-    let mut avoid = HashSet::new();
-    let mut lines = Vec::new();
-    for _ in 0..RIVER_ROUNDS {
-        let snapped = Snapper::new(ground, &arcs, cities, &avoid).snap();
+    let lines = draw_avoiding_conflicts(|avoid| {
+        let snapped = Snapper::new(ground, &arcs, cities, avoid).snap();
         let mut net = Net::new(ground, &arcs, &snapped);
         net.smooth(cities);
-        let conflicts;
-        (lines, conflicts) = settle(&mut net, ground.grid.geom.h);
-        let known = avoid.len();
-        avoid.extend(conflicts);
-        if avoid.len() == known {
-            break;
-        }
-    }
+        settle(&mut net, ground.grid.geom.h)
+    });
     let owner = |raster: u32| {
         let index = province_of.as_slice()[raster as usize];
         (index != NO_PROVINCE).then(|| id(usize::from(index)))
@@ -79,6 +69,20 @@ pub(super) fn draw(
             line,
         })
         .collect()
+}
+
+/// Retries border drawing with a monotonically growing set of conflicting river cells until no
+/// new conflicts appear.
+fn draw_avoiding_conflicts<T>(mut attempt: impl FnMut(&HashSet<u32>) -> (T, Vec<u32>)) -> T {
+    let mut avoid = HashSet::new();
+    loop {
+        let (lines, conflicts) = attempt(&avoid);
+        let known = avoid.len();
+        avoid.extend(conflicts);
+        if avoid.len() == known {
+            return lines;
+        }
+    }
 }
 
 /// Smooths less where lines cross. Returns the lines, and the rivers of those that still do.

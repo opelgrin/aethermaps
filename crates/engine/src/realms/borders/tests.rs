@@ -426,3 +426,28 @@ fn smoothing_moves_borders_by_less_than_a_cell() {
         assert!(km < CELL_KM, "{km} km at {point:?}");
     }
 }
+
+#[test]
+fn draw_retries_past_four_rounds_until_no_new_river_conflicts_appear() {
+    let mut rounds = 0_u32;
+    let final_round = draw_avoiding_conflicts(|avoid| {
+        rounds += 1;
+        let conflicts = if rounds <= 5 {
+            vec![rounds]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(avoid.len(), (rounds - 1) as usize);
+        (rounds, conflicts)
+    });
+    assert_eq!(final_round, 6);
+    assert_eq!(rounds, 6);
+
+    // Stops immediately if conflicts contain no new rivers.
+    let mut stuck_rounds = 0_u32;
+    let stopped = draw_avoiding_conflicts(|_| {
+        stuck_rounds += 1;
+        (stuck_rounds, vec![42])
+    });
+    assert_eq!(stopped, 2);
+}
