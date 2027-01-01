@@ -155,7 +155,10 @@ export const MapHudOverlay = memo(function MapHudOverlay({
 
       {/* Center Slot (e.g. TimelineBar) */}
       {bottomCenterSlot && (
-        <div className="pointer-events-auto min-w-0 max-w-full overflow-x-auto">
+        <div
+          data-testid="hud-center"
+          className="@container pointer-events-none min-w-0 flex-1 overflow-x-auto"
+        >
           {bottomCenterSlot}
         </div>
       )}
