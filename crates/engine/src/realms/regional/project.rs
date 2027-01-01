@@ -1,7 +1,7 @@
 //! Live projection and snapping of world borders, cities (with organic multi-cell urban
 //! footprints), and world main routes onto a region's terrain.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rayon::prelude::*;
 
@@ -1037,7 +1037,7 @@ fn is_waterfront(
 /// Traces smoothed outer boundary polygon ring(s) around a set of fine regional grid cells.
 fn trace_footprint_rings(region: &Region, cells: &[(usize, usize)]) -> Vec<Vec<[f32; 2]>> {
     let set: HashSet<(usize, usize)> = cells.iter().copied().collect();
-    let mut edges: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    let mut edges: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
     for &(x, y) in cells {
         if y == 0 || !set.contains(&(x, y - 1)) {
             edges.entry((x, y)).or_default().push((x + 1, y));
