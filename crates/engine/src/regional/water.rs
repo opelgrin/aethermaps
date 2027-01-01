@@ -175,11 +175,18 @@ impl Waters {
     fn close_lakes_at_edges(&mut self, grid: &MapGrid) {
         /// Less than the height of banks, over which water would leave otherwise.
         const RIM_M: f64 = 0.25;
-        for i in 0..self.cover.len() {
-            let (x, y) = (i % grid.w, i / grid.w);
-            let at_edge = x == 0 || y == 0 || x + 1 == grid.w || y + 1 == grid.h;
-            if at_edge && self.cover[i] == Cover::Lake {
-                self.level_m[i] += RIM_M;
+        let (w, h) = (grid.w, grid.h);
+        for y in 0..h {
+            let step = if y == 0 || y + 1 == h {
+                1
+            } else {
+                (w - 1).max(1)
+            };
+            for x in (0..w).step_by(step) {
+                let i = y * w + x;
+                if self.cover[i] == Cover::Lake {
+                    self.level_m[i] += RIM_M;
+                }
             }
         }
     }

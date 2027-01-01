@@ -89,6 +89,10 @@ impl Talus {
     /// lower cell. Because every directed edge is symmetric, total spherical volume `Σ h_i A_i` is
     /// conserved exactly (up to floating-point rounding) while running lock-free in parallel.
     fn pass(&self, src: &[f32], dst: &mut [f32], geom: &D8Geometry) {
+        if !geom.wraps {
+            self.pass_planar(src, dst, geom);
+            return;
+        }
         let coeff = self.rate / 8.0;
         dst.par_iter_mut().enumerate().for_each(|(idx, dst_cell)| {
             let h_i = src[idx];
@@ -114,5 +118,94 @@ impl Talus {
             });
             *dst_cell = h_i + to_f32(net_vol_m3 * (1.0 / area_i));
         });
+    }
+
+    /// Planar fast path where all cells have equal area and uniform cardinal/diagonal distances.
+    fn pass_planar(&self, src: &[f32], dst: &mut [f32], geom: &D8Geometry) {
+        let (w, h) = (geom.w, geom.h);
+        let coeff = self.rate / 8.0;
+        let card_m = geom.dy_m();
+        let card_thresh = self.slope * card_m;
+        let diag_thresh = self.slope * card_m.hypot(card_m);
+        let protect = self.protect_ocean;
+
+        let flux = |h_i: f64, h_n: f32, thresh: f64| -> f64 {
+            if protect && h_n < 0.0 {
+                return 0.0;
+            }
+            let dh = h_i - f64::from(h_n);
+            if dh > thresh {
+                -coeff * (dh - thresh)
+            } else if -dh > thresh {
+                coeff * (-dh - thresh)
+            } else {
+                0.0
+            }
+        };
+
+        dst.par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let row = y * w;
+                if y > 0 && y + 1 < h {
+                    let row_n = row - w;
+                    let row_s = row + w;
+                    for (x, dst_cell) in dst_row.iter_mut().enumerate().take(w - 1).skip(1) {
+                        let h_i = src[row + x];
+                        if protect && h_i < 0.0 {
+                            *dst_cell = h_i;
+                            continue;
+                        }
+                        let hi = f64::from(h_i);
+                        let net = flux(hi, src[row_n + x], card_thresh)
+                            + flux(hi, src[row_n + x + 1], diag_thresh)
+                            + flux(hi, src[row + x + 1], card_thresh)
+                            + flux(hi, src[row_s + x + 1], diag_thresh)
+                            + flux(hi, src[row_s + x], card_thresh)
+                            + flux(hi, src[row_s + x - 1], diag_thresh)
+                            + flux(hi, src[row + x - 1], card_thresh)
+                            + flux(hi, src[row_n + x - 1], diag_thresh);
+                        *dst_cell = h_i + to_f32(net);
+                    }
+                    for x in [0, w - 1] {
+                        let idx = row + x;
+                        dst_row[x] = self.planar_edge_cell(src, idx, geom, coeff, protect);
+                    }
+                } else {
+                    for (x, dst_cell) in dst_row.iter_mut().enumerate() {
+                        *dst_cell = self.planar_edge_cell(src, row + x, geom, coeff, protect);
+                    }
+                }
+            });
+    }
+
+    fn planar_edge_cell(
+        &self,
+        src: &[f32],
+        idx: usize,
+        geom: &D8Geometry,
+        coeff: f64,
+        protect: bool,
+    ) -> f32 {
+        let h_i = src[idx];
+        if protect && h_i < 0.0 {
+            return h_i;
+        }
+        let hi = f64::from(h_i);
+        let mut net = 0.0_f64;
+        geom.for_each_neighbor(idx, |n_idx, dist_m| {
+            let h_n = src[n_idx];
+            if protect && h_n < 0.0 {
+                return;
+            }
+            let thresh = self.slope * dist_m;
+            let dh = hi - f64::from(h_n);
+            if dh > thresh {
+                net -= coeff * (dh - thresh);
+            } else if -dh > thresh {
+                net += coeff * (-dh - thresh);
+            }
+        });
+        h_i + to_f32(net)
     }
 }

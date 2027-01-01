@@ -443,6 +443,8 @@ pub(crate) struct DrainageNetwork {
     heap: FloodQueue,
     /// Reusable Barnes (2014) FIFO pit queue for depression/flat cells.
     pit: VecDeque<(f32, u32)>,
+    /// Compact `1 bit / cell` visited mask used by the planar Priority-Flood fast path.
+    visited_bits: Vec<u64>,
 }
 
 impl DrainageNetwork {
@@ -458,6 +460,7 @@ impl DrainageNetwork {
             sinks: Vec::new(),
             heap: FloodQueue::default(),
             pit: VecDeque::new(),
+            visited_bits: vec![0; n.div_ceil(64)],
         }
     }
 
@@ -560,6 +563,10 @@ fn seed_priority_flood(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetw
 fn priority_flood_order(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
     flow.filled_elev.copy_from_slice(eff_m);
     seed_priority_flood(eff_m, geom, flow);
+    if !geom.wraps {
+        priority_flood_planar(eff_m, geom, flow);
+        return;
+    }
     let mut rank_counter = 1_u32;
 
     while let Some((u_fill, u_idx)) = flow.pit.pop_front().or_else(|| flow.heap.pop()) {
@@ -578,6 +585,81 @@ fn priority_flood_order(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNet
                 flow.heap.push(e_v, cell_u32(v));
             }
         });
+    }
+}
+
+/// Planar fast path for [`priority_flood_order`]: checks an L2-resident 1-bit visited mask before
+/// touching `flood_rank` / `eff_m` / `filled_elev`, and uses direct index offsets on interior cells
+/// to avoid per-cell `row_of_cell` table lookups.
+fn priority_flood_planar(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
+    let (w, h) = (geom.w, geom.h);
+    let n = eff_m.len();
+    flow.visited_bits.resize(n.div_ceil(64), 0);
+    let flood_rank = &flow.flood_rank;
+    flow.visited_bits
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(word_idx, word)| {
+            let base = word_idx * 64;
+            let end = (base + 64).min(n);
+            let mut bits = 0_u64;
+            for (offset, &rank) in flood_rank[base..end].iter().enumerate() {
+                if rank != NOT_FLOODED {
+                    bits |= 1_u64 << offset;
+                }
+            }
+            *word = bits;
+        });
+
+    let mut rank_counter = 1_u32;
+    while let Some((u_fill, u_idx)) = flow.pit.pop_front().or_else(|| flow.heap.pop()) {
+        let u = u_idx as usize;
+        let x = u % w;
+        let y = u / w;
+        if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+            for v in [
+                u - w,
+                u - w + 1,
+                u + 1,
+                u + w + 1,
+                u + w,
+                u + w - 1,
+                u - 1,
+                u - w - 1,
+            ] {
+                visit_planar_neighbor(eff_m, v, u_fill, &mut rank_counter, flow);
+            }
+        } else {
+            geom.for_each_neighbor(u, |v, _| {
+                visit_planar_neighbor(eff_m, v, u_fill, &mut rank_counter, flow);
+            });
+        }
+    }
+}
+
+#[inline]
+fn visit_planar_neighbor(
+    eff_m: &[f32],
+    v: usize,
+    u_fill: f32,
+    rank_counter: &mut u32,
+    flow: &mut DrainageNetwork,
+) {
+    let word = &mut flow.visited_bits[v >> 6];
+    let mask = 1_u64 << (v & 63);
+    if (*word & mask) != 0 {
+        return;
+    }
+    *word |= mask;
+    let e_v = eff_m[v];
+    flow.flood_rank[v] = *rank_counter;
+    *rank_counter += 1;
+    if e_v <= u_fill {
+        flow.filled_elev[v] = u_fill;
+        flow.pit.push_back((u_fill, cell_u32(v)));
+    } else {
+        flow.filled_elev[v] = e_v;
+        flow.heap.push(e_v, cell_u32(v));
     }
 }
 

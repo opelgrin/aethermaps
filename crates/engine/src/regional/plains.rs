@@ -4,9 +4,6 @@
 //! outlet instead, at a slope that varies from place to place. Streams follow the easiest way, and
 //! so they wind and join like streams on real plains.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use rayon::prelude::*;
 
 use crate::grid::EARTH_RADIUS_M;
@@ -28,38 +25,203 @@ const BEND_CELLS: f64 = 24.0;
 /// Seed salt of the winding.
 const WINDING_SALT: u64 = 0x7769_6e64;
 
+/// 4-ary min-heap of `(f64_bits, cell_u32)` keeping full `f64` precision for gentle river slopes
+/// while halving heap depth compared with `std::collections::BinaryHeap`.
+#[derive(Default)]
+struct LevelQueue(Vec<(u64, u32)>);
+
+impl LevelQueue {
+    #[inline]
+    fn push(&mut self, key: u64, cell: u32) {
+        let entry = (key, cell);
+        let mut i = self.0.len();
+        self.0.push(entry);
+        while i > 0 {
+            let parent = (i - 1) >> 2;
+            let parent_val = self.0[parent];
+            if entry >= parent_val {
+                break;
+            }
+            self.0[i] = parent_val;
+            i = parent;
+        }
+        self.0[i] = entry;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(u64, u32)> {
+        let top = *self.0.first()?;
+        let last = self.0.pop()?;
+        let len = self.0.len();
+        if len > 0 {
+            let mut i = 0;
+            loop {
+                let first = (i << 2) + 1;
+                if first >= len {
+                    break;
+                }
+                let end = (first + 4).min(len);
+                let mut best = first;
+                let mut best_val = self.0[first];
+                for (offset, &v) in self.0[first + 1..end].iter().enumerate() {
+                    if v < best_val {
+                        best = first + 1 + offset;
+                        best_val = v;
+                    }
+                }
+                if last <= best_val {
+                    break;
+                }
+                self.0[i] = best_val;
+                i = best;
+            }
+            self.0[i] = last;
+        }
+        Some(top)
+    }
+}
+
+/// Compact L2-friendly visited bitset (`1 bit / cell`).
+struct BitSet(Vec<u64>);
+
+impl BitSet {
+    fn new(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+
+    /// Marks `i` as reached and returns whether it was already reached.
+    #[inline]
+    fn test_and_set(&mut self, i: usize) -> bool {
+        let word = &mut self.0[i >> 6];
+        let mask = 1_u64 << (i & 63);
+        let was = (*word & mask) != 0;
+        *word |= mask;
+        was
+    }
+}
+
 /// Raises the ground of all hollows without water, so that every cell falls towards the sea, a lake
 /// without outlet, or the edge of the grid. The surface of lakes stays level.
 pub(super) fn level_out(world: &RegionSnapshot, variation: u64, surface: &mut Surface) {
     let climb = climbs(world, variation, surface);
+    let (w, h) = (surface.grid.w, surface.grid.h);
+    let n = surface.height_m.len();
+    let mut reached = BitSet::new(n);
+    let mut queue = LevelQueue::default();
+
+    seed_level_out(surface, &mut reached, &mut queue);
+
     let height_m = &mut surface.height_m;
-    let mut reached = vec![false; height_m.len()];
-    // Bits of positive numbers sort like the numbers.
-    let mut queue = BinaryHeap::new();
-    let outlets = surface.geom.open_edges();
-    for i in outlets.chain(surface.waters.sinks.iter().map(|&i| i as usize)) {
-        if !std::mem::replace(&mut reached[i], true) {
-            queue.push(Reverse((height_m[i].max(0.0).to_bits(), cell_u32(i))));
-        }
-    }
-    for i in 0..height_m.len() {
-        if surface.waters.cover[i] == Cover::Sea && !std::mem::replace(&mut reached[i], true) {
-            queue.push(Reverse((0, cell_u32(i))));
-        }
-    }
-    while let Some(Reverse((level, cell))) = queue.pop() {
+    let card_m = surface.grid.cell_m;
+    let diag_m = card_m.hypot(card_m);
+
+    while let Some((level, cell)) = queue.pop() {
         let level_m = f64::from_bits(level);
-        surface
-            .geom
-            .for_each_neighbor(cell as usize, |n, distance_m| {
-                if std::mem::replace(&mut reached[n], true) {
+        let u = cell as usize;
+        let x = u % w;
+        let y = u / w;
+        if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+            let neighbors = [
+                (u - w, card_m),
+                (u - w + 1, diag_m),
+                (u + 1, card_m),
+                (u + w + 1, diag_m),
+                (u + w, card_m),
+                (u + w - 1, diag_m),
+                (u - 1, card_m),
+                (u - w - 1, diag_m),
+            ];
+            for (nb, distance_m) in neighbors {
+                if reached.test_and_set(nb) {
+                    continue;
+                }
+                let lowest_m = f64::from(climb[nb]).mul_add(distance_m, level_m);
+                height_m[nb] = height_m[nb].max(lowest_m);
+                queue.push(height_m[nb].to_bits(), cell_u32(nb));
+            }
+        } else {
+            surface.geom.for_each_neighbor(u, |nb, distance_m| {
+                if reached.test_and_set(nb) {
                     return;
                 }
-                let lowest_m = f64::from(climb[n]).mul_add(distance_m, level_m);
-                height_m[n] = height_m[n].max(lowest_m);
-                queue.push(Reverse((height_m[n].to_bits(), cell_u32(n))));
+                let lowest_m = f64::from(climb[nb]).mul_add(distance_m, level_m);
+                height_m[nb] = height_m[nb].max(lowest_m);
+                queue.push(height_m[nb].to_bits(), cell_u32(nb));
             });
+        }
     }
+}
+
+/// Seeds open edges, inland sinks, and coastal sea cells (skipping interior sea cells whose
+/// neighbours are all already sea).
+fn seed_level_out(surface: &Surface, reached: &mut BitSet, queue: &mut LevelQueue) {
+    let cover = &surface.waters.cover;
+    let height_m = &surface.height_m;
+    let (w, h) = (surface.grid.w, surface.grid.h);
+
+    // Mark all sea cells in parallel word-by-word and collect only coastal sea cells.
+    let coastal_sea: Vec<u32> = reached
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .map(|(word_idx, word)| {
+            let base = word_idx * 64;
+            let end = (base + 64).min(cover.len());
+            let mut bits = 0_u64;
+            let mut seeds = Vec::new();
+            for i in base..end {
+                if cover[i] == Cover::Sea {
+                    bits |= 1_u64 << (i - base);
+                    if touches_non_sea(cover, i, w, h) {
+                        seeds.push(cell_u32(i));
+                    }
+                }
+            }
+            *word = bits;
+            seeds
+        })
+        .reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            a
+        });
+
+    for idx in coastal_sea {
+        queue.push(0, idx);
+    }
+    let outlets = surface.geom.open_edges();
+    for i in outlets.chain(surface.waters.sinks.iter().map(|&i| i as usize)) {
+        if !reached.test_and_set(i) {
+            queue.push(height_m[i].max(0.0).to_bits(), cell_u32(i));
+        }
+    }
+}
+
+#[inline]
+fn touches_non_sea(cover: &[Cover], i: usize, w: usize, h: usize) -> bool {
+    let x = i % w;
+    let y = i / w;
+    if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+        return cover[i - w] != Cover::Sea
+            || cover[i - w + 1] != Cover::Sea
+            || cover[i + 1] != Cover::Sea
+            || cover[i + w + 1] != Cover::Sea
+            || cover[i + w] != Cover::Sea
+            || cover[i + w - 1] != Cover::Sea
+            || cover[i - 1] != Cover::Sea
+            || cover[i - w - 1] != Cover::Sea;
+    }
+    let y0 = y.saturating_sub(1);
+    let y1 = (y + 1).min(h - 1);
+    let x0 = x.saturating_sub(1);
+    let x1 = (x + 1).min(w - 1);
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            if cover[ny * w + nx] != Cover::Sea {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Least slope at every cell (`m/m`).

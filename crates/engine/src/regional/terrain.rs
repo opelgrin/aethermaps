@@ -440,7 +440,7 @@ impl Surface {
     /// Shifts land smoothly towards the world's average over every world cell. Cells with water in
     /// them are left alone, because their coast fixes their height.
     fn raise_to_world(&mut self, world: &RegionSnapshot, averages: &WorldAverages) {
-        let missing_m = averages.missing_heights(world, &self.height_m);
+        let missing_m = averages.missing_heights(&self.height_m);
         let cover = &self.waters.cover;
         self.height_m
             .par_iter_mut()
@@ -466,8 +466,10 @@ pub(super) struct SquareCells {
 /// How a grid covers the world cells under it, whatever the heights on it.
 struct WorldAverages {
     square: SquareCells,
-    /// Cell of the patch under every cell of the grid.
-    patch_cell: Vec<u32>,
+    /// Square-cell group under every cell of the grid.
+    group_of_cell: Vec<u32>,
+    /// Sum of world cell elevations (`m`) for all grid cells in each square-cell group.
+    target_sum_m: Vec<f64>,
     /// Number of cells of the grid in every square cell; zero where that holds water or is not fully
     /// on the grid.
     cells: Vec<u32>,
@@ -476,17 +478,28 @@ struct WorldAverages {
 impl WorldAverages {
     fn new(world: &RegionSnapshot, surface: &Surface) -> Self {
         let square = world.square_cells();
+        let group_count = square.area_m2.len();
         let patch_cell: Vec<u32> = surface
             .sites
             .par_iter()
             .map(|site| cell_u32(world.layout.nearest(site.here())))
             .collect();
-        let mut cells = vec![0_u32; square.area_m2.len()];
-        let mut wet = vec![false; cells.len()];
-        for (&cell, &cover) in patch_cell.iter().zip(&surface.waters.cover) {
-            let group = square.of[cell as usize] as usize;
-            cells[group] += 1;
-            wet[group] |= cover != Cover::Land;
+        let group_of_cell: Vec<u32> = patch_cell
+            .par_iter()
+            .map(|&cell| square.of[cell as usize])
+            .collect();
+        let mut cells = vec![0_u32; group_count];
+        let mut wet = vec![false; group_count];
+        let mut target_sum_m = vec![0.0_f64; group_count];
+        for ((&cell, &group), &cover) in patch_cell
+            .iter()
+            .zip(&group_of_cell)
+            .zip(&surface.waters.cover)
+        {
+            let g = group as usize;
+            cells[g] += 1;
+            wet[g] |= cover != Cover::Land;
+            target_sum_m[g] += f64::from(world.elevation_m[cell as usize]);
         }
         let cell_m2 = surface.grid.cell_m.powi(2);
         for ((cells, wet), area_m2) in cells.iter_mut().zip(wet).zip(&square.area_m2) {
@@ -496,21 +509,40 @@ impl WorldAverages {
         }
         Self {
             square,
-            patch_cell,
+            group_of_cell,
+            target_sum_m,
             cells,
         }
     }
 
     /// Average height that land in every world cell lacks (`m`), zero where it does not count.
-    fn missing_heights(&self, world: &RegionSnapshot, height_m: &[f64]) -> Vec<f32> {
-        let mut sum_m = vec![0.0_f64; self.cells.len()];
-        for (&cell, &height_m) in self.patch_cell.iter().zip(height_m) {
-            let cell = cell as usize;
-            sum_m[self.square.of[cell] as usize] += f64::from(world.elevation_m[cell]) - height_m;
+    fn missing_heights(&self, height_m: &[f64]) -> Vec<f32> {
+        const CHUNK: usize = 65_536;
+        let group_count = self.cells.len();
+        let partials: Vec<Vec<f64>> = self
+            .group_of_cell
+            .par_chunks(CHUNK)
+            .zip(height_m.par_chunks(CHUNK))
+            .map(|(groups, heights)| {
+                let mut local = vec![0.0_f64; group_count];
+                for (&g, &h) in groups.iter().zip(heights) {
+                    local[g as usize] += h;
+                }
+                local
+            })
+            .collect();
+        let mut actual_sum_m = vec![0.0_f64; group_count];
+        for part in partials {
+            for (dst, src) in actual_sum_m.iter_mut().zip(part) {
+                *dst += src;
+            }
         }
-        let of_group = |&group: &u32| match self.cells[group as usize] {
-            0 => 0.0,
-            cells => to_f32(sum_m[group as usize] / f64::from(cells)),
+        let of_group = |&group: &u32| {
+            let g = group as usize;
+            match self.cells[g] {
+                0 => 0.0,
+                cells => to_f32((self.target_sum_m[g] - actual_sum_m[g]) / f64::from(cells)),
+            }
         };
         self.square.of.iter().map(of_group).collect()
     }

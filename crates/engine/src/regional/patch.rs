@@ -76,11 +76,16 @@ impl PatchLayout {
 
     /// Index of a cell. Steps across a pole continue on its other side; steps past the edge of the
     /// patch stay at the edge.
+    #[inline]
     pub(super) fn index(&self, mut x: isize, y: isize) -> usize {
+        if self.w != self.world_w {
+            let y = y.clamp(0, self.h.cast_signed() - 1).cast_unsigned();
+            let x = x.clamp(0, self.w.cast_signed() - 1).cast_unsigned();
+            return y * self.w + x;
+        }
         let last = self.world_h.cast_signed() - 1;
         let mut row = y + self.y0.cast_signed();
-        let around = self.w == self.world_w;
-        if around && (row < 0 || row > last) {
+        if row < 0 || row > last {
             row = if row < 0 {
                 -1 - row
             } else {
@@ -89,11 +94,7 @@ impl PatchLayout {
             x += self.world_w.cast_signed() / 2;
         }
         let y = (row - self.y0.cast_signed()).clamp(0, self.h.cast_signed() - 1);
-        let x = if around {
-            x.rem_euclid(self.w.cast_signed())
-        } else {
-            x.clamp(0, self.w.cast_signed() - 1)
-        };
+        let x = x.rem_euclid(self.w.cast_signed());
         y.cast_unsigned() * self.w + x.cast_unsigned()
     }
 
