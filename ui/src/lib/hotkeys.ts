@@ -42,6 +42,8 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "T", label: "Edit plates (worlds built from plates and blank oceans)", category: "Tools" },
   { keys: "A / C / S / J", label: "Add a plate, paint a continent, split or join plates while editing plates", category: "Tools" },
   { keys: "R", label: "New regional map: draw a frame on the map or globe", category: "Tools" },
+  { keys: "K", label: "Edit realms: cities, routes, provinces, and realms", category: "Tools" },
+  { keys: "A / M / H / J", label: "Add or move a city, assign or join provinces while editing realms", category: "Tools" },
   { keys: "[ / ]", label: "Decrease / Increase brush width", category: "Tools" },
   { keys: "Space / Right-drag", label: "Pan the map or turn the globe while brushing", category: "Tools" },
   { keys: "Tab", label: "Zen mode (collapse / restore panels)", category: "Navigation & Panels" },
@@ -49,7 +51,7 @@ export const SHORTCUT_GUIDE: readonly ShortcutEntry[] = [
   { keys: "G", label: "Toggle 2D Map / 3D Globe", category: "Navigation & Panels" },
   { keys: "+ / - / 0", label: "Zoom in, zoom out, reset camera", category: "Navigation & Panels" },
   { keys: ["world.simulate"], label: "Simulate climate & hydrology", category: "Simulation & Timeline" },
-  { keys: ["edit.undo", "edit.redo"], label: "Undo / Redo terrain edit", category: "Simulation & Timeline" },
+  { keys: ["edit.undo", "edit.redo"], label: "Undo / Redo terrain, plate, or realm edit", category: "Simulation & Timeline" },
   { keys: ["file.new", "file.open", "file.save"], label: "New, Open, or Save .aether project", category: "Simulation & Timeline" },
   { keys: ["file.export"], label: "Open Creator & Game-Dev Export Pack", category: "Simulation & Timeline" },
   { keys: "P / , / .", label: "Play-pause / step 12-month timeline", category: "Simulation & Timeline" },
@@ -149,6 +151,42 @@ export const PLATE_TOOL_ORDER = [
   description: string;
 }[];
 
+/** Tools of the Realms task; `select` is the hand. */
+export type RealmTool = "select" | "add" | "move" | "hand_over" | "join";
+
+/** Tools that change the political map, in the order they are offered. */
+export const REALM_TOOL_ORDER = [
+  {
+    tool: "add",
+    label: "Add City",
+    hotkey: "A",
+    description: "Click land to found a city there",
+  },
+  {
+    tool: "move",
+    label: "Move City",
+    hotkey: "M",
+    description: "Click a city, then where it should be",
+  },
+  {
+    tool: "hand_over",
+    label: "Assign Provinces",
+    hotkey: "H",
+    description: "Click a realm, then the provinces to assign to it or release",
+  },
+  {
+    tool: "join",
+    label: "Join Provinces",
+    hotkey: "J",
+    description: "Click the province to keep, then those to join to it",
+  },
+] as const satisfies readonly {
+  tool: RealmTool;
+  label: string;
+  hotkey: string;
+  description: string;
+}[];
+
 export interface HotkeyHandlers {
   selectTool: (tool: ActiveTool) => void;
   toggleLastBrush: () => void;
@@ -159,8 +197,12 @@ export interface HotkeyHandlers {
   editPlates?: () => void;
   /** Starts or ends picking the place of a regional map; absent where there is none to make. */
   toggleRegionTool?: () => void;
+  /** Opens or closes the realms; absent where there are none and none can be made. */
+  toggleRealms?: () => void;
   /** Only present while plates are being edited. */
   selectPlateTool?: (tool: PlateTool) => void;
+  /** Only present in the Realms task. */
+  selectRealmTool?: (tool: RealmTool) => void;
   toggleLayersPopover: () => void;
   toggleRightPanel: () => void;
   toggleViewMode: () => void;
@@ -192,7 +234,9 @@ export type ToolHotkeys = Pick<
   | "toggleErosionPopover"
   | "editPlates"
   | "toggleRegionTool"
+  | "toggleRealms"
   | "selectPlateTool"
+  | "selectRealmTool"
   | "toggleLayersPopover"
   | "toggleRightPanel"
   | "togglePlayTimeline"
@@ -289,7 +333,7 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
   }
 
   // These take something up or put it down again, which must not flicker while a key is held.
-  if (event.repeat && /^[1-7abcegijlrstv]$/.test(lower)) return true;
+  if (event.repeat && /^[1-7abceghijklmrstv]$/.test(lower)) return true;
 
   switch (lower) {
     case "v":
@@ -331,6 +375,9 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
     case "r":
       handlers.toggleRegionTool?.();
       return handlers.toggleRegionTool !== undefined;
+    case "k":
+      handlers.toggleRealms?.();
+      return handlers.toggleRealms !== undefined;
     case "[":
       handlers.adjustBrushRadius(event.shiftKey ? 0.92 : 0.8);
       return true;
@@ -367,10 +414,12 @@ export function dispatchHotkey(event: KeyboardEvent, handlers: HotkeyHandlers): 
       handlers.stepMonth(1);
       return true;
     default: {
-      const plateTool = PLATE_TOOL_ORDER.find(({ hotkey }) => hotkey.toLowerCase() === lower);
-      if (!plateTool || !handlers.selectPlateTool) return false;
-      handlers.selectPlateTool(plateTool.tool);
-      return true;
+      const isOnKey = ({ hotkey }: { hotkey: string }) => hotkey.toLowerCase() === lower;
+      const plateTool = handlers.selectPlateTool && PLATE_TOOL_ORDER.find(isOnKey);
+      const realmTool = handlers.selectRealmTool && REALM_TOOL_ORDER.find(isOnKey);
+      if (plateTool) handlers.selectPlateTool?.(plateTool.tool);
+      else if (realmTool) handlers.selectRealmTool?.(realmTool.tool);
+      return Boolean(plateTool ?? realmTool);
     }
   }
 }

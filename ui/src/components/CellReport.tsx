@@ -3,7 +3,7 @@ import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
 
 import type { CellClimateReport } from "../bridge";
 import { useUnitSystem } from "../hooks/useUnitSystem";
-import { koppenByCode } from "../lib/climateClasses";
+import { formatCodeLabel } from "../lib/climateClasses";
 import { MONTH_LABELS } from "../lib/colorscales";
 import { shortcutLabel } from "../lib/shortcuts";
 import {
@@ -14,15 +14,8 @@ import {
   formatTemp,
   formatTempDelta,
 } from "../lib/units";
+import { ClimateClasses } from "./ClimateClasses";
 import { Climograph } from "./Climograph";
-
-function formatCodeLabel(code: string): string {
-  return code
-    .toLowerCase()
-    .split("_")
-    .map((part) => (part.length > 0 ? part.charAt(0).toUpperCase() + part.slice(1) : part))
-    .join(" ");
-}
 
 interface CellReportProps {
   inspection: CellClimateReport;
@@ -67,8 +60,6 @@ export const CellReport = memo(function CellReport({
     };
   }, [inspection, selectedMonth]);
 
-  const koppen = inspection.koppen_code ? koppenByCode(inspection.koppen_code) : null;
-
   return (
     <div data-testid="cell-inspector" className="flex flex-col gap-2.5 text-xs">
       {/* Coordinates & Elevation */}
@@ -99,26 +90,7 @@ export const CellReport = memo(function CellReport({
         <>
           {/* Classification & Water Badges */}
           <dl className="grid grid-cols-[auto_1fr] items-center gap-x-2.5 gap-y-1.5">
-            {koppen && (
-              <>
-                <dt className="text-[10px] text-ink-subtle">Climate</dt>
-                <dd data-testid="inspector-climate" title="Köppen-Geiger class">
-                  <span className="inline-block rounded-xs border border-brass-line bg-brass-soft px-2 py-0.5 text-[10px] font-medium text-brass">
-                    <span className="font-mono">{koppen.code}</span> · {koppen.name}
-                  </span>
-                </dd>
-              </>
-            )}
-            {inspection.biome_code && (
-              <>
-                <dt className="text-[10px] text-ink-subtle">Biome</dt>
-                <dd data-testid="inspector-biome">
-                  <span className="inline-block rounded-xs border border-verdigris-line bg-verdigris-soft px-2 py-0.5 text-[10px] font-medium text-verdigris">
-                    {formatCodeLabel(inspection.biome_code)}
-                  </span>
-                </dd>
-              </>
-            )}
+            <ClimateClasses inspection={inspection} />
             {inspection.lake_kind && inspection.lake_kind !== "none" && (
               <>
                 <dt className="text-[10px] text-ink-subtle">Water</dt>

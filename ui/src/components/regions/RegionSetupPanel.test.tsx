@@ -48,6 +48,7 @@ function makeMode(overrides: Partial<RegionMode> = {}): RegionMode {
     opening: null,
     cancelBuild: vi.fn(),
     toggle: vi.fn(),
+    startFromFocus: vi.fn(async () => {}),
     open: vi.fn(async () => {}),
     leave: vi.fn(() => true),
     blocks: vi.fn(() => false),

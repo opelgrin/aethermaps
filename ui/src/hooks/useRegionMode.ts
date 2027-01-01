@@ -1,6 +1,13 @@
 import { useCallback, useMemo, useState } from "react";
 
-import type { RegionDetail, RegionFrame, RegionMeta, RegionProgress } from "../bridge";
+import type {
+  EngineBridge,
+  RegionDetail,
+  RegionFocus,
+  RegionFrame,
+  RegionMeta,
+  RegionProgress,
+} from "../bridge";
 import type { RegionCanvasView } from "../components/regions/RegionFrames";
 import { parseSeed, randomSeed } from "../lib/seed";
 import { DEFAULT_REGION, DEFAULT_REGION_DETAIL } from "../lib/engine.generated";
@@ -18,12 +25,14 @@ export interface RegionDraft {
   variation: string;
   /** Working-cell budget that determines the cell size. */
   detail: RegionDetail;
+  /** Optional world province or realm this frame was sized around. */
+  focus?: RegionFocus | null;
 }
 
 /** Why the last simulation of the world cannot serve a new map, if so. */
 export type SimulationIssue = "missing" | "outdated" | "running" | null;
 
-function simulationIssue({ meta, simStale, simRunning }: WorldSession): SimulationIssue {
+export function simulationIssue({ meta, simStale, simRunning }: WorldSession): SimulationIssue {
   if (meta?.has_simulation && !simStale) return null;
   if (simRunning) return "running";
   return meta?.has_simulation ? "outdated" : "missing";
@@ -36,6 +45,7 @@ interface RegionJob {
 }
 
 interface UseRegionModeArgs {
+  bridge?: EngineBridge;
   session: WorldSession;
   onShowToast: (message: string) => void;
   /** Clears away the tools and panels of the world map. */
@@ -48,6 +58,7 @@ function newDraft(): RegionDraft {
     ruggedness: DEFAULT_REGION.ruggedness,
     variation: String(randomSeed()),
     detail: DEFAULT_REGION_DETAIL,
+    focus: null,
   };
 }
 
@@ -64,7 +75,7 @@ function nextName(regions: readonly RegionMeta[]): string {
  * Regional maps within the app: picking the place of a new one, making it, and managing saved
  * ones. What the open map shows is up to `useRegionMap`.
  */
-export function useRegionMode({ session, onShowToast, onLeaveTools }: UseRegionModeArgs) {
+export function useRegionMode({ bridge, session, onShowToast, onLeaveTools }: UseRegionModeArgs) {
   const {
     worldCount,
     handleCreateRegion,
@@ -105,6 +116,24 @@ export function useRegionMode({ session, onShowToast, onLeaveTools }: UseRegionM
     setDraft(newDraft());
     setPhase("pick");
   }, [onLeaveTools, setPhase]);
+
+  const startFromFocus = useCallback(
+    async (focus: RegionFocus, label: string, onShowFrame?: (f: RegionFrame) => void) => {
+      if (!bridge) return;
+      try {
+        const fitted = await bridge.regionFrameFromFocus(focus);
+        onLeaveTools();
+        setDraft({ ...newDraft(), name: label, focus });
+        setFrame(fitted);
+        setPhase("pick");
+        onShowFrame?.(fitted);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onShowToast(msg);
+      }
+    },
+    [bridge, onLeaveTools, onShowToast, setPhase],
+  );
 
   /** Holds back what would get in the way of the map being made, updated, or opened. */
   const blocks = useCallback((): boolean => {
@@ -167,10 +196,17 @@ export function useRegionMode({ session, onShowToast, onLeaveTools }: UseRegionM
   const cellM = frame ? regionCellM(frame, draft.detail, editHeight) : null;
   const create = useCallback(async () => {
     if (!frame || variation === null) return;
-    const { name, ruggedness, detail } = draft;
+    const { name, ruggedness, detail, focus } = draft;
     const track = ({ fraction }: RegionProgress) => setJob({ id: null, fraction });
     track({ fraction: 0 });
-    const spec = { ...frame, name: name.trim() || defaultName, ruggedness, variation, detail };
+    const spec = {
+      ...frame,
+      name: name.trim() || defaultName,
+      ruggedness,
+      variation,
+      detail,
+      focus,
+    };
     const created = await handleCreateRegion(spec, track);
     setJob(null);
     if (created) enterView();
@@ -240,6 +276,7 @@ export function useRegionMode({ session, onShowToast, onLeaveTools }: UseRegionM
     opening: picking ? opening : null,
     cancelBuild,
     toggle,
+    startFromFocus,
     open,
     leave,
     blocks,

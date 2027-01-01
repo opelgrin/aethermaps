@@ -17,6 +17,9 @@ import type {
   NewWorldSpec,
   PlanetParams,
   PlateEditRequest,
+  RealmEdit,
+  RealmSettings,
+  RealmsProgressCb,
   RegionProgressCb,
   RegionSpec,
   RiverNetwork,
@@ -31,6 +34,7 @@ import type { ImportProjectOptions, NewProjectOptions } from "../components/NewW
 import type { BrushStampEvent, WebGLMapCanvasHandle } from "../components/WebGLMapCanvas";
 import type { RecentProjectEntry } from "../components/WelcomeModal";
 import type { ActiveTool, BrushSettings } from "../lib/hotkeys";
+import { usePoliticalMap } from "./usePoliticalMap";
 import { queueStamp } from "../lib/stampQueue";
 import { DEFAULT_OVERLAY_OPTIONS } from "../webgl/types";
 import type { OverlayOptions, VectorFieldData } from "../webgl/types";
@@ -93,12 +97,24 @@ function isCancelledError(err: unknown): boolean {
   return hasErrorCode(err, ERROR_CODES.cancelled);
 }
 
+/** A message of the engine as a sentence of its own. */
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 /** Time each month stays on show while the year plays (`ms`). */
 export const MONTH_ON_SHOW_MS = 650;
 
 /** Stamps that one pass through the brush queue sends to the engine, in order. */
 interface StampBatch {
   waiting: BrushStroke[];
+}
+
+/** How the user stops a build that is under way. */
+interface BuildSwitch {
+  /** Whether the user did. */
+  cancelled: React.RefObject<boolean>;
+  stop: () => Promise<void>;
 }
 
 interface UseWorldSessionArgs {
@@ -212,6 +228,12 @@ export function useWorldSession({
   const paramsSyncTimerRef = useRef<number | null>(null);
 
   const reportError = useCallback((err: unknown) => setErrorMessage(errorText(err)), []);
+  const politicalMap = usePoliticalMap({
+    bridge,
+    realms: meta?.realms ?? null,
+    worldCount,
+    onError: reportError,
+  });
 
   /** Applies authoritative engine metadata (excluding params, which may hold unsynced edits). */
   const applyMeta = useCallback((worldMeta: WorldMeta) => {
@@ -459,6 +481,7 @@ export function useWorldSession({
       if (spec.requiresSimulation && !worldMeta?.has_simulation) {
         return;
       }
+      if (spec.requiresRealms && !worldMeta?.realms) return;
       setActiveLayer(layer);
       const monthForLayer = spec.supportsMonth ? selectedMonthRef.current : null;
       try {
@@ -1137,8 +1160,45 @@ export function useWorldSession({
     [applyMeta, reportError],
   );
 
+  /** Runs a cancellable build from the world as the user sees it; resolves with the new world. */
+  const runBuild = useCallback(
+    async <P>(
+      { cancelled, stop }: BuildSwitch,
+      build: (onProgress: (progress: P) => void) => Promise<WorldMeta>,
+      onProgress: (progress: P) => void,
+    ): Promise<WorldMeta | null> => {
+      const session = worldSessionRef.current;
+      cancelled.current = false;
+      setErrorMessage(null);
+      try {
+        await flushPendingParams();
+        if (!(await settleTerrain()) || cancelled.current) return null;
+        const newMeta = await build((progress) => {
+          // A cancellation sent along with the build can reach the engine first, which has nothing
+          // to stop by then. Progress shows that the build has begun, so ask again.
+          if (cancelled.current) void stop();
+          if (session === worldSessionRef.current) onProgress(progress);
+        });
+        if (session !== worldSessionRef.current) return null;
+        applyMeta(newMeta);
+        setProjectDirty(true);
+        return newMeta;
+      } catch (err) {
+        if (!isCancelledError(err) && session === worldSessionRef.current) {
+          // Something the user clicked makes no sense there, which leaves nothing broken.
+          if (hasErrorCode(err, ERROR_CODES.invalidRealmEdit)) onShowToast(sentence(errorText(err)));
+          else reportError(err);
+        }
+        return null;
+      }
+    },
+    [applyMeta, flushPendingParams, onShowToast, reportError, settleTerrain],
+  );
+
   /** Whether the user cancelled the region build that is under way. */
   const regionCancelledRef = useRef(false);
+  /** Whether the user cancelled the political map that is being made. */
+  const realmsCancelledRef = useRef(false);
 
   /** Stops the region build that is under way, whether or not the engine has begun it. */
   const handleCancelRegion = useCallback(async (): Promise<void> => {
@@ -1150,36 +1210,111 @@ export function useWorldSession({
     }
   }, [bridge, reportError]);
 
-  /** Runs a cancellable build of a region from the world as the user sees it. */
+  /** Stops the political map that is being made, whether or not the engine has begun it. */
+  const handleCancelRealms = useCallback(async (): Promise<void> => {
+    realmsCancelledRef.current = true;
+    try {
+      await bridge.cancelRealms();
+    } catch (err) {
+      reportError(err);
+    }
+  }, [bridge, reportError]);
+
+  /** Loads the realms layer of a map that has changed, and goes to it if `opens`. */
+  const refreshRealmsLayer = useCallback(
+    async (newMeta: WorldMeta, opens: boolean): Promise<void> => {
+      const session = worldSessionRef.current;
+      const layer = activeLayerRef.current;
+      if (!newMeta.realms) {
+        if (layer === "realms") await handleSelectLayer(newMeta.has_simulation ? "biome" : "elevation");
+        return;
+      }
+      if (!opens && layer !== "realms") return;
+      setActiveLayer("realms");
+      // From here on the map is part of the world, whether or not its layer can be shown.
+      try {
+        await loadLayer("realms", null, newMeta);
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+      }
+    },
+    [handleSelectLayer, loadLayer, reportError],
+  );
+
+  /** Makes a political map and shows it; resolves with whether the world now has it. */
+  const buildRealms = useCallback(
+    async (
+      build: (onProgress: RealmsProgressCb) => Promise<WorldMeta>,
+      onProgress: RealmsProgressCb,
+      opens = true,
+    ): Promise<boolean> => {
+      const stops = { cancelled: realmsCancelledRef, stop: handleCancelRealms };
+      const newMeta = await runBuild(stops, build, onProgress);
+      if (newMeta) await refreshRealmsLayer(newMeta, opens);
+      return newMeta !== null;
+    },
+    [handleCancelRealms, refreshRealmsLayer, runBuild],
+  );
+
+  /** Makes a new political map from the current simulation. */
+  const handleGenerateRealms = useCallback(
+    (settings: RealmSettings, onProgress: RealmsProgressCb) =>
+      buildRealms((forward) => bridge.generateRealms(settings, forward), onProgress),
+    [bridge, buildRealms],
+  );
+
+  /** Redoes the political map on the current simulation, keeping its cities and realms. */
+  const handleUpdateRealms = useCallback(
+    (onProgress: RealmsProgressCb) =>
+      buildRealms((forward) => bridge.updateRealms(forward), onProgress),
+    [bridge, buildRealms],
+  );
+
+  /** Changes the political map; resolves with whether it took the change. */
+  const handleEditRealms = useCallback(
+    (edit: RealmEdit, onProgress: RealmsProgressCb) =>
+      buildRealms((forward) => bridge.editRealms(edit, forward), onProgress, false),
+    [bridge, buildRealms],
+  );
+
+  /** Goes through the history of the political map, which is apart from that of the terrain. */
+  const stepRealms = useCallback(
+    async (step: () => Promise<WorldMeta>): Promise<void> => {
+      const session = worldSessionRef.current;
+      const hadRealms = Boolean(metaRef.current?.realms);
+      setErrorMessage(null);
+      try {
+        const newMeta = await step();
+        if (session !== worldSessionRef.current) return;
+        applyMeta(newMeta);
+        setProjectDirty(true);
+        await refreshRealmsLayer(newMeta, !hadRealms);
+        // Another map may have been made for more or fewer people.
+        if (activeLayerRef.current === "population") await handleSelectLayer("population");
+      } catch (err) {
+        if (session === worldSessionRef.current) reportError(err);
+      }
+    },
+    [applyMeta, handleSelectLayer, refreshRealmsLayer, reportError],
+  );
+  const handleUndoRealms = useCallback(
+    () => stepRealms(() => bridge.undoRealms()),
+    [bridge, stepRealms],
+  );
+  const handleRedoRealms = useCallback(
+    () => stepRealms(() => bridge.redoRealms()),
+    [bridge, stepRealms],
+  );
+
   const buildRegion = useCallback(
     async (
       build: (onProgress: RegionProgressCb) => Promise<WorldMeta>,
       onProgress: RegionProgressCb,
     ): Promise<boolean> => {
-      const session = worldSessionRef.current;
-      regionCancelledRef.current = false;
-      setErrorMessage(null);
-      try {
-        await flushPendingParams();
-        if (!(await settleTerrain()) || regionCancelledRef.current) return false;
-        const newMeta = await build((progress) => {
-          // A cancellation sent along with the build can reach the engine first, which has nothing
-          // to stop by then. Progress shows that the build has begun, so ask again.
-          if (regionCancelledRef.current) void handleCancelRegion();
-          if (session === worldSessionRef.current) onProgress(progress);
-        });
-        if (session !== worldSessionRef.current) return false;
-        applyMeta(newMeta);
-        setProjectDirty(true);
-        return true;
-      } catch (err) {
-        if (!isCancelledError(err) && session === worldSessionRef.current) {
-          reportError(err);
-        }
-        return false;
-      }
+      const stops = { cancelled: regionCancelledRef, stop: handleCancelRegion };
+      return (await runBuild(stops, build, onProgress)) !== null;
     },
-    [applyMeta, flushPendingParams, handleCancelRegion, reportError, settleTerrain],
+    [handleCancelRegion, runBuild],
   );
 
   /** Makes a regional map of the open world; resolves with whether the world now holds it. */
@@ -1269,12 +1404,29 @@ export function useWorldSession({
     [scheduleParamsSync],
   );
 
+  const applyRegionRealmsMeta = useCallback(
+    (nextMeta: WorldMeta) => {
+      applyMeta(nextMeta);
+      setProjectDirty(true);
+    },
+    [applyMeta],
+  );
+
   const simStale = Boolean(
     meta?.has_simulation && (meta.simulation_stale || paramsDirty || terrainDirty),
   );
 
   return {
     meta,
+    applyRegionRealmsMeta,
+    politicalMap,
+    realmsOutdated: Boolean(meta?.realms && (meta.realms.outdated || terrainDirty)),
+    handleGenerateRealms,
+    handleUpdateRealms,
+    handleEditRealms,
+    handleUndoRealms,
+    handleRedoRealms,
+    handleCancelRealms,
     params,
     simGrid,
     projectDirty,
