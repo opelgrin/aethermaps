@@ -20,7 +20,7 @@ function BoundarySwatch({ kind }: { kind: number }) {
   return (
     <span
       aria-hidden="true"
-      className="h-1 w-5 rounded-full ring-1 ring-backdrop/60"
+      className="h-1 w-5 shrink-0 rounded-full ring-1 ring-backdrop/60"
       style={{ background: cssRgb(BOUNDARY_COLORS[kind - 1] ?? [0, 0, 0]) }}
     />
   );
@@ -31,7 +31,7 @@ export function BoundaryLegend() {
   return (
     <div
       data-testid="plate-legend"
-      className="flex flex-col gap-1 rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-[11px] text-ink shadow-atlas backdrop-blur-md"
+      className="flex flex-col gap-1 rounded-md border border-line-strong/80 bg-panel/92 px-2.5 py-1.5 text-[11px] whitespace-nowrap text-ink shadow-atlas backdrop-blur-md"
     >
       <span className="font-medium">Plate boundaries</span>
       {BOUNDARY_NAMES.map((name, index) => (

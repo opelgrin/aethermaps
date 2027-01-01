@@ -105,5 +105,6 @@ export function platesOverlays(overlays: OverlayOptions): OverlayOptions {
     rivers: false,
     winds: false,
     oceanCurrents: false,
+    plateBoundaries: false,
   };
 }

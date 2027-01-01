@@ -5,8 +5,8 @@ import type { EngineBridge, PlateEdit, PlateEditRequest, PlatePreview } from "..
 import type { PlateStep } from "../../lib/plates";
 
 /** Grid of the live preview: the largest the engine offers, still about ten a second. */
-const PREVIEW_WIDTH = 512;
-const PREVIEW_HEIGHT = 256;
+export const PREVIEW_WIDTH = 512;
+export const PREVIEW_HEIGHT = 256;
 
 /** What the preview should show. */
 interface Wanted extends PlateEditRequest {

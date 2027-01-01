@@ -514,4 +514,33 @@ test.describe("Edit plates", () => {
     await page.getByTestId("cancel-world-build-btn").click();
     await expect(page.getByTestId("build-terrain-btn")).toBeEnabled();
   });
+
+  test("shows read-only plates layer and plate boundary overlay", async ({ page }) => {
+    await createPlateWorld(page);
+    await page.goto("/?skipWelcome=1&glReadback=1");
+    const canvas = page.getByTestId("map-webgl-canvas");
+    await expect(canvas).toHaveAttribute("data-rendered-layer", "elevation");
+
+    await page.keyboard.press("l");
+    await expect(page.getByTestId("layer-btn-plates")).toBeEnabled();
+    await expect(page.getByTestId("overlay-btn-plateBoundaries")).toBeEnabled();
+    await shot(page, "43_readonly_popover");
+
+    await page.getByTestId("overlay-btn-plateBoundaries").click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("plate-legend")).toBeVisible();
+    await page.waitForTimeout(300);
+    await shot(page, "44_lines_over_elevation");
+
+    await page.keyboard.press("l");
+    await page.getByTestId("layer-btn-plates").click();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+    await shot(page, "45_readonly_layer");
+
+    await page.keyboard.press("g");
+    await expect(canvas).toHaveAttribute("data-view-mode", "3d");
+    await page.waitForTimeout(300);
+    await shot(page, "46_readonly_globe");
+  });
 });

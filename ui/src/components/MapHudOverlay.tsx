@@ -3,6 +3,7 @@ import { ChevronUp, Layers, Maximize2, Minus, Plus } from "lucide-react";
 
 import type { LayerShaderParams } from "../webgl/luts";
 import type { ViewMode } from "../webgl/types";
+import { BoundaryLegend } from "./plates/PlateInfoPanel";
 import { ClassKey, type ClassKeyData } from "./ClassKey";
 
 interface MapHudOverlayProps {
@@ -17,6 +18,8 @@ interface MapHudOverlayProps {
   legendMaxLabel: string;
   /** Colour key contents; `null` unless a layer with a class key is showing. */
   classKey?: ClassKeyData | null;
+  /** Whether the read-only plate boundary key is shown. */
+  showBoundaryKey?: boolean;
   hudInsetLeftPx: number;
   hudInsetRightPx: number;
   hudTransitionDisabled: boolean;
@@ -39,6 +42,7 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   legendMinLabel,
   legendMaxLabel,
   classKey = null,
+  showBoundaryKey = false,
   hudInsetLeftPx,
   hudInsetRightPx,
   hudTransitionDisabled,
@@ -80,9 +84,12 @@ export const MapHudOverlay = memo(function MapHudOverlay({
       <div className="pointer-events-auto relative shrink-0">
         {legend ?? (
           <>
-            {classKey && classKey.presentIds.size > 0 && (
-              <div className="absolute bottom-full left-0 mb-2">
-                <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
+            {(showBoundaryKey || (classKey && classKey.presentIds.size > 0)) && (
+              <div className="absolute bottom-full left-0 mb-2 flex flex-col items-start gap-2">
+                {showBoundaryKey && <BoundaryLegend />}
+                {classKey && classKey.presentIds.size > 0 && (
+                  <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
+                )}
               </div>
             )}
 

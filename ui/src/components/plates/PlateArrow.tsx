@@ -1,6 +1,9 @@
+import { memo } from "react";
+
 import type { PlateInfo } from "../../bridge";
 import { destination } from "../../lib/globe";
-import { arrowLengthDeg, type ArrowScale } from "../../lib/plates";
+import { arrowLengthDeg, arrowScale, type ArrowScale } from "../../lib/plates";
+import { degreesPerPixel } from "../../webgl/camera";
 import { pathOnScreen, toScreen, type MapView, type ScreenPoint } from "../../webgl/mapView";
 import type { PlateDrag } from "./usePlateDrag";
 
@@ -35,12 +38,12 @@ interface PlateArrowProps {
   /** How long arrows are for their speed at the current zoom. */
   scale: ArrowScale;
   /** Class that lets the tip take presses, if it may. */
-  grab: string;
-  drag: PlateDrag;
+  grab?: string;
+  drag?: PlateDrag;
 }
 
 /** Where a plate is going and how fast; the tip can be dragged while the plate is selected. */
-export function PlateArrow({ view, info, isSelected, scale, grab, drag }: PlateArrowProps) {
+export function PlateArrow({ view, info, isSelected, scale, grab = "", drag }: PlateArrowProps) {
   if (!isSelected && info.speed_cm_yr < MIN_ARROW_CM_YR) return null;
   const path = arrowPath(view, info, arrowLengthDeg(info.speed_cm_yr, scale));
   const tip = path?.[path.length - 1];
@@ -61,7 +64,7 @@ export function PlateArrow({ view, info, isSelected, scale, grab, drag }: PlateA
         strokeWidth={1.5}
         strokeLinejoin="round"
       />
-      {isSelected && (
+      {isSelected && drag && (
         <circle
           data-testid="plate-motion-handle"
           cx={tip.x}
@@ -78,3 +81,25 @@ export function PlateArrow({ view, info, isSelected, scale, grab, drag }: PlateA
     </>
   );
 }
+
+/** Non-interactive plate motion arrows shown on the read-only Plates layer and Plate Lines overlay. */
+export const PlateMotionArrows = memo(function PlateMotionArrows(
+  props: { plates: readonly PlateInfo[] } & MapView,
+) {
+  const { plates, viewMode, widthPx, heightPx } = props;
+  if (widthPx <= 0 || heightPx <= 0) return null;
+  const scale = arrowScale(degreesPerPixel(viewMode, widthPx, heightPx, props.cam2d, props.cam3d));
+  return (
+    <svg
+      data-testid="plate-motion-arrows"
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-0 h-full w-full overflow-hidden"
+    >
+      <g opacity={0.85}>
+        {plates.map((info) => (
+          <PlateArrow key={info.id} view={props} info={info} isSelected={false} scale={scale} />
+        ))}
+      </g>
+    </svg>
+  );
+});

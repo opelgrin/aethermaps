@@ -27,6 +27,8 @@ interface TelemetryFooterProps {
   showBrushBar: boolean;
   /** Whether the map shows plates being edited instead of `renderedLayer`. */
   editingPlates: boolean;
+  /** Whether the map shows the read-only Plates base layer. */
+  viewingPlates?: boolean;
   /** Whether the user is picking the place of a regional map, or looking at one. */
   region: "pick" | "view" | null;
   meta: WorldMeta | null;
@@ -72,6 +74,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   renderedLayer,
   showBrushBar,
   editingPlates,
+  viewingPlates = false,
   region,
   meta,
   runtimeMode,
@@ -98,7 +101,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
               </span>
             )}
             <span className="text-ink-muted">
-              {editingPlates
+              {editingPlates || viewingPlates
                 ? ` · ${plateName(hoverSample.value - 1).toLowerCase()}`
                 : ` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value, unitSystem)}`}
             </span>
