@@ -69,8 +69,8 @@ pub use grid::{
 };
 pub use hydrology::{
     FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, FLOW_DIR_SINK, HydrologyConfig, HydrologyMaps,
-    HydrologyStats, LakeKind, RiverNetwork, RiverPolyline, equatorial_cell_m, faintest_river_m3ps,
-    world_river_min_discharge_m3ps,
+    HydrologyStats, LakeKind, RIVER_WIDTH_COEF_M, RiverNetwork, RiverPolyline, equatorial_cell_m,
+    faintest_river_m3ps, river_half_width_m, river_width_m, world_river_min_discharge_m3ps,
 };
 pub use import::{HeightmapImportConfig, import_heightmap_png};
 pub use lakes::SimLakes;

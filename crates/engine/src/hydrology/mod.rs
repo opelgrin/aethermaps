@@ -28,8 +28,9 @@ mod water_balance;
 
 pub(crate) use outlets::OutletCut;
 pub use rivers::{
-    FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RiverNetwork, RiverPolyline, equatorial_cell_m,
-    faintest_river_m3ps, world_river_min_discharge_m3ps,
+    FAINTEST_RIVER_M3PS, FAINTEST_RIVER_POWER, RIVER_WIDTH_COEF_M, RiverNetwork, RiverPolyline,
+    equatorial_cell_m, faintest_river_m3ps, river_half_width_m, river_width_m,
+    world_river_min_discharge_m3ps,
 };
 pub(crate) use water_balance::{OpenWaterClimate, WaterBalanceGrids, WaterBalanceSpinup};
 

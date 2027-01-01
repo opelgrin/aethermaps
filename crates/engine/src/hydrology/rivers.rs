@@ -16,6 +16,21 @@ use super::HydrologyMaps;
 pub const FAINTEST_RIVER_M3PS: f64 = 6.0;
 /// Exponent of that growth.
 pub const FAINTEST_RIVER_POWER: f64 = 1.5;
+/// Drawn width (`m`) of a river at `1 m³/s`; physical width grows as `RIVER_WIDTH_COEF_M * √Q`
+/// (half-width `4 √Q m`, so `800 m` wide at `10,000 m³/s`).
+pub const RIVER_WIDTH_COEF_M: f64 = 8.0;
+
+/// Physical river width (`m`) for discharge `discharge_m3ps`.
+#[must_use]
+pub fn river_width_m(discharge_m3ps: f32) -> f32 {
+    to_f32(RIVER_WIDTH_COEF_M * f64::from(discharge_m3ps.max(0.0)).sqrt())
+}
+
+/// Physical river half-width (`m`) for discharge `discharge_m3ps`.
+#[must_use]
+pub fn river_half_width_m(discharge_m3ps: f32) -> f32 {
+    0.5 * river_width_m(discharge_m3ps)
+}
 
 /// Discharge (`m³/s`) of the smallest rivers shown on cells or pixels of `cell_m`.
 #[must_use]
