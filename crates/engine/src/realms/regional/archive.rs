@@ -4,9 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
-use crate::grid::extend_f32_slice_le_bytes;
-use crate::math::cell_u32;
 
+use super::super::archive::{LINE_HEAD_BYTES, decode_lines, encode_lines};
 use super::super::{RouteLevel, RouteWay, WaterSpan};
 use super::{
     RegionalEdits, RegionalEndpoint, RegionalRealmSettings, RegionalRoute, RegionalSettlement,
@@ -17,8 +16,8 @@ use super::{
 pub const REGIONAL_REALMS_SCHEMA_VERSION: u32 = 1;
 /// Safety cap on decompressed `regions/<id>/realms_lines.bin.zst` payload (`64 MiB`).
 pub const MAX_REGIONAL_LINE_BYTES: usize = 64 * 1024 * 1024;
-const LINE_HEAD_BYTES: usize = 4;
-const LINE_POINT_BYTES: usize = 8;
+/// Names the polyline stream of a region in errors.
+const LINES_FILE: &str = "regional realms_lines.bin.zst";
 
 /// Metadata for a [`RegionalRoute`] stored in `realms.json` without its polyline points.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,19 +87,19 @@ impl SavedRegionRealms {
     /// Splits this state into its JSON index and binary polyline stream for `.aether` storage.
     #[must_use]
     pub fn to_archive(&self) -> (RegionalRealmsIndex, Vec<u8>) {
-        let mut lines = Vec::new();
-        let mut route_records = Vec::with_capacity(self.routes.len());
-        for route in &self.routes {
-            write_line(&mut lines, &route.line);
-            route_records.push(RegionalRouteRecord {
+        let lines = encode_lines(self.routes.iter().map(|r| &r.line));
+        let routes = self
+            .routes
+            .iter()
+            .map(|route| RegionalRouteRecord {
                 endpoints: route.endpoints,
                 way: route.way,
                 level: route.level,
                 days: route.days,
                 traffic: route.traffic,
                 water_spans: route.water_spans.clone(),
-            });
-        }
+            })
+            .collect();
         let index = RegionalRealmsIndex {
             schema_version: REGIONAL_REALMS_SCHEMA_VERSION,
             world_realms_hash: self.world_realms_hash.clone(),
@@ -108,7 +107,7 @@ impl SavedRegionRealms {
             edits: self.edits.clone(),
             next_id: self.next_id,
             settlements: self.settlements.clone(),
-            routes: route_records,
+            routes,
             line_bytes: lines.len(),
         };
         (index, lines)
@@ -127,11 +126,12 @@ impl SavedRegionRealms {
                 actual: lines.len(),
             });
         }
-        let mut cursor = 0_usize;
-        let mut routes = Vec::with_capacity(index.routes.len());
-        for rec in index.routes {
-            let line = read_line(lines, &mut cursor)?;
-            routes.push(RegionalRoute {
+        let decoded = decode_lines(lines, index.routes.len(), LINES_FILE)?;
+        let routes = index
+            .routes
+            .into_iter()
+            .zip(decoded)
+            .map(|(rec, line)| RegionalRoute {
                 endpoints: rec.endpoints,
                 way: rec.way,
                 level: rec.level,
@@ -139,16 +139,8 @@ impl SavedRegionRealms {
                 traffic: rec.traffic,
                 water_spans: rec.water_spans,
                 line,
-            });
-        }
-        if cursor != lines.len() {
-            return Err(EngineError::InvalidProject {
-                detail: format!(
-                    "regional realms_lines.bin.zst has {} trailing bytes",
-                    lines.len() - cursor
-                ),
-            });
-        }
+            })
+            .collect();
         let outdated =
             current_world_realms_hash.is_some_and(|current| current != index.world_realms_hash);
         let max_seen = index
@@ -174,59 +166,4 @@ impl SavedRegionRealms {
             revision: 1,
         })
     }
-}
-
-fn write_line(out: &mut Vec<u8>, line: &[[f32; 2]]) {
-    out.extend_from_slice(&cell_u32(line.len()).to_le_bytes());
-    let flat: Vec<f32> = line.iter().flat_map(|&[a, b]| [a, b]).collect();
-    extend_f32_slice_le_bytes(out, &flat);
-}
-
-fn read_line(bytes: &[u8], cursor: &mut usize) -> Result<Vec<[f32; 2]>, EngineError> {
-    if bytes.len().saturating_sub(*cursor) < LINE_HEAD_BYTES {
-        return Err(EngineError::InvalidProject {
-            detail: "truncated regional route header".to_owned(),
-        });
-    }
-    let count = u32::from_le_bytes([
-        bytes[*cursor],
-        bytes[*cursor + 1],
-        bytes[*cursor + 2],
-        bytes[*cursor + 3],
-    ]) as usize;
-    *cursor += LINE_HEAD_BYTES;
-    let payload =
-        count
-            .checked_mul(LINE_POINT_BYTES)
-            .ok_or_else(|| EngineError::InvalidProject {
-                detail: "regional route point count overflow".to_owned(),
-            })?;
-    if bytes.len().saturating_sub(*cursor) < payload {
-        return Err(EngineError::InvalidProject {
-            detail: "truncated regional route vertex data".to_owned(),
-        });
-    }
-    let mut line = Vec::with_capacity(count);
-    for _ in 0..count {
-        let a = f32::from_le_bytes([
-            bytes[*cursor],
-            bytes[*cursor + 1],
-            bytes[*cursor + 2],
-            bytes[*cursor + 3],
-        ]);
-        let b = f32::from_le_bytes([
-            bytes[*cursor + 4],
-            bytes[*cursor + 5],
-            bytes[*cursor + 6],
-            bytes[*cursor + 7],
-        ]);
-        *cursor += LINE_POINT_BYTES;
-        if !a.is_finite() || !b.is_finite() {
-            return Err(EngineError::NonFiniteValue {
-                context: "RegionalRoute::line",
-            });
-        }
-        line.push([a, b]);
-    }
-    Ok(line)
 }

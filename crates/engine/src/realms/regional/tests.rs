@@ -10,6 +10,7 @@ use crate::hydrology::{
 };
 use crate::noise::SphericalNoise;
 use crate::params::PlanetParams;
+use crate::realms::travel::Travel;
 use crate::realms::{
     Border, City, Province, Realm, RealmEdits, RealmSettings, RealmWorld, Route, RouteLevel,
     RouteWay, SavedRealms, SiteKind, WaterSpan, WaterSpanKind, generate_realms,
@@ -183,7 +184,7 @@ fn population_conservation_and_buildability_hold() {
     let fw = region.elevation_m.width();
     for s in &map.settlements {
         let (e, n) = proj.lat_lon_to_map(s.lat_deg, s.lon_deg);
-        let (fx, fy) = project::fine_cell_clamped(&region, e, n);
+        let (fx, fy) = fine::cell_clamped(&region, e, n);
         let cov = Cover::from_id(region.cover.as_slice()[fy * fw + fx]).unwrap_or(Cover::Land);
         assert!(
             !matches!(
@@ -404,7 +405,7 @@ fn build_border_river_fixture() -> (Region, SavedRealms) {
     for y in 0..fh {
         for x in 0..fw {
             let idx = y * fw + x;
-            let (e, n) = project::fine_center_m(&region, x, y);
+            let (e, n) = fine::center_m(&region, x, y);
             let (lat, lon) = lat_lon_deg_at(region.unbent_unit(proj.to_globe(e, n)));
             prov_fine[idx] = finder.at(lat, lon).unwrap_or(0);
             region.elevation_m.as_mut_slice()[idx] = 80.0;
@@ -426,7 +427,7 @@ fn build_border_river_fixture() -> (Region, SavedRealms) {
                     region.discharge_m3ps.as_mut_slice()[y * fw + nx] = 1_200.0;
                 }
                 if p == 1 {
-                    let (re, rn) = project::fine_center_m(&region, x, y);
+                    let (re, rn) = fine::center_m(&region, x, y);
                     river_pts.push([to_f32(re), to_f32(rn), 1_200.0]);
                 }
                 if y == fh / 2 && p == 1 && border_mid.is_none() {
@@ -439,9 +440,9 @@ fn build_border_river_fixture() -> (Region, SavedRealms) {
         region.rivers = vec![crate::regional::RiverLine { points: river_pts }];
     }
     let (wx, wy) = border_mid.expect("border river crossing at mid-row");
-    let (we, wn) = project::fine_center_m(&region, wx, wy);
+    let (we, wn) = fine::center_m(&region, wx, wy);
     let west_ll = lat_lon_deg_at(region.unbent_unit(proj.to_globe(we, wn)));
-    let (ee, en) = project::fine_center_m(&region, (fw - 4).min(wx + fw / 3), wy);
+    let (ee, en) = fine::center_m(&region, (fw - 4).min(wx + fw / 3), wy);
     let east_ll = lat_lon_deg_at(region.unbent_unit(proj.to_globe(ee, en)));
     (region, synth_two_province_world(borders, west_ll, east_ll))
 }
@@ -687,7 +688,7 @@ fn fine_grid_city_footprint_spans_hundreds_of_cells_and_stops_at_water() {
         }
     }
     let empty_finder = super::super::ProvinceFinder::new(&[]);
-    let (fp, cells) = project::grow_urban_footprint(
+    let (fp, cells) = footprint::grow_urban_footprint(
         &region,
         (fw / 2, fh / 2),
         250_000.0,
@@ -737,9 +738,9 @@ fn urban_footprint_spreads_along_entering_road() {
         water_spans: Vec::new(),
         line_m: vec![[-half_w, 0.0], [half_w, 0.0]],
     };
-    let roads = project::RoadMask::from_routes(&region, &[east_west_highway], &[]);
+    let roads = footprint::RoadMask::from_routes(&region, &[east_west_highway], &[]);
     let empty_finder = super::super::ProvinceFinder::new(&[]);
-    let (fp, cells) = project::grow_urban_footprint(
+    let (fp, cells) = footprint::grow_urban_footprint(
         &region,
         (fw / 2, fh / 2),
         120_000.0,
@@ -1008,13 +1009,13 @@ fn sea_routes_round_a_cape_instead_of_crossing_it() {
             let mix = |k: usize| {
                 f64::from(pair[0][k]) + t * (f64::from(pair[1][k]) - f64::from(pair[0][k]))
             };
-            let (x, y) = project::fine_cell_clamped(&region, mix(0), mix(1));
+            let (x, y) = fine::cell_clamped(&region, mix(0), mix(1));
             assert!(!is_cape(x, y), "route crosses the cape at cell ({x}, {y})");
         }
     }
     // It still spans the map, and ends in the outermost cells.
     let (first, last) = (line[0], line[line.len() - 1]);
-    let at = |p: [f32; 2]| project::fine_cell_clamped(&region, p[0].into(), p[1].into()).0;
+    let at = |p: [f32; 2]| fine::cell_clamped(&region, p[0].into(), p[1].into()).0;
     assert_eq!((at(first), at(last)), (0, fw - 1), "{first:?} to {last:?}");
 }
 
@@ -1066,7 +1067,7 @@ fn river_routes_follow_the_detailed_river_through_gorges() {
             (0..8).map(|step| {
                 let t = step as f32 / 8.0;
                 let [e, n] = [0, 1].map(|k| pair[0][k] + t * (pair[1][k] - pair[0][k]));
-                project::fine_cell_clamped(&region, e.into(), n.into())
+                fine::cell_clamped(&region, e.into(), n.into())
             })
         })
         .collect();
@@ -1364,13 +1365,14 @@ fn smoothed_road_stays_off_river_bend_between_bank_points() {
     let grid = &surface.ground.grid;
     let start_m = grid.cell_center_m(cells[0]).expect("start");
     let end_m = grid.cell_center_m(*cells.last().unwrap()).expect("end");
-    let line = super::super::routes::smooth_line_planar_m(
+    let line = trace::smooth_line_planar_fine(
+        &region,
         &surface.ground,
+        &trace::RiverLines::build(&region),
         &cells,
+        &[],
         RouteWay::Road,
-        false,
-        start_m,
-        end_m,
+        [start_m, end_m],
     );
     for &[e, n] in &line {
         let c = grid
@@ -1425,7 +1427,7 @@ fn projected_world_road_stays_on_land_and_inside_corridor() {
     assert_eq!(projected.routes.len(), 1);
     let line = &projected.routes[0].line_m;
     assert!(line.iter().all(|&[e, n]| {
-        let (fx, fy) = project::fine_cell_clamped(&region, f64::from(e), f64::from(n));
+        let (fx, fy) = fine::cell_clamped(&region, f64::from(e), f64::from(n));
         let cov = Cover::from_id(region.cover.as_slice()[fy * fw + fx]).unwrap_or(Cover::Land);
         cov == Cover::Land
             && f64::from(e).abs() <= half_w + 1.0
@@ -1600,7 +1602,7 @@ fn virtual_external_city_gates_deduplicate_without_double_counting() {
         projected.gates.len() >= 2,
         "expected two projected edge gates toward external city 2"
     );
-    let graph = placement::build_hub_graph(&surface, &projected, &world, &[], &[], &[], 1);
+    let graph = placement::RegionalGraph::of_world(&surface, &projected, &world);
     assert_eq!(
         graph.external_pops.len(),
         1,
@@ -1771,12 +1773,12 @@ fn wide_river_places_ports_and_footprints_stay_on_dry_banks() {
     );
     let coarse = surface.coarse_cell(sx, sy);
     assert!(
-        placement::is_regional_port(&surface, coarse),
+        surface.is_port(coarse),
         "bank-side river city must stay a bank-aware river port"
     );
 
     // 2. Urban footprint leaves the entire wetted river free while bridging onto both dry banks.
-    let (fp, cells) = project::grow_urban_footprint(
+    let (fp, cells) = footprint::grow_urban_footprint(
         &region,
         (sx, sy),
         120_000.0,
@@ -1897,7 +1899,7 @@ fn build_mainland_island_fixture() -> (Region, SavedRealms) {
 
     let proj = region.projection();
     let ll_at = |fx: usize, fy: usize| {
-        let (e, n) = project::fine_center_m(&region, fx, fy);
+        let (e, n) = fine::center_m(&region, fx, fy);
         proj.map_to_lat_lon(e, n)
     };
     let west_ll = ll_at(fw * 18 / 100, fh / 2);
@@ -2047,7 +2049,7 @@ fn river_route_follows_fine_meander_polyline_without_chording() {
             0.0
         };
         let north_m = loop_amp;
-        let (fx, fy) = project::fine_cell_clamped(&region, east_m, north_m);
+        let (fx, fy) = fine::cell_clamped(&region, east_m, north_m);
         if fx < fw && fy < fh {
             region.discharge_m3ps.as_mut_slice()[fy * fw + fx] = 800.0;
         }
@@ -2067,19 +2069,15 @@ fn river_route_follows_fine_meander_polyline_without_chording() {
     let c3 = grid.cell_at_map(0.30 * half_w, 0.0).expect("c3");
     let cells = [c0, c1, c2, c3];
     let kinds = vec![WaterSpanKind::River; cells.len() - 1];
-    let index = trace::RiverCenterlineIndex::build(&region, 150.0);
-    let banks = banks::RiverBankIndex::build(&region);
+    let rivers = trace::RiverLines::build(&region);
     let line = trace::smooth_line_planar_fine(
         &region,
         &surface.ground,
-        &index,
-        &banks,
+        &rivers,
         &cells,
         &kinds,
         RouteWay::Boat,
-        true,
-        start_m,
-        end_m,
+        [start_m, end_m],
     );
     let max_north = line.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
     assert!(

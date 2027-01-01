@@ -256,7 +256,7 @@ impl Region {
 
     /// Projection of this region's flat equal-area grid.
     #[must_use]
-    pub(crate) const fn projection(&self) -> super::Projection {
+    pub const fn projection(&self) -> super::Projection {
         self.monthly.world.projection
     }
 

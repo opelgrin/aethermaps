@@ -19,8 +19,9 @@ use crate::water_balance::{
 use super::super::grid::TravelGrid;
 use super::super::ground::{Ground, NO_RECEIVER, PlanarGroundInput};
 use super::super::habitability::{self, LandClimate};
-use super::super::travel::TravelConfig;
+use super::super::travel::{Travel, TravelConfig};
 use super::banks::WettedChannelMask;
+use super::fine::FineGrid;
 
 /// Maximum cell count of the downsampled regional political travel grid (`500k` cells).
 const MAX_TRAVEL_CELLS: usize = 500_000;
@@ -47,8 +48,6 @@ pub(super) struct RegionalSurface {
     pub(super) cover: Vec<Cover>,
     pub(super) herding: Vec<bool>,
     pub(super) oasis: Vec<bool>,
-    pub(super) lake_water: Vec<bool>,
-    pub(super) sea_water: Vec<bool>,
     /// Fine-grid wide-river wetted channel mask (`4 √Q m`).
     pub(super) banks: WettedChannelMask,
     /// Coarse cells that contain or border a wetted navigable river channel (bank-aware ports).
@@ -164,13 +163,25 @@ impl RegionalSurface {
             cover: down.cover,
             herding,
             oasis,
-            lake_water: down.lake_water,
-            sea_water: down.sea_water,
             banks,
             coarse_borders_nav,
             coarse_bank_discharge,
             coarse_submerged: down.submerged,
         })
+    }
+
+    /// Travel over this surface, with river valleys followed along their dry banks.
+    pub(super) fn travel(&self) -> Travel<'_> {
+        let mut travel = Travel::new(&self.ground, TravelConfig::regional(self.relief_reach_m));
+        travel.set_bank_discharge(self.coarse_bank_discharge.clone());
+        travel
+    }
+
+    /// Whether boats can land at a travel cell: on the sea, a lake, or a navigable river.
+    pub(super) fn is_port(&self, cell: usize) -> bool {
+        self.ground.discharge_m3ps[cell] >= TravelConfig::default().navigable_m3ps
+            || self.coarse_borders_nav[cell]
+            || self.ground.touches_water(cell)
     }
 
     /// Maps a fine regional cell `(fx, fy)` to its downsampled travel cell index.
@@ -201,8 +212,6 @@ struct Downsampled {
     discharge_m3ps: Vec<f32>,
     mean_slope: Vec<f32>,
     water: Vec<bool>,
-    lake_water: Vec<bool>,
-    sea_water: Vec<bool>,
     buildable: Vec<bool>,
     submerged: Vec<bool>,
     cover: Vec<Cover>,
@@ -223,15 +232,15 @@ fn downsample_cell(
     cell: usize,
     tw: usize,
     stride: usize,
-    cell_m: f32,
 ) -> DownsampledCell {
-    let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
+    let fine = FineGrid::new(region);
     let elev = region.elevation_m.as_slice();
-    let cover_raw = region.cover.as_slice();
-    let discharge = region.discharge_m3ps.as_slice();
     let (cx, cy) = (cell % tw, cell / tw);
     let (x0, y0) = (cx * stride, cy * stride);
-    let (x1, y1) = ((x0 + stride).min(fw), (y0 + stride).min(fh));
+    let (x1, y1) = (
+        (x0 + stride).min(fine.width),
+        (y0 + stride).min(fine.height),
+    );
     let (mut sum_elev, mut sum_slope) = (0.0_f64, 0.0_f64);
     let mut max_q = 0.0_f32;
     let (mut count, mut land_count, mut water_count, mut dry_land_count, mut dry_buildable) =
@@ -239,14 +248,11 @@ fn downsample_cell(
     let (mut sea_count, mut lake_count, mut marsh_count, mut pan_count, mut buildable_count) =
         (0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
     for fy in y0..y1 {
-        let row = fy * fw;
         for fx in x0..x1 {
-            let i = row + fx;
-            let cov = Cover::from_id(cover_raw[i]).unwrap_or(Cover::Land);
-            sum_elev += f64::from(elev[i]);
-            max_q = max_q.max(discharge[i]);
+            sum_elev += f64::from(elev[fy * fine.width + fx]);
+            max_q = max_q.max(fine.discharge_m3ps(fx, fy));
             count += 1;
-            match cov {
+            match fine.cover(fx, fy) {
                 Cover::Sea => {
                     water_count += 1;
                     sea_count += 1;
@@ -259,12 +265,12 @@ fn downsample_cell(
                 Cover::Pan => pan_count += 1,
                 Cover::Land => {
                     land_count += 1;
-                    let s = local_slope(elev, fw, fh, fx, fy, cell_m);
+                    let s = fine.slope(fx, fy);
                     sum_slope += f64::from(s);
                     if s < CLIFF_SLOPE {
                         buildable_count += 1;
                     }
-                    if !banks.is_wetted_idx(i) {
+                    if !banks.is_wetted(fx, fy) {
                         dry_land_count += 1;
                         if s < CLIFF_SLOPE {
                             dry_buildable += 1;
@@ -315,10 +321,9 @@ fn downsample_rasters(
     th: usize,
     stride: usize,
 ) -> Downsampled {
-    let cell_m = to_f32(region.cell_m);
     let cells: Vec<DownsampledCell> = (0..tw * th)
         .into_par_iter()
-        .map(|cell| downsample_cell(region, banks, cell, tw, stride, cell_m))
+        .map(|cell| downsample_cell(region, banks, cell, tw, stride))
         .collect();
     let n = cells.len();
     let mut out = Downsampled {
@@ -326,44 +331,20 @@ fn downsample_rasters(
         discharge_m3ps: Vec::with_capacity(n),
         mean_slope: Vec::with_capacity(n),
         water: Vec::with_capacity(n),
-        lake_water: Vec::with_capacity(n),
-        sea_water: Vec::with_capacity(n),
         buildable: Vec::with_capacity(n),
         submerged: Vec::with_capacity(n),
         cover: Vec::with_capacity(n),
     };
     for c in cells {
-        let is_sea = c.cover == Cover::Sea;
-        let is_lake = c.cover == Cover::Lake;
         out.elevation_m.push(c.elev_m);
         out.discharge_m3ps.push(c.discharge_m3ps);
         out.mean_slope.push(c.mean_slope);
-        out.water.push(is_sea || is_lake);
-        out.lake_water.push(is_lake);
-        out.sea_water.push(is_sea);
+        out.water.push(c.cover.is_water());
         out.buildable.push(c.buildable);
         out.submerged.push(c.submerged);
         out.cover.push(c.cover);
     }
     out
-}
-
-/// Local terrain slope (`m/m`) at fine regional cell `(fx, fy)`.
-pub(super) fn local_slope(
-    elev: &[f32],
-    w: usize,
-    h: usize,
-    fx: usize,
-    fy: usize,
-    cell_m: f32,
-) -> f32 {
-    let xm = fx.saturating_sub(1);
-    let xp = (fx + 1).min(w - 1);
-    let ym = fy.saturating_sub(1);
-    let yp = (fy + 1).min(h - 1);
-    let dx = (elev[fy * w + xp] - elev[fy * w + xm]) / ((xp - xm).max(1) as f32 * cell_m);
-    let dy = (elev[yp * w + fx] - elev[ym * w + fx]) / ((yp - ym).max(1) as f32 * cell_m);
-    dx.hypot(dy)
 }
 
 /// Builds continuous downstream receivers from `region.rivers` polylines on the downsampled
@@ -502,57 +483,44 @@ fn regional_land_climate(
         std::array::from_fn(|m| solar_declination_rad(m, params.axial_tilt_deg, 0.0));
     let soil_params = SoilBucketParams::default();
 
-    let summarized: Vec<[f32; 5]> = (0..tw * th)
-        .into_par_iter()
-        .map(|cell| {
-            if down.water[cell] {
-                return [0.0, 0.0, 0.0, 1.0, 0.0];
-            }
-            let (cx, cy) = (cell % tw, cell / tw);
-            let fx = (cx * stride + stride / 2).min(fw - 1);
-            let fy = (cy * stride + stride / 2).min(fh - 1);
-            let (temps, precips) = region.months_at(fx, fy);
-            let (lat_deg, _) = grid.lat_lon_deg(cell);
-            let lat_rad = lat_deg.to_radians();
-            let pet: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
-                let re = extraterrestrial_radiation_mj_m2_day(lat_rad, dec_by_month[m]);
-                oudin_pet_month_mm(f64::from(temps[m]), re)
-            });
-            let mut storage_mm = 0.5 * soil_params.soil_capacity_mm;
-            for _ in 0..BUCKET_SPINUP_YEARS {
-                for m in 0..MONTHS_PER_YEAR {
-                    let _ = step_soil_bucket_with_evap(
-                        &mut storage_mm,
-                        f64::from(precips[m]).max(0.0),
-                        pet[m],
-                        soil_params,
-                    );
-                }
-            }
-            let mut months = [LandMonth::default(); MONTHS_PER_YEAR];
+    let cells = Grid::from_par_fn(tw, th, |cx, cy| {
+        let cell = cy * tw + cx;
+        if down.water[cell] {
+            return habitability::SEA_SUMMARY;
+        }
+        let fx = (cx * stride + stride / 2).min(fw - 1);
+        let fy = (cy * stride + stride / 2).min(fh - 1);
+        let (temps, precips) = region.months_at(fx, fy);
+        let (lat_deg, _) = grid.lat_lon_deg(cell);
+        let lat_rad = lat_deg.to_radians();
+        let pet: [f64; MONTHS_PER_YEAR] = std::array::from_fn(|m| {
+            let re = extraterrestrial_radiation_mj_m2_day(lat_rad, dec_by_month[m]);
+            oudin_pet_month_mm(f64::from(temps[m]), re)
+        });
+        let mut storage_mm = 0.5 * soil_params.soil_capacity_mm;
+        for _ in 0..BUCKET_SPINUP_YEARS {
             for m in 0..MONTHS_PER_YEAR {
-                let precip_mm = f64::from(precips[m]).max(0.0);
-                let (_, evap_mm) =
-                    step_soil_bucket_with_evap(&mut storage_mm, precip_mm, pet[m], soil_params);
-                months[m] = LandMonth {
-                    temp_c: temps[m],
-                    precip_mm,
-                    pet_mm: pet[m],
-                    evap_mm,
-                };
+                let _ = step_soil_bucket_with_evap(
+                    &mut storage_mm,
+                    f64::from(precips[m]).max(0.0),
+                    pet[m],
+                    soil_params,
+                );
             }
-            habitability::summarize(&months)
-        })
-        .collect();
-
-    let extract = |idx: usize| -> Result<Grid<f32>, EngineError> {
-        Grid::from_par_fn(tw, th, |x, y| summarized[y * tw + x][idx])
-    };
-    Ok(LandClimate {
-        rainfed_per_km2: extract(0)?,
-        floodplain_per_km2: extract(1)?,
-        thirst_mm: extract(2)?,
-        drag: extract(3)?,
-        fishing_warmth: extract(4)?,
-    })
+        }
+        let mut months = [LandMonth::default(); MONTHS_PER_YEAR];
+        for m in 0..MONTHS_PER_YEAR {
+            let precip_mm = f64::from(precips[m]).max(0.0);
+            let (_, evap_mm) =
+                step_soil_bucket_with_evap(&mut storage_mm, precip_mm, pet[m], soil_params);
+            months[m] = LandMonth {
+                temp_c: temps[m],
+                precip_mm,
+                pet_mm: pet[m],
+                evap_mm,
+            };
+        }
+        habitability::summarize(&months)
+    })?;
+    Ok(LandClimate::from_cells(&cells))
 }

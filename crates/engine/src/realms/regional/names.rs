@@ -33,7 +33,7 @@ pub(super) fn place_names(
         .filter_map(|p| Some((p.id, p.realm?)))
         .collect();
     let on_land = |cell: usize| (!ground.water[cell]).then_some(province_of[cell]);
-    let names = |ids: Vec<u32>, land_of: &dyn Fn(u32) -> Option<u32>| {
+    let names = |ids: Vec<u32>, land_of: &(dyn Fn(u32) -> Option<u32> + Sync)| {
         let index: BTreeMap<u32, u32> = ids.iter().copied().zip(0..).collect();
         let land: Vec<u32> = (0..ground.grid.len())
             .map(|cell| {
@@ -44,11 +44,13 @@ pub(super) fn place_names(
             .collect();
         anchors_on_map(&ground.grid, &land, &ids)
     };
-    (
-        names(world.provinces.iter().map(|p| p.id).collect(), &Some),
-        names(world.realms.iter().map(|r| r.id).collect(), &|province| {
-            realm_of.get(&province).copied()
-        }),
+    rayon::join(
+        || names(world.provinces.iter().map(|p| p.id).collect(), &Some),
+        || {
+            names(world.realms.iter().map(|r| r.id).collect(), &|province| {
+                realm_of.get(&province).copied()
+            })
+        },
     )
 }
 

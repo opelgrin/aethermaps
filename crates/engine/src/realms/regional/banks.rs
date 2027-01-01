@@ -2,7 +2,12 @@
 
 use std::collections::HashMap;
 
+use rayon::prelude::*;
+
 use crate::regional::{Cover, Region, river_half_width_m};
+
+use super::fine::{FineGrid, cell_clamped, center_m, neighbors4};
+use super::planar::{bin_key, bin_reach, push_unique};
 
 /// Minimum drawn half-width (`m`) for a river to carve a wetted channel mask (`≥ 100 m` wide).
 pub(super) const MIN_WETTED_HALF_WIDTH_M: f32 = 50.0;
@@ -48,10 +53,8 @@ impl WettedChannelMask {
             let r_sq = r * r;
             let (min_e, max_e) = (a.0.min(b.0) - r, a.0.max(b.0) + r);
             let (min_n, max_n) = (a.1.min(b.1) - r, a.1.max(b.1) + r);
-            let x0 = map_to_col(min_e, west_m, cell_m, fw);
-            let x1 = map_to_col(max_e, west_m, cell_m, fw);
-            let y0 = map_to_row(max_n, north_m, cell_m, fh);
-            let y1 = map_to_row(min_n, north_m, cell_m, fh);
+            let (x0, y0) = cell_clamped(region, min_e, max_n);
+            let (x1, y1) = cell_clamped(region, max_e, min_n);
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             let len_sq = dx * dx + dy * dy;
             let nav = q >= navigable_m3ps;
@@ -91,20 +94,11 @@ impl WettedChannelMask {
 
         // Also cover synthetic rasters that set wide-river discharge directly without `RiverLine`.
         if region.rivers.is_empty() {
-            let discharge = region.discharge_m3ps.as_slice();
-            let cover = region.cover.as_slice();
-            for fy in 0..fh {
-                let row = fy * fw;
-                let pn = north_m - (fy as f64 + 0.5) * cell_m;
-                for fx in 0..fw {
-                    let idx = row + fx;
-                    let q = discharge[idx];
-                    if Cover::from_id(cover[idx]).unwrap_or(Cover::Land) == Cover::Land
-                        && river_half_width_m(q) >= MIN_WETTED_HALF_WIDTH_M
-                    {
-                        let pe = west_m + (fx as f64 + 0.5) * cell_m;
-                        stamp_segment((pe, pn), (pe, pn), q);
-                    }
+            let fine = FineGrid::new(region);
+            for (fx, fy) in (0..fh).flat_map(|fy| (0..fw).map(move |fx| (fx, fy))) {
+                if fine.cover(fx, fy) == Cover::Land {
+                    let p = center_m(region, fx, fy);
+                    stamp_segment(p, p, fine.discharge_m3ps(fx, fy));
                 }
             }
         }
@@ -121,11 +115,6 @@ impl WettedChannelMask {
     #[inline]
     pub(super) fn is_wetted(&self, fx: usize, fy: usize) -> bool {
         self.wetted[fy * self.fw + fx]
-    }
-
-    #[inline]
-    pub(super) fn is_wetted_idx(&self, idx: usize) -> bool {
-        self.wetted[idx]
     }
 
     /// True if dry fine cell `(fx, fy)` directly borders (4-way cardinal) a wetted navigable river.
@@ -147,13 +136,8 @@ impl WettedChannelMask {
     /// Highest river discharge (`m³/s`) covering a 4-way cardinal neighbour of `(fx, fy)`.
     pub(super) fn adjacent_river_q(&self, fx: usize, fy: usize) -> f32 {
         let mut best = self.river_q[fy * self.fw + fx];
-        for (dx, dy) in [(1_isize, 0_isize), (-1, 0), (0, 1), (0, -1)] {
-            let (nx, ny) = (fx.cast_signed() + dx, fy.cast_signed() + dy);
-            if nx < 0 || ny < 0 || nx >= self.fw.cast_signed() || ny >= self.fh.cast_signed() {
-                continue;
-            }
-            let idx = ny.cast_unsigned() * self.fw + nx.cast_unsigned();
-            best = best.max(self.river_q[idx]);
+        for (nx, ny) in neighbors4((fx, fy), (self.fw, self.fh)) {
+            best = best.max(self.river_q[ny * self.fw + nx]);
         }
         best
     }
@@ -166,27 +150,18 @@ impl WettedChannelMask {
         th: usize,
         stride: usize,
     ) -> Vec<bool> {
-        let mut out = vec![false; tw * th];
-        for cy in 0..th {
-            let y0 = cy * stride;
-            let y1 = (y0 + stride).min(self.fh);
-            for cx in 0..tw {
-                let x0 = cx * stride;
-                let x1 = (x0 + stride).min(self.fw);
-                let mut touches = false;
-                'block: for fy in y0..y1 {
-                    for fx in x0..x1 {
-                        let idx = fy * self.fw + fx;
-                        if self.wetted_nav[idx] || self.borders_navigable(fx, fy) {
-                            touches = true;
-                            break 'block;
-                        }
-                    }
-                }
-                out[cy * tw + cx] = touches;
-            }
-        }
-        out
+        (0..tw * th)
+            .into_par_iter()
+            .map(|cell| {
+                let (x0, y0) = (cell % tw * stride, cell / tw * stride);
+                let (x1, y1) = ((x0 + stride).min(self.fw), (y0 + stride).min(self.fh));
+                (y0..y1).any(|fy| {
+                    (x0..x1).any(|fx| {
+                        self.wetted_nav[fy * self.fw + fx] || self.borders_navigable(fx, fy)
+                    })
+                })
+            })
+            .collect()
     }
 
     /// Per-coarse-cell river discharge (`m³/s`) on **dry bank** cells bordering a river channel,
@@ -205,12 +180,8 @@ impl WettedChannelMask {
                     continue;
                 }
                 let mut best = 0.0_f32;
-                for (dx, dy) in [(1_isize, 0_isize), (-1, 0), (0, 1), (0, -1)] {
-                    let (nx, ny) = (cx.cast_signed() + dx, cy.cast_signed() + dy);
-                    if nx < 0 || ny < 0 || nx >= tw.cast_signed() || ny >= th.cast_signed() {
-                        continue;
-                    }
-                    let nc = ny.cast_unsigned() * tw + nx.cast_unsigned();
+                for (nx, ny) in neighbors4((cx, cy), (tw, th)) {
+                    let nc = ny * tw + nx;
                     if !coarse_water[nc] && coarse_discharge[nc] >= BANK_VALLEY_MIN_M3PS {
                         best = best.max(coarse_discharge[nc]);
                     }
@@ -222,16 +193,7 @@ impl WettedChannelMask {
     }
 
     fn any_cardinal(&self, fx: usize, fy: usize, pred: impl Fn(usize) -> bool) -> bool {
-        for (dx, dy) in [(1_isize, 0_isize), (-1, 0), (0, 1), (0, -1)] {
-            let (nx, ny) = (fx.cast_signed() + dx, fy.cast_signed() + dy);
-            if nx < 0 || ny < 0 || nx >= self.fw.cast_signed() || ny >= self.fh.cast_signed() {
-                continue;
-            }
-            if pred(ny.cast_unsigned() * self.fw + nx.cast_unsigned()) {
-                return true;
-            }
-        }
-        false
+        neighbors4((fx, fy), (self.fw, self.fh)).any(|(nx, ny)| pred(ny * self.fw + nx))
     }
 }
 
@@ -293,8 +255,8 @@ impl RiverBankIndex {
                     half_width_m,
                 });
                 let pad = half_width_m + clearance_m;
-                let (bx0, by0) = bin_key(a.0.min(b.0) - pad, a.1.min(b.1) - pad, bin_m);
-                let (bx1, by1) = bin_key(a.0.max(b.0) + pad, a.1.max(b.1) + pad, bin_m);
+                let (bx0, by0) = bin_key((a.0.min(b.0) - pad, a.1.min(b.1) - pad), bin_m);
+                let (bx1, by1) = bin_key((a.0.max(b.0) + pad, a.1.max(b.1) + pad), bin_m);
                 for by in by0..=by1 {
                     for bx in bx0..=bx1 {
                         bins.entry((bx, by)).or_default().push(seg_idx);
@@ -321,8 +283,9 @@ impl RiverBankIndex {
         if self.bins.is_empty() {
             return None;
         }
-        let (bx, by) = bin_key(east_m, north_m, self.bin_m);
-        let reach = bin_reach(extra_reach_m + self.clearance_m + 2_000.0, self.bin_m).min(3);
+        let (bx, by) = bin_key((east_m, north_m), self.bin_m);
+        let reach_m = extra_reach_m + self.clearance_m + 2_000.0;
+        let reach = bin_reach(reach_m, self.bin_m, (0.0, 3.0));
         let mut best: Option<(f64, BankHit)> = None;
         for dy in -reach..=reach {
             for dx in -reach..=reach {
@@ -445,51 +408,4 @@ impl RiverBankIndex {
 
 const fn sign_nonzero(v: f64) -> f64 {
     if v >= 0.0 { 1.0 } else { -1.0 }
-}
-
-fn push_unique(out: &mut Vec<((f64, f64), bool)>, p: (f64, f64), water: bool) {
-    let same = out.last().is_some_and(|&(last, _)| {
-        last.0.to_bits() == p.0.to_bits() && last.1.to_bits() == p.1.to_bits()
-    });
-    if !same {
-        out.push((p, water));
-    }
-}
-
-fn map_to_col(east_m: f64, west_m: f64, cell_m: f64, width: usize) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped positive coordinate fits in usize"
-    )]
-    (((east_m - west_m) / cell_m)
-        .floor()
-        .clamp(0.0, width.saturating_sub(1) as f64) as usize)
-}
-
-fn map_to_row(north_m: f64, north_top_m: f64, cell_m: f64, height: usize) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped positive coordinate fits in usize"
-    )]
-    (((north_top_m - north_m) / cell_m)
-        .floor()
-        .clamp(0.0, height.saturating_sub(1) as f64) as usize)
-}
-
-fn bin_key(e: f64, n: f64, bin_m: f64) -> (i32, i32) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "regional coordinates divided by bin size fit comfortably in i32"
-    )]
-    ((e / bin_m).floor() as i32, (n / bin_m).floor() as i32)
-}
-
-fn bin_reach(max_m: f64, bin_m: f64) -> i32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "bounded positive search radius fits in i32"
-    )]
-    ((max_m / bin_m).ceil().clamp(0.0, 64.0) as i32)
 }

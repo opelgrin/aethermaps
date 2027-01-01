@@ -78,6 +78,9 @@ const FOREST_RAIN_MM: (f64, f64) = (1_500.0, 3_000.0);
 const HARSH_DRAG: f64 = 3.0;
 const FOREST_DRAG: f64 = 2.5;
 
+/// What [`summarize`] would say about a cell without land.
+pub(super) const SEA_SUMMARY: [f32; 5] = [0.0, 0.0, 0.0, 1.0, 0.0];
+
 /// What the climate offers in each raster cell, before slopes and rivers.
 pub(super) struct LandClimate {
     /// Density that rain-fed farming and herding support (`people/km²`).
@@ -99,15 +102,19 @@ impl LandClimate {
         surface_elev_m: &Grid<f32>,
         params: &PlanetParams,
     ) -> Result<Self, EngineError> {
-        let sea = [0.0, 0.0, 0.0, 1.0, 0.0];
-        let cells = map_land_months(climate, surface_elev_m, params, sea, summarize)?;
-        Ok(Self {
+        let cells = map_land_months(climate, surface_elev_m, params, SEA_SUMMARY, summarize)?;
+        Ok(Self::from_cells(&cells))
+    }
+
+    /// Takes what [`summarize`] says about each cell, and [`SEA_SUMMARY`] on water.
+    pub(super) fn from_cells(cells: &Grid<[f32; 5]>) -> Self {
+        Self {
             rainfed_per_km2: cells.map(|c| c[0]),
             floodplain_per_km2: cells.map(|c| c[1]),
             thirst_mm: cells.map(|c| c[2]),
             drag: cells.map(|c| c[3]),
             fishing_warmth: cells.map(|c| c[4]),
-        })
+        }
     }
 }
 

@@ -1,17 +1,20 @@
-//! Unified pure-mode regional leg tracing, fine river centerline snapping, and fine-coast-safe
-//! planar smoothing. Replaces the separate `trace_road` and `trace_waterway` tracers.
+//! Tracing of world legs on a region, snapping to fine river centerlines, and planar smoothing that
+//! keeps to the fine coast.
 
 use std::collections::HashMap;
 
 use crate::grid::to_f32;
-use crate::regional::{Cover, Region};
+use crate::regional::Region;
 
 use super::super::grid::{TravelGrid, floor_index};
 use super::super::ground::Ground;
+use super::super::routes::{cells_along, way_to};
 use super::super::travel::{Direction, Search, Travel, TravelMode};
 use super::super::{RouteWay, TravelConfig, WaterSpanKind};
 use super::banks::RiverBankIndex;
 use super::clip::PointM;
+use super::fine::{cell_clamped, half_m};
+use super::planar::{bin_key, bin_reach, push_unique};
 
 /// Farthest (`m`) that a re-traced world road strays from the warped world line (~1.5 world cells).
 pub(super) const ROAD_CORRIDOR_M: f64 = 60_000.0;
@@ -36,7 +39,7 @@ pub(super) struct TracedLeg {
 }
 
 /// Spatial index of fine-grid navigable river centerline polylines (`[east_m, north_m]`).
-pub(super) struct RiverCenterlineIndex {
+struct RiverCenterlineIndex {
     cell_m: f64,
     lines: Vec<Vec<(f64, f64)>>,
     bins: HashMap<(i32, i32), Vec<(u32, u32)>>,
@@ -44,7 +47,7 @@ pub(super) struct RiverCenterlineIndex {
 
 impl RiverCenterlineIndex {
     /// Indexes all regional river segments meeting `min_m3ps` for fast polyline snapping.
-    pub(super) fn build(region: &Region, min_m3ps: f32) -> Self {
+    fn build(region: &Region, min_m3ps: f32) -> Self {
         let cell_m = (region.cell_m * 4.0).max(500.0);
         let mut lines: Vec<Vec<(f64, f64)>> = Vec::new();
         let mut bins: HashMap<(i32, i32), Vec<(u32, u32)>> = HashMap::new();
@@ -60,7 +63,7 @@ impl RiverCenterlineIndex {
                 };
                 for (pi, &(e, n)) in seg.iter().enumerate() {
                     if let Ok(pi_u32) = u32::try_from(pi) {
-                        bins.entry(bin_key(e, n, cell_m))
+                        bins.entry(bin_key((e, n), cell_m))
                             .or_default()
                             .push((li, pi_u32));
                     }
@@ -95,8 +98,8 @@ impl RiverCenterlineIndex {
         if self.bins.is_empty() {
             return None;
         }
-        let (bx, by) = bin_key(east_m, north_m, self.cell_m);
-        let reach = bin_reach(max_m, self.cell_m);
+        let (bx, by) = bin_key((east_m, north_m), self.cell_m);
+        let reach = bin_reach(max_m, self.cell_m, (1.0, 8.0));
         let max_sq = max_m * max_m;
         let mut best_sq = max_sq;
         let mut best = None;
@@ -163,41 +166,38 @@ impl RiverCenterlineIndex {
     }
 }
 
-fn bin_key(e: f64, n: f64, cell_m: f64) -> (i32, i32) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "regional coordinates divided by bin size fit comfortably in i32"
-    )]
-    ((e / cell_m).floor() as i32, (n / cell_m).floor() as i32)
+/// Rivers of a region as its routes follow and avoid them.
+pub(super) struct RiverLines {
+    centerlines: RiverCenterlineIndex,
+    banks: RiverBankIndex,
 }
 
-fn bin_reach(max_m: f64, cell_m: f64) -> i32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped positive bin search radius"
-    )]
-    let r = (max_m / cell_m).ceil().clamp(1.0, 8.0) as i32;
-    r
+impl RiverLines {
+    pub(super) fn build(region: &Region) -> Self {
+        Self {
+            centerlines: RiverCenterlineIndex::build(region, world_river_floor_m3ps()),
+            banks: RiverBankIndex::build(region),
+        }
+    }
 }
 
-/// Unified pure-mode tracer for both world legs projected onto a region and regional legs.
+/// Discharge (`m³/s`) from which a river can carry a boat leg of the world map.
+pub(super) fn world_river_floor_m3ps() -> f32 {
+    TravelConfig::default().navigable_m3ps * WORLD_RIVER_DISCHARGE_FACTOR
+}
+
+/// Traces a world leg again on the travel grid of a region.
 ///
 /// Always stays strictly land-only (`RouteWay::Road`) or water-only (`RouteWay::Boat`). Never
-/// drags boats across dry land. For world river legs, falls back to discharge-based navigable
-/// river continuity (`0.5 × navigable_m3ps`) only when coarse sills break `receiver` links.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "unified regional tracer combining region geometry, river centerlines, and banks"
-)]
+/// drags boats across dry land. River legs fall back to discharge-based navigable river continuity
+/// (`0.5 × navigable_m3ps`) only when coarse sills break `receiver` links.
 pub(super) fn trace_leg(
     region: &Region,
     travel: &Travel<'_>,
     search: &mut Search,
-    river_index: &RiverCenterlineIndex,
-    river_banks: &RiverBankIndex,
+    rivers: &RiverLines,
     way: RouteWay,
     run: &[PointM],
-    is_world_leg: bool,
 ) -> Option<TracedLeg> {
     let grid = &travel.ground.grid;
     let (start_m, end_m) = (*run.first()?, *run.last()?);
@@ -206,26 +206,20 @@ pub(super) fn trace_leg(
     if start == end {
         return None;
     }
-    let nodes = match way {
-        RouteWay::Road => trace_road_nodes(travel, search, run, start, end, is_world_leg)?,
-        RouteWay::Boat => trace_boat_nodes(travel, search, run, start, end, is_world_leg)?,
+    let goal = match way {
+        RouteWay::Road => trace_road(travel, search, run, start, end)?,
+        RouteWay::Boat => trace_boat(travel, search, run, start, end)?,
     };
-    let days = f64::from(search.days(nodes[nodes.len() - 1]));
-    let (cells, cell_water_kinds) = collapse_nodes(travel, &nodes, way);
-    let is_pure_river = way == RouteWay::Boat
-        && !cell_water_kinds.is_empty()
-        && cell_water_kinds.iter().all(|&k| k == WaterSpanKind::River);
+    let days = f64::from(search.days(goal));
+    let (cells, cell_water_kinds) = cells_along(travel, &way_to(search, goal), way);
     let line_m = smooth_line_planar_fine(
         region,
         travel.ground,
-        river_index,
-        river_banks,
+        rivers,
         &cells,
         &cell_water_kinds,
         way,
-        is_pure_river,
-        start_m,
-        end_m,
+        [start_m, end_m],
     );
     Some(TracedLeg {
         cells,
@@ -235,82 +229,54 @@ pub(super) fn trace_leg(
     })
 }
 
-fn trace_road_nodes(
+/// Node at which a road from `start` reaches `end`, near `run` if possible.
+fn trace_road(
     travel: &Travel<'_>,
     search: &mut Search,
     run: &[PointM],
     start: usize,
     end: usize,
-    is_world_leg: bool,
-) -> Option<Vec<usize>> {
+) -> Option<usize> {
     let grid = &travel.ground.grid;
     let max_days = to_f32((grid.distance_km(start, end) / 2.5).max(8.0));
-    if is_world_leg {
-        let near = corridor(grid, run, ROAD_CORRIDOR_M);
-        let in_corridor = |_: usize, to: usize, days: f32| {
-            if !near[travel.cell_of(to)] || travel.is_afloat(to) {
-                f32::INFINITY
-            } else {
-                days
-            }
-        };
-        if let Some(goal) = search.run_to_first(
-            travel,
-            start,
-            Direction::RoundTrip,
-            max_days,
-            in_corridor,
-            |n| n == end,
-        ) {
-            return Some(unwind_nodes(search, goal));
+    let near = corridor(grid, run, ROAD_CORRIDOR_M);
+    let in_corridor = |_: usize, to: usize, days: f32| {
+        if !near[travel.cell_of(to)] || travel.is_afloat(to) {
+            f32::INFINITY
+        } else {
+            days
         }
+    };
+    let by = Direction::RoundTrip;
+    if let Some(goal) = search.run_to_first(travel, start, by, max_days, in_corridor, |n| n == end)
+    {
+        return Some(goal);
     }
-    if search.run_to_with_mode(
-        travel,
-        start,
-        end,
-        Direction::RoundTrip,
-        TravelMode::LandOnly,
-        max_days,
-    ) {
-        Some(unwind_nodes(search, end))
-    } else {
-        None
-    }
+    search
+        .run_to_with_mode(travel, start, end, by, TravelMode::LandOnly, max_days)
+        .then_some(end)
 }
 
-fn trace_boat_nodes(
+/// Node at which a boat from `start` reaches `end`, near `run` if possible.
+fn trace_boat(
     travel: &Travel<'_>,
     search: &mut Search,
     run: &[PointM],
     start: usize,
     end: usize,
-    is_world_leg: bool,
-) -> Option<Vec<usize>> {
+) -> Option<usize> {
     let grid = &travel.ground.grid;
     let max_days = to_f32((grid.distance_km(start, end) / 8.0).max(8.0));
-    let nav_floor = TravelConfig::default().navigable_m3ps * WORLD_RIVER_DISCHARGE_FACTOR;
-    if is_world_leg {
-        let near = corridor(grid, run, BOAT_CORRIDOR_M);
-        if let Some(goal) =
-            search_boat_gorge(travel, search, start, end, max_days, nav_floor, Some(&near))
-        {
-            return Some(unwind_nodes(search, goal));
-        }
+    let near = corridor(grid, run, BOAT_CORRIDOR_M);
+    if let Some(goal) = search_boat_gorge(travel, search, start, end, max_days, Some(&near)) {
+        return Some(goal);
     }
-    if search.run_to_with_mode(
-        travel,
-        start,
-        end,
-        Direction::RoundTrip,
-        TravelMode::WaterOnly,
-        max_days,
-    ) {
-        return Some(unwind_nodes(search, end));
+    let by = Direction::RoundTrip;
+    if search.run_to_with_mode(travel, start, end, by, TravelMode::WaterOnly, max_days) {
+        return Some(end);
     }
     // Relax corridor while staying strictly on water or navigable river channels (never land).
-    let goal = search_boat_gorge(travel, search, start, end, max_days, nav_floor, None)?;
-    Some(unwind_nodes(search, goal))
+    search_boat_gorge(travel, search, start, end, max_days, None)
 }
 
 fn search_boat_gorge(
@@ -319,9 +285,9 @@ fn search_boat_gorge(
     start: usize,
     end: usize,
     max_days: f32,
-    nav_floor: f32,
     corridor: Option<&[bool]>,
 ) -> Option<usize> {
+    let nav_floor = world_river_floor_m3ps();
     let ground = travel.ground;
     let grid = &ground.grid;
     search.run_to_first(
@@ -376,62 +342,21 @@ fn search_boat_gorge(
     )
 }
 
-fn unwind_nodes(search: &Search, goal: usize) -> Vec<usize> {
-    let mut nodes = vec![goal];
-    let mut at = goal;
-    while search.parent(at) != at {
-        at = search.parent(at);
-        nodes.push(at);
-    }
-    nodes.reverse();
-    nodes
-}
-
-fn collapse_nodes(
-    travel: &Travel<'_>,
-    nodes: &[usize],
-    way: RouteWay,
-) -> (Vec<usize>, Vec<WaterSpanKind>) {
-    let ground = travel.ground;
-    let mut cells = vec![travel.cell_of(nodes[0])];
-    let mut kinds = Vec::new();
-    for pair in nodes.windows(2) {
-        let (a, b) = (travel.cell_of(pair[0]), travel.cell_of(pair[1]));
-        if a == b {
-            continue;
-        }
-        cells.push(b);
-        if way == RouteWay::Boat {
-            let kind = if ground.water[a] || ground.water[b] {
-                WaterSpanKind::OpenWater
-            } else {
-                WaterSpanKind::River
-            };
-            kinds.push(kind);
-        }
-    }
-    (cells, kinds)
-}
-
 /// Smooths a planar route polyline (`m` east and north of centre) snapping riverboat interior
 /// vertices onto fine river centerlines and guarding both corners and segment midpoints against
 /// the fine-grid coastline so sea legs never clip capes and roads never dip into bays.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fine-grid planar smoother combining region cover, river centerlines, banks, and mode spans"
-)]
 pub(super) fn smooth_line_planar_fine(
     region: &Region,
     ground: &Ground,
-    river_index: &RiverCenterlineIndex,
-    river_banks: &RiverBankIndex,
+    rivers: &RiverLines,
     cells: &[usize],
     cell_water_kinds: &[WaterSpanKind],
     way: RouteWay,
-    is_pure_river: bool,
-    start_m: (f64, f64),
-    end_m: (f64, f64),
+    [start_m, end_m]: [PointM; 2],
 ) -> Vec<[f32; 2]> {
+    let is_pure_river = way == RouteWay::Boat
+        && !cell_water_kinds.is_empty()
+        && cell_water_kinds.iter().all(|&k| k == WaterSpanKind::River);
     let snap_max_m = ground.grid.cell_m().unwrap_or(800.0) * 1.1;
     let mut points: Vec<((f64, f64), bool)> = Vec::with_capacity(cells.len());
     let mut prev_ref: Option<(usize, usize)> = None;
@@ -455,40 +380,40 @@ pub(super) fn smooth_line_planar_fine(
                     == Some(&WaterSpanKind::River));
         if on_river
             && !is_end
-            && let Some((li, pi, snapped)) =
-                river_index.snap_ref(raw_p.0, raw_p.1, snap_max_m, prev_ref.map(|(pl, _)| pl))
+            && let Some((li, pi, snapped)) = rivers.centerlines.snap_ref(
+                raw_p.0,
+                raw_p.1,
+                snap_max_m,
+                prev_ref.map(|(pl, _)| pl),
+            )
         {
             if let Some((pl, pp)) = prev_ref
                 && pl == li
-                && let Some(span) = river_index.span_vertices(li, pp, pi, snap_max_m)
+                && let Some(span) = rivers.centerlines.span_vertices(li, pp, pi, snap_max_m)
             {
                 if !span.is_empty() {
                     walked_fine_river = true;
                 }
                 for pt in span {
-                    push_unique_planar(&mut points, pt, false);
+                    push_unique(&mut points, pt, false);
                 }
             } else {
-                push_unique_planar(&mut points, snapped, false);
+                push_unique(&mut points, snapped, false);
             }
             prev_ref = Some((li, pi));
             continue;
         }
         prev_ref = None;
-        push_unique_planar(&mut points, raw_p, water);
+        push_unique(&mut points, raw_p, water);
     }
     if way == RouteWay::Road {
-        points = river_banks.keep_road_on_banks(&points);
+        points = rivers.banks.keep_road_on_banks(&points);
     }
     // Fine `RiverLine` polylines are already smoothed during region generation, so skip Chaikin
     // when following them directly to avoid chording back across tight river meanders.
-    if points.len() >= 3 && !(way == RouteWay::Boat && is_pure_river && walked_fine_river) {
-        let (passes, corner) = if way == RouteWay::Boat && is_pure_river {
-            (1, 0.18)
-        } else {
-            (2, 0.25)
-        };
-        let guard_banks = (way == RouteWay::Road).then_some(river_banks);
+    if points.len() >= 3 && !(is_pure_river && walked_fine_river) {
+        let (passes, corner) = if is_pure_river { (1, 0.18) } else { (2, 0.25) };
+        let guard_banks = (way == RouteWay::Road).then_some(&rivers.banks);
         for _ in 0..passes {
             points =
                 chaikin_planar_fine(region, ground, guard_banks, &points, corner, is_pure_river);
@@ -501,27 +426,20 @@ pub(super) fn smooth_line_planar_fine(
 }
 
 fn fine_is_water(region: &Region, east_m: f64, north_m: f64) -> Option<bool> {
-    let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
-    let west_m = -0.5 * fw as f64 * region.cell_m;
-    let north_top_m = 0.5 * fh as f64 * region.cell_m;
-    let fx = (east_m - west_m) / region.cell_m;
-    let fy = (north_top_m - north_m) / region.cell_m;
-    if fx < 0.0 || fy < 0.0 || fx >= fw as f64 || fy >= fh as f64 {
+    let half = half_m(region);
+    let (fx, fy) = (
+        (east_m + half.0) / region.cell_m,
+        (half.1 - north_m) / region.cell_m,
+    );
+    if fx < 0.0
+        || fy < 0.0
+        || fx >= region.elevation_m.width() as f64
+        || fy >= region.elevation_m.height() as f64
+    {
         return None;
     }
-    let ix = floor_index(fx, fw);
-    let iy = floor_index(fy, fh);
-    let cov = Cover::from_id(region.cover.as_slice()[iy * fw + ix]).unwrap_or(Cover::Land);
-    Some(matches!(cov, Cover::Sea | Cover::Lake | Cover::ClosedLake))
-}
-
-fn push_unique_planar(out: &mut Vec<((f64, f64), bool)>, point: (f64, f64), water: bool) {
-    let same = out.last().is_some_and(|&(last, _)| {
-        last.0.to_bits() == point.0.to_bits() && last.1.to_bits() == point.1.to_bits()
-    });
-    if !same {
-        out.push((point, water));
-    }
+    let (x, y) = cell_clamped(region, east_m, north_m);
+    Some(region.cover_at(x, y).is_water())
 }
 
 fn chaikin_planar_fine(
@@ -537,7 +455,7 @@ fn chaikin_planar_fine(
     for pair in points.windows(2) {
         let ((a, wa), (b, wb)) = (pair[0], pair[1]);
         if wa != wb {
-            push_unique_planar(&mut out, a, wa);
+            push_unique(&mut out, a, wa);
             out.push((b, wb));
             continue;
         }
@@ -574,17 +492,17 @@ fn chaikin_planar_fine(
             fine_is_water(region, p.0, p.1).is_none_or(|fw| fw == w)
         };
         let seg_safe = safe(q0, wa) && safe(q1, wb) && safe(mid, wa);
-        push_unique_planar(&mut out, if seg_safe { q0 } else { a }, wa);
-        push_unique_planar(&mut out, if seg_safe { q1 } else { b }, wb);
+        push_unique(&mut out, if seg_safe { q0 } else { a }, wa);
+        push_unique(&mut out, if seg_safe { q1 } else { b }, wb);
     }
     if let Some(&(last, lw)) = points.last() {
-        push_unique_planar(&mut out, last, lw);
+        push_unique(&mut out, last, lw);
     }
     out
 }
 
 /// Cells within `reach_m` of a polyline.
-pub(super) fn corridor(grid: &TravelGrid, line: &[PointM], reach_m: f64) -> Vec<bool> {
+fn corridor(grid: &TravelGrid, line: &[PointM], reach_m: f64) -> Vec<bool> {
     let mut near = vec![false; grid.len()];
     let (w, h) = (grid.geom.w, grid.geom.h);
     let (Some(cell_m), Some((west_m, north_m))) = (grid.cell_m(), grid.cell_center_m(0)) else {

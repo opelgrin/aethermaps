@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use aether_engine::realms::{
     RealmEdits, RealmIdCounters, RealmSettings, RealmWorld, RegionalEdits, RegionalRealmSettings,
-    SavedRealms, SettlementTier, generate_realms, generate_regional_realms,
+    RouteWay, SavedRealms, SettlementTier, generate_realms, generate_regional_realms,
 };
 use aether_engine::regional::{
     MAX_REGION_KM, OverlapCheck, Region, RegionChecks, RegionDetail, RegionFrame, RegionSettings,
@@ -310,10 +310,7 @@ fn preview_realms(
     let dry_boat_legs = reg_map
         .routes
         .iter()
-        .filter(|r| {
-            r.way == aether_engine::realms::RouteWay::Boat
-                && regional_boat_has_dry_interior(region, &r.line)
-        })
+        .filter(|r| r.way == RouteWay::Boat && regional_boat_has_dry_interior(region, &r.line))
         .count();
     let realms_sub = format!(
         "{} CITIES ({} FOOTPRINTS) | {} TOWNS | {} VILLAGES | {} REGIONAL ROUTES | {} FALLBACKS | {} DRY BOATS | {:.0} MS (S {:.0} P {:.0} PL {:.0})",
@@ -343,10 +340,7 @@ fn regional_boat_has_dry_interior(region: &Region, line: &[[f32; 2]]) -> bool {
     if line.len() <= 2 {
         return false;
     }
-    let proj = aether_engine::regional::Projection::new(
-        region.frame.center_lat_deg,
-        region.frame.center_lon_deg,
-    );
+    let proj = region.projection();
     let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
     let half_w = 0.5 * fw as f64 * region.cell_m;
     let half_h = 0.5 * fh as f64 * region.cell_m;
@@ -384,15 +378,9 @@ fn regional_boat_has_dry_interior(region: &Region, line: &[[f32; 2]]) -> bool {
                     continue;
                 }
                 let idx = ny.cast_unsigned() * fw + nx.cast_unsigned();
-                let cover = region.cover.as_slice()[idx];
-                let is_water = matches!(
-                    aether_engine::regional::Cover::from_id(cover),
-                    Some(
-                        aether_engine::regional::Cover::Sea
-                            | aether_engine::regional::Cover::Lake
-                            | aether_engine::regional::Cover::ClosedLake
-                    )
-                );
+                let is_water = region
+                    .cover_at(nx.cast_unsigned(), ny.cast_unsigned())
+                    .is_water();
                 if is_water || region.discharge_m3ps.as_slice()[idx] >= 150.0 {
                     near_wet = true;
                     break 'search;

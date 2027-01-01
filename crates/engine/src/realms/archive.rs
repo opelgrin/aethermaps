@@ -21,7 +21,7 @@ pub const REALMS_SCHEMA_VERSION: u32 = 1;
 /// Safety cap on decompressed `realms/lines.bin.zst` payload (`128 MiB`).
 pub const MAX_REALM_LINE_BYTES: usize = 128 * 1024 * 1024;
 /// Bytes per polyline header (`u32` point count).
-const LINE_HEAD_BYTES: usize = 4;
+pub(super) const LINE_HEAD_BYTES: usize = 4;
 /// Bytes per polyline vertex (`[lat_deg: f32 LE, lon_deg: f32 LE]`).
 const LINE_POINT_BYTES: usize = 8;
 
@@ -165,7 +165,9 @@ impl SavedRealms {
     /// Encodes metadata into [`RealmsIndex`] and all border + route geometry into exact LE bytes.
     #[must_use]
     pub fn encode_archive(&self) -> (RealmsIndex, Vec<u8>) {
-        let lines = encode_lines(&self.borders, &self.routes);
+        let lines = encode_lines(
+            (self.borders.iter().map(|b| &b.line)).chain(self.routes.iter().map(|r| &r.line)),
+        );
         let routes = self
             .routes
             .iter()
@@ -211,7 +213,7 @@ impl SavedRealms {
             });
         }
         let expected_lines = index.borders.len() + index.routes.len();
-        let mut decoded = decode_lines(lines_bytes, expected_lines)?;
+        let mut decoded = decode_lines(lines_bytes, expected_lines, "realms/lines.bin.zst")?;
         let route_lines = decoded.split_off(index.borders.len());
         let border_lines = decoded;
 
@@ -262,51 +264,48 @@ impl SavedRealms {
     }
 }
 
-fn encode_lines(borders: &[Border], routes: &[Route]) -> Vec<u8> {
-    let border_pts: usize = borders.iter().map(|b| b.line.len()).sum();
-    let route_pts: usize = routes.iter().map(|r| r.line.len()).sum();
-    let total_lines = borders.len() + routes.len();
-    let total_bytes = total_lines * LINE_HEAD_BYTES + (border_pts + route_pts) * LINE_POINT_BYTES;
+/// Writes each line as its number of points, followed by the two coordinates of each.
+pub(super) fn encode_lines<'a>(lines: impl Iterator<Item = &'a Vec<[f32; 2]>> + Clone) -> Vec<u8> {
+    let total_bytes = lines
+        .clone()
+        .map(|line| LINE_HEAD_BYTES + line.len() * LINE_POINT_BYTES)
+        .sum();
     let mut out = Vec::with_capacity(total_bytes);
-    let mut write_line = |line: &[[f32; 2]]| {
+    for line in lines {
         out.extend_from_slice(&cell_u32(line.len()).to_le_bytes());
         for point in line {
             extend_f32_slice_le_bytes(&mut out, point);
         }
-    };
-    for border in borders {
-        write_line(&border.line);
-    }
-    for route in routes {
-        write_line(&route.line);
     }
     out
 }
 
-fn decode_lines(
+/// Reads back exactly `expected_count` lines of [`encode_lines`]; `file` names them in errors.
+pub(super) fn decode_lines(
     mut bytes: &[u8],
     expected_count: usize,
+    file: &'static str,
 ) -> Result<Vec<Vec<[f32; 2]>>, EngineError> {
     let mut lines = Vec::with_capacity(expected_count);
     for idx in 0..expected_count {
         let Some((head, rest)) = bytes.split_first_chunk::<LINE_HEAD_BYTES>() else {
             return Err(EngineError::InvalidProject {
-                detail: format!("truncated realms line header at index {idx}"),
+                detail: format!("truncated line header at index {idx} of {file}"),
             });
         };
         let point_count = usize::try_from(u32::from_le_bytes(*head)).map_err(|_| {
             EngineError::InvalidProject {
-                detail: format!("realms line {idx} point count overflows usize"),
+                detail: format!("point count of line {idx} of {file} overflows usize"),
             }
         })?;
         let byte_len = point_count.checked_mul(LINE_POINT_BYTES).ok_or_else(|| {
             EngineError::InvalidProject {
-                detail: format!("realms line {idx} byte length overflow"),
+                detail: format!("byte length of line {idx} of {file} overflows"),
             }
         })?;
         let Some((point_bytes, tail)) = rest.split_at_checked(byte_len) else {
             return Err(EngineError::InvalidProject {
-                detail: format!("truncated realms line points at index {idx}"),
+                detail: format!("truncated line points at index {idx} of {file}"),
             });
         };
         let (chunks, _) = point_bytes.as_chunks::<LINE_POINT_BYTES>();
@@ -315,9 +314,7 @@ fn decode_lines(
             let lat = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             let lon = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
             if !lat.is_finite() || !lon.is_finite() {
-                return Err(EngineError::NonFiniteValue {
-                    context: "realms/lines.bin.zst",
-                });
+                return Err(EngineError::NonFiniteValue { context: file });
             }
             line.push([lat, lon]);
         }
@@ -326,10 +323,7 @@ fn decode_lines(
     }
     if !bytes.is_empty() {
         return Err(EngineError::InvalidProject {
-            detail: format!(
-                "unexpected trailing bytes ({}) in realms/lines.bin.zst",
-                bytes.len()
-            ),
+            detail: format!("unexpected trailing bytes ({}) in {file}", bytes.len()),
         });
     }
     Ok(lines)

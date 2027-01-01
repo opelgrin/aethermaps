@@ -8,10 +8,12 @@ mod archive;
 mod banks;
 mod clip;
 mod edit;
+mod fine;
+mod footprint;
 mod names;
 mod placement;
+mod planar;
 mod project;
-mod stretches;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -20,7 +22,6 @@ mod trace;
 use std::collections::HashSet;
 use std::time::Instant;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
@@ -30,7 +31,7 @@ use crate::params::{BoundedParam, PlanetParams};
 use crate::regional::{MAX_REGION_KM, MIN_REGION_KM, Projection, Region, RegionFrame};
 
 use super::grid::{lat_lon_deg_at, unit_at};
-use super::travel::Travel;
+use super::pipeline::elapsed_ms;
 use super::{
     NameAnchor, Progress, RouteLevel, RouteWay, SavedRealms, SiteKind, TravelConfig, WaterSpan,
 };
@@ -42,7 +43,12 @@ pub use archive::{
 pub use edit::{RegionalEdit, RegionalEditEffect, apply_regional_edit, edits_keeping_all};
 
 /// Sentinel province ID for wilderness / unprovinced regional cells.
-pub(super) const NO_PROVINCE_ID: u32 = u32::MAX;
+const NO_PROVINCE_ID: u32 = u32::MAX;
+
+const fn province_key(id: u32) -> Option<u32> {
+    if id == NO_PROVINCE_ID { None } else { Some(id) }
+}
+
 /// Population below which a regional [`SettlementTier::Village`] is displayed as a **Hamlet**.
 pub const HAMLET_MAX_POPULATION: f64 = 250.0;
 
@@ -486,11 +492,7 @@ pub fn project_world_features(
     sea_ice_share: Option<&Grid<f32>>,
 ) -> Result<ProjectedWorldPolitical, EngineError> {
     let surface = surface::RegionalSurface::build(region, params, sea_ice_share)?;
-    let mut travel = Travel::new(
-        &surface.ground,
-        TravelConfig::regional(surface.relief_reach_m),
-    );
-    travel.set_bank_discharge(surface.coarse_bank_discharge.clone());
+    let mut travel = surface.travel();
     let projected = project::project_world(region, &surface, &mut travel, world);
     Ok(projected.political)
 }
@@ -512,7 +514,7 @@ pub fn generate_regional_realms(
     id_floor: u32,
     progress: Progress<'_>,
 ) -> Result<(RegionalPoliticalMap, u32), EngineError> {
-    run_regional_realms(
+    let run = RegionalRun {
         region,
         params,
         world,
@@ -520,10 +522,10 @@ pub fn generate_regional_realms(
         sea_ice_share,
         settings,
         edits,
-        false,
+        keep_only_fixed: false,
         id_floor,
-        progress,
-    )
+    };
+    run.finish(progress)
 }
 
 /// Recomputes populations, footprints, and roads while keeping only the settlements listed in
@@ -543,7 +545,7 @@ pub fn recompute_regional_realms(
     id_floor: u32,
     progress: Progress<'_>,
 ) -> Result<(RegionalPoliticalMap, u32), EngineError> {
-    run_regional_realms(
+    let run = RegionalRun {
         region,
         params,
         world,
@@ -551,82 +553,72 @@ pub fn recompute_regional_realms(
         sea_ice_share,
         settings,
         edits,
-        true,
+        keep_only_fixed: true,
         id_floor,
-        progress,
-    )
+    };
+    run.finish(progress)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared implementation for generate and recompute"
-)]
-fn run_regional_realms(
-    region: &Region,
-    params: &PlanetParams,
-    world: &SavedRealms,
-    world_density: &Grid<f32>,
-    sea_ice_share: Option<&Grid<f32>>,
+/// One generation or recomputation of the political layer of a region.
+struct RegionalRun<'a> {
+    region: &'a Region,
+    params: &'a PlanetParams,
+    world: &'a SavedRealms,
+    world_density: &'a Grid<f32>,
+    sea_ice_share: Option<&'a Grid<f32>>,
     settings: RegionalRealmSettings,
-    edits: &RegionalEdits,
+    edits: &'a RegionalEdits,
+    /// Whether to place only the settlements in `edits`.
     keep_only_fixed: bool,
+    /// Lowest ID for new settlements.
     id_floor: u32,
-    progress: Progress<'_>,
-) -> Result<(RegionalPoliticalMap, u32), EngineError> {
-    settings.validate()?;
-    let mut timings = RegionalRealmTimings::default();
+}
 
-    let t0 = Instant::now();
-    let surface = surface::RegionalSurface::build(region, params, sea_ice_share)?;
-    timings.surface_ms = t0.elapsed().as_secs_f64() * 1.0e3;
-    progress(0.1)?;
+impl RegionalRun<'_> {
+    fn finish(&self, progress: Progress<'_>) -> Result<(RegionalPoliticalMap, u32), EngineError> {
+        self.settings.validate()?;
+        let start = Instant::now();
+        let surface =
+            surface::RegionalSurface::build(self.region, self.params, self.sea_ice_share)?;
+        let surface_ms = elapsed_ms(start);
+        progress(0.1)?;
 
-    let t1 = Instant::now();
-    let mut travel = Travel::new(
-        &surface.ground,
-        TravelConfig::regional(surface.relief_reach_m),
-    );
-    travel.set_bank_discharge(surface.coarse_bank_discharge.clone());
-    let mut projected = project::project_world(region, &surface, &mut travel, world);
-    timings.project_ms = t1.elapsed().as_secs_f64() * 1.0e3;
-    progress(0.2)?;
+        let start = Instant::now();
+        let mut travel = surface.travel();
+        let mut projected = project::project_world(self.region, &surface, &mut travel, self.world);
+        let project_ms = elapsed_ms(start);
+        progress(0.2)?;
 
-    let t2 = Instant::now();
-    let (reconciled_people, people_per_km2, province_budgets) = placement::reconcile_habitability(
-        region,
-        &surface,
-        &projected.province_of_coarse,
-        world_density,
-    )?
-    .into_parts();
-    let placed = placement::place_and_route(
-        region,
-        &surface,
-        &mut travel,
-        &mut projected,
-        world,
-        &reconciled_people,
-        people_per_km2,
-        &province_budgets,
-        settings,
-        edits,
-        keep_only_fixed,
-        id_floor,
-        progress,
-    )?;
-    timings.placement_ms = t2.elapsed().as_secs_f64() * 1.0e3;
-
-    let map = RegionalPoliticalMap {
-        projected: projected.political,
-        settlements: placed.settlements,
-        settlement_footprints: placed.settlement_footprints,
-        routes: placed.routes,
-        people_per_km2: placed.people_per_km2,
-        budgets: placed.budgets,
-        trace_fallbacks: projected.trace_fallbacks,
-        timings,
-    };
-    Ok((map, placed.next_id))
+        let start = Instant::now();
+        let habitability = placement::reconcile_habitability(
+            &surface,
+            &projected.world_cells,
+            self.world_density,
+        )?;
+        let placed = placement::place_and_route(
+            self,
+            &surface,
+            &mut travel,
+            &mut projected,
+            &habitability,
+            progress,
+        )?;
+        let map = RegionalPoliticalMap {
+            projected: projected.political,
+            settlements: placed.settlements,
+            settlement_footprints: placed.settlement_footprints,
+            routes: placed.routes,
+            people_per_km2: habitability.people_per_km2,
+            budgets: placed.budgets,
+            trace_fallbacks: projected.trace_fallbacks,
+            timings: RegionalRealmTimings {
+                surface_ms,
+                project_ms,
+                placement_ms: elapsed_ms(start),
+            },
+        };
+        Ok((map, placed.next_id))
+    }
 }
 
 /// Computes urban footprints for saved regional settlements on `region` (used when reopening a
@@ -639,28 +631,15 @@ pub fn town_footprints_for_saved(
     regional_routes: &[RegionalRoute],
     settlements: &[RegionalSettlement],
 ) -> Vec<(u32, UrbanFootprint)> {
-    let finder = world.finder();
-    let projection = region.projection();
-    let road_mask = project::RoadMask::from_routes(region, world_routes, regional_routes);
     let banks = banks::WettedChannelMask::build(region, TravelConfig::default().navigable_m3ps);
-    let mut out = Vec::new();
-    for s in settlements {
-        let (e, n) = projection.lat_lon_to_map(s.lat_deg, s.lon_deg);
-        let (fx, fy) = project::fine_cell_clamped(region, e, n);
-        let (fp, _) = project::grow_urban_footprint(
-            region,
-            (fx, fy),
-            s.population,
-            s.province,
-            &finder,
-            Some(&road_mask),
-            Some(&banks),
-        );
-        if let Some(fp) = fp {
-            out.push((s.id, fp));
-        }
-    }
-    out
+    footprint::settlement_footprints(
+        region,
+        &world.finder(),
+        &banks,
+        world_routes,
+        regional_routes,
+        settlements,
+    )
 }
 
 /// Fills of the regional **Realms** layer as classes in [`crate::palette::REALM_CLASS_COLORS`],
@@ -672,7 +651,6 @@ pub fn regional_realm_fills(
     height: usize,
 ) -> Result<Grid<u8>, EngineError> {
     let finder = world.finder();
-    let projection = region.projection();
     let class_of_province = world.class_of_province();
     let west_m = -0.5 * region.frame.width_km * 1.0e3;
     let north_m = 0.5 * region.frame.height_km * 1.0e3;
@@ -682,10 +660,7 @@ pub fn regional_realm_fills(
     Grid::from_par_fn(width, height, |x, y| {
         let east_m = west_m + (x as f64 + 0.5) * dx_m;
         let north = north_m - (y as f64 + 0.5) * dy_m;
-        let unbent = region.unbent_unit(projection.to_globe(east_m, north));
-        let (lat, lon) = lat_lon_deg_at(unbent);
-        finder
-            .at(lat, lon)
+        fine::province_at(region, &finder, (east_m, north))
             .and_then(|pid| class_of_province.get(&pid).copied())
             .unwrap_or(UNCLAIMED_CLASS)
     })
@@ -700,18 +675,7 @@ pub fn regional_population_grid(
     sea_ice_share: Option<&Grid<f32>>,
 ) -> Result<Grid<f32>, EngineError> {
     let surface = surface::RegionalSurface::build_for_population(region, params, sea_ice_share)?;
-    let finder = world.finder();
-    let grid = &surface.ground.grid;
-    let province_of_coarse: Vec<u32> = (0..grid.len())
-        .into_par_iter()
-        .map(|c| {
-            let unbent = region.unbent_unit(grid.unit(c));
-            let (lat, lon) = lat_lon_deg_at(unbent);
-            finder.at(lat, lon).unwrap_or(NO_PROVINCE_ID)
-        })
-        .collect();
-    let (_, people_per_km2, _) =
-        placement::reconcile_habitability(region, &surface, &province_of_coarse, world_density)?
-            .into_parts();
-    Ok(people_per_km2)
+    let world_cells = fine::WorldCells::new(region, &surface.ground.grid, &world.finder());
+    let reconciled = placement::reconcile_habitability(&surface, &world_cells, world_density)?;
+    Ok(reconciled.people_per_km2)
 }

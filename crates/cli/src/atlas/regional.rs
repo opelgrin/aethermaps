@@ -6,7 +6,7 @@ use aether_engine::palette::{MARSH_RGB, PAN_RGB};
 use aether_engine::realms::{
     HAMLET_MAX_POPULATION, RegionalPoliticalMap, RouteLevel, RouteWay, SettlementTier,
 };
-use aether_engine::regional::{Cover, Projection, Region, faintest_river_m3ps, river_half_width_m};
+use aether_engine::regional::{Cover, Region, faintest_river_m3ps, river_half_width_m};
 use aether_engine::{Grid, HydrologyMaps, KoppenClass};
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
@@ -245,7 +245,7 @@ pub(crate) fn render_region_realms_png(
         )]
         (fx.round() as i32, fy.round() as i32)
     };
-    let proj = Projection::new(region.frame.center_lat_deg, region.frame.center_lon_deg);
+    let proj = region.projection();
 
     for b in &political.projected.borders {
         draw_polyline_px(&mut detail, &b.line_m, to_px, [30, 26, 22], 2);
