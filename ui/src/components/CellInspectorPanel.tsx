@@ -3,15 +3,17 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { MapPin, SlidersHorizontal, X } from "lucide-react";
 
 import { PLANET_PARAM_BOUNDS } from "../bridge";
-import type { CellClimateReport, PlanetParams, RiverNetwork, SimSummary } from "../bridge";
+import type { CellClimateReport, PlanetParams, RegionFocus, RiverNetwork, SimSummary } from "../bridge";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
   CLIMATE_PRESETS,
   formatClimatePresetDesc,
   matchingClimatePreset,
 } from "../lib/climatePresets";
+import type { PoliticalGuide, RealmsPick, RealmsSelection } from "../lib/realmSelection";
 import { formatElevation, formatTempDelta } from "../lib/units";
 import { CellReport } from "./CellReport";
+import { PoliticalInspector } from "./realms/PoliticalInspector";
 import { SimSummaryCard } from "./ui/SimSummaryCard";
 import { StudioSlider } from "./ui/StudioSlider";
 
@@ -20,6 +22,15 @@ interface CellInspectorPanelProps {
   resizing: boolean;
   tab: "inspector" | "planet";
   inspection: CellClimateReport | null;
+  political?: {
+    guide: PoliticalGuide;
+    selection: RealmsSelection;
+    climate: CellClimateReport | null;
+    onSelect: (pick: RealmsPick | null) => void;
+    onLocate?: (pick: RealmsPick) => void;
+    onEditRealms: () => void;
+    onCreateRegion?: (focus: RegionFocus, label: string) => void;
+  } | null;
   selectedMonth: number | null;
   lastSelectedMonth: number;
   params: PlanetParams;
@@ -41,6 +52,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
   resizing,
   tab,
   inspection,
+  political = null,
   selectedMonth,
   lastSelectedMonth,
   params,
@@ -63,7 +75,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
     <aside
       data-testid="right-panel"
       style={{ width: `${widthPx}px` }}
-      className="pointer-events-auto absolute top-3 right-3 bottom-3 flex flex-col overflow-hidden rounded-md border border-line-strong/80 bg-panel/92 shadow-atlas backdrop-blur-md"
+      className="pointer-events-auto absolute top-3 right-3 flex max-h-[calc(100%-24px)] flex-col overflow-hidden rounded-md border border-line-strong/80 bg-panel/92 shadow-atlas backdrop-blur-md"
     >
       {/* Inner-edge drag handle to resize Right Inspector (double-click to reset) */}
       <div
@@ -89,7 +101,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
       <Tabs.Root
         value={tab}
         onValueChange={(v) => onTabChange(v === "planet" ? "planet" : "inspector")}
-        className="flex h-full flex-col"
+        className="flex min-h-0 flex-1 flex-col"
       >
         <div className="flex items-center justify-between border-b border-line px-2.5 py-2">
           <Tabs.List className="flex items-center gap-0.5 rounded-sm border border-line bg-sunken p-0.5 text-[11px]">
@@ -125,7 +137,19 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
           style={{ scrollbarGutter: "stable" }}
           className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3"
         >
-          {inspection ? (
+          {political ? (
+            <PoliticalInspector
+              guide={political.guide}
+              selection={political.selection}
+              climate={political.climate}
+              selectedMonth={selectedMonth}
+              onSelectMonth={onSelectMonth}
+              onSelect={political.onSelect}
+              onLocate={political.onLocate}
+              onEditRealms={political.onEditRealms}
+              onCreateRegion={political.onCreateRegion}
+            />
+          ) : inspection ? (
             <CellReport
               inspection={inspection}
               selectedMonth={selectedMonth}
@@ -142,7 +166,7 @@ export const CellInspectorPanel = memo(function CellInspectorPanel({
             </p>
           )}
 
-          {simSummary && (
+          {!political && simSummary && (
             <SimSummaryCard
               summary={simSummary}
               rivers={rivers}

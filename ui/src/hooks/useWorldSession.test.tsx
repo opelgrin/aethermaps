@@ -10,6 +10,8 @@ import type {
   EngineBridge,
   ErosionRunResult,
   LayerRaster,
+  PoliticalMap,
+  RealmsMeta,
   NewWorldSpec,
   RegionSpec,
   SimSummary,
@@ -58,10 +60,10 @@ const META: WorldMeta = {
   redo_depth: 0,
   realms_undo_depth: 0,
   realms_redo_depth: 0,
-  realms: null,
   bookmarks: [],
   region: null,
   regions: [],
+  realms: null,
 };
 
 const RASTER: LayerRaster = { bytes: new Uint8Array(8), width: 2, height: 1 };
@@ -72,6 +74,29 @@ const PATCH: DirtyPatch = {
   canUndo: true,
   canRedo: false,
 } as DirtyPatch;
+
+const REALMS: RealmsMeta = {
+  settings: { population: 1, city_spacing_days: 3, realms: null, wilderness: 0.2, seed: 7 },
+  outdated: false,
+  revision: 1,
+  city_count: 40,
+  flooded_city_count: 0,
+  province_count: 20,
+  realm_count: 4,
+  next_ids: { city: 9, province: 9, realm: 9 },
+  fixed_city_count: 0,
+  fixed_province_count: 0,
+  fixed_realm_count: 0,
+};
+const politicalMap = (revision: number): PoliticalMap => ({
+  revision,
+  cities: [],
+  provinces: [],
+  realms: [],
+  borders: [],
+  routes: [],
+  kept: { provinces: [], realms: [], locked: [] },
+});
 
 /** Only the bridge methods these flows reach; engine runs and param syncs stay under test control. */
 function createBridge() {
@@ -92,11 +117,21 @@ function createBridge() {
     undoTerrain: vi.fn(() => Promise.resolve(PATCH)),
     createRegion: vi.fn<EngineBridge["createRegion"]>(() => deferred<WorldMeta>().promise),
     cancelCreateRegion: vi.fn(() => Promise.resolve()),
+    renameWorld: vi.fn(() => Promise.resolve(META)),
+    fetchPoliticalMap: vi.fn(() => Promise.resolve(politicalMap(1))),
+    generateRealms: vi.fn<EngineBridge["generateRealms"]>(() => deferred<WorldMeta>().promise),
+    updateRealms: vi.fn<EngineBridge["updateRealms"]>(() => deferred<WorldMeta>().promise),
+    cancelRealms: vi.fn(() => Promise.resolve()),
+    editRealms: vi.fn<EngineBridge["editRealms"]>(() => deferred<WorldMeta>().promise),
+    undoRealms: vi.fn(() => deferred<WorldMeta>().promise),
+    redoRealms: vi.fn(() => deferred<WorldMeta>().promise),
   };
 }
 
 const canvasHandleRef = createRef<WebGLMapCanvasHandle>();
 const noop = () => undefined;
+
+const showToast = vi.fn();
 
 interface HarnessProps {
   bridge: EngineBridge;
@@ -113,7 +148,7 @@ function Harness({ bridge, activeTool = "inspect", onRender }: HarnessProps) {
     brushSettings: DEFAULT_BRUSH_SETTINGS,
     onOpenInspector: noop,
     onCloseInspector: noop,
-    onShowToast: noop,
+    onShowToast: showToast,
   });
   useEffect(() => onRender(session));
   return null;
@@ -445,5 +480,163 @@ describe("useWorldSession brush queue", () => {
       await act(async () => onProgress?.({ fraction: 0.1 }));
       expect(bridge.cancelCreateRegion).toHaveBeenCalledTimes(2);
     });
+  });
+});
+
+describe("useWorldSession political map", () => {
+  let bridge: ReturnType<typeof createBridge>;
+  let root: Root;
+  let session: Session;
+
+  const simulated: WorldMeta = { ...META, has_simulation: true, simulation_stale: false };
+  const withRealms = (realms: Partial<RealmsMeta> = {}): WorldMeta => ({
+    ...simulated,
+    realms: { ...REALMS, ...realms },
+  });
+  const open = async (meta: WorldMeta) => {
+    bridge.getWorldMeta.mockResolvedValue(meta);
+    await act(async () => {
+      root.render(
+        <Harness
+          bridge={bridge as unknown as EngineBridge}
+          onRender={(next) => {
+            session = next;
+          }}
+        />,
+      );
+    });
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    bridge = createBridge();
+    root = createRoot(document.createElement("div"));
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  });
+
+  it("makes a map with the given settings and shows it", async () => {
+    await open(simulated);
+    expect(session.politicalMap).toBeNull();
+    expect(bridge.fetchPoliticalMap).not.toHaveBeenCalled();
+    // There is nothing to show yet.
+    await act(async () => session.handleSelectLayer("realms"));
+    expect(session.activeLayer).toBe("elevation");
+
+    bridge.generateRealms.mockResolvedValueOnce(withRealms());
+    let made: boolean | null = null;
+    await act(async () => {
+      made = await session.handleGenerateRealms(REALMS.settings, noop);
+    });
+    expect(made).toBe(true);
+    expect(bridge.generateRealms).toHaveBeenCalledWith(REALMS.settings, expect.any(Function));
+    expect(session.activeLayer).toBe("realms");
+    expect(session.loadedRaster?.layer).toBe("realms");
+    expect(session.politicalMap?.revision).toBe(1);
+    expect(session.projectDirty).toBe(true);
+  });
+
+  it("updates the map and passes on the progress", async () => {
+    await open(withRealms());
+    const run = deferred<WorldMeta>();
+    bridge.updateRealms.mockReturnValueOnce(run.promise);
+    bridge.fetchPoliticalMap.mockResolvedValue(politicalMap(2));
+    const onProgress = vi.fn();
+    await act(async () => void session.handleUpdateRealms(onProgress));
+    const forward = bridge.updateRealms.mock.calls[0]?.[0];
+    await act(async () => forward?.({ fraction: 0.4 }));
+    expect(onProgress).toHaveBeenCalledWith({ fraction: 0.4 });
+    await act(async () => run.resolve(withRealms({ revision: 2 })));
+    expect(session.politicalMap?.revision).toBe(2);
+  });
+
+  it("keeps the old map without an error when the user cancels", async () => {
+    await open(withRealms());
+    const run = deferred<WorldMeta>();
+    bridge.generateRealms.mockReturnValueOnce(run.promise);
+    await act(async () => void session.handleGenerateRealms(REALMS.settings, noop));
+    await act(async () => session.handleCancelRealms());
+    expect(bridge.cancelRealms).toHaveBeenCalledOnce();
+    // The engine may begin only after the first request, which then had nothing to stop.
+    const forward = bridge.generateRealms.mock.calls[0]?.[1];
+    await act(async () => forward?.({ fraction: 0.1 }));
+    expect(bridge.cancelRealms).toHaveBeenCalledTimes(2);
+    await act(async () => run.reject(new BridgeError("cancelled", "cancelled")));
+    expect(session.errorMessage).toBeNull();
+    expect(session.politicalMap?.revision).toBe(1);
+    expect(session.projectDirty).toBe(false);
+  });
+
+  it("loads the map again when the sea drowns cities, and marks it outdated", async () => {
+    await open(withRealms());
+    expect(bridge.fetchPoliticalMap).toHaveBeenCalledOnce();
+    expect(session.realmsOutdated).toBe(false);
+    bridge.renameWorld.mockResolvedValueOnce(withRealms({ outdated: true, flooded_city_count: 3 }));
+    await act(async () => session.handleRenameWorld("Drowned"));
+    expect(bridge.fetchPoliticalMap).toHaveBeenCalledTimes(2);
+    expect(session.realmsOutdated).toBe(true);
+  });
+
+  it("applies a change without leaving the layer on show", async () => {
+    await open(withRealms());
+    bridge.fetchPoliticalMap.mockResolvedValue(politicalMap(2));
+    const edit = { kind: "remove_city", id: 3 } as const;
+    bridge.editRealms.mockResolvedValueOnce(withRealms({ revision: 2 }));
+    await act(async () => void (await session.handleEditRealms(edit, noop)));
+    expect(bridge.editRealms).toHaveBeenCalledWith(edit, expect.any(Function));
+    expect(session.politicalMap?.revision).toBe(2);
+    expect(session.activeLayer).toBe("elevation");
+    expect(session.projectDirty).toBe(true);
+
+    // The realms are drawn again when they are what the user looks at.
+    await act(async () => session.handleSelectLayer("realms"));
+    bridge.fetchLayerBinary.mockClear();
+    bridge.editRealms.mockResolvedValueOnce(withRealms({ revision: 3 }));
+    await act(async () => void (await session.handleEditRealms(edit, noop)));
+    expect(bridge.fetchLayerBinary).toHaveBeenCalledOnce();
+  });
+
+  it("tells why a change makes no sense without raising an error", async () => {
+    await open(withRealms());
+    showToast.mockClear();
+    const refusal = new BridgeError("invalid_realm_edit", "cities stand on dry land");
+    bridge.editRealms.mockRejectedValueOnce(refusal);
+    const edit = { kind: "add_city", lat_deg: 0, lon_deg: 0 } as const;
+    let isDone: boolean | null = null;
+    await act(async () => {
+      isDone = await session.handleEditRealms(edit, noop);
+    });
+    expect(isDone).toBe(false);
+    expect(showToast).toHaveBeenCalledWith("Cities stand on dry land");
+    expect(session.errorMessage).toBeNull();
+    expect(session.projectDirty).toBe(false);
+  });
+
+  it("undoes the first map and brings it back", async () => {
+    await open(withRealms());
+    await act(async () => session.handleSelectLayer("realms"));
+    bridge.undoRealms.mockResolvedValueOnce(simulated);
+    await act(async () => session.handleUndoRealms());
+    expect(session.politicalMap).toBeNull();
+    expect(session.activeLayer).toBe("biome");
+    bridge.redoRealms.mockResolvedValueOnce(withRealms({ revision: 3 }));
+    await act(async () => session.handleRedoRealms());
+    expect(session.activeLayer).toBe("realms");
+    expect(session.meta?.realms?.revision).toBe(3);
+  });
+
+  it("reports a failure and lets the user try again", async () => {
+    await open(simulated);
+    bridge.generateRealms.mockRejectedValueOnce(new Error("no land"));
+    let made: boolean | null = null;
+    await act(async () => {
+      made = await session.handleGenerateRealms(REALMS.settings, noop);
+    });
+    expect(made).toBe(false);
+    expect(session.errorMessage).toBe("no land");
+    expect(session.activeLayer).toBe("elevation");
   });
 });

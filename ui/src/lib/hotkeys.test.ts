@@ -52,6 +52,26 @@ describe("creative studio hotkey dispatcher", () => {
     expect(selectPlateTool.mock.calls).toEqual([["add"], ["continent"], ["split"], ["join"]]);
   });
 
+  it("takes up the tools of the realms while they are open", () => {
+    const press = (key: string, h: HotkeyHandlers) =>
+      dispatchHotkey(new KeyboardEvent("keydown", { key }), h);
+    for (const key of ["m", "h"]) expect(press(key, makeHandlers())).toBe(false);
+    const selectRealmTool = vi.fn();
+    const h = { ...makeHandlers(), selectRealmTool };
+    for (const key of ["a", "m", "h", "j"]) expect(press(key, h)).toBe(true);
+    expect(press("c", h)).toBe(false);
+    expect(selectRealmTool.mock.calls).toEqual([["add"], ["move"], ["hand_over"], ["join"]]);
+  });
+
+  it("opens the realms only where there are some or some can be made", () => {
+    const press = (h: HotkeyHandlers) =>
+      dispatchHotkey(new KeyboardEvent("keydown", { key: "k" }), h);
+    expect(press(makeHandlers())).toBe(false);
+    const toggleRealms = vi.fn();
+    expect(press({ ...makeHandlers(), toggleRealms })).toBe(true);
+    expect(toggleRealms).toHaveBeenCalledOnce();
+  });
+
   it("takes a tool up once while its key is held, but keeps resizing", () => {
     const h = makeHandlers();
     const hold = (key: string) => {

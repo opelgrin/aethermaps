@@ -61,6 +61,7 @@ export const TimelineBar = memo(function TimelineBar({
             key={label}
             type="button"
             title={label}
+            aria-label={label}
             data-testid={`month-btn-${idx}`}
             onClick={() => onSelectMonth(idx)}
             className={`rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
@@ -69,7 +70,9 @@ export const TimelineBar = memo(function TimelineBar({
                 : "text-ink-muted hover:bg-hover hover:text-ink"
             }`}
           >
-            {label}
+            {/* Initials where the full names do not fit between the legend and the zoom buttons. */}
+            <span className="@max-[468px]:hidden">{label}</span>
+            <span className="hidden @max-[468px]:inline">{label.charAt(0)}</span>
           </button>
         ))}
       </div>

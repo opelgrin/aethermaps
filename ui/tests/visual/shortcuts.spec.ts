@@ -47,7 +47,7 @@ for (const { name, userAgent, saveAll, redo, foreign } of PLATFORMS) {
       await page.goto("/?skipWelcome=1");
       await expect(page.getByTestId("redo-btn")).toHaveAttribute(
         "title",
-        `Redo terrain edit (${redo})`,
+        `Redo (${redo})`,
       );
       await page.getByTestId("app-menu-btn").click();
       await expect(page.getByTestId("app-menu-dropdown")).not.toContainText(foreign);

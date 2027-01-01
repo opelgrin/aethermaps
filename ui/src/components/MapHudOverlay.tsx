@@ -3,7 +3,16 @@ import { ChevronUp, Layers, Maximize2, Minus, Plus } from "lucide-react";
 
 import type { LayerShaderParams } from "../webgl/luts";
 import type { ViewMode } from "../webgl/types";
+import { BoundaryLegend } from "./plates/PlateInfoPanel";
 import { ClassKey, type ClassKeyData } from "./ClassKey";
+import { PoliticalKey } from "./PoliticalKey";
+
+export interface PoliticalKeyData {
+  showCities: boolean;
+  showRoutes: boolean;
+  hasFloodedCities: boolean;
+  regional?: boolean;
+}
 
 interface MapHudOverlayProps {
   /** Shown in place of the layer legend and its layer switcher. */
@@ -17,6 +26,10 @@ interface MapHudOverlayProps {
   legendMaxLabel: string;
   /** Colour key contents; `null` unless a layer with a class key is showing. */
   classKey?: ClassKeyData | null;
+  /** Symbol key for political cities and routes; shown when no class key is visible. */
+  politicalKey?: PoliticalKeyData | null;
+  /** Whether the read-only plate boundary key is shown. */
+  showBoundaryKey?: boolean;
   hudInsetLeftPx: number;
   hudInsetRightPx: number;
   hudTransitionDisabled: boolean;
@@ -39,6 +52,8 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   legendMinLabel,
   legendMaxLabel,
   classKey = null,
+  politicalKey = null,
+  showBoundaryKey = false,
   hudInsetLeftPx,
   hudInsetRightPx,
   hudTransitionDisabled,
@@ -70,34 +85,50 @@ export const MapHudOverlay = memo(function MapHudOverlay({
   }, [lutPreview]);
 
   return (
-    <div
-      style={{ left: `${hudInsetLeftPx}px`, right: `${hudInsetRightPx}px` }}
-      className={`pointer-events-none absolute bottom-3 flex items-end justify-between gap-2 ${
-        hudTransitionDisabled ? "" : "transition-[left,right] duration-150"
-      }`}
-    >
-      {/* Engraved Map-Collar Active Layer Legend + Upward Layers Popover */}
-      <div className="pointer-events-auto relative shrink-0">
-        {legend ?? (
-          <>
-            {classKey && classKey.presentIds.size > 0 && (
-              <div className="absolute bottom-full left-0 mb-2">
-                <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
-              </div>
-            )}
+    <>
+      {layerPopoverOpen && layerPopoverContent && (
+        <>
+          <div
+            aria-hidden="true"
+            className="fixed inset-0 z-30"
+            onClick={onCloseLayerPopover}
+          />
+          <div
+            style={{ left: `${hudInsetLeftPx}px` }}
+            className="pointer-events-auto absolute top-3 z-40"
+          >
+            {layerPopoverContent}
+          </div>
+        </>
+      )}
+      <div
+        style={{ left: `${hudInsetLeftPx}px`, right: `${hudInsetRightPx}px` }}
+        className={`pointer-events-none absolute bottom-3 flex items-end justify-between gap-2 ${
+          hudTransitionDisabled ? "" : "transition-[left,right] duration-150"
+        }`}
+      >
+        {/* Engraved Map-Collar Active Layer Legend */}
+        <div className="pointer-events-auto relative shrink-0">
+          {legend ?? (
+            <>
+              {!layerPopoverOpen &&
+                (showBoundaryKey ||
+                  (classKey && classKey.presentIds.size > 0) ||
+                  (!classKey && politicalKey && (politicalKey.showCities || politicalKey.showRoutes))) && (
+                  <div className="absolute bottom-full left-0 mb-2 flex flex-col items-start gap-2">
+                    {showBoundaryKey && <BoundaryLegend />}
+                    {classKey && classKey.presentIds.size > 0 && (
+                      <ClassKey {...classKey} open={keyOpen} onToggle={toggleKey} />
+                    )}
+                    {!classKey &&
+                      politicalKey &&
+                      (politicalKey.showCities || politicalKey.showRoutes) && (
+                        <PoliticalKey {...politicalKey} open={keyOpen} onToggle={toggleKey} />
+                      )}
+                  </div>
+                )}
 
-            {layerPopoverOpen && layerPopoverContent && (
-              <>
-                <div
-                  aria-hidden="true"
-                  className="fixed inset-0 z-30"
-                  onClick={onCloseLayerPopover}
-                />
-                <div className="absolute bottom-full left-0 z-40 mb-2">{layerPopoverContent}</div>
-              </>
-            )}
-
-            <button
+              <button
               type="button"
               data-testid="map-legend"
               aria-haspopup="dialog"
@@ -155,7 +186,10 @@ export const MapHudOverlay = memo(function MapHudOverlay({
 
       {/* Center Slot (e.g. TimelineBar) */}
       {bottomCenterSlot && (
-        <div className="pointer-events-auto min-w-0 max-w-full overflow-x-auto">
+        <div
+          data-testid="hud-center"
+          className="@container pointer-events-none min-w-0 flex-1 overflow-x-auto"
+        >
           {bottomCenterSlot}
         </div>
       )}
@@ -192,5 +226,6 @@ export const MapHudOverlay = memo(function MapHudOverlay({
         </button>
       </div>
     </div>
+    </>
   );
 });
