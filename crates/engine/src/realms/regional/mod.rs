@@ -246,7 +246,7 @@ pub struct ProvinceBudget {
     /// Trade-sustained portion of in-frame world cities' populations (`P_trade`).
     #[serde(default)]
     pub world_trade_population: f64,
-    /// Trade-sustained portion of Step B regional towns and villages (`P_trade`).
+    /// Trade-sustained portion of regional towns and villages (`P_trade`).
     #[serde(default)]
     pub regional_trade_population: f64,
     pub regional_town_population: f64,

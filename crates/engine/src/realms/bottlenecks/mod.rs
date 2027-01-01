@@ -37,8 +37,6 @@ pub(super) enum BottleneckOrigin {
 pub(super) struct BottleneckSite {
     pub(super) site: Site,
     pub(super) origin: BottleneckOrigin,
-    /// Trade-sustained urban population (`P_trade`, `people`) from the exploratory bottleneck pass.
-    pub(super) trade_population: f64,
 }
 
 /// Parameters controlling Step B bottleneck placement.
@@ -175,14 +173,10 @@ impl Founding<'_, '_> {
     }
 
     /// Founds a settlement at `site`, right after [`Self::people_near`] counted its people.
-    fn found(&mut self, site: Site, origin: BottleneckOrigin, trade_population: f64) {
+    fn found(&mut self, site: Site, origin: BottleneckOrigin) {
         settlements::take_reached(&self.land_search, self.remaining, self.cfg.market_days);
         self.travel.harbour[site.cell] = true;
-        self.spawned.push(BottleneckSite {
-            site,
-            origin,
-            trade_population,
-        });
+        self.spawned.push(BottleneckSite { site, origin });
     }
 
     /// Whether the ground at `cell` can hold a new settlement.

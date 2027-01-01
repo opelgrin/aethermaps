@@ -65,6 +65,7 @@ Every settlement—world city, regional town, or regional village—draws popula
    where:
    - $T_{\text{eff}}(i)$ is the settlement's effective trade activity on the unified traffic scale. Goods **changing mode** at a port (land ↔ water) carry full transshipment weight (`2×`—warehouses, docks, shipwrights, merchants); transit trade through junctions (degree `≥ 3`), passes, river crossings, border crossings, and oases carries `1×`; simple dead-end or pass-through plain stops carry a smaller share (`0.25×`).
    - $\beta \approx 0.55$–$0.65$ gives sub-linear scaling across four orders of magnitude—from a `50`-person fishing cove to a `300,000`-person maritime capital—using **one** formula across all tiers, with a high saturation ceiling ($T_{\text{sat}}$) so mega-hubs stay at pre-industrial scale.
+   - $k_{\text{trade}}$ is proportional to the tier's `spacing_days` (calibrated at the world default of `9 days`). The same cargo passes more places on its way where they stand closer together, so each lives off a smaller part of the trip.
 
 ### Population conservation
 

@@ -17,7 +17,7 @@ const MAX_TOWN_RURAL_SHARE: f64 = 0.35;
 const MAX_NUCLEATED_RURAL_SHARE: f64 = 0.85;
 
 /// Names and locates all towns and then all villages, and limits them to what `province_people`
-/// feeds.
+/// feeds. [`add_trade`] adds those who live off trade once the routes are known.
 pub(super) fn build_settlements_and_budgets(
     ctx: &Placement<'_>,
     province_people: &BTreeMap<Option<u32>, f64>,
@@ -70,15 +70,14 @@ fn push_tier_settlements(
         let name = fixed
             .and_then(|f| f.name.clone())
             .unwrap_or_else(|| namer.name(named, (lat_deg, lon_deg)));
-        let trade_population = placed.trade[i];
         out.push(RegionalSettlement {
             id: placed.ids[i],
             tier: plan.tier,
             lat_deg,
             lon_deg,
             name,
-            population: (site.people * plan.share + trade_population).max(plan.min_population),
-            trade_population,
+            population: plan.local_population(site),
+            trade_population: 0.0,
             province,
             site: site.kind,
             people_nearby: site.people,
@@ -118,13 +117,13 @@ fn reconcile_province_budgets(
         // `P_trade` lives inside the urban footprint fed by imported trade grain.
         let remaining_rural = (in_frame_pop - city.local).max(0.0);
 
-        let (town_local, town_trade) = scale_tier_in_province(
+        let town_local = scale_tier_in_province(
             settlements,
             prov,
             SettlementTier::Town,
             MAX_TOWN_RURAL_SHARE * remaining_rural,
         );
-        let (village_local, village_trade) = scale_tier_in_province(
+        let village_local = scale_tier_in_province(
             settlements,
             prov,
             SettlementTier::Village,
@@ -135,43 +134,55 @@ fn reconcile_province_budgets(
             in_frame_population: in_frame_pop,
             world_city_population: city.total,
             world_trade_population: (city.total - city.local).max(0.0),
-            regional_trade_population: town_trade + village_trade,
-            regional_town_population: town_local + town_trade,
-            regional_village_population: village_local + village_trade,
+            regional_trade_population: 0.0,
+            regional_town_population: town_local,
+            regional_village_population: village_local,
             dispersed_rural_population: (remaining_rural - town_local - village_local).max(0.0),
         });
     }
     budgets
 }
 
-/// Scales only the local-food share (`P_local = population - trade_population`) of regional
-/// settlements against `cap`, returning `(scaled_local_sum, trade_sum)`.
+/// Scales the people of a tier in a province down to `cap`, and returns how many are left.
 fn scale_tier_in_province(
     settlements: &mut [RegionalSettlement],
     prov: Option<u32>,
     tier: SettlementTier,
     cap: f64,
-) -> (f64, f64) {
-    let raw_local: f64 = settlements
+) -> f64 {
+    let of_tier = |s: &RegionalSettlement| s.province == prov && s.tier == tier;
+    let total: f64 = settlements
         .iter()
-        .filter(|s| s.province == prov && s.tier == tier)
-        .map(|s| (s.population - s.trade_population).max(0.0))
+        .filter(|s| of_tier(s))
+        .map(|s| s.population)
         .sum();
-    let scale = if raw_local > cap && raw_local > 0.0 {
-        cap / raw_local
-    } else {
-        1.0
-    };
-    let mut local_total = 0.0;
-    let mut trade_total = 0.0;
-    for s in settlements
-        .iter_mut()
-        .filter(|s| s.province == prov && s.tier == tier)
-    {
-        let p_local = (s.population - s.trade_population).max(0.0) * scale;
-        s.population = p_local + s.trade_population;
-        local_total += p_local;
-        trade_total += s.trade_population;
+    if total <= cap {
+        return total;
     }
-    (local_total, trade_total)
+    for s in settlements.iter_mut().filter(|s| of_tier(s)) {
+        s.population *= cap / total;
+    }
+    cap
+}
+
+/// Adds the people of each settlement who live off `trade`. Imports feed them, so they do not
+/// count against the land of their province.
+pub(super) fn add_trade(
+    settlements: &mut [RegionalSettlement],
+    budgets: &mut [ProvinceBudget],
+    trade: &[f64],
+) {
+    let mut by_province: BTreeMap<Option<u32>, &mut ProvinceBudget> =
+        budgets.iter_mut().map(|b| (b.province_id, b)).collect();
+    for (s, &people) in settlements.iter_mut().zip(trade) {
+        s.population += people;
+        s.trade_population = people;
+        if let Some(budget) = by_province.get_mut(&s.province) {
+            budget.regional_trade_population += people;
+            match s.tier {
+                SettlementTier::Town => budget.regional_town_population += people,
+                SettlementTier::Village => budget.regional_village_population += people,
+            }
+        }
+    }
 }

@@ -5,7 +5,7 @@ use crate::realms::grid::TravelGrid;
 use crate::realms::regional::{
     FixedRegionalSettlement, RegionalEdits, RegionalRealmSettings, SettlementTier,
 };
-use crate::realms::routes::RouteConfig;
+use crate::realms::routes::{RouteConfig, TradeConfig};
 use crate::realms::settlements::{PlacementConfig, PreSeeded, Site};
 use crate::regional::{Projection, RegionFrame};
 
@@ -45,6 +45,8 @@ pub(super) struct TierPlan {
     edge_margin_m: f64,
     pub(super) sites: PlacementConfig,
     pub(super) routes: RouteConfig,
+    /// How trade feeds places this far apart.
+    pub(super) trade: TradeConfig,
     /// How world cities, and towns for villages, keep settlements of this tier away.
     city_anchor: AnchorRule,
     town_anchor: AnchorRule,
@@ -93,6 +95,7 @@ impl TierPlan {
                 seed: settings.seed,
             },
             routes: RouteConfig::regional_towns(),
+            trade: TradeConfig::for_spacing(spacing),
             city_anchor,
             town_anchor: city_anchor,
         }
@@ -125,6 +128,7 @@ impl TierPlan {
                 seed: settings.seed,
             },
             routes: RouteConfig::regional_villages(),
+            trade: TradeConfig::for_spacing(spacing),
             city_anchor: block(1.25),
             town_anchor: block(1.15),
         }
@@ -162,8 +166,6 @@ pub(super) struct PlacedTier<'a> {
     pub(super) fixed: FixedList<'a>,
     pub(super) ids: Vec<u32>,
     pub(super) sites: Vec<Site>,
-    /// People of each settlement who live off trade.
-    pub(super) trade: Vec<f64>,
 }
 
 impl<'a> PlacedTier<'a> {
@@ -178,15 +180,14 @@ impl<'a> PlacedTier<'a> {
             fixed,
             ids: Vec::with_capacity(sites.len()),
             sites: Vec::with_capacity(sites.len()),
-            trade: Vec::with_capacity(sites.len()),
         };
         for site in sites {
-            placed.push(site, 0.0, next_id);
+            placed.push(site, next_id);
         }
         placed
     }
 
-    pub(super) fn push(&mut self, site: Site, trade: f64, next_id: &mut u32) {
+    pub(super) fn push(&mut self, site: Site, next_id: &mut u32) {
         let id = self.fixed.get(self.sites.len()).map_or_else(
             || {
                 let id = *next_id;
@@ -197,13 +198,11 @@ impl<'a> PlacedTier<'a> {
         );
         self.ids.push(id);
         self.sites.push(site);
-        self.trade.push(trade);
     }
 
-    /// Population of each settlement before its province limits it.
-    pub(super) fn populations(&self) -> impl Iterator<Item = f64> {
-        let sites = self.sites.iter().zip(&self.trade);
-        sites.map(|(site, trade)| self.plan.local_population(site) + trade)
+    /// People of each settlement who live off the land, before its province limits them.
+    pub(super) fn local_populations(&self) -> impl Iterator<Item = f64> {
+        self.sites.iter().map(|s| self.plan.local_population(s))
     }
 }
 

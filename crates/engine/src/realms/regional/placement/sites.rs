@@ -3,7 +3,7 @@
 use crate::error::EngineError;
 use crate::realms::bottlenecks::{self, BottleneckConfig};
 use crate::realms::regional::{NO_PROVINCE_ID, SettlementTier};
-use crate::realms::routes::{self, TradeConfig};
+use crate::realms::routes;
 use crate::realms::settlements::{self, PlacementHooks, Site};
 use crate::realms::travel::Travel;
 use crate::realms::{Progress, SiteKind};
@@ -83,14 +83,13 @@ pub(super) fn place_tier<'e>(
     )?;
     let ports = missing_ports(ctx, state, &plan, network, &sites, &hooks);
     let mut placed = PlacedTier::new(plan, fixed, sites, &mut state.next_id);
-    for (site, trade) in ports {
-        placed.push(site, trade, &mut state.next_id);
+    for site in ports {
+        placed.push(site, &mut state.next_id);
     }
     Ok(placed)
 }
 
-/// Ports of a tier that trade between the settlements so far would need, and how many people live
-/// off trade in each.
+/// Ports of a tier that trade between the settlements so far would need.
 fn missing_ports(
     ctx: &Placement<'_>,
     state: &mut PlacementState<'_, '_>,
@@ -98,7 +97,7 @@ fn missing_ports(
     network: Option<TownNetwork<'_>>,
     own: &[Site],
     hooks: &PlacementHooks<'_>,
-) -> Vec<(Site, f64)> {
+) -> Vec<Site> {
     let mut sites: Vec<Site> = Vec::new();
     let mut populations: Vec<f64> = Vec::new();
     for anchor in &ctx.projected.cities {
@@ -112,7 +111,7 @@ fn missing_ports(
     }
     if let Some(TownNetwork { towns, .. }) = network {
         sites.extend(&towns.sites);
-        populations.extend(towns.populations());
+        populations.extend(towns.local_populations());
     }
     sites.extend(own);
     populations.extend(own.iter().map(|s| plan.local_population(s)));
@@ -135,7 +134,7 @@ fn missing_ports(
         market_days: plan.sites.market_days,
         tier_share: plan.share,
         min_population: plan.share * plan.sites.fewest_people,
-        trade_cfg: TradeConfig::default(),
+        trade_cfg: plan.trade,
         enable_corridors: false,
     };
     let spawned = bottlenecks::place_bottlenecks(
@@ -149,8 +148,5 @@ fn missing_ports(
         hooks.scorer,
         &|_, c| ctx.surface.is_port(c),
     );
-    spawned
-        .into_iter()
-        .map(|b| (b.site, b.trade_population))
-        .collect()
+    spawned.into_iter().map(|b| b.site).collect()
 }

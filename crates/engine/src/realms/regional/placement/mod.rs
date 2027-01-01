@@ -21,7 +21,9 @@ use crate::realms::travel::Travel;
 use super::footprint::settlement_footprints;
 use super::project::ProjectedContext;
 use super::surface::RegionalSurface;
-use super::{ProvinceBudget, RegionalRoute, RegionalRun, RegionalSettlement, UrbanFootprint};
+use super::{
+    ProvinceBudget, RegionalRoute, RegionalRun, RegionalSettlement, SettlementTier, UrbanFootprint,
+};
 use features::RegionalSiteFeatures;
 use sites::{TownNetwork, place_tier};
 use tiers::{TierPlan, split_fixed_settlements};
@@ -89,7 +91,12 @@ pub(super) fn place_and_route(
     progress(0.5)?;
 
     let mut graph = RegionalGraph::of_world(surface, projected, world);
-    for ((&id, site), population) in towns.ids.iter().zip(&towns.sites).zip(towns.populations()) {
+    for ((&id, site), population) in towns
+        .ids
+        .iter()
+        .zip(&towns.sites)
+        .zip(towns.local_populations())
+    {
         graph.push_settlement(id, site.cell, population, surface.is_port(site.cell));
     }
     let (town_links, road_cells) = graph.connect_towns(state.travel);
@@ -110,12 +117,17 @@ pub(super) fn place_and_route(
     )?;
     progress(0.85)?;
 
-    let (settlements, budgets) =
+    let (mut settlements, mut budgets) =
         records::build_settlements_and_budgets(&ctx, &habitability.budgets, &towns, &villages);
     for (site, s) in villages.sites.iter().zip(&settlements[towns.sites.len()..]) {
         graph.push_settlement(s.id, site.cell, s.population, s.is_port);
     }
     let links = graph.connect_villages(state.travel, world, town_links);
+    let trade = graph.trade_populations(&links, &settlements, |tier| match tier {
+        SettlementTier::Town => towns.plan.trade,
+        SettlementTier::Village => villages.plan.trade,
+    });
+    records::add_trade(&mut settlements, &mut budgets, &trade);
     let next_id = state.next_id;
 
     let routes = lines::assemble_shared_regional_routes(

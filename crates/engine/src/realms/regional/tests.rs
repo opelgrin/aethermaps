@@ -903,7 +903,24 @@ fn keeping_settlements_keeps_their_populations() {
             before.population,
             after.population
         );
+        assert!(
+            (before.trade_population - after.trade_population).abs() <= 1e-6 * before.population,
+            "{} went from {} to {} people living off trade without an edit",
+            before.name,
+            before.trade_population,
+            after.trade_population
+        );
     }
+
+    // Trade feeds every settlement with a route, not only the ports that it founded.
+    for s in &map.settlements {
+        let has_route = map
+            .routes
+            .iter()
+            .any(|r| r.endpoints.contains(&RegionalEndpoint::Regional(s.id)));
+        assert_eq!(has_route, s.trade_population > 0.0, "{s:?}");
+    }
+    assert_province_budgets_conserved(&map.budgets);
 
     // Without one town, its people go to others around it and no new ones appear.
     let gone = saved.settlements.iter().find(is_town).expect("town").id;
@@ -1955,39 +1972,45 @@ fn regional_step_b_spawns_trade_port_on_empty_coast() {
         "expected ProvinceBudget.regional_trade_population > 0, got {budget_trade}"
     );
 
-    // Removing the trade port and calling recompute (`keep_only_fixed`) must not respawn it.
+    let recompute = |saved: &SavedRegionRealms| {
+        recompute_regional_realms(
+            &region,
+            &PlanetParams::default(),
+            &world,
+            &density,
+            None,
+            saved.settings,
+            &edits_keeping_all(saved),
+            saved.next_id,
+            &mut |_| Ok(()),
+        )
+        .expect("recompute regional step b")
+        .0
+    };
+    let ids = |settlements: &[RegionalSettlement]| -> Vec<u32> {
+        settlements.iter().map(|s| s.id).collect()
+    };
+
+    // An update without edits keeps the port and those who live off its trade.
     let mut saved = saved_from(&map, next_id);
-    let port_id = trade_ports[0].id;
-    apply_regional_edit(
-        &mut saved,
-        RegionalEdit::Remove {
-            settlement: port_id,
-        },
-    )
-    .expect("remove");
-    let (recomputed, _) = recompute_regional_realms(
-        &region,
-        &PlanetParams::default(),
-        &world,
-        &density,
-        None,
-        saved.settings,
-        &edits_keeping_all(&saved),
-        saved.next_id,
-        &mut |_| Ok(()),
-    )
-    .expect("recompute regional step b");
+    let port = trade_ports[0];
+    let same = recompute(&saved);
+    assert_eq!(ids(&same.settlements), ids(&map.settlements));
+    let kept = same.settlements.iter().find(|s| s.id == port.id);
+    let kept_trade = kept.expect("port").trade_population;
     assert!(
-        recomputed.settlements.iter().all(|s| s.id != port_id),
-        "removed trade port must stay absent on recompute"
+        (kept_trade - port.trade_population).abs() <= 1e-6 * port.trade_population,
+        "trade of the port went from {} to {kept_trade}",
+        port.trade_population
     );
-    assert!(
-        recomputed
-            .settlements
-            .iter()
-            .all(|s| s.trade_population == 0.0),
-        "recompute (keep_only_fixed) must skip Step B trade-port spawning"
-    );
+
+    // An update never founds settlements, so a removed port stays away.
+    let remove = RegionalEdit::Remove {
+        settlement: port.id,
+    };
+    apply_regional_edit(&mut saved, remove).expect("remove");
+    let fewer = recompute(&saved);
+    assert_eq!(ids(&fewer.settlements), ids(&saved.settlements));
 }
 
 #[test]

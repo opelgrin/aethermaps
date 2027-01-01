@@ -22,6 +22,8 @@ const BUSY_GAIN: f64 = 1.5;
 const TRANSSHIP_WEIGHT: f64 = 2.0;
 /// Weight of trade at a dead end or plain stop, relative to a place that serves transit.
 const PLAIN_STOP_WEIGHT: f64 = 0.25;
+/// Spacing of places (`days`) for which [`TradeConfig::default`] holds: that of world cities.
+const REFERENCE_SPACING_DAYS: f64 = 9.0;
 
 /// Sub-linear trade-population curve parameters:
 /// `P_trade = scale * T_eff^beta / (1 + (T_eff / saturation)^beta)`.
@@ -46,6 +48,16 @@ impl Default for TradeConfig {
 }
 
 impl TradeConfig {
+    /// Trade of places that stand `spacing_days` apart. The same cargo passes more of them on its
+    /// way when they are closer together, and each serves and feeds on a smaller part of the trip.
+    pub(in crate::realms) fn for_spacing(spacing_days: f32) -> Self {
+        let world = Self::default();
+        Self {
+            scale: world.scale * f64::from(spacing_days) / REFERENCE_SPACING_DAYS,
+            ..world
+        }
+    }
+
     /// Trade-sustained urban population (`people`) from effective trade activity `t_eff`.
     fn population(self, t_eff: f64) -> f64 {
         if t_eff <= 0.0 || !t_eff.is_finite() {
@@ -179,12 +191,12 @@ pub(super) fn fastest(
 ///
 /// Mode-changing trade at ports carries full transshipment weight (`2×`); transit trade through
 /// junctions (`degree >= 3`), passes, river mouths, confluences, crossings, and oases carries
-/// `1×`; simple dead-end or plain stops carry `0.25×`.
+/// `1×`; simple dead-end or plain stops carry `0.25×`. `cfg` is how trade feeds each city.
 pub(in crate::realms) fn trade_populations(
     links: &[Link],
     sites: &[SiteKind],
     is_port: &[bool],
-    cfg: TradeConfig,
+    cfg: impl Fn(usize) -> TradeConfig,
 ) -> Vec<f64> {
     let mut road_t = vec![0.0_f64; sites.len()];
     let mut boat_t = vec![0.0_f64; sites.len()];
@@ -214,7 +226,7 @@ pub(in crate::realms) fn trade_populations(
                         | SiteKind::LakeOutlet
                         | SiteKind::Waystation
                 );
-            cfg.city_population(road_t[c], boat_t[c], is_transit)
+            cfg(c).city_population(road_t[c], boat_t[c], is_transit)
         })
         .collect()
 }

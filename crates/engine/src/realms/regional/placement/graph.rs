@@ -2,15 +2,15 @@
 
 use std::collections::HashMap;
 
-use crate::realms::regional::RegionalEndpoint;
 use crate::realms::regional::clip::PointM;
 use crate::realms::regional::project::ProjectedContext;
 use crate::realms::regional::surface::RegionalSurface;
+use crate::realms::regional::{RegionalEndpoint, RegionalSettlement, SettlementTier};
 use crate::realms::routes::{
-    self, LevelAnchor, Link, LockedLeg, PlaceNode, RouteConfig, VirtualEdge,
+    self, LevelAnchor, Link, LockedLeg, PlaceNode, RouteConfig, TradeConfig, VirtualEdge,
 };
 use crate::realms::travel::Travel;
-use crate::realms::{RouteLevel, RouteWay, SavedRealms};
+use crate::realms::{RouteLevel, RouteWay, SavedRealms, SiteKind};
 
 /// Population of an external city that the world no longer has.
 const UNKNOWN_CITY_POP: f64 = 10_000.0;
@@ -219,6 +219,25 @@ impl RegionalGraph {
             world_level_anchor(world),
         );
         links
+    }
+
+    /// People of each of `settlements`, the last places, who live off the trade on `links`, by
+    /// the same rule as for world cities. `trade_of` is how trade feeds places of a tier.
+    pub(super) fn trade_populations(
+        &self,
+        links: &[Link],
+        settlements: &[RegionalSettlement],
+        trade_of: impl Fn(SettlementTier) -> TradeConfig,
+    ) -> Vec<f64> {
+        let first = self.world_positions.len();
+        let mut sites = vec![SiteKind::Plain; first];
+        sites.extend(settlements.iter().map(|s| s.site));
+        let is_port: Vec<bool> = self.places.iter().map(|p| p.is_port).collect();
+        let cfg = |place: usize| {
+            let tier = place.checked_sub(first).map(|i| settlements[i].tier);
+            tier.map_or_else(TradeConfig::default, &trade_of)
+        };
+        routes::trade_populations(links, &sites, &is_port, cfg).split_off(first)
     }
 }
 

@@ -56,7 +56,7 @@ impl Founding<'_, '_> {
                     kind: cluster.site_kind,
                     people,
                 };
-                self.found(site, BottleneckOrigin::Corridor, p_trade);
+                self.found(site, BottleneckOrigin::Corridor);
                 occupied.push(cell);
             }
         }
