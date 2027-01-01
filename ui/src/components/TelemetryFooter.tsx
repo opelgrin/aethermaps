@@ -1,10 +1,14 @@
-import { memo, useImperativeHandle, useState } from "react";
+import { memo, useImperativeHandle, useMemo, useState } from "react";
 import { Compass } from "lucide-react";
 
 import { LAYER_SPECS } from "../bridge";
-import type { LayerId, RuntimeMode, WorldMeta } from "../bridge";
+import type { LayerId, PoliticalMap, RuntimeMode, WorldMeta } from "../bridge";
+import type { LatLon } from "../lib/globe";
 import { biomeNameById, koppenById } from "../lib/climateClasses";
 import { plateName } from "../lib/plates";
+import { createPlaceNamer } from "../lib/politicalMap";
+import type { RealmTool } from "../lib/hotkeys";
+import { shortToolHint } from "../lib/realmTools";
 import { useUnitSystem } from "../hooks/useUnitSystem";
 import {
   formatDischarge,
@@ -27,9 +31,18 @@ interface TelemetryFooterProps {
   showBrushBar: boolean;
   /** Whether the map shows plates being edited instead of `renderedLayer`. */
   editingPlates: boolean;
+  /** Whether the map shows the read-only Plates base layer. */
+  viewingPlates?: boolean;
   /** Whether the user is picking the place of a regional map, or looking at one. */
   region: "pick" | "view" | null;
+  /** Whether the user is making realms or looking at their parts. */
+  showsRealms: boolean;
+  /** Active realm tool while editing realms; `null` while browsing or outside Realms. */
+  realmTool: RealmTool | null;
   meta: WorldMeta | null;
+  politicalMap: PoliticalMap | null;
+  /** Finds provinces on a regional map, where borders bend with the terrain. */
+  provinceOf?: ((point: LatLon) => number | null) | null;
   runtimeMode: RuntimeMode;
 }
 
@@ -72,8 +85,13 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   renderedLayer,
   showBrushBar,
   editingPlates,
+  viewingPlates = false,
   region,
+  showsRealms,
+  realmTool,
   meta,
+  politicalMap,
+  provinceOf = null,
   runtimeMode,
 }: TelemetryFooterProps) {
   const [hoverSample, setHoverSample] = useState<HoverSample | null>(null);
@@ -82,6 +100,22 @@ export const TelemetryFooter = memo(function TelemetryFooter({
   useImperativeHandle(ref, () => ({ setHoverSample }), []);
 
   const renderedSpec = LAYER_SPECS[renderedLayer];
+  const namePlace = useMemo(
+    () =>
+      politicalMap && renderedLayer === "realms"
+        ? createPlaceNamer(politicalMap, provinceOf ?? undefined)
+        : null,
+    [politicalMap, provinceOf, renderedLayer],
+  );
+  const describeLayer = (sample: HoverSample): string => {
+    if (editingPlates || viewingPlates) return plateName(sample.value - 1).toLowerCase();
+    if (renderedLayer === "realms") {
+      // The sea is no one's, even where a coastline cuts through a province.
+      const isLand = sample.elevationM === null || sample.elevationM >= 0;
+      return (isLand && namePlace?.(sample)) || "no realm";
+    }
+    return `${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, sample.value, unitSystem)}`;
+  };
 
   return (
     <footer className="flex h-7 shrink-0 items-center justify-between border-t border-line bg-panel px-3.5 text-[11px] text-ink-muted">
@@ -98,9 +132,7 @@ export const TelemetryFooter = memo(function TelemetryFooter({
               </span>
             )}
             <span className="text-ink-muted">
-              {editingPlates
-                ? ` · ${plateName(hoverSample.value - 1).toLowerCase()}`
-                : ` · ${renderedSpec.label.toLowerCase()} ${formatSampleValue(renderedLayer, hoverSample.value, unitSystem)}`}
+              {` · ${describeLayer(hoverSample)}`}
             </span>
           </span>
         ) : (
@@ -117,9 +149,23 @@ export const TelemetryFooter = memo(function TelemetryFooter({
             Drag a frame · Click place one · Space+drag or right-drag pan/orbit · G map/globe · Esc back
           </span>
         ) : region === "view" ? (
-          <span className="truncate">Drag pan · Click inspect · L layers · I inspector · 0 whole map</span>
+          <span className="truncate">
+            {renderedLayer === "realms" || renderedLayer === "population"
+              ? "Drag pan · Click realm, province, or settlement · K edit settlements · L layers · 0 whole map"
+              : "Drag pan · Click inspect · K edit settlements · L layers · I inspector · 0 whole map"}
+          </span>
+        ) : showsRealms ? (
+          <span className="truncate">
+            {realmTool
+              ? shortToolHint(realmTool)
+              : "Generate realms, then edit them here · L layers · Esc back"}
+          </span>
         ) : showBrushBar ? (
           <span className="truncate">Space+drag or right-drag pan/orbit · [ ] width · V inspect · Tab zen</span>
+        ) : renderedLayer === "realms" || renderedLayer === "population" ? (
+          <span className="truncate">
+            Drag pan/orbit · Click realm, province, or city · K edit realms · L layers · ? hotkeys
+          </span>
         ) : (
           <span className="truncate">
             Drag pan/orbit · Click inspect · 1–7 brushes · E erosion · Tab zen · ? hotkeys

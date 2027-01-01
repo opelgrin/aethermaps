@@ -4,6 +4,7 @@ import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  Crown,
   Equal,
   Hand,
   HelpCircle,
@@ -38,6 +39,12 @@ interface ToolRailProps {
   pickingRegion: boolean;
   regionDisabled: boolean;
   onToggleRegionTool: () => void;
+  /** Whether the user is browsing realms. */
+  realmsOpen: boolean;
+  realmsDisabled: boolean;
+  /** Whether the world changed since its realms were made. */
+  realmsOutdated: boolean;
+  onToggleRealms: () => void;
   onToggleLayersPopover: () => void;
   onToggleRightPanel: () => void;
   onOpenShortcuts: () => void;
@@ -66,6 +73,10 @@ export const ToolRail = memo(function ToolRail({
   pickingRegion,
   regionDisabled,
   onToggleRegionTool,
+  realmsOpen,
+  realmsDisabled,
+  realmsOutdated,
+  onToggleRealms,
   onToggleLayersPopover,
   onToggleRightPanel,
   onOpenShortcuts,
@@ -76,7 +87,7 @@ export const ToolRail = memo(function ToolRail({
     <RailShell label="Editor tools" testId="tool-rail">
       <RailButton
         testId="tool-btn-inspect"
-        active={activeTool === "inspect" && !pickingRegion}
+        active={activeTool === "inspect" && !pickingRegion && !realmsOpen}
         label="Inspect & Pan"
         hotkey="V"
         description={is3D ? "Orbit 3D globe & click to inspect" : "Drag to pan, click to inspect"}
@@ -147,6 +158,25 @@ export const ToolRail = memo(function ToolRail({
         <Scan className="h-4 w-4" />
       </RailButton>
 
+      <RailButton
+        testId="realms-tool-btn"
+        active={realmsOpen}
+        disabled={realmsDisabled}
+        marked={realmsOutdated}
+        label="Edit Realms"
+        hotkey="K"
+        description={
+          realmsDisabled
+            ? `Run simulation first (${shortcutLabel("world.simulate")})`
+            : realmsOutdated
+              ? "The world changed since its realms were made. Edit them to update"
+              : "Generate, rename, and reshape cities, provinces, and realms"
+        }
+        onClick={onToggleRealms}
+      >
+        <Crown className="h-4 w-4" />
+      </RailButton>
+
       <RailDivider />
 
       <RailButton
@@ -191,7 +221,7 @@ export function RailShell({ label, testId, children }: RailShellProps) {
       <nav
         aria-label={label}
         data-testid={testId}
-        className="pointer-events-auto flex flex-col items-center gap-1 rounded-md border border-line-strong/80 bg-panel/92 p-1.5 shadow-atlas backdrop-blur-md"
+        className="pointer-events-auto flex flex-col items-center gap-1 rounded-md [@media(max-height:740px)]:gap-0.5 border border-line-strong/80 bg-panel/92 p-1.5 shadow-atlas backdrop-blur-md"
       >
         {children}
       </nav>
@@ -200,7 +230,7 @@ export function RailShell({ label, testId, children }: RailShellProps) {
 }
 
 export function RailDivider() {
-  return <div className="my-1 h-px w-5 bg-line" />;
+  return <div className="my-1 h-px w-5 bg-line [@media(max-height:740px)]:my-0.5" />;
 }
 
 export function ShortcutsRailButton({ testId, onClick }: { testId: string; onClick: () => void }) {
@@ -223,6 +253,8 @@ interface RailButtonProps {
   active: boolean;
   subtleActive?: boolean;
   disabled?: boolean;
+  /** Shows a dot, for something that wants attention. */
+  marked?: boolean;
   label: string;
   hotkey: string;
   description: string;
@@ -235,6 +267,7 @@ export function RailButton({
   active,
   subtleActive = false,
   disabled = false,
+  marked = false,
   label,
   hotkey,
   description,
@@ -266,6 +299,13 @@ export function RailButton({
         />
       )}
       {children}
+      {marked && (
+        <span
+          aria-hidden="true"
+          data-testid={`${testId}-mark`}
+          className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-brass"
+        />
+      )}
     </button>
   );
 

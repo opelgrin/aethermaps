@@ -4,6 +4,8 @@ import type {
   DirtyPatch,
   GeoCropBounds,
   LayerId,
+  PlateInfo,
+  PoliticalMap,
   RegionFrame,
   RiverNetwork,
   ViewportBookmark,
@@ -14,6 +16,7 @@ import { CLICK_SLOP_PX, wheelZoomFactor, ZOOM_STEP } from "../lib/mapGestures";
 import { mapResolution, type RenderPreferences } from "../lib/renderQuality";
 import { useCanvasSize, useGlRenderer, useRedrawFrame } from "../hooks/useMapCanvas";
 import { useMapInteraction } from "../hooks/useMapInteraction";
+import type { RealmsCanvasView } from "../hooks/useRealmsMode";
 import type { ResolvedTheme } from "../lib/theme";
 import {
   cellIndexAt,
@@ -40,7 +43,9 @@ import { MapRenderer } from "../webgl/MapRenderer";
 import type { GpuCapabilities } from "../webgl/SurfaceTextures";
 import { clampTextureDims } from "../webgl/textureScale";
 import { frameCameraZoom } from "../webgl/regionCamera";
+import { namedPlaces } from "../webgl/mapLabels";
 import { fromScreen, type MapView, type ScreenPoint } from "../webgl/mapView";
+import { worldNamesView } from "../webgl/namesView";
 import { DEFAULT_CAMERA_2D, DEFAULT_CAMERA_3D } from "../webgl/types";
 import type {
   Camera2D,
@@ -52,6 +57,8 @@ import type {
 import { BrushRing, type BrushRingHandle } from "./BrushRing";
 import { MapHudOverlay } from "./MapHudOverlay";
 import { MapPin } from "./MapPin";
+import { PoliticalNames, type PoliticalNamesHandle } from "./PoliticalNames";
+import { PlateMotionArrows } from "./plates/PlateArrow";
 import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
 import { frameCursor, startFrameDrag, type FrameDrag } from "./regions/frameDrag";
 import { RegionFrames, type RegionCanvasView } from "./regions/RegionFrames";
@@ -135,6 +142,7 @@ interface WebGLMapCanvasProps {
   rivers: RiverNetwork | null;
   windField: VectorFieldData | null;
   oceanCurrentField: VectorFieldData | null;
+  politicalMap: PoliticalMap | null;
   overlays: OverlayOptions;
   pinnedPoint: { lat: number; lon: number } | null;
   /** Optional left/right pixel insets so floating HUD controls never overlap floating panels. */
@@ -149,8 +157,17 @@ interface WebGLMapCanvasProps {
   bottomCenterSlot?: React.ReactNode;
   /** Set while plates are being edited. */
   plateView?: PlateCanvasView | null;
+  /** Read-only tectonic plates layer and/or boundary lines over the normal map. */
+  plateOverlay?: {
+    lut: LayerShaderParams | null;
+    boundaries: Float32Array | null;
+    plates: readonly PlateInfo[] | null;
+    showBoundaryKey?: boolean;
+  } | null;
   /** Set while the user picks the place of a regional map. */
   regionView?: RegionCanvasView | null;
+  /** Set while the user looks at the parts of the political map. */
+  realmsView?: RealmsCanvasView | null;
   onHover: (sample: HoverSample | null) => void;
   onSelectPoint: (lat: number, lon: number) => void;
   onBrushStamp?: (stamp: BrushStampEvent) => void;
@@ -176,6 +193,7 @@ interface DragState {
 /** Distance between the stamps of a stroke, as a share of the brush radius. */
 const STAMP_STEP = 0.22;
 const MIN_STAMP_STEP_PX = 4;
+const NO_PROVINCES: readonly number[] = [];
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 /** Distance from a plate boundary at which a click still selects it. */
@@ -207,6 +225,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   rivers,
   windField,
   oceanCurrentField,
+  politicalMap,
   overlays,
   pinnedPoint,
   hudInsetLeftPx = 12,
@@ -218,7 +237,9 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   onCloseLayerPopover,
   bottomCenterSlot,
   plateView = null,
+  plateOverlay = null,
   regionView = null,
+  realmsView = null,
   onHover,
   onSelectPoint,
   onBrushStamp,
@@ -226,6 +247,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const brushRingRef = useRef<BrushRingHandle | null>(null);
+  const namesRef = useRef<PoliticalNamesHandle | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const nextStrokeIdRef = useRef<number>(1);
   const { scheduleRedraw, redrawRef } = useRedrawFrame();
@@ -242,11 +264,16 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
   const layerLut = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
-  const lutPreview = plateView?.lut ?? layerLut;
-  const dtype = plateView ? "u8" : spec.dtype;
+  const plateLut = plateView?.lut ?? plateOverlay?.lut ?? null;
+  const lutPreview = plateLut ?? layerLut;
+  const dtype = plateLut ? "u8" : spec.dtype;
+  const isReadOnlyPlates = !plateView && Boolean(plateOverlay?.lut);
   const legendLabels = useMemo(
-    () => getLayerLegendLabels(layer, month !== null, unitSystem),
-    [layer, month, unitSystem],
+    () =>
+      isReadOnlyPlates
+        ? { minLabel: "Tectonic Plates", maxLabel: "Categorical" }
+        : getLayerLegendLabels(layer, month !== null, unitSystem),
+    [isReadOnlyPlates, layer, month, unitSystem],
   );
 
   // Memoize typed-array views per buffer identity (zero allocations on 120 Hz pointermove)
@@ -273,10 +300,24 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
   const classKey = useMemo(
     () =>
-      !plateView && (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
+      !plateLut && (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
         ? { layer, presentIds: presentClassIds(dataView) }
         : null,
-    [plateView, layer, dataView],
+    [plateLut, layer, dataView],
+  );
+
+  const politicalKey = useMemo(
+    () =>
+      !plateView &&
+      politicalMap &&
+      (overlays.cities || overlays.routes)
+        ? {
+            showCities: overlays.cities,
+            showRoutes: overlays.routes,
+            hasFloodedCities: politicalMap.cities.some((city) => city.is_flooded),
+          }
+        : null,
+    [plateView, politicalMap, overlays.cities, overlays.routes],
   );
 
   const { active, zoom: markZoom, startDrag, endDrag } = useMapInteraction();
@@ -284,8 +325,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const { width: pixelWidth, height: pixelHeight, supersampling } = gpuCaps
     ? mapResolution(viewport, gpuCaps, rendering, renderingActive)
     : { width: 0, height: 0, supersampling: 1 };
-  // Plate edges follow the smooth boundary lines, whatever the preference for data layers.
-  const classification = plateView ? "cartographic" : rendering.classification;
+  // Edges of plates and realms follow the smooth lines drawn along them, whatever the preference
+  // for data layers.
+  const classification =
+    plateView || layer === "realms" ? "cartographic" : rendering.classification;
   const interactive =
     rendering.adaptive && renderingActive && classification === "cartographic";
   const zoomStep = useCallback(
@@ -530,7 +573,16 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     );
   }, [rendererRef, oceanCurrentField, contextVersion]);
 
-  const plateBoundaries = plateView?.boundaries ?? null;
+  useEffect(() => {
+    rendererRef.current?.setPoliticalMap(politicalMap);
+  }, [rendererRef, politicalMap, contextVersion]);
+
+  const selectedProvinces = realmsView?.selectedProvinces ?? NO_PROVINCES;
+  useEffect(() => {
+    rendererRef.current?.setSelectedProvinces(politicalMap, selectedProvinces);
+  }, [rendererRef, politicalMap, selectedProvinces, contextVersion]);
+
+  const plateBoundaries = plateView?.boundaries ?? plateOverlay?.boundaries ?? null;
   useEffect(() => {
     rendererRef.current?.setPlateBoundaries(plateBoundaries);
   }, [rendererRef, plateBoundaries, contextVersion]);
@@ -548,10 +600,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       supersampling,
       classification,
       interactive,
+      pixelRatio: pixelHeight / supersampling / viewport.height,
     });
   }, [
     rendererRef,
-    viewMode, theme, pixelWidth, pixelHeight, supersampling,
+    viewMode, theme, pixelWidth, pixelHeight, supersampling, viewport.height,
     classification, interactive, cam2d, cam3d, overlays,
   ]);
 
@@ -568,6 +621,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     rivers,
     windField,
     oceanCurrentField,
+    politicalMap,
+    selectedProvinces,
     plateBoundaries,
     lutPreview,
     layer,
@@ -608,6 +663,8 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     () => ({ viewMode, widthPx: viewport.width, heightPx: viewport.height, cam2d, cam3d }),
     [viewMode, viewport.width, viewport.height, cam2d, cam3d],
   );
+  const namesView = useMemo(() => worldNamesView(mapView), [mapView]);
+  const places = useMemo(() => politicalMap && namedPlaces(politicalMap), [politicalMap]);
   const brushRadiusDeg = brushRadiusKm / KM_PER_DEG;
   const ringRadiusDeg = placedRadiusKm === null ? brushRadiusDeg : placedRadiusKm / KM_PER_DEG;
 
@@ -805,6 +862,11 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         plateView.onClickMap({ lat: sample.lat, lon: sample.lon }, BOUNDARY_REACH_PX * degPerPx);
       } else if (sample && regionView) {
         if (!regionView.frame) regionView.onChange?.(defaultFrame(sample));
+      } else if (sample && realmsView && canvasRectRef.current) {
+        const place = namesRef.current?.placeAt(pointerIn(event, canvasRectRef.current));
+        const city = typeof place === "number" ? place : null;
+        const isLand = sample.elevationM === null || sample.elevationM >= 0;
+        realmsView.onClickMap({ lat: sample.lat, lon: sample.lon, isLand }, city);
       } else if (sample) {
         onSelectPoint(sample.lat, sample.lon);
       }
@@ -822,6 +884,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
       : latLonToScreen3D(pinnedPoint.lat, pinnedPoint.lon, aspect, cam3d);
   }, [pinnedPoint, viewport.width, viewport.height, viewMode, cam2d, cam3d]);
 
+  const selectedCity = realmsView?.selectedCity ?? null;
   const cursorClass = isPanning
     ? "cursor-grabbing"
     : spacePanActive
@@ -859,6 +922,20 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           onHover(null);
         }}
       />
+
+      {places &&
+        (overlays.cities || overlays.labels || selectedCity !== null) &&
+        viewport.width > 0 && !glError && (
+        <PoliticalNames
+          ref={namesRef}
+          places={places}
+          view={namesView}
+          pixelRatio={viewport.dpr}
+          showCities={overlays.cities}
+          showLabels={overlays.labels}
+          selected={selectedCity}
+        />
+      )}
 
       {gpuDisplayScale?.downscaled && !glError && (
         <div
@@ -900,6 +977,18 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
           testId="pinned-marker"
           left={`${markerScreen.nx * 100}%`}
           top={`${markerScreen.ny * 100}%`}
+          variant={realmsView ? "crosshair" : "dot"}
+        />
+      )}
+
+      {!plateView && plateOverlay?.plates && (
+        <PlateMotionArrows
+          plates={plateOverlay.plates}
+          viewMode={viewMode}
+          widthPx={viewport.width}
+          heightPx={viewport.height}
+          cam2d={cam2d}
+          cam3d={cam3d}
         />
       )}
 
@@ -923,13 +1012,15 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
       <MapHudOverlay
         legend={plateView?.legend}
-        layerLabel={spec.label}
+        layerLabel={isReadOnlyPlates ? "Plates" : spec.label}
         viewMode={viewMode}
         zoom2d={cam2d.zoom}
         lutPreview={lutPreview}
         legendMinLabel={legendLabels.minLabel}
         legendMaxLabel={legendLabels.maxLabel}
         classKey={classKey}
+        politicalKey={politicalKey}
+        showBoundaryKey={!plateView && Boolean(plateOverlay?.showBoundaryKey)}
         hudInsetLeftPx={hudInsetLeftPx}
         hudInsetRightPx={hudInsetRightPx}
         hudTransitionDisabled={hudTransitionDisabled}

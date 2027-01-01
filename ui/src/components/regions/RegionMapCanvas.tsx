@@ -11,7 +11,13 @@ import {
   type Ref,
 } from "react";
 
-import { LAYER_SPECS, rasterAsFloat32, type RegionMeta } from "../../bridge";
+import {
+  LAYER_SPECS,
+  rasterAsFloat32,
+  type PoliticalMap,
+  type RegionMeta,
+  type RegionRealmsView,
+} from "../../bridge";
 import { useCanvasSize, useGlRenderer, useRedrawFrame } from "../../hooks/useMapCanvas";
 import { useMapInteraction } from "../../hooks/useMapInteraction";
 import type { RegionLayer, RegionSurface } from "../../hooks/useRegionMap";
@@ -19,10 +25,21 @@ import { useUnitSystem } from "../../hooks/useUnitSystem";
 import { presentClassIds } from "../../lib/climateClasses";
 import type { LatLon } from "../../lib/globe";
 import { CLICK_SLOP_PX, wheelZoomFactor, ZOOM_STEP } from "../../lib/mapGestures";
+import {
+  footprintAt,
+  locateOnMap,
+  pickOfPlace,
+  placeOfPick,
+  regionalLayout,
+  regionalPlaces,
+} from "../../lib/regionalPolitical";
+import type { RegionalPick } from "../../lib/realmSelection";
 import { mapResolution, type RenderPreferences } from "../../lib/renderQuality";
 import type { ResolvedTheme } from "../../lib/theme";
 import { buildLayerLut, getLayerLegendLabels } from "../../webgl/luts";
 import type { ScreenPoint } from "../../webgl/mapView";
+import type { NamesView } from "../../webgl/namesView";
+import { buildRegionalLines, buildRegionalOutline } from "../../webgl/politicalLines";
 import {
   clampRegionCamera,
   DEFAULT_REGION_CAMERA,
@@ -30,6 +47,7 @@ import {
   mapPointAt,
   regionCellAt,
   regionPointOnScreen,
+  regionProjector,
   zoomRegionAt,
   type RegionMapView,
 } from "../../webgl/regionCamera";
@@ -37,13 +55,19 @@ import { RegionRenderer } from "../../webgl/RegionRenderer";
 import type { OverlayOptions } from "../../webgl/types";
 import { MapHudOverlay } from "../MapHudOverlay";
 import { MapPin } from "../MapPin";
+import { PoliticalNames, type PoliticalNamesHandle } from "../PoliticalNames";
 import type { HoverSample } from "../WebGLMapCanvas";
+import { RegionFootprints } from "./RegionFootprints";
 import { RegionScale } from "./RegionScale";
+
+const NO_PROVINCES: readonly number[] = [];
 
 export interface RegionCanvasHandle {
   zoomIn: () => void;
   zoomOut: () => void;
   resetCamera: () => void;
+  /** Brings a selection into view, with the provinces that make it up if it is land. */
+  locate: (pick: RegionalPick, provinces: readonly number[]) => void;
 }
 
 interface RegionMapCanvasProps {
@@ -51,6 +75,11 @@ interface RegionMapCanvasProps {
   region: RegionMeta;
   surface: RegionSurface | null;
   raster: RegionLayer | null;
+  worldPolitical?: PoliticalMap | null;
+  regionRealms?: RegionRealmsView | null;
+  selection?: RegionalPick | null;
+  /** Provinces that make up the selection. */
+  selectedProvinces?: readonly number[];
   overlays: OverlayOptions;
   theme: ResolvedTheme;
   rendering: RenderPreferences;
@@ -65,7 +94,8 @@ interface RegionMapCanvasProps {
   onCloseLayerPopover: () => void;
   bottomCenterSlot: ReactNode;
   onHover: (sample: HoverSample | null) => void;
-  onSelectPoint: (point: LatLon) => void;
+  /** Called with what the map draws at the click: a city or settlement, or `null`. */
+  onClickMap: (point: LatLon & { isLand: boolean }, hit: RegionalPick | null) => void;
 }
 
 /** Pans, zooms, and picks cells with the pointer. */
@@ -137,13 +167,17 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
   region,
   surface,
   raster,
+  worldPolitical = null,
+  regionRealms = null,
+  selection = null,
+  selectedProvinces = NO_PROVINCES,
   overlays,
   theme,
   rendering,
   playing,
   pin,
   onHover,
-  onSelectPoint,
+  onClickMap,
   hudInsetRightPx,
   ...hud
 }: RegionMapCanvasProps) {
@@ -159,12 +193,37 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
     () => ({ region, camera, widthPx: viewport.width, heightPx: viewport.height }),
     [camera, region, viewport.height, viewport.width],
   );
+  const layoutAt = useMemo(() => regionalLayout(region), [region]);
+  const namesView = useMemo<NamesView>(
+    () => ({
+      widthPx: view.widthPx,
+      heightPx: view.heightPx,
+      kmPerPx: kmPerPx(view),
+      project: regionProjector(view),
+      periodPx: null,
+      layoutAt,
+    }),
+    [layoutAt, view],
+  );
+  const places = useMemo(
+    () => regionRealms && worldPolitical && regionalPlaces(regionRealms, worldPolitical),
+    [regionRealms, worldPolitical],
+  );
+  const namesRef = useRef<PoliticalNamesHandle | null>(null);
+  const featureAt = (pointer: ScreenPoint): RegionalPick | null => {
+    const place = namesRef.current?.placeAt(pointer) ?? null;
+    if (place !== null) return pickOfPlace(place);
+    return regionRealms && overlays.cities ? footprintAt(view, regionRealms, pointer) : null;
+  };
+  const heights = useMemo(() => surface && rasterAsFloat32(surface.elevation.bytes), [surface]);
   const cellAt = (pointer: ScreenPoint) => regionCellAt(region, mapPointAt(view, pointer));
   const pointer = useRegionPointer(
     view,
     (at) => {
       const cell = cellAt(at);
-      if (cell) onSelectPoint({ lat: cell.lat, lon: cell.lon });
+      if (!cell) return;
+      const elevationM = heights?.[cell.y * region.width + cell.x] ?? 0;
+      onClickMap({ lat: cell.lat, lon: cell.lon, isLand: elevationM >= 0 }, featureAt(at));
     },
     setCamera,
   );
@@ -173,7 +232,15 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
   const zoomIn = useCallback(() => zoomAt(ZOOM_STEP), [zoomAt]);
   const zoomOut = useCallback(() => zoomAt(1 / ZOOM_STEP), [zoomAt]);
   const resetCamera = useCallback(() => move(DEFAULT_REGION_CAMERA), [move]);
-  useImperativeHandle(ref, () => ({ zoomIn, zoomOut, resetCamera }), [
+  const locate = useCallback(
+    (pick: RegionalPick, provinces: readonly number[]) => {
+      const target = regionRealms && locateOnMap(view, regionRealms, pick, provinces);
+      if (target) move(target);
+    },
+    [move, regionRealms, view],
+  );
+  useImperativeHandle(ref, () => ({ zoomIn, zoomOut, resetCamera, locate }), [
+    locate,
     resetCamera,
     zoomIn,
     zoomOut,
@@ -202,7 +269,6 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
       raster && (LAYER_SPECS[raster.layer].dtype === "u8" ? raster.bytes : rasterAsFloat32(raster.bytes)),
     [raster],
   );
-  const heights = useMemo(() => surface && rasterAsFloat32(surface.elevation.bytes), [surface]);
   const classKey = useMemo(
     () =>
       (layer === "biome" || layer === "koppen") && values instanceof Uint8Array
@@ -224,6 +290,19 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
     rendererRef.current?.textures.setDataLayer(raster.bytes, raster.width, raster.height, lut);
   }, [contextVersion, lut, raster, rendererRef]);
 
+  useEffect(() => {
+    rendererRef.current?.setPoliticalLines(
+      regionRealms && worldPolitical && buildRegionalLines(regionRealms, worldPolitical),
+    );
+  }, [contextVersion, regionRealms, rendererRef, worldPolitical]);
+  useEffect(() => {
+    rendererRef.current?.setSelection(
+      regionRealms && selectedProvinces.length > 0
+        ? buildRegionalOutline(regionRealms.projected, selectedProvinces)
+        : null,
+    );
+  }, [contextVersion, regionRealms, rendererRef, selectedProvinces]);
+
   const moving = pointer.active || playing;
   const { width, height, supersampling } = gpuCaps
     ? mapResolution(viewport, gpuCaps, rendering, moving)
@@ -242,7 +321,8 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
     scheduleRedraw();
   }, [
     classification, contextVersion, height, interactive, lut, overlays, raster, redrawRef,
-    rendererRef, scheduleRedraw, supersampling, surface, theme, view, width,
+    regionRealms, rendererRef, scheduleRedraw, selectedProvinces, supersampling, surface, theme, view, width,
+    worldPolitical,
   ]);
 
   const place = (event: PointerEvent<HTMLCanvasElement>): ScreenPoint => {
@@ -261,6 +341,18 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
   };
   const pinned = pin && regionPointOnScreen(view, pin);
   const isReady = surface !== null && raster !== null;
+  const politicalKey = useMemo(
+    () =>
+      places && (overlays.cities || overlays.routes)
+        ? {
+            showCities: overlays.cities,
+            showRoutes: overlays.routes,
+            hasFloodedCities: false,
+            regional: true,
+          }
+        : null,
+    [overlays.cities, overlays.routes, places],
+  );
 
   return (
     <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-canvas select-none">
@@ -293,6 +385,20 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
           {glError ? `The map cannot be drawn: ${glError}` : "Loading the map…"}
         </div>
       )}
+      {isReady && regionRealms && overlays.cities && (
+        <RegionFootprints view={view} realms={regionRealms} pixelRatio={viewport.dpr} />
+      )}
+      {isReady && places && (overlays.cities || overlays.labels || selection !== null) && (
+        <PoliticalNames
+          ref={namesRef}
+          places={places}
+          view={namesView}
+          pixelRatio={viewport.dpr}
+          showCities={overlays.cities}
+          showLabels={overlays.labels}
+          selected={selection && placeOfPick(selection)}
+        />
+      )}
       {pinned && <MapPin testId="region-pin" left={pinned.x} top={pinned.y} />}
       <div
         style={{ right: hudInsetRightPx }}
@@ -312,6 +418,7 @@ export const RegionMapCanvas = memo(function RegionMapCanvas({
         legendMinLabel={labels.minLabel}
         legendMaxLabel={labels.maxLabel}
         classKey={classKey}
+        politicalKey={politicalKey}
         onZoomIn={zoomIn}
         onZoomOut={zoomOut}
         onResetCamera={resetCamera}
