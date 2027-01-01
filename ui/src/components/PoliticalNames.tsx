@@ -19,7 +19,7 @@ import type { ScreenPoint } from "../webgl/mapView";
 import type { NamesView } from "../webgl/namesView";
 
 const SERIF = `"Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif`;
-const SANS = `Inter, "SF Pro Text", system-ui, -apple-system, "Segoe UI", sans-serif`;
+const SANS = `"Inter Variable", Inter, "SF Pro Text", system-ui, -apple-system, "Segoe UI", sans-serif`;
 
 /** Look of each kind of name, as on a printed atlas. */
 const TEXT: Record<LabelStyle, { weight: string; family: string; ink: string; spaced?: true }> = {
