@@ -19,7 +19,7 @@ use super::prepared::DerivedRegionRealms;
 /// Maximum fill resolution (`width` or `height`) for the regional `Realms` colour texture.
 const MAX_REGIONAL_FILL_SIDE: usize = 2_048;
 
-/// What the cached data was made from.
+/// What the cached data was made from, apart from the colors of realms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheKey {
     region_id: String,
@@ -28,23 +28,30 @@ struct CacheKey {
 }
 
 /// Derived political data cached for the active open region, invalidated automatically whenever
-/// the region id/revision or world political geometry hash changes.
+/// the region id/revision or world political geometry hash changes. Fills also show the colors and
+/// overlords of realms, which that hash leaves out, so they last for one revision of the realms.
 #[derive(Debug, Default)]
 pub(in crate::world_state) struct ActiveRegionRealmsCache {
     key: Option<CacheKey>,
+    /// Revision of the world's political map that `realm_fills` shows.
+    realms_revision: u64,
     projected: Option<Arc<ProjectedWorldPolitical>>,
     population: Option<Arc<Grid<f32>>>,
     realm_fills: Option<Arc<Grid<u8>>>,
 }
 
 impl ActiveRegionRealmsCache {
-    /// Drops everything that was not made from `key`.
-    fn ensure_key(&mut self, key: &CacheKey) {
+    /// Drops everything that was not made from `key`, and fills of other realms.
+    fn ensure_current(&mut self, key: &CacheKey, realms_revision: u64) {
         if self.key.as_ref() != Some(key) {
             *self = Self {
                 key: Some(key.clone()),
                 ..Self::default()
             };
+        }
+        if self.realms_revision != realms_revision {
+            self.realms_revision = realms_revision;
+            self.realm_fills = None;
         }
     }
 }
@@ -138,14 +145,14 @@ impl WorldState {
             world_realms_hash: world_realms_projection_hash(world),
         };
         if let Ok(mut cache) = self.regions.realms_cache.lock() {
-            cache.ensure_key(&key);
+            cache.ensure_current(&key, world.revision);
             if let Some(cached) = slot(&mut cache) {
                 return Ok(Arc::clone(cached));
             }
         }
         let made = Arc::new(make(region)?);
         if let Ok(mut cache) = self.regions.realms_cache.lock() {
-            cache.ensure_key(&key);
+            cache.ensure_current(&key, world.revision);
             *slot(&mut cache) = Some(Arc::clone(&made));
         }
         Ok(made)
@@ -159,11 +166,13 @@ impl WorldState {
         derived: DerivedRegionRealms,
     ) {
         if let Ok(mut cache) = self.regions.realms_cache.lock() {
-            cache.ensure_key(&CacheKey {
+            let key = CacheKey {
                 region_id: region_id.to_owned(),
                 region_revision,
                 world_realms_hash: derived.world_realms_hash,
-            });
+            };
+            let realms_revision = self.realms.as_ref().map_or(0, |realms| realms.revision);
+            cache.ensure_current(&key, realms_revision);
             cache.projected = Some(Arc::new(derived.projected));
             cache.population = Some(Arc::new(derived.people_per_km2));
         }

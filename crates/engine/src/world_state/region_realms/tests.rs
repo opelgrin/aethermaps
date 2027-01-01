@@ -1,5 +1,7 @@
 //! The political layer of regions as part of a world.
 
+use std::sync::Arc;
+
 use crate::climate::{NoopObserver, SimConfig};
 use crate::params::PlanetParams;
 use crate::realms::{RealmEdit, RealmSettings, RegionFocus, RegionalEdit, RegionalRealmSettings};
@@ -47,6 +49,15 @@ fn build_world_with_open_region() -> (WorldState, u32, u32) {
     (world, city_id, prov_id)
 }
 
+fn rename_first_town(world: &mut WorldState, name: &str) {
+    let saved = world.saved_regions()[0].realms().expect("settlements");
+    let edit = RegionalEdit::Rename {
+        settlement: saved.settlements[0].id,
+        name: name.to_owned(),
+    };
+    world.edit_region_realms(edit).expect("rename");
+}
+
 #[test]
 fn every_change_to_a_region_raises_its_revision() {
     with_test_working_cells(20_000, || {
@@ -55,20 +66,9 @@ fn every_change_to_a_region_raises_its_revision() {
             let meta = world.meta().region.expect("region").realms_meta;
             meta.expect("settlements").revision
         };
-        let town = |world: &WorldState| {
-            let view = world.region_realms_view().expect("view").expect("realms");
-            view.settlements[0].settlement.id
-        };
-        let rename = |world: &mut WorldState, name: &str| {
-            let edit = RegionalEdit::Rename {
-                settlement: town(world),
-                name: name.to_owned(),
-            };
-            world.edit_region_realms(edit).expect("rename");
-        };
         let mut shown = vec![revision(&world)];
         // The first change matters most: a new region has a revision but no history yet.
-        rename(&mut world, "Millbrook");
+        rename_first_town(&mut world, "Millbrook");
         shown.push(revision(&world));
         world.undo_region_realms().expect("undo");
         shown.push(revision(&world));
@@ -95,7 +95,7 @@ fn every_change_to_a_region_raises_its_revision() {
             .commit_open_region(&id, &prepared, region)
             .expect("commit");
         let opened = revision(&world);
-        rename(&mut world, "Oakford");
+        rename_first_town(&mut world, "Oakford");
         assert!(revision(&world) > opened, "opened at {opened}");
     });
 }
@@ -202,5 +202,117 @@ fn regional_realms_persist_roundtrip_undo_and_sync_world_renames() {
         let loaded_realms = saved.realms().expect("saved regional realms");
         assert_eq!(loaded_realms.settlements[0].name, "Millbrook");
         assert!(!loaded_realms.outdated);
+    });
+}
+
+#[test]
+fn realm_fills_follow_colors_and_overlords() {
+    with_test_working_cells(20_000, || {
+        let (mut world, _, prov_id) = build_world_with_open_region();
+        let fills = |world: &WorldState| {
+            world
+                .region_layer_wire_bytes(LayerId::Realms, None)
+                .expect("fills")
+        };
+        let projection = |world: &WorldState| {
+            let realms = world.realms().expect("realms");
+            world.region_world_projection(realms).expect("projection")
+        };
+        let map = world.realms().expect("realms");
+        let province = map.provinces.iter().find(|p| p.id == prov_id);
+        let realm = province.and_then(|p| p.realm).expect("ruled province");
+        let ruler = map.realms.iter().find(|r| r.id == realm).expect("realm");
+        let color = u8::from(ruler.color == 0);
+        let (before, projected) = (fills(&world), projection(&world));
+
+        world
+            .edit_realms(&RealmEdit::SetColor { realm, color })
+            .expect("recolor");
+        let recolored = fills(&world);
+        assert!(recolored != before, "fills kept the old color");
+        // Lines and names do not depend on colors, and take long to make.
+        assert!(Arc::ptr_eq(&projection(&world), &projected));
+
+        let map = world.realms().expect("realms");
+        let ruler = map.realms.iter().find(|r| r.id == realm).expect("realm");
+        let (vassal, overlord) = if ruler.overlord.is_some() {
+            (realm, None)
+        } else {
+            let other = map
+                .realms
+                .iter()
+                .find(|r| r.id != realm && r.overlord.is_none());
+            (realm, Some(other.expect("second realm").id))
+        };
+        world
+            .edit_realms(&RealmEdit::SetOverlord {
+                realm: vassal,
+                overlord,
+            })
+            .expect("overlord");
+        assert!(fills(&world) != recolored, "fills kept the overlord");
+
+        world.undo_realms();
+        assert!(fills(&world) == recolored, "fills kept what was undone");
+    });
+}
+
+#[test]
+fn regional_undo_notices_that_the_world_changed() {
+    with_test_working_cells(20_000, || {
+        let (mut world, _, prov_id) = build_world_with_open_region();
+        let outdated = |world: &WorldState| {
+            let saved = world.saved_regions()[0].realms().expect("settlements");
+            saved.outdated
+        };
+        rename_first_town(&mut world, "Millbrook");
+        world
+            .edit_realms(&RealmEdit::AssignProvince {
+                id: prov_id,
+                realm: None,
+            })
+            .expect("free province");
+        assert!(outdated(&world));
+        world.undo_region_realms().expect("undo");
+        assert!(outdated(&world));
+        world.redo_region_realms().expect("redo");
+        assert!(outdated(&world));
+
+        // Once the world is back, so are the settlements that were made from it.
+        world.undo_realms();
+        world.undo_region_realms().expect("undo");
+        assert!(!outdated(&world));
+    });
+}
+
+#[test]
+fn updating_a_region_is_one_undo_step_of_its_settlements() {
+    with_test_working_cells(20_000, || {
+        let (mut world, _, _) = build_world_with_open_region();
+        let settlements = |world: &WorldState| {
+            let saved = world.saved_regions()[0].realms().expect("settlements");
+            saved.settlements.clone()
+        };
+        let depths = |world: &WorldState| {
+            let view = world.region_realms_view().expect("view").expect("realms");
+            (view.undo_depth, view.redo_depth)
+        };
+        rename_first_town(&mut world, "Millbrook");
+        rename_first_town(&mut world, "Oakford");
+        world.undo_region_realms().expect("undo");
+        let before = settlements(&world);
+        assert_eq!(depths(&world), (1, 1));
+
+        let id = world.saved_regions()[0].id().to_owned();
+        let prepared = world.prepare_region_update(&id).expect("prepare");
+        let built = prepared.build(&mut |_| Ok(())).expect("build");
+        world.commit_region(prepared, built).expect("commit");
+        assert_eq!(depths(&world), (2, 0));
+        let updated = settlements(&world);
+
+        world.undo_region_realms().expect("undo");
+        assert_eq!(settlements(&world), before);
+        world.redo_region_realms().expect("redo");
+        assert_eq!(settlements(&world), updated);
     });
 }

@@ -41,7 +41,8 @@ impl WorldState {
         }
     }
 
-    /// Updates `outdated` on every saved region's regional settlements after world realms changed.
+    /// Updates `outdated` on every saved region's regional settlements after these or world realms
+    /// changed.
     /// Pure world renames leave the projection hash unchanged and never mark regions outdated.
     pub(super) fn refresh_region_realms_outdated(&mut self) {
         let current_hash = self.realms.as_ref().map(world_realms_projection_hash);
@@ -140,7 +141,10 @@ impl WorldState {
         let (id, _) = self.regions.active()?;
         let id = id.to_owned();
         let (current, history) = self.regions.realms_and_history_mut(&id)?;
-        step(history, current);
+        if step(history, current) {
+            // The world may have changed since these settlements were last on show.
+            self.refresh_region_realms_outdated();
+        }
         Ok(self.meta())
     }
 

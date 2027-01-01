@@ -9,7 +9,7 @@ use crate::classification::{Biome, KoppenClass};
 use crate::error::EngineError;
 use crate::grid::{Grid, extend_f32_slice_le_bytes, wrap_lon_deg};
 use crate::params::BoundedParam;
-use crate::realms::{Progress, RegionFocus, SavedRegionRealms, world_realms_projection_hash};
+use crate::realms::{Progress, RegionFocus, SavedRegionRealms};
 use crate::regional::{
     Cover, DEFAULT_REGION_KM, MAX_REGION_KM, MIN_REGION_KM, MainRivers, Region, RegionDetail,
     RegionFrame, RegionSettings, RegionSnapshot, RegionTerrain, WorldClimate, build_region,
@@ -540,7 +540,8 @@ impl WorldState {
     }
 
     /// Saves a finished region. A new one gets a permanent ID and is opened; an update keeps the ID
-    /// and current name of the region, and shows if that is open.
+    /// and current name of the region, and shows if that is open. Its new settlements are one undo
+    /// step.
     pub(crate) fn commit_region(
         &mut self,
         prepared: PreparedRegion,
@@ -549,12 +550,8 @@ impl WorldState {
         let revision = self.regions.alloc_revision();
         let snapshot = Arc::new(prepared.snapshot);
         let terrain = Arc::new(built.terrain);
-        let mut built_realms = built.realms;
-        if let (Some(built), Some(world)) = (built_realms.as_mut(), self.realms.as_ref()) {
-            built.saved.outdated =
-                world_realms_projection_hash(world) != built.saved.world_realms_hash;
-        }
-        let (saved_realms, derived_realms) = built_realms
+        let (saved_realms, derived_realms) = built
+            .realms
             .map(|built| (built.saved, built.derived))
             .unzip();
         let (id, opens) = if let Some(id) = prepared.id {
@@ -563,10 +560,9 @@ impl WorldState {
             entry.terrain = terrain;
             entry.revision = revision;
             entry.outdated = false;
-            if let Some(mut next_realms) = saved_realms {
-                let prev_rev = entry.realms.as_ref().map_or(0, |r| r.revision);
-                next_realms.revision = prev_rev.saturating_add(1).max(1);
-                entry.realms = Some(next_realms);
+            if saved_realms.is_some() {
+                let (current, history) = self.regions.realms_and_history_mut(&id)?;
+                history.replace(current, saved_realms);
             }
             let is_open = self.regions.is_active(&id);
             (id, is_open)
@@ -589,6 +585,8 @@ impl WorldState {
                 self.seed_region_realms_cache(&id, revision, derived);
             }
         }
+        // The world may have changed while the region was made.
+        self.refresh_region_realms_outdated();
         if self.sim_revision != prepared.sim_revision {
             self.refresh_regions_outdated();
         }
