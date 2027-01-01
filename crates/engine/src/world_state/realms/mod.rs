@@ -1,7 +1,5 @@
 //! Political map (cities, routes, provinces, realms) saved with the world.
 
-mod history;
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -19,9 +17,11 @@ use crate::realms::{
 
 use super::WorldState;
 use super::cache::SimulationCache;
+use super::snapshot_history::SnapshotHistory;
 use super::types::WorldMeta;
 
-pub(super) use history::RealmsHistory;
+/// Undo and redo of the world's political map.
+pub(super) type RealmsHistory = SnapshotHistory<SavedRealms>;
 
 /// Columns of the realms layer for each column of the edit grid.
 const FINER_FILLS: usize = 2;
@@ -79,11 +79,10 @@ pub struct RealmsProgress {
 }
 
 /// How to make the next political map.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum RealmsTask {
-    /// Chooses everything anew except what the user fixed. Without edits of its own, it keeps
-    /// those of the current map.
-    Generate(RealmSettings, Option<RealmEdits>),
+    /// Chooses everything anew except what the user fixed on the current map.
+    Generate(RealmSettings),
     /// Keeps the cities, provinces, and realms of the current map and redoes the rest on the world
     /// of today.
     Update,
@@ -198,20 +197,13 @@ impl WorldState {
     /// used again.
     pub(crate) fn prepare_realms(&self, task: RealmsTask) -> Result<PreparedRealms, EngineError> {
         match task {
-            RealmsTask::Generate(settings, edits) => {
+            RealmsTask::Generate(settings) => {
                 settings.validate()?;
-                let (edits, base) = match (edits, self.realms.as_ref()) {
-                    (Some(edits), _) => (edits.clone(), Base::Pins(Box::new(edits), None)),
-                    (None, Some(saved)) => {
-                        let base = Base::Pins(Box::new(saved.pinned()), saved.closed_land());
-                        (saved.edits.clone(), base)
-                    }
-                    (None, None) => {
-                        let none = RealmEdits::default();
-                        (none.clone(), Base::Pins(Box::new(none), None))
-                    }
-                };
-                self.prepare_from(settings, edits, base)
+                let (edits, pins, closed) = self
+                    .realms
+                    .as_ref()
+                    .map_or_default(|map| (map.edits.clone(), map.pinned(), map.closed_land()));
+                self.prepare_from(settings, edits, Base::Pins(Box::new(pins), closed))
             }
             RealmsTask::Update => {
                 let previous = self.realms.as_ref().ok_or(EngineError::NoRealms)?;
@@ -259,32 +251,34 @@ impl WorldState {
 
     /// Whether a place (`deg`) lies above the sea and outside of the lakes that are known.
     fn is_dry(&self, lat_deg: f64, lon_deg: f64) -> bool {
-        let (x, y) = self
-            .elevation
-            .sculpted_grid()
-            .nearest_cell(lat_deg, lon_deg);
+        let in_lake = |cache: &SimulationCache| {
+            let lakes = &cache.edit_products.hydrology.lake_mask;
+            let (x, y) = lakes.nearest_cell(lat_deg, lon_deg);
+            *lakes.get(x, y) != 0
+        };
         let sea_offset = self.params.sea_level_offset_m;
-        self.elevation.effective_elevation_m(x, y, sea_offset) >= 0.0
-            && self
-                .cache
-                .as_ref()
-                .is_none_or(|c| *c.edit_products.hydrology.lake_mask.get(x, y) == 0)
+        self.elevation.is_land_at(lat_deg, lon_deg, sea_offset)
+            && !self.cache.as_ref().is_some_and(in_lake)
+    }
+
+    /// Checks the world's political map after it changed, and the settlements of all regions.
+    fn refresh_political_outdated(&mut self) {
+        self.refresh_realms_outdated();
+        self.refresh_region_realms_outdated();
     }
 
     /// Saves a finished political map in place of the current one, which can be undone. The world
     /// may have changed while it was made, which leaves it outdated.
     pub(crate) fn commit_realms(&mut self, map: SavedRealms) -> WorldMeta {
         self.realms_history.replace(&mut self.realms, Some(map));
-        self.refresh_realms_outdated();
-        self.refresh_region_realms_outdated();
+        self.refresh_political_outdated();
         self.meta()
     }
 
     /// Goes back to the political map before the last change to it, if there is one.
     pub fn undo_realms(&mut self) -> WorldMeta {
         if self.realms_history.undo(&mut self.realms) {
-            self.refresh_realms_outdated();
-            self.refresh_region_realms_outdated();
+            self.refresh_political_outdated();
         }
         self.meta()
     }
@@ -292,8 +286,7 @@ impl WorldState {
     /// Takes back one [`Self::undo_realms`], if there is one.
     pub fn redo_realms(&mut self) -> WorldMeta {
         if self.realms_history.redo(&mut self.realms) {
-            self.refresh_realms_outdated();
-            self.refresh_region_realms_outdated();
+            self.refresh_political_outdated();
         }
         self.meta()
     }
@@ -309,15 +302,10 @@ impl WorldState {
         }
     }
 
-    /// Generates a fresh political map from the current up-to-date simulation.
-    ///
-    /// When `edits` is `None`, keeps the current user-fixed edits (if a map exists).
-    pub fn generate_realms(
-        &mut self,
-        settings: RealmSettings,
-        edits: Option<RealmEdits>,
-    ) -> Result<WorldMeta, EngineError> {
-        let prepared = self.prepare_realms(RealmsTask::Generate(settings, edits))?;
+    /// Generates a fresh political map from the current up-to-date simulation, keeping what the
+    /// user fixed on the current one.
+    pub fn generate_realms(&mut self, settings: RealmSettings) -> Result<WorldMeta, EngineError> {
+        let prepared = self.prepare_realms(RealmsTask::Generate(settings))?;
         let map = prepared.run(&mut |_| Ok(()))?;
         Ok(self.commit_realms(map))
     }
@@ -338,7 +326,7 @@ impl WorldState {
     pub fn clear_realms(&mut self) -> WorldMeta {
         if self.realms.is_some() {
             self.realms_history.replace(&mut self.realms, None);
-            self.refresh_region_realms_outdated();
+            self.refresh_political_outdated();
         }
         self.meta()
     }
@@ -368,10 +356,7 @@ impl WorldState {
     pub fn realms_wire_bytes(&self) -> Result<Vec<u8>, EngineError> {
         let saved = self.realms.as_ref().ok_or(EngineError::NoRealms)?;
         let sea_offset = self.params.sea_level_offset_m;
-        saved.encode_frame(|lat, lon| {
-            let (x, y) = self.elevation.sculpted_grid().nearest_cell(lat, lon);
-            self.elevation.effective_elevation_m(x, y, sea_offset) >= 0.0
-        })
+        saved.encode_frame(|lat, lon| self.elevation.is_land_at(lat, lon, sea_offset))
     }
 
     /// Computes (or returns cached) world population density (`people/km²`) on demand without
@@ -417,9 +402,9 @@ impl WorldState {
     }
 
     fn refresh_realms_state(&mut self, preserve_if_fresh_without_sim: bool) {
-        if self.realms.is_none() {
+        let Some(saved) = self.realms.as_mut() else {
             return;
-        }
+        };
         let current_hash = realms_input_hash(&self.elevation, &self.params, self.sim_config);
         let fresh_lakes = self
             .cache
@@ -427,24 +412,19 @@ impl WorldState {
             .filter(|_| !self.simulation_stale)
             .map(|c| &c.edit_products.hydrology.lake_mask);
         let sea_offset = self.params.sea_level_offset_m;
-        let Some(saved) = self.realms.as_mut() else {
-            return;
-        };
         let outdated = saved.input_hash != current_hash;
         saved.outdated = outdated;
         if preserve_if_fresh_without_sim && fresh_lakes.is_none() && !outdated {
             return;
         }
         for city in &mut saved.cities {
-            let (ex, ey) = self
-                .elevation
-                .sculpted_grid()
-                .nearest_cell(city.lat_deg, city.lon_deg);
-            let in_sea = self.elevation.effective_elevation_m(ex, ey, sea_offset) < 0.0;
-            city.is_flooded = match fresh_lakes {
-                Some(lakes) => in_sea || *lakes.get(ex, ey) != 0,
-                None => in_sea,
+            let (lat_deg, lon_deg) = (city.lat_deg, city.lon_deg);
+            let in_lake = |lakes: &Grid<u8>| {
+                let (x, y) = lakes.nearest_cell(lat_deg, lon_deg);
+                *lakes.get(x, y) != 0
             };
+            city.is_flooded = !self.elevation.is_land_at(lat_deg, lon_deg, sea_offset)
+                || fresh_lakes.is_some_and(in_lake);
         }
     }
 }

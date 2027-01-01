@@ -312,8 +312,12 @@ export function formatPeople(people: number): string {
   return Math.round(roughly(people)).toLocaleString();
 }
 
+function areaToDisplay(km2: number, system: UnitSystem): [area: number, unit: string] {
+  return system === "imperial" ? [km2 / KM2_PER_MI2, "mi²"] : [km2, "km²"];
+}
+
 export function formatArea(km2: number, system: UnitSystem): string {
-  const [area, unit] = system === "imperial" ? [km2 / KM2_PER_MI2, "mi²"] : [km2, "km²"];
+  const [area, unit] = areaToDisplay(km2, system);
   if (area <= 0) return `0 ${unit}`;
   if (area < 0.01) return `< 0.01 ${unit}`;
   if (area < 1) return `${formatNumber(area, 2, false, false)} ${unit}`;
@@ -328,7 +332,7 @@ export function formatDensity(
   { plus = false } = {},
 ): string {
   if (km2 <= 0) return "—";
-  const [area, unit] = system === "imperial" ? [km2 / KM2_PER_MI2, "mi²"] : [km2, "km²"];
+  const [area, unit] = areaToDisplay(km2, system);
   const density = people / area;
   return `${density < 10 ? density.toFixed(1) : Math.round(density)}${plus ? "+" : ""} people/${unit}`;
 }

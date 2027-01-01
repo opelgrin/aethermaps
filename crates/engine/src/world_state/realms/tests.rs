@@ -27,7 +27,7 @@ fn realms_require_fresh_simulation_and_track_permanent_ids() {
     let mut state =
         WorldState::new_synthetic(SyntheticWorldKind::Archipelago, 64, 32, Some(3)).expect("world");
     assert_eq!(
-        state.generate_realms(RealmSettings::default(), None),
+        state.generate_realms(RealmSettings::default()),
         Err(EngineError::SimulationRequired)
     );
     assert_eq!(state.update_realms(), Err(EngineError::NoRealms));
@@ -40,7 +40,7 @@ fn realms_require_fresh_simulation_and_track_permanent_ids() {
         )
         .expect("sim");
     let meta1 = state
-        .generate_realms(RealmSettings::default(), None)
+        .generate_realms(RealmSettings::default())
         .expect("generate");
     let summary1 = meta1.realms.expect("realms meta");
     assert!(!summary1.outdated);
@@ -56,13 +56,10 @@ fn realms_require_fresh_simulation_and_track_permanent_ids() {
 
     // Generating again allocates strictly higher IDs for unfixed items.
     state
-        .generate_realms(
-            RealmSettings {
-                seed: 2,
-                ..RealmSettings::default()
-            },
-            None,
-        )
+        .generate_realms(RealmSettings {
+            seed: 2,
+            ..RealmSettings::default()
+        })
         .expect("regenerate");
     let second = state.realms().expect("saved");
     assert!(second.next_ids.city >= first_ids.city);
@@ -81,7 +78,7 @@ fn realms_require_fresh_simulation_and_track_permanent_ids() {
     state.set_planet_params(params, None).expect("params");
     assert!(state.meta().realms.expect("meta").outdated);
     assert_eq!(
-        state.generate_realms(RealmSettings::default(), None),
+        state.generate_realms(RealmSettings::default()),
         Err(EngineError::SimulationOutdated)
     );
 }
@@ -90,7 +87,7 @@ fn realms_require_fresh_simulation_and_track_permanent_ids() {
 fn realms_save_load_without_population_grid_and_stay_fresh_on_reload() {
     let mut state = simulated_archipelago();
     state
-        .generate_realms(RealmSettings::default(), None)
+        .generate_realms(RealmSettings::default())
         .expect("generate");
     let before = state.realms().expect("saved").clone();
     let finder_before = before.finder();
@@ -162,7 +159,7 @@ fn the_editor_gets_fills_lines_and_names_without_a_simulation() {
         city_spacing_days: 6.0,
         ..RealmSettings::default()
     };
-    state.generate_realms(settings, None).expect("generate");
+    state.generate_realms(settings).expect("generate");
     // As in a project that was just opened.
     state.cache = None;
 
@@ -201,7 +198,7 @@ fn sea_level_rise_flags_flooded_cities_and_update_keeps_cities_and_realms() {
         city_spacing_days: 6.0,
         ..RealmSettings::default()
     };
-    state.generate_realms(settings, None).expect("generate");
+    state.generate_realms(settings).expect("generate");
     let orig = state.realms().expect("saved").clone();
     assert_ne!(orig.cities.len(), 0);
     assert_eq!(orig.flooded_city_count(), 0);

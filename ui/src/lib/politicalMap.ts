@@ -17,7 +17,7 @@ export function indexPoliticalMap(map: PoliticalMap): PoliticalIndex {
   const sovereignOf = (realm: number) => {
     let top = realm;
     // Overlords never form a cycle, but a damaged project must not hang the app.
-    for (let step = 0; step < map.realms.length; step++) {
+    for (let step = 0; step < realms.size; step++) {
       const overlord = realms.get(top)?.overlord ?? null;
       if (overlord === null) break;
       top = overlord;

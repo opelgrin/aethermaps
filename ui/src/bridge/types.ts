@@ -242,8 +242,7 @@ export const POLITICAL_LAYERS: readonly LayerSpec[] = [LAYER_SPECS.realms, LAYER
 export function isRegionLayer(layer: LayerId): boolean {
   return (
     (REGION_LAYERS as readonly LayerId[]).includes(layer) ||
-    layer === "realms" ||
-    layer === "population"
+    POLITICAL_LAYERS.some((spec) => spec.id === layer)
   );
 }
 
@@ -636,8 +635,6 @@ export interface RegionalRealmsMeta {
   route_count: number;
   fixed_count: number;
   next_id: number;
-  can_undo: boolean;
-  can_redo: boolean;
 }
 
 export interface RegionRealmsView {

@@ -25,7 +25,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
-use crate::grid::Grid;
+use crate::grid::{Grid, to_f32};
 use crate::palette::UNCLAIMED_CLASS;
 use crate::params::{BoundedParam, PlanetParams};
 use crate::regional::{MAX_REGION_KM, MIN_REGION_KM, Projection, Region, RegionFrame};
@@ -41,6 +41,7 @@ pub use archive::{
     RegionalRouteRecord,
 };
 pub use edit::{RegionalEdit, RegionalEditEffect, apply_regional_edit, edits_keeping_all};
+pub(crate) use fine::province_at;
 
 /// Sentinel province ID for wilderness / unprovinced regional cells.
 const NO_PROVINCE_ID: u32 = u32::MAX;
@@ -111,6 +112,20 @@ pub struct RegionalRoute {
     pub water_spans: Vec<WaterSpan>,
     /// Latitude and longitude (`deg`) vertices along the route.
     pub line: Vec<[f32; 2]>,
+}
+
+impl RegionalRoute {
+    /// The line on the flat map (`m` east and north of its centre).
+    #[must_use]
+    pub fn line_m(&self, projection: Projection) -> Vec<[f32; 2]> {
+        self.line
+            .iter()
+            .map(|&[lat, lon]| {
+                let (e, n) = projection.lat_lon_to_map(f64::from(lat), f64::from(lon));
+                [to_f32(e), to_f32(n)]
+            })
+            .collect()
+    }
 }
 
 /// User settings for regional settlement generation.
@@ -660,7 +675,7 @@ pub fn regional_realm_fills(
     Grid::from_par_fn(width, height, |x, y| {
         let east_m = west_m + (x as f64 + 0.5) * dx_m;
         let north = north_m - (y as f64 + 0.5) * dy_m;
-        fine::province_at(region, &finder, (east_m, north))
+        province_at(region, &finder, (east_m, north))
             .and_then(|pid| class_of_province.get(&pid).copied())
             .unwrap_or(UNCLAIMED_CLASS)
     })

@@ -11,7 +11,7 @@ use crate::terrain::SyntheticWorldKind;
 /// A world with enough cities to rearrange.
 fn world() -> WorldState {
     let mut state = simulated_archipelago();
-    state.generate_realms(settings(1), None).expect("generate");
+    state.generate_realms(settings(1)).expect("generate");
     state
 }
 
@@ -193,7 +193,7 @@ fn a_kingdom_that_the_user_arranged_survives_another_seed() {
 
     let before = map(&state).clone();
     for seed in 2..5 {
-        state.generate_realms(settings(seed), None).expect("again");
+        state.generate_realms(settings(seed)).expect("again");
         let after = map(&state);
         check(after);
         assert_eq!(realm_facts(after, kingdom), realm_facts(&before, kingdom));
@@ -324,7 +324,7 @@ fn provinces_split_and_join() {
     let members = after.cities.iter().filter(|c| c.province == into).count();
     assert_eq!(members, joining + 1);
     // Another seed keeps the cities that the user put together.
-    state.generate_realms(settings(9), None).expect("again");
+    state.generate_realms(settings(9)).expect("again");
     let after = map(&state);
     check(after);
     let members = after.cities.iter().filter(|c| c.province == into).count();
@@ -367,7 +367,7 @@ fn realms_rise_and_fall() {
             overlord: Some(id),
         },
     );
-    state.generate_realms(settings(5), None).expect("again");
+    state.generate_realms(settings(5)).expect("again");
     check(map(&state));
     assert_eq!(realm(map(&state), id).overlord, overlord);
 
@@ -457,7 +457,7 @@ fn edits_that_make_no_sense_change_nothing() {
 fn undo_goes_back_through_edits_and_generated_maps_but_not_the_terrain() {
     let mut state = simulated_archipelago();
     assert_eq!(state.undo_realms().realms, None);
-    state.generate_realms(settings(1), None).expect("generate");
+    state.generate_realms(settings(1)).expect("generate");
     let first = map(&state).clone();
     let (lat_deg, lon_deg) = free_place(&state, true);
     edit(&mut state, &RealmEdit::AddCity { lat_deg, lon_deg });
@@ -479,7 +479,7 @@ fn undo_goes_back_through_edits_and_generated_maps_but_not_the_terrain() {
     state.redo_realms();
     assert!(same(map(&state), &second));
     state.undo_realms();
-    let meta = state.generate_realms(settings(2), None).expect("again");
+    let meta = state.generate_realms(settings(2)).expect("again");
     assert_eq!((meta.realms_undo_depth, meta.realms_redo_depth), (2, 0));
     let new = map(&state).cities.iter().map(|c| c.id).min();
     assert!(new >= Some(second.next_ids.city));
@@ -516,7 +516,7 @@ fn edits_are_saved_with_the_project_but_undo_is_not() {
             &mut NoopObserver,
         )
         .expect("simulation");
-    loaded.generate_realms(settings(3), None).expect("again");
+    loaded.generate_realms(settings(3)).expect("again");
     assert_eq!(
         cities_of(map(&loaded), kingdom),
         cities_of(&before, kingdom)

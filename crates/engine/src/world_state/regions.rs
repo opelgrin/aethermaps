@@ -8,20 +8,19 @@ use serde::{Deserialize, Serialize};
 use crate::classification::{Biome, KoppenClass};
 use crate::error::EngineError;
 use crate::grid::{Grid, extend_f32_slice_le_bytes, wrap_lon_deg};
-use crate::params::{BoundedParam, PlanetParams};
-use crate::realms::{
-    ProjectedWorldPolitical, RegionFocus, RegionalEdits, RegionalRealmSettings, SavedRealms,
-    SavedRegionRealms, edits_keeping_all, generate_regional_realms, recompute_regional_realms,
-    world_realms_projection_hash,
-};
+use crate::params::BoundedParam;
+use crate::realms::{Progress, RegionFocus, SavedRegionRealms, world_realms_projection_hash};
 use crate::regional::{
     Cover, DEFAULT_REGION_KM, MAX_REGION_KM, MIN_REGION_KM, MainRivers, Region, RegionDetail,
-    RegionFrame, RegionSettings, RegionSnapshot, RegionTerrain, WorldClimate,
+    RegionFrame, RegionSettings, RegionSnapshot, RegionTerrain, WorldClimate, build_region,
 };
 
 use super::WorldState;
 use super::cache::SimulationCache;
-use super::region_realms::{ActiveRegionRealmsCache, RegionalRealmsHistory, RegionalRealmsMeta};
+use super::region_realms::{
+    ActiveRegionRealmsCache, BuiltRegionRealms, PreparedRegionRealms, RegionalRealmsHistory,
+    RegionalRealmsMeta,
+};
 use super::types::{CellClimateReport, LayerId, WorldMeta};
 use super::wire::{encode_f32_wire, encode_u8_wire};
 
@@ -122,10 +121,6 @@ impl SavedRegion {
 
     #[must_use]
     pub fn meta(&self) -> RegionMeta {
-        self.meta_with_history(false, false)
-    }
-
-    pub(super) fn meta_with_history(&self, can_undo: bool, can_redo: bool) -> RegionMeta {
         let (cell_m, width, height) = self.snapshot.frame_meta();
         RegionMeta {
             id: self.id.clone(),
@@ -135,11 +130,12 @@ impl SavedRegion {
             width,
             height,
             outdated: self.outdated,
-            realms_meta: self
-                .realms
-                .as_ref()
-                .map(|r| RegionalRealmsMeta::from_saved(r, can_undo, can_redo)),
+            realms_meta: self.realms.as_ref().map(RegionalRealmsMeta::from_saved),
         }
+    }
+
+    pub(super) const fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[must_use]
@@ -202,7 +198,7 @@ impl SavedRegion {
 pub(crate) struct SavedRegions {
     pub(super) entries: Vec<SavedRegion>,
     /// Id and rasters of the open one.
-    pub(super) active: Option<(String, Arc<Region>)>,
+    active: Option<(String, Arc<Region>)>,
     pub(super) realms_history: HashMap<String, RegionalRealmsHistory>,
     /// Derived political rasters & projections cached for the active open region.
     pub(super) realms_cache: std::sync::Mutex<ActiveRegionRealmsCache>,
@@ -253,11 +249,31 @@ impl SavedRegions {
             .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })
     }
 
-    pub(super) fn find_mut(&mut self, id: &str) -> Result<&mut SavedRegion, EngineError> {
+    fn find_mut(&mut self, id: &str) -> Result<&mut SavedRegion, EngineError> {
         self.entries
             .iter_mut()
             .find(|entry| entry.id == id)
             .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })
+    }
+
+    /// Id and rasters of the open region.
+    pub(super) fn active(&self) -> Result<(&str, &Arc<Region>), EngineError> {
+        let (id, region) = self.active.as_ref().ok_or(EngineError::NoRegion)?;
+        Ok((id, region))
+    }
+
+    /// The settlements of a saved region with their history.
+    pub(super) fn realms_and_history_mut(
+        &mut self,
+        id: &str,
+    ) -> Result<(&mut Option<SavedRegionRealms>, &mut RegionalRealmsHistory), EngineError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| EngineError::RegionNotFound { id: id.to_string() })?;
+        let history = self.realms_history.entry(id.to_owned()).or_default();
+        Ok((&mut entry.realms, history))
     }
 
     fn is_active(&self, id: &str) -> bool {
@@ -266,103 +282,11 @@ impl SavedRegions {
 
     pub(crate) fn active_meta(&self) -> Option<RegionMeta> {
         let (id, _) = self.active.as_ref()?;
-        let entry = self.find(id).ok()?;
-        let (u, r) = self
-            .realms_history
-            .get(id)
-            .map_or((false, false), |h| (h.can_undo(), h.can_redo()));
-        Some(entry.meta_with_history(u, r))
+        Some(self.find(id).ok()?.meta())
     }
 
     pub(crate) fn all_metas(&self) -> Vec<RegionMeta> {
-        self.entries
-            .iter()
-            .map(|entry| {
-                let (u, r) = self
-                    .realms_history
-                    .get(&entry.id)
-                    .map_or((false, false), |h| (h.can_undo(), h.can_redo()));
-                entry.meta_with_history(u, r)
-            })
-            .collect()
-    }
-}
-
-/// Inputs captured under a short lock to auto-generate regional settlements alongside terrain.
-#[derive(Debug)]
-pub(crate) struct PreparedRegionRealms {
-    params: PlanetParams,
-    world: SavedRealms,
-    world_density: Arc<Grid<f32>>,
-    sea_ice_share: Option<Grid<f32>>,
-    settings: RegionalRealmSettings,
-    saved_edits: RegionalEdits,
-    run_edits: RegionalEdits,
-    keep_only_fixed: bool,
-    id_floor: u32,
-}
-
-/// Finished regional settlements and derived cache grids produced alongside [`build_region`].
-#[derive(Debug)]
-pub(crate) struct BuiltRegionRealms {
-    pub(crate) saved: SavedRegionRealms,
-    pub(crate) projected: ProjectedWorldPolitical,
-    pub(crate) people_per_km2: Grid<f32>,
-}
-
-impl PreparedRegionRealms {
-    /// Generates (or updates) regional settlements lock-free from the captured world inputs.
-    pub(crate) fn run(
-        &self,
-        region: &Region,
-        progress: &mut dyn FnMut(f64) -> Result<(), EngineError>,
-    ) -> Result<BuiltRegionRealms, EngineError> {
-        let (map, next_id) = if self.keep_only_fixed {
-            recompute_regional_realms(
-                region,
-                &self.params,
-                &self.world,
-                &self.world_density,
-                self.sea_ice_share.as_ref(),
-                self.settings,
-                &self.run_edits,
-                self.id_floor,
-                progress,
-            )?
-        } else {
-            generate_regional_realms(
-                region,
-                &self.params,
-                &self.world,
-                &self.world_density,
-                self.sea_ice_share.as_ref(),
-                self.settings,
-                &self.run_edits,
-                self.id_floor,
-                progress,
-            )?
-        };
-        let hash = world_realms_projection_hash(&self.world);
-        let mut saved = SavedRegionRealms::from_generated(
-            self.settings,
-            self.saved_edits.clone(),
-            hash,
-            next_id,
-            &map,
-            1,
-        );
-        if self.keep_only_fixed {
-            let fixed_ids: std::collections::HashSet<u32> =
-                saved.edits.settlements.iter().map(|f| f.id).collect();
-            for s in &mut saved.settlements {
-                s.is_fixed = fixed_ids.contains(&s.id);
-            }
-        }
-        Ok(BuiltRegionRealms {
-            saved,
-            projected: map.projected,
-            people_per_km2: map.people_per_km2,
-        })
+        self.entries.iter().map(SavedRegion::meta).collect()
     }
 }
 
@@ -371,10 +295,48 @@ impl PreparedRegionRealms {
 pub(crate) struct PreparedRegion {
     /// The saved region to update; `None` makes a new one.
     id: Option<String>,
-    pub(crate) spec: RegionSpec,
-    pub(crate) snapshot: RegionSnapshot,
-    pub(crate) realms_build: Option<PreparedRegionRealms>,
+    spec: RegionSpec,
+    snapshot: RegionSnapshot,
+    realms_build: Option<PreparedRegionRealms>,
     sim_revision: u64,
+}
+
+/// A finished region with its settlements, ready to be saved.
+#[derive(Debug)]
+pub(crate) struct BuiltRegion {
+    region: Region,
+    terrain: RegionTerrain,
+    realms: Option<BuiltRegionRealms>,
+}
+
+impl PreparedRegion {
+    /// Builds the region. `progress` receives the finished share of the work and may stop it.
+    pub(crate) fn build(&self, progress: Progress<'_>) -> Result<BuiltRegion, EngineError> {
+        /// Share of the work before settlements are placed, if there are any.
+        const TERRAIN_SHARE: f64 = 0.85;
+        let terrain_share = if self.realms_build.is_some() {
+            TERRAIN_SHARE
+        } else {
+            1.0
+        };
+        let (region, terrain) = build_region(&self.snapshot, self.spec.settings, |share| {
+            progress(terrain_share * share)
+        })?;
+        let realms = self
+            .realms_build
+            .as_ref()
+            .map(|realms| {
+                realms.run(&region, &mut |share| {
+                    progress(terrain_share + share * (1.0 - terrain_share))
+                })
+            })
+            .transpose()?;
+        Ok(BuiltRegion {
+            region,
+            terrain,
+            realms,
+        })
+    }
 }
 
 /// Data captured under a short lock to reopen a saved region lock-free.
@@ -546,49 +508,14 @@ impl WorldState {
         spec.settings.validate()?;
         let cache = self.region_source()?;
         let snapshot = take_snapshot(cache, &spec, &cache.main_rivers()?)?;
-        let realms_build = if let Some(world) = self.realms.as_ref() {
-            let world_density = self.realms_population_grid_arc()?;
-            let sea_ice_share = self.yearly_sea_ice_share();
-            let existing = id
-                .as_deref()
-                .and_then(|rid| self.regions.find(rid).ok())
-                .and_then(|entry| entry.realms.as_ref());
-            let (settings, saved_edits, run_edits, keep_only_fixed, id_floor) =
-                if let Some(prev) = existing {
-                    let floor = id
-                        .as_deref()
-                        .and_then(|rid| self.regions.realms_history.get(rid))
-                        .map_or(prev.next_id, |h| h.next_id_floor(Some(prev)));
-                    (
-                        prev.settings,
-                        prev.edits.clone(),
-                        edits_keeping_all(prev),
-                        true,
-                        floor,
-                    )
-                } else {
-                    (
-                        RegionalRealmSettings::default(),
-                        RegionalEdits::default(),
-                        RegionalEdits::default(),
-                        false,
-                        0,
-                    )
-                };
-            Some(PreparedRegionRealms {
-                params: self.params,
-                world: world.clone(),
-                world_density,
-                sea_ice_share,
-                settings,
-                saved_edits,
-                run_edits,
-                keep_only_fixed,
-                id_floor,
-            })
-        } else {
-            None
-        };
+        let saved = id
+            .as_deref()
+            .and_then(|id| self.regions.find(id).ok()?.realms.as_ref());
+        let realms_build = self
+            .realms
+            .is_some()
+            .then(|| self.prepare_region_realms(id.as_deref(), saved, None))
+            .transpose()?;
         Ok(PreparedRegion {
             id,
             spec,
@@ -617,26 +544,19 @@ impl WorldState {
     pub(crate) fn commit_region(
         &mut self,
         prepared: PreparedRegion,
-        terrain: RegionTerrain,
-        region: Region,
-        built_realms: Option<BuiltRegionRealms>,
+        built: BuiltRegion,
     ) -> Result<WorldMeta, EngineError> {
         let revision = self.regions.alloc_revision();
         let snapshot = Arc::new(prepared.snapshot);
-        let terrain = Arc::new(terrain);
-        let (saved_realms, cache_seed) = match built_realms {
-            Some(mut built) => {
-                let hash = built.saved.world_realms_hash.clone();
-                if let Some(current_world) = self.realms.as_ref() {
-                    built.saved.outdated = world_realms_projection_hash(current_world) != hash;
-                }
-                (
-                    Some(built.saved),
-                    Some((hash, built.projected, built.people_per_km2)),
-                )
-            }
-            None => (None, None),
-        };
+        let terrain = Arc::new(built.terrain);
+        let mut built_realms = built.realms;
+        if let (Some(built), Some(world)) = (built_realms.as_mut(), self.realms.as_ref()) {
+            built.saved.outdated =
+                world_realms_projection_hash(world) != built.saved.world_realms_hash;
+        }
+        let (saved_realms, derived_realms) = built_realms
+            .map(|built| (built.saved, built.derived))
+            .unzip();
         let (id, opens) = if let Some(id) = prepared.id {
             let entry = self.regions.find_mut(&id)?;
             entry.snapshot = snapshot;
@@ -664,9 +584,9 @@ impl WorldState {
             (id, true)
         };
         if opens {
-            self.regions.active = Some((id.clone(), Arc::new(region)));
-            if let Some((hash, projected, population)) = cache_seed {
-                self.seed_region_realms_cache(&id, revision, hash, projected, population);
+            self.regions.active = Some((id.clone(), Arc::new(built.region)));
+            if let Some(derived) = derived_realms {
+                self.seed_region_realms_cache(&id, revision, derived);
             }
         }
         if self.sim_revision != prepared.sim_revision {

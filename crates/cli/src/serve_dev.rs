@@ -650,7 +650,7 @@ struct RenameRegionRequest {
 fn handle_generate_realms(mut request: Request, session: &WorldSession) {
     match read_json_body::<GenerateRealmsRequest>(&mut request) {
         Ok(body) => stream_run(request, "meta", |on_progress| {
-            session.generate_realms(body.settings.unwrap_or_default(), None, on_progress)
+            session.generate_realms(body.settings.unwrap_or_default(), on_progress)
         }),
         Err(err) => respond(request, error_response(&err)),
     }

@@ -510,23 +510,7 @@ fn read_regions<R: Read + Seek>(
             work_elev_bytes,
         )?;
         let cover = read_zstd_bytes_entry(archive, &format!("{prefix}/cover.u8.zst"), work_cells)?;
-        let realms_entry = format!("{prefix}/realms.json");
-        let regional_realms = if archive.index_for_name(&realms_entry).is_some() {
-            let index: RegionalRealmsIndex = read_json_entry(archive, &realms_entry)?;
-            index.validate_header()?;
-            let lines = read_zstd_bytes_entry(
-                archive,
-                &format!("{prefix}/realms_lines.bin.zst"),
-                index.line_bytes,
-            )?;
-            Some(SavedRegionRealms::from_archive(
-                index,
-                &lines,
-                world_realms_hash,
-            )?)
-        } else {
-            None
-        };
+        let regional_realms = read_region_realms(archive, &prefix, world_realms_hash)?;
         regions.push(SavedRegion::from_archive(
             meta,
             snapshot,
@@ -535,6 +519,23 @@ fn read_regions<R: Read + Seek>(
         )?);
     }
     Ok(regions)
+}
+
+/// Reads the saved settlements of a region; `None` for regions without any and older files.
+fn read_region_realms<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    prefix: &str,
+    world_realms_hash: Option<&str>,
+) -> Result<Option<SavedRegionRealms>, EngineError> {
+    let index_entry = format!("{prefix}/realms.json");
+    if archive.index_for_name(&index_entry).is_none() {
+        return Ok(None);
+    }
+    let index: RegionalRealmsIndex = read_json_entry(archive, &index_entry)?;
+    index.validate_header()?;
+    let lines_entry = format!("{prefix}/realms_lines.bin.zst");
+    let lines = read_zstd_bytes_entry(archive, &lines_entry, index.line_bytes)?;
+    SavedRegionRealms::from_archive(index, &lines, world_realms_hash).map(Some)
 }
 
 /// Reads the plates of a world built from them; `None` for other worlds and older files.

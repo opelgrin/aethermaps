@@ -11,14 +11,12 @@ use crate::climate::{SimConfig, SimObserver, SimProgress};
 use crate::erosion::{ErosionObserver, ErosionProgress, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::params::PlanetParams;
-use crate::realms::{
-    RealmEdit, RealmEdits, RealmSettings, RegionFocus, RegionalEdit, RegionalRealmSettings,
-};
-use crate::regional::{RegionFrame, build_region, reopen_region};
+use crate::realms::{RealmEdit, RealmSettings, RegionFocus, RegionalEdit, RegionalRealmSettings};
+use crate::regional::{RegionFrame, reopen_region};
 use crate::tectonics::EditReplay;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 use crate::world_state::{
-    ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, PreparedRealms,
+    ErosionRunResult, LayerId, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, PreparedRealms,
     PreparedRegion, RealmsProgress, RealmsStep, RealmsTask, RegionMap, RegionProgress,
     RegionRealmsView, RegionSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
     build_from_plates, build_world, execute_global_erosion, execute_simulation,
@@ -101,15 +99,6 @@ impl WorldSession {
         self.build_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Claims the build slot, which supersedes any earlier build.
-    fn begin_build<F>(&self, on_progress: F) -> SessionObserver<'_, F> {
-        SessionObserver {
-            latest: &self.build_generation,
-            generation: self.build_generation.fetch_add(1, Ordering::SeqCst) + 1,
-            on_progress,
-        }
-    }
-
     /// Generates a world and replaces the open one with it, superseding any earlier build.
     ///
     /// The open world stays available, and its simulations keep running, until the new one is
@@ -119,12 +108,10 @@ impl WorldSession {
         spec: &NewWorldSpec,
         on_progress: impl FnMut(WorldBuildProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let mut observer = self.begin_build(on_progress);
+        let mut observer = SessionObserver::begin(&self.build_generation, on_progress);
         let built = build_world(spec, &mut observer)?;
         self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
+            observer.check()?;
             self.bump_generation();
             self.cancel_region();
             self.cancel_realms();
@@ -163,47 +150,13 @@ impl WorldSession {
         prepare: impl FnOnce(&WorldState) -> Result<PreparedRegion, EngineError>,
         on_progress: impl FnMut(RegionProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let generation = self.region_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut observer = SessionObserver {
-            latest: &self.region_generation,
-            generation,
-            on_progress,
-        };
+        let mut observer = SessionObserver::begin(&self.region_generation, on_progress);
         let prepared = self.with_world(|w| prepare(w))?;
-        let terrain_share = if prepared.realms_build.is_some() {
-            0.85
-        } else {
-            1.0
-        };
-        let (region, terrain) =
-            build_region(&prepared.snapshot, prepared.spec.settings, |fraction| {
-                observer.forward(RegionProgress {
-                    fraction: fraction * terrain_share,
-                });
-                if observer.is_superseded() {
-                    return Err(EngineError::Cancelled);
-                }
-                Ok(())
-            })?;
-        let built_realms = if let Some(rb) = prepared.realms_build.as_ref() {
-            let mut on_realms = |fraction: f64| {
-                observer.forward(RegionProgress {
-                    fraction: terrain_share + fraction * (1.0 - terrain_share),
-                });
-                if observer.is_superseded() {
-                    return Err(EngineError::Cancelled);
-                }
-                Ok(())
-            };
-            Some(rb.run(&region, &mut on_realms)?)
-        } else {
-            None
-        };
+        let built =
+            prepared.build(&mut |fraction| observer.advance(RegionProgress { fraction }))?;
         self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
-            w.commit_region(prepared, terrain, region, built_realms)
+            observer.check()?;
+            w.commit_region(prepared, built)
         })
     }
 
@@ -233,14 +186,13 @@ impl WorldSession {
 
     /// Generates a fresh political map from the current up-to-date simulation, superseding any
     /// earlier one still in the making. A cancelled run returns [`EngineError::Cancelled`] and
-    /// changes nothing. Without `edits`, it keeps those of the current map.
+    /// changes nothing. What the user fixed on the current map stays.
     pub fn generate_realms(
         &self,
         settings: RealmSettings,
-        edits: Option<RealmEdits>,
         on_progress: impl FnMut(RealmsProgress),
     ) -> Result<WorldMeta, EngineError> {
-        self.run_realms(RealmsTask::Generate(settings, edits), on_progress)
+        self.run_realms(RealmsTask::Generate(settings), on_progress)
     }
 
     /// Recomputes the saved political map on the current up-to-date simulation, keeping all
@@ -260,7 +212,7 @@ impl WorldSession {
         edit: &RealmEdit,
         on_progress: impl FnMut(RealmsProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let observer = self.begin_realms(on_progress);
+        let observer = SessionObserver::begin(&self.realms_generation, on_progress);
         match self.with_world(|w| w.begin_realm_edit(edit))? {
             RealmsStep::Done(meta) => Ok(*meta),
             RealmsStep::Recompute(prepared) => self.finish_realms(observer, *prepared),
@@ -283,21 +235,12 @@ impl WorldSession {
         })
     }
 
-    /// Claims the slot for making a political map, which supersedes any earlier one.
-    fn begin_realms<F>(&self, on_progress: F) -> SessionObserver<'_, F> {
-        SessionObserver {
-            latest: &self.realms_generation,
-            generation: self.realms_generation.fetch_add(1, Ordering::SeqCst) + 1,
-            on_progress,
-        }
-    }
-
     fn run_realms(
         &self,
         task: RealmsTask,
         on_progress: impl FnMut(RealmsProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let observer = self.begin_realms(on_progress);
+        let observer = SessionObserver::begin(&self.realms_generation, on_progress);
         let prepared = self.with_world(|w| w.prepare_realms(task))?;
         self.finish_realms(observer, prepared)
     }
@@ -307,17 +250,9 @@ impl WorldSession {
         mut observer: SessionObserver<'_, impl FnMut(RealmsProgress)>,
         prepared: PreparedRealms,
     ) -> Result<WorldMeta, EngineError> {
-        let map = prepared.run(&mut |fraction| {
-            observer.forward(RealmsProgress { fraction });
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
-            Ok(())
-        })?;
+        let map = prepared.run(&mut |fraction| observer.advance(RealmsProgress { fraction }))?;
         self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
+            observer.check()?;
             Ok(w.commit_realms(map))
         })
     }
@@ -349,13 +284,19 @@ impl WorldSession {
         self.with_world(|w| w.region_realms_view())
     }
 
-    /// Encodes a regional layer (including `Realms` and `Population`) for the open region.
+    /// Encodes a regional layer (including `Realms` and `Population`) for the open region. Only
+    /// these two need the world; all others do not hold it up.
     pub fn region_layer_wire_bytes(
         &self,
-        layer: crate::LayerId,
+        layer: LayerId,
         month: Option<usize>,
     ) -> Result<Vec<u8>, EngineError> {
-        self.with_world(|w| w.region_layer_wire_bytes(layer, month))
+        match layer {
+            LayerId::Realms | LayerId::Population => {
+                self.with_world(|w| w.region_layer_wire_bytes(layer, month))
+            }
+            _ => self.with_region(|region| region.layer_wire_bytes(layer, month)),
+        }
     }
 
     /// Generates regional towns, villages, and roads for the open region.
@@ -412,13 +353,11 @@ impl WorldSession {
         req: &PlateEditRequest,
         on_progress: impl FnMut(WorldBuildProgress),
     ) -> Result<WorldMeta, EngineError> {
-        let mut observer = self.begin_build(on_progress);
+        let mut observer = SessionObserver::begin(&self.build_generation, on_progress);
         let snapshot = self.with_world(|w| w.plates_snapshot())?;
         let built = build_from_plates(&snapshot, req, &mut observer)?;
         self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
+            observer.check()?;
             self.bump_generation();
             w.commit_plates(built)
         })
@@ -444,9 +383,7 @@ impl WorldSession {
         };
         let output = execute_simulation(&snapshot, &mut observer)?;
         self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
+            observer.check()?;
             Ok(w.commit_simulation(output))
         })
     }
@@ -467,9 +404,7 @@ impl WorldSession {
         };
         let output = execute_global_erosion(snapshot, &mut observer)?;
         self.with_world(|w| {
-            if observer.is_superseded() {
-                return Err(EngineError::Cancelled);
-            }
+            observer.check()?;
             w.commit_global_erosion(output)
         })
     }
@@ -483,9 +418,35 @@ struct SessionObserver<'a, F> {
     on_progress: F,
 }
 
-impl<F> SessionObserver<'_, F> {
+impl<'a, F> SessionObserver<'a, F> {
+    /// Claims the slot that `latest` counts the runs of, which supersedes any earlier one.
+    fn begin(latest: &'a AtomicU64, on_progress: F) -> Self {
+        Self {
+            latest,
+            generation: latest.fetch_add(1, Ordering::SeqCst) + 1,
+            on_progress,
+        }
+    }
+
     fn is_superseded(&self) -> bool {
         self.latest.load(Ordering::Acquire) != self.generation
+    }
+
+    /// Fails once a newer run superseded this one.
+    fn check(&self) -> Result<(), EngineError> {
+        if self.is_superseded() {
+            return Err(EngineError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Forwards progress, and fails once a newer run superseded this one.
+    fn advance<P>(&mut self, progress: P) -> Result<(), EngineError>
+    where
+        F: FnMut(P),
+    {
+        self.forward(progress);
+        self.check()
     }
 
     fn forward<P>(&mut self, progress: P)
@@ -1042,7 +1003,7 @@ mod tests {
         let session = simulated_session();
         let mut shares = Vec::new();
         let meta = session
-            .generate_realms(RealmSettings::default(), None, |p| {
+            .generate_realms(RealmSettings::default(), |p| {
                 // The world is not locked meanwhile.
                 session.with_world(|w| Ok(w.meta())).expect("meta");
                 shares.push(p.fraction);
@@ -1059,7 +1020,7 @@ mod tests {
     #[test]
     fn cancelled_realms_leave_the_map_as_it_was() {
         let session = simulated_session();
-        let cancelled = session.generate_realms(RealmSettings::default(), None, |p| {
+        let cancelled = session.generate_realms(RealmSettings::default(), |p| {
             if p.fraction > 0.5 {
                 session.cancel_realms();
             }
@@ -1068,12 +1029,12 @@ mod tests {
         assert_eq!(realms_revision(&session), None);
 
         session
-            .generate_realms(RealmSettings::default(), None, |_| {})
+            .generate_realms(RealmSettings::default(), |_| {})
             .expect("realms");
         let cancelled = session.update_realms(|_| session.cancel_realms());
         assert_eq!(cancelled, Err(EngineError::Cancelled));
         assert_eq!(realms_revision(&session), Some(1));
-        let replaced = session.generate_realms(RealmSettings::default(), None, |_| {
+        let replaced = session.generate_realms(RealmSettings::default(), |_| {
             session
                 .replace_world(|w| {
                     *w = WorldState::new_procedural("Other", 32, 16, 1)?;
@@ -1089,7 +1050,7 @@ mod tests {
     fn realms_of_a_world_that_changed_meanwhile_are_outdated() {
         let session = simulated_session();
         let meta = session
-            .generate_realms(RealmSettings::default(), None, |_| {
+            .generate_realms(RealmSettings::default(), |_| {
                 let params = PlanetParams {
                     moisture_factor: 1.2,
                     ..PlanetParams::default()

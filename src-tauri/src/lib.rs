@@ -234,7 +234,7 @@ async fn generate_realms(
     settings: Option<RealmSettings>,
 ) -> CommandResult<WorldMeta> {
     run_session_task(&state, move |session| {
-        session.generate_realms(settings.unwrap_or_default(), None, |progress| {
+        session.generate_realms(settings.unwrap_or_default(), |progress| {
             let _ = app.emit(REALMS_PROGRESS_EVENT, progress);
         })
     })

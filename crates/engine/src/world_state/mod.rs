@@ -11,6 +11,7 @@ mod realms;
 mod region_realms;
 mod regions;
 mod runner;
+mod snapshot_history;
 mod types;
 mod wire;
 
@@ -265,8 +266,7 @@ impl WorldState {
             self.terrain_revision = self.terrain_revision.saturating_add(1);
         }
         if changed {
-            self.simulation_stale = true;
-            self.refresh_realms_outdated();
+            self.mark_simulation_stale();
         }
         Ok(self.meta())
     }
@@ -486,8 +486,7 @@ impl WorldState {
             self.mark_sculpted();
             self.elevation = WorldElevation::new(output.eroded_sculpted_m)?;
             self.terrain_revision = self.terrain_revision.saturating_add(1);
-            self.simulation_stale = true;
-            self.refresh_realms_outdated();
+            self.mark_simulation_stale();
         }
         Ok(ErosionRunResult {
             meta: self.meta(),
@@ -576,7 +575,9 @@ impl WorldState {
         let cache = self.cache.as_mut().ok_or(EngineError::SimulationRequired)?;
         let bytes = match layer {
             LayerId::Elevation | LayerId::Realms => unreachable!("encoded above"),
-            LayerId::Population => return Ok(encode_f32_wire(&self.realms_population_grid()?)),
+            LayerId::Population => {
+                return Ok(encode_f32_wire(&*self.realms_population_grid_arc()?));
+            }
             LayerId::Biome => encode_u8_wire(&cache.edit_products.classification.biome),
             LayerId::Koppen => encode_u8_wire(&cache.edit_products.classification.koppen),
             LayerId::Zone => encode_u8_wire(&cache.edit_products.classification.zone),
@@ -773,13 +774,19 @@ impl WorldState {
         })
     }
 
+    /// Notes that the terrain or climate settings changed, which the simulation and the political
+    /// map made from it do not know yet.
+    fn mark_simulation_stale(&mut self) {
+        self.simulation_stale = true;
+        self.refresh_realms_outdated();
+    }
+
     fn finish_terrain_patch(
         &mut self,
         (x, y, width, height): (usize, usize, usize, usize),
     ) -> DirtyPatch {
         self.terrain_revision = self.terrain_revision.saturating_add(1);
-        self.simulation_stale = true;
-        self.refresh_realms_outdated();
+        self.mark_simulation_stale();
         let rect = DirtyRect {
             x,
             y,
@@ -805,8 +812,7 @@ impl WorldState {
         (x, y, width, height): (usize, usize, usize, usize),
     ) -> Vec<u8> {
         self.terrain_revision = self.terrain_revision.saturating_add(1);
-        self.simulation_stale = true;
-        self.refresh_realms_outdated();
+        self.mark_simulation_stale();
         let rect = DirtyRect {
             x,
             y,
