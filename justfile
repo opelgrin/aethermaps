@@ -47,10 +47,10 @@ ui-check:
 [group('verify')]
 check-all: check ui-check
 
-# Run headless Playwright visual verification against `aether-cli serve-dev`
+# Run fast WebGL2 shader tests (no Rust server needed)
 [group('verify')]
-ui-visual:
-    pnpm --dir ui test:visual
+ui-webgl:
+    pnpm --dir ui test:webgl
 
 # Format all Rust crates
 [group('verify')]

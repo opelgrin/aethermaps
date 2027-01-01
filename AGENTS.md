@@ -20,7 +20,7 @@ Essential rules for agents working in this repo. Detailed docs:
 ## Visual Inspection Workflow
 Whenever you modify physics, hydrology, brushes, shaders, or UI, inspect the rendered output—don't rely on tests alone:
 - **Engine / physics:** `cargo run --release -p aether-cli -- validate --out target/agent-reports/current` (and `diff <baseline> <current>`), read `report.json`, and open `earth_atlas.png` + `fantasy_*_atlas.png`.
-- **UI / shaders:** run `cargo run --release -p aether-cli -- serve-dev` and `pnpm --dir ui dev`, then `pnpm --dir ui test:visual` and inspect the screenshots.
+- **UI / shaders:** run `pnpm --dir ui test:webgl` for WebGL2 shader checks (no Rust server needed). For visual UI changes, start `just serve-dev` and `just ui-dev`, then inspect only the changed flow directly—use an interactive browser tool if you have one, or a throwaway Playwright script saved under `target/agent-reports/` (gitignored)—instead of committing long full-app E2E screenshot tours.
 
 ## Physics & Calibration Discipline
 - **Diagnose upstream before editing.** Isolate defects in a minimal synthetic test (aqua-planet, flat slab, step coast, single ridge) before touching full-planet behavior. Never mask an upstream artifact with a downstream clamp, latitude gate, or extra pass.

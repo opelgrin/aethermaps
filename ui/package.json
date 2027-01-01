@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:visual": "playwright test",
+    "test:webgl": "playwright test",
     "tauri": "tauri"
   },
   "dependencies": {
