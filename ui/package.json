@@ -9,10 +9,11 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:visual": "playwright test",
+    "test:webgl": "playwright test",
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^6.0.2",
     "@radix-ui/react-slider": "^1.7.3",
     "@radix-ui/react-tabs": "^1.2.8",
     "@radix-ui/react-tooltip": "^1.5.3",

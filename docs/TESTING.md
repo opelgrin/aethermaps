@@ -57,4 +57,4 @@ Keep the test suite **fast, deterministic, and high-signal**. Every test should 
 | **Static checks** | `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets -- -D warnings` | Enforces formatting, safety (`deny(unsafe_code)`), and lint rules. |
 | **Macro & visual validation** | `cargo run --release -p aether-cli -- validate --out target/agent-reports/current` | Validates Earth fixtures + 3 synthetic worlds, writes `report.json` + PNG atlases for human/agent visual review. |
 | **Regression comparison** | `cargo run --release -p aether-cli -- diff <baseline> <current>` | Compares timings, invariants, and side-by-side PNG diffs against a known baseline. |
-| **UI & shader visual tests** | `pnpm --dir ui test` & `pnpm --dir ui test:visual` | TypeScript unit tests plus headless Playwright WebGL2 screenshots against `aether-cli serve-dev`. |
+| **UI & WebGL2 tests** | `pnpm --dir ui test` & `pnpm --dir ui test:webgl` | Fast Vitest unit tests plus parallel headless WebGL2 shader specs (no Rust server required; set `AETHER_CAPTURE=1` to save diagnostic PNGs). |

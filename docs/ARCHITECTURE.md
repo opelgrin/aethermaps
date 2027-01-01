@@ -287,6 +287,6 @@ Tooling is designed so AI agents can **run, measure, and visually see** every ch
    - `fantasy_<name>_atlas.png` (same plate for each synthetic world).
    - `report.json` (timings per stage, invariants pass/fail, all 15 Earth landmarks modeled vs. reference, all 4 SST contrasts, exact & tolerant Köppen scores).
 2. **`crates/cli diff <dir_a> <dir_b>`** — Generates side-by-side comparison PNGs, difference heatmaps, and a JSON delta summary.
-3. **`crates/cli serve-dev`** — Exposes the real Rust `engine` over localhost HTTP binary endpoints for `ui/` browser dev & **Playwright** headless visual verification (`pnpm test:visual`), capturing labeled screenshots of the actual React + WebGL2 editor, brush strokes, overlays, and 3D globe preview.
+3. **`crates/cli serve-dev`** — Exposes the real Rust `engine` over localhost HTTP binary endpoints for `ui/` browser dev and targeted manual/agent UI inspection (while `pnpm --dir ui test:webgl` tests WebGL2 shaders directly against Vite).
 4. **`crates/cli region-preview`** — Builds regional maps beside their parent world (with `--gallery` for inspecting a fixed set of ordinary places and `--overlap` for checking agreement between overlapping frames).
 5. **`crates/cli realms-preview`** — Draws every stage of the political map (`crates/engine/src/realms/`) for Earth, the three synthetic worlds, and worlds built from plates, over several seeds, resolutions, and close-up views.

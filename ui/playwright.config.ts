@@ -1,37 +1,28 @@
 import { defineConfig, devices } from "@playwright/test";
 
+/** Pure WebGL2 / shader tests: no Rust server required, parallel-safe, CI-ready. */
 export default defineConfig({
-  testDir: "./tests/visual",
+  testDir: "./tests/webgl",
   outputDir: "../target/agent-reports/playwright-results",
-  fullyParallel: false,
-  workers: 1,
+  fullyParallel: true,
   retries: 0,
   reporter: [["list"]],
+  timeout: 30_000,
   use: {
     baseURL: "http://127.0.0.1:5173",
-    viewport: { width: 1440, height: 900 },
+    viewport: { width: 1280, height: 720 },
     trace: "retain-on-failure",
   },
   projects: [
     {
-      name: "chromium",
+      name: "webgl",
       use: { ...devices["Desktop Chrome"] },
     },
   ],
-  webServer: [
-    {
-      command:
-        "cargo run --release -p aether-cli -- serve-dev --port 41731 --world cordillera",
-      cwd: "..",
-      url: "http://127.0.0.1:41731/api/health",
-      reuseExistingServer: !process.env.CI,
-      timeout: 120_000,
-    },
-    {
-      command: "pnpm dev",
-      url: "http://127.0.0.1:5173",
-      reuseExistingServer: !process.env.CI,
-      timeout: 30_000,
-    },
-  ],
+  webServer: {
+    command: "pnpm dev",
+    url: "http://127.0.0.1:5173",
+    reuseExistingServer: !process.env.CI,
+    timeout: 30_000,
+  },
 });

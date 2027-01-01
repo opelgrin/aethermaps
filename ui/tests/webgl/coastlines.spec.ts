@@ -1,5 +1,6 @@
-import path from "node:path";
 import { expect, test } from "@playwright/test";
+
+import { capture } from "../helpers/capture";
 
 for (const fallback of [false, true]) {
   test(`coastlines follow sea-level crossings with ${fallback ? "manual" : "default"} filtering`, async ({
@@ -117,13 +118,7 @@ for (const fallback of [false, true]) {
         aligned: near === inland && inland !== ocean,
       };
     }, fallback);
-    await page.locator("#coast-test").screenshot({
-      path: path.resolve(
-        import.meta.dirname,
-        "../../../target/agent-reports/ui-visual",
-        fallback ? "cliff-manual.png" : "cliff.png",
-      ),
-    });
+    await capture(page.locator("#coast-test"), fallback ? "cliff-manual" : "cliff");
     expect(result).toEqual({
       shelf: 0,
       zoomedOut: 0,
