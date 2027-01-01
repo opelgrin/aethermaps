@@ -7,13 +7,17 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use aether_engine::realms::{
+    RealmEdit, RealmSettings, RegionFocus, RegionalEdit, RegionalRealmSettings,
+};
+use aether_engine::regional::RegionFrame;
 use aether_engine::{
     BrushStroke, CODE_BAD_REQUEST, CODE_INTERNAL, CellClimateReport, EngineError, ErosionRunResult,
     ErrorPayload, ExportReport, ExportRequest, GlobalErosionConfig, HeightmapImportConfig, LayerId,
     LayoutPreviewRequest, NewWorldSpec, PlanetParams, PlateEditRequest, PlatePreviewRequest,
-    RegionMap, RegionSpec, RiverNetwork, SimConfig, SimSummary, TerrainPreviewRequest,
-    ViewportBookmark, WorldMeta, WorldSession, WorldState, generate_layout_preview_wire,
-    generate_terrain_preview_wire, has_extension,
+    RegionMap, RegionRealmsView, RegionSpec, RiverNetwork, SimConfig, SimSummary,
+    TerrainPreviewRequest, ViewportBookmark, WorldMeta, WorldSession, WorldState,
+    generate_layout_preview_wire, generate_terrain_preview_wire, has_extension,
 };
 use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
@@ -32,6 +36,8 @@ pub const EROSION_PROGRESS_EVENT: &str = "erosion-progress";
 pub const WORLD_BUILD_PROGRESS_EVENT: &str = "world-build-progress";
 /// Event name emitted to the frontend with [`aether_engine::RegionProgress`] payloads.
 pub const REGION_PROGRESS_EVENT: &str = "region-progress";
+/// Event name emitted to the frontend with [`aether_engine::RealmsProgress`] payloads.
+pub const REALMS_PROGRESS_EVENT: &str = "realms-progress";
 /// Event name emitted to the frontend when a native OS menu bar item is triggered.
 pub const MENU_ACTION_EVENT: &str = "menu-action";
 /// Event name emitted when the OS asks an already-running app to open a `.aether` file.
@@ -211,6 +217,74 @@ async fn fetch_river_network(
     min_discharge_m3ps: Option<f32>,
 ) -> CommandResult<RiverNetwork> {
     world_cmd(&state, move |w| w.river_network(min_discharge_m3ps)).await
+}
+
+/// Lines, cities, and lands of the political map; see `WorldState::realms_wire_bytes`.
+#[tauri::command]
+async fn fetch_realms(state: SessionState<'_>) -> CommandResult<Response> {
+    let bytes = world_cmd(&state, |w| w.realms_wire_bytes()).await?;
+    Ok(Response::new(bytes))
+}
+
+/// Makes a new political map, with the defaults of the engine if there are no `settings`.
+#[tauri::command]
+async fn generate_realms(
+    app: AppHandle,
+    state: SessionState<'_>,
+    settings: Option<RealmSettings>,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.generate_realms(settings.unwrap_or_default(), None, |progress| {
+            let _ = app.emit(REALMS_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+/// Redoes the political map on the current simulation, keeping its cities and realms.
+#[tauri::command]
+async fn update_realms(app: AppHandle, state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.update_realms(|progress| {
+            let _ = app.emit(REALMS_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+/// Applies one edit of the user to the political map, which takes a while if land moves with it.
+#[tauri::command]
+async fn edit_realms(
+    app: AppHandle,
+    state: SessionState<'_>,
+    edit: RealmEdit,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.edit_realms(&edit, |progress| {
+            let _ = app.emit(REALMS_PROGRESS_EVENT, progress);
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn undo_realms(state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    run_session_task(&state, WorldSession::undo_realms).await
+}
+
+#[tauri::command]
+async fn redo_realms(state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    run_session_task(&state, WorldSession::redo_realms).await
+}
+
+/// Stops the political map being made, if any; the world keeps the one it has.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri extracts `State<'_, T>` by value for commands"
+)]
+fn cancel_realms(state: SessionState<'_>) {
+    state.cancel_realms();
 }
 
 #[tauri::command]
@@ -401,7 +475,58 @@ async fn fetch_region_layer(
     month: Option<usize>,
 ) -> CommandResult<Response> {
     let layer_id = LayerId::from_str(&layer)?;
-    region_bytes(&state, move |r| r.layer_wire_bytes(layer_id, month)).await
+    let bytes = run_session_task(&state, move |session| {
+        session.region_layer_wire_bytes(layer_id, month)
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn region_frame_from_focus(
+    state: SessionState<'_>,
+    focus: RegionFocus,
+) -> CommandResult<RegionFrame> {
+    run_session_task(&state, move |session| session.frame_for_focus(focus)).await
+}
+
+#[tauri::command]
+async fn fetch_region_realms(state: SessionState<'_>) -> CommandResult<Option<RegionRealmsView>> {
+    run_session_task(&state, WorldSession::region_realms_view).await
+}
+
+#[tauri::command]
+async fn generate_region_realms(
+    state: SessionState<'_>,
+    settings: Option<RegionalRealmSettings>,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| {
+        session.generate_region_realms(settings.unwrap_or_default())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn update_region_realms(state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    run_session_task(&state, WorldSession::update_region_realms).await
+}
+
+#[tauri::command]
+async fn edit_region_realms(
+    state: SessionState<'_>,
+    edit: RegionalEdit,
+) -> CommandResult<WorldMeta> {
+    run_session_task(&state, move |session| session.edit_region_realms(edit)).await
+}
+
+#[tauri::command]
+async fn undo_region_realms(state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    run_session_task(&state, WorldSession::undo_region_realms).await
+}
+
+#[tauri::command]
+async fn redo_region_realms(state: SessionState<'_>) -> CommandResult<WorldMeta> {
+    run_session_task(&state, WorldSession::redo_region_realms).await
 }
 
 #[tauri::command]
@@ -560,10 +685,10 @@ fn build_edit_menu(
     app: &AppHandle,
     shortcuts: &Shortcuts,
 ) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
-    let undo_item = MenuItemBuilder::with_id("edit.undo", "&Undo Terrain")
+    let undo_item = MenuItemBuilder::with_id("edit.undo", "&Undo")
         .accelerator(shortcuts.undo.accelerator())
         .build(app)?;
-    let redo_item = MenuItemBuilder::with_id("edit.redo", "&Redo Terrain")
+    let redo_item = MenuItemBuilder::with_id("edit.redo", "&Redo")
         .accelerator(shortcuts.redo.accelerator())
         .build(app)?;
 
@@ -730,6 +855,13 @@ pub fn run() {
             get_world_meta,
             fetch_layer_binary,
             fetch_river_network,
+            fetch_realms,
+            generate_realms,
+            update_realms,
+            edit_realms,
+            undo_realms,
+            redo_realms,
+            cancel_realms,
             run_simulation,
             set_planet_params,
             inspect_point,
@@ -750,6 +882,13 @@ pub fn run() {
             export_region_file,
             cancel_create_region,
             fetch_region_layer,
+            region_frame_from_focus,
+            fetch_region_realms,
+            generate_region_realms,
+            update_region_realms,
+            edit_region_realms,
+            undo_region_realms,
+            redo_region_realms,
             fetch_region_cover,
             fetch_region_rivers,
             inspect_region_point,

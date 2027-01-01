@@ -11,12 +11,16 @@ use crate::climate::{SimConfig, SimObserver, SimProgress};
 use crate::erosion::{ErosionObserver, ErosionProgress, GlobalErosionConfig};
 use crate::error::EngineError;
 use crate::params::PlanetParams;
-use crate::regional::{build_region, reopen_region};
+use crate::realms::{
+    RealmEdit, RealmEdits, RealmSettings, RegionFocus, RegionalEdit, RegionalRealmSettings,
+};
+use crate::regional::{RegionFrame, build_region, reopen_region};
 use crate::tectonics::EditReplay;
 use crate::world_build::{WorldBuildObserver, WorldBuildProgress};
 use crate::world_state::{
-    ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, PreparedRegion,
-    RegionMap, RegionProgress, RegionSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
+    ErosionRunResult, NewWorldSpec, PlateEditRequest, PlatePreviewRequest, PreparedRealms,
+    PreparedRegion, RealmsProgress, RealmsStep, RealmsTask, RegionMap, RegionProgress,
+    RegionRealmsView, RegionSpec, SimProgressEvent, SimSummary, WorldMeta, WorldState,
     build_from_plates, build_world, execute_global_erosion, execute_simulation,
     preview_plates_wire,
 };
@@ -32,6 +36,8 @@ pub struct WorldSession {
     /// Counts regional maps that were begun. Each works on a copy of the world, so changes of the
     /// terrain do not stop them.
     region_generation: AtomicU64,
+    /// Counts political maps that were begun. Like regional maps, they do not hold up the world.
+    realms_generation: AtomicU64,
     /// Where the last plate preview got to, so that the next one need not start over.
     plate_replay: Mutex<EditReplay>,
 }
@@ -45,6 +51,7 @@ impl WorldSession {
             sim_generation: AtomicU64::new(0),
             build_generation: AtomicU64::new(0),
             region_generation: AtomicU64::new(0),
+            realms_generation: AtomicU64::new(0),
             plate_replay: Mutex::default(),
         }
     }
@@ -75,7 +82,7 @@ impl WorldSession {
     }
 
     /// Replaces the open world with another one that is at hand (import, project load), cancelling
-    /// any in-flight simulation, world build, or region.
+    /// any in-flight simulation, world build, region, or political map.
     pub fn replace_world<T>(
         &self,
         f: impl FnOnce(&mut WorldState) -> Result<T, EngineError>,
@@ -84,6 +91,7 @@ impl WorldSession {
         self.mutate_terrain(|w| {
             let replaced = f(w)?;
             self.cancel_region();
+            self.cancel_realms();
             Ok(replaced)
         })
     }
@@ -119,6 +127,7 @@ impl WorldSession {
             }
             self.bump_generation();
             self.cancel_region();
+            self.cancel_realms();
             Ok(w.commit_world(built))
         })
     }
@@ -161,19 +170,40 @@ impl WorldSession {
             on_progress,
         };
         let prepared = self.with_world(|w| prepare(w))?;
+        let terrain_share = if prepared.realms_build.is_some() {
+            0.85
+        } else {
+            1.0
+        };
         let (region, terrain) =
             build_region(&prepared.snapshot, prepared.spec.settings, |fraction| {
-                observer.forward(RegionProgress { fraction });
+                observer.forward(RegionProgress {
+                    fraction: fraction * terrain_share,
+                });
                 if observer.is_superseded() {
                     return Err(EngineError::Cancelled);
                 }
                 Ok(())
             })?;
+        let built_realms = if let Some(rb) = prepared.realms_build.as_ref() {
+            let mut on_realms = |fraction: f64| {
+                observer.forward(RegionProgress {
+                    fraction: terrain_share + fraction * (1.0 - terrain_share),
+                });
+                if observer.is_superseded() {
+                    return Err(EngineError::Cancelled);
+                }
+                Ok(())
+            };
+            Some(rb.run(&region, &mut on_realms)?)
+        } else {
+            None
+        };
         self.with_world(|w| {
             if observer.is_superseded() {
                 return Err(EngineError::Cancelled);
             }
-            w.commit_region(prepared, terrain, region)
+            w.commit_region(prepared, terrain, region, built_realms)
         })
     }
 
@@ -195,6 +225,111 @@ impl WorldSession {
         self.with_world(|w| w.delete_region(id))
     }
 
+    /// Stops an in-flight [`Self::generate_realms`] or [`Self::update_realms`]; the world keeps
+    /// the political map that it has.
+    pub fn cancel_realms(&self) {
+        self.realms_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Generates a fresh political map from the current up-to-date simulation, superseding any
+    /// earlier one still in the making. A cancelled run returns [`EngineError::Cancelled`] and
+    /// changes nothing. Without `edits`, it keeps those of the current map.
+    pub fn generate_realms(
+        &self,
+        settings: RealmSettings,
+        edits: Option<RealmEdits>,
+        on_progress: impl FnMut(RealmsProgress),
+    ) -> Result<WorldMeta, EngineError> {
+        self.run_realms(RealmsTask::Generate(settings, edits), on_progress)
+    }
+
+    /// Recomputes the saved political map on the current up-to-date simulation, keeping all
+    /// existing cities, provinces, and realms. Supersedes and is cancelled like [`Self::generate_realms`].
+    pub fn update_realms(
+        &self,
+        on_progress: impl FnMut(RealmsProgress),
+    ) -> Result<WorldMeta, EngineError> {
+        self.run_realms(RealmsTask::Update, on_progress)
+    }
+
+    /// Applies one edit of the user to the political map. Edits that move land recompute it, which
+    /// needs an up-to-date simulation, and are cancelled like [`Self::generate_realms`]; all others
+    /// take effect at once.
+    pub fn edit_realms(
+        &self,
+        edit: &RealmEdit,
+        on_progress: impl FnMut(RealmsProgress),
+    ) -> Result<WorldMeta, EngineError> {
+        let observer = self.begin_realms(on_progress);
+        match self.with_world(|w| w.begin_realm_edit(edit))? {
+            RealmsStep::Done(meta) => Ok(*meta),
+            RealmsStep::Recompute(prepared) => self.finish_realms(observer, *prepared),
+        }
+    }
+
+    /// Takes back the last change to the political map, and stops one in the making.
+    pub fn undo_realms(&self) -> Result<WorldMeta, EngineError> {
+        self.with_world(|w| {
+            self.cancel_realms();
+            Ok(w.undo_realms())
+        })
+    }
+
+    /// Takes back the last [`Self::undo_realms`], and stops a political map in the making.
+    pub fn redo_realms(&self) -> Result<WorldMeta, EngineError> {
+        self.with_world(|w| {
+            self.cancel_realms();
+            Ok(w.redo_realms())
+        })
+    }
+
+    /// Claims the slot for making a political map, which supersedes any earlier one.
+    fn begin_realms<F>(&self, on_progress: F) -> SessionObserver<'_, F> {
+        SessionObserver {
+            latest: &self.realms_generation,
+            generation: self.realms_generation.fetch_add(1, Ordering::SeqCst) + 1,
+            on_progress,
+        }
+    }
+
+    fn run_realms(
+        &self,
+        task: RealmsTask,
+        on_progress: impl FnMut(RealmsProgress),
+    ) -> Result<WorldMeta, EngineError> {
+        let observer = self.begin_realms(on_progress);
+        let prepared = self.with_world(|w| w.prepare_realms(task))?;
+        self.finish_realms(observer, prepared)
+    }
+
+    fn finish_realms(
+        &self,
+        mut observer: SessionObserver<'_, impl FnMut(RealmsProgress)>,
+        prepared: PreparedRealms,
+    ) -> Result<WorldMeta, EngineError> {
+        let map = prepared.run(&mut |fraction| {
+            observer.forward(RealmsProgress { fraction });
+            if observer.is_superseded() {
+                return Err(EngineError::Cancelled);
+            }
+            Ok(())
+        })?;
+        self.with_world(|w| {
+            if observer.is_superseded() {
+                return Err(EngineError::Cancelled);
+            }
+            Ok(w.commit_realms(map))
+        })
+    }
+
+    /// Removes the political map from this world, and stops one in the making.
+    pub fn clear_realms(&self) -> Result<WorldMeta, EngineError> {
+        self.with_world(|w| {
+            self.cancel_realms();
+            Ok(w.clear_realms())
+        })
+    }
+
     /// Runs `f` on the open region without holding up the world.
     pub fn with_region<T>(
         &self,
@@ -202,6 +337,53 @@ impl WorldSession {
     ) -> Result<T, EngineError> {
         let map = self.with_world(|w| w.region())?;
         f(&map)
+    }
+
+    /// Computes a regional frame tightly enclosing a world province or realm.
+    pub fn frame_for_focus(&self, focus: RegionFocus) -> Result<RegionFrame, EngineError> {
+        self.with_world(|w| w.frame_for_focus(focus))
+    }
+
+    /// Returns live-projected world features plus any saved regional settlements and routes.
+    pub fn region_realms_view(&self) -> Result<Option<RegionRealmsView>, EngineError> {
+        self.with_world(|w| w.region_realms_view())
+    }
+
+    /// Encodes a regional layer (including `Realms` and `Population`) for the open region.
+    pub fn region_layer_wire_bytes(
+        &self,
+        layer: crate::LayerId,
+        month: Option<usize>,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.with_world(|w| w.region_layer_wire_bytes(layer, month))
+    }
+
+    /// Generates regional towns, villages, and roads for the open region.
+    pub fn generate_region_realms(
+        &self,
+        settings: RegionalRealmSettings,
+    ) -> Result<WorldMeta, EngineError> {
+        self.with_world(|w| w.generate_region_realms(settings))
+    }
+
+    /// Updates regional settlements for the open region after world changes.
+    pub fn update_region_realms(&self) -> Result<WorldMeta, EngineError> {
+        self.with_world(WorldState::update_region_realms)
+    }
+
+    /// Applies one regional settlement edit (rename, add, move, remove, set tier).
+    pub fn edit_region_realms(&self, edit: RegionalEdit) -> Result<WorldMeta, EngineError> {
+        self.with_world(|w| w.edit_region_realms(edit))
+    }
+
+    /// Undoes the last regional settlement edit for the open region.
+    pub fn undo_region_realms(&self) -> Result<WorldMeta, EngineError> {
+        self.with_world(WorldState::undo_region_realms)
+    }
+
+    /// Redoes an undone regional settlement edit for the open region.
+    pub fn redo_region_realms(&self) -> Result<WorldMeta, EngineError> {
+        self.with_world(WorldState::redo_region_realms)
     }
 
     /// Shows what edits to the open world's plates lead to, without changing it.
@@ -584,6 +766,7 @@ mod tests {
             },
             detail: RegionDetail::Draft,
             settings: RegionSettings::default(),
+            focus: None,
         }
     }
 
@@ -826,5 +1009,96 @@ mod tests {
             assert!(session.with_region(|_| Ok(())).is_err());
             assert!(session.open_region(&id).is_ok());
         });
+    }
+
+    fn simulated_session() -> WorldSession {
+        let session = WorldSession::new(
+            WorldState::new_synthetic(
+                crate::terrain::SyntheticWorldKind::Archipelago,
+                128,
+                64,
+                Some(7),
+            )
+            .expect("archipelago"),
+        );
+        session
+            .run_simulation(
+                PlanetParams::default(),
+                Some(SimConfig::new(36, 18)),
+                |_| {},
+            )
+            .expect("simulation");
+        session
+    }
+
+    fn realms_revision(session: &WorldSession) -> Option<u64> {
+        session
+            .with_world(|w| Ok(w.meta().realms.map(|realms| realms.revision)))
+            .expect("meta")
+    }
+
+    #[test]
+    fn realms_report_rising_progress_and_leave_the_world_usable() {
+        let session = simulated_session();
+        let mut shares = Vec::new();
+        let meta = session
+            .generate_realms(RealmSettings::default(), None, |p| {
+                // The world is not locked meanwhile.
+                session.with_world(|w| Ok(w.meta())).expect("meta");
+                shares.push(p.fraction);
+            })
+            .expect("realms");
+        assert!(meta.realms.is_some_and(|r| !r.outdated && r.revision == 1));
+        assert!(shares.is_sorted(), "{shares:?}");
+        assert_eq!(shares.last(), Some(&1.0));
+        assert!(shares.len() > 5);
+        let updated = session.update_realms(|_| {}).expect("update");
+        assert!(updated.realms.is_some_and(|r| r.revision == 2));
+    }
+
+    #[test]
+    fn cancelled_realms_leave_the_map_as_it_was() {
+        let session = simulated_session();
+        let cancelled = session.generate_realms(RealmSettings::default(), None, |p| {
+            if p.fraction > 0.5 {
+                session.cancel_realms();
+            }
+        });
+        assert_eq!(cancelled, Err(EngineError::Cancelled));
+        assert_eq!(realms_revision(&session), None);
+
+        session
+            .generate_realms(RealmSettings::default(), None, |_| {})
+            .expect("realms");
+        let cancelled = session.update_realms(|_| session.cancel_realms());
+        assert_eq!(cancelled, Err(EngineError::Cancelled));
+        assert_eq!(realms_revision(&session), Some(1));
+        let replaced = session.generate_realms(RealmSettings::default(), None, |_| {
+            session
+                .replace_world(|w| {
+                    *w = WorldState::new_procedural("Other", 32, 16, 1)?;
+                    Ok(())
+                })
+                .expect("another world");
+        });
+        assert_eq!(replaced, Err(EngineError::Cancelled));
+        assert_eq!(realms_revision(&session), None);
+    }
+
+    #[test]
+    fn realms_of_a_world_that_changed_meanwhile_are_outdated() {
+        let session = simulated_session();
+        let meta = session
+            .generate_realms(RealmSettings::default(), None, |_| {
+                let params = PlanetParams {
+                    moisture_factor: 1.2,
+                    ..PlanetParams::default()
+                };
+                session
+                    .with_world(|w| w.set_planet_params(params, None))
+                    .expect("params");
+            })
+            .expect("realms");
+        assert!(meta.realms.expect("made").outdated);
     }
 }

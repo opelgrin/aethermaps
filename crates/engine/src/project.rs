@@ -10,6 +10,9 @@
 //! - `regions/index.json` and
 //!   `regions/<id>/{snapshot.json,snapshot.bin.zst,rivers.bin.zst,elevation.f32.zst,cover.u8.zst}`,
 //!   only for worlds with saved regional maps. Versions that do not know these entries skip them.
+//! - `realms/index.json` and `realms/lines.bin.zst`, only for worlds with a political map.
+//!   Versions that do not know these entries skip them. The population grid is excluded and
+//!   recomputed when shown.
 //!
 //! Climate and hydrology outputs are intentionally excluded so project files stay compact
 //! (`~0.5–4 MB`) and deterministically recompute on load.
@@ -30,6 +33,9 @@ use crate::elevation::WorldElevation;
 use crate::error::EngineError;
 use crate::grid::{Grid, extend_f32_slice_le_bytes};
 use crate::params::PlanetParams;
+use crate::realms::{
+    RealmsIndex, RegionalRealmsIndex, SavedRealms, SavedRegionRealms, world_realms_projection_hash,
+};
 use crate::regional::{RegionSnapshot, RegionTerrain, SnapshotHeader};
 use crate::tectonics::{PlateLayout, WorldPlates};
 use crate::world_state::{RegionMeta, SavedRegion};
@@ -41,9 +47,13 @@ const MANIFEST_ENTRY: &str = "manifest.json";
 const ELEVATION_ENTRY: &str = "elevation.f32.zst";
 const PLATES_ENTRY: &str = "plates.json";
 const REGIONS_INDEX_ENTRY: &str = "regions/index.json";
+const REALMS_INDEX_ENTRY: &str = "realms/index.json";
+const REALMS_LINES_ENTRY: &str = "realms/lines.bin.zst";
 const ZSTD_LEVEL: i32 = 3;
 /// Maximum allowed decompressed size of each JSON entry (`4 MiB`) to prevent ZIP bombs.
 const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum allowed decompressed size of `realms/index.json` (`16 MiB`).
+const MAX_REALMS_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Most memory (`16 MiB`) set aside for an entry before any of it is read. A damaged file may claim
 /// a far larger size than it holds.
 const MAX_RESERVED_BYTES: usize = 16 * 1024 * 1024;
@@ -296,6 +306,8 @@ pub struct ProjectArchive {
     pub plates: Option<WorldPlates>,
     /// Saved regional maps with their snapshots and working-grid terrain.
     pub regions: Vec<SavedRegion>,
+    /// Saved political map (cities, routes, provinces, realms, borders, settings, and user edits).
+    pub realms: Option<SavedRealms>,
 }
 
 /// Contents of `plates.json`; `L` is an owned or borrowed [`PlateLayout`].
@@ -305,14 +317,15 @@ struct PlatesEntry<L> {
     sculpted: bool,
 }
 
-/// Streams `manifest`, `elevation`, optional `plates`, and optional `regions` into any
-/// `Write + Seek` ZIP target without buffering duplicate full-grid copies in RAM.
+/// Streams `manifest`, `elevation`, optional `plates`, optional `regions`, and optional `realms`
+/// into any `Write + Seek` ZIP target without buffering duplicate full-grid copies in RAM.
 fn write_project_archive_to<W: Write + Seek>(
     target: W,
     manifest: &ProjectManifest,
     elevation: &WorldElevation,
     plates: Option<&WorldPlates>,
     regions: &[SavedRegion],
+    realms: Option<&SavedRealms>,
 ) -> Result<W, EngineError> {
     manifest.params.validate()?;
     SimConfig::new(manifest.sim_width, manifest.sim_height).validate()?;
@@ -344,6 +357,11 @@ fn write_project_archive_to<W: Write + Seek>(
     write_zstd_f32_entry(&mut writer, ELEVATION_ENTRY, grid.as_slice())?;
     if !regions.is_empty() {
         write_regions(&mut writer, regions)?;
+    }
+    if let Some(realms) = realms {
+        let (index, lines) = realms.encode_archive();
+        write_json_entry(&mut writer, REALMS_INDEX_ENTRY, &index)?;
+        write_zstd_bytes_entry(&mut writer, REALMS_LINES_ENTRY, &lines)?;
     }
 
     writer.finish().map_err(|err| EngineError::InvalidProject {
@@ -382,12 +400,15 @@ fn read_project_archive_from<R: Read + Seek>(source: R) -> Result<ProjectArchive
     let grid = Grid::from_vec(manifest.edit_width, manifest.edit_height, data)?;
     let elevation = WorldElevation::new(grid)?;
     let plates = read_plates(&mut archive)?;
-    let regions = read_regions(&mut archive)?;
+    let realms = read_realms(&mut archive)?;
+    let world_hash = realms.as_ref().map(world_realms_projection_hash);
+    let regions = read_regions(&mut archive, world_hash.as_deref())?;
     Ok(ProjectArchive {
         manifest,
         elevation,
         plates,
         regions,
+        realms,
     })
 }
 
@@ -438,12 +459,18 @@ fn write_regions<W: Write + Seek>(
             &format!("{prefix}/cover.u8.zst"),
             &region.terrain().cover,
         )?;
+        if let Some(realms) = region.realms() {
+            let (index, lines) = realms.to_archive();
+            write_json_entry(writer, &format!("{prefix}/realms.json"), &index)?;
+            write_zstd_bytes_entry(writer, &format!("{prefix}/realms_lines.bin.zst"), &lines)?;
+        }
     }
     Ok(())
 }
 
 fn read_regions<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
+    world_realms_hash: Option<&str>,
 ) -> Result<Vec<SavedRegion>, EngineError> {
     if archive.index_for_name(REGIONS_INDEX_ENTRY).is_none() {
         return Ok(Vec::new());
@@ -483,10 +510,28 @@ fn read_regions<R: Read + Seek>(
             work_elev_bytes,
         )?;
         let cover = read_zstd_bytes_entry(archive, &format!("{prefix}/cover.u8.zst"), work_cells)?;
+        let realms_entry = format!("{prefix}/realms.json");
+        let regional_realms = if archive.index_for_name(&realms_entry).is_some() {
+            let index: RegionalRealmsIndex = read_json_entry(archive, &realms_entry)?;
+            index.validate_header()?;
+            let lines = read_zstd_bytes_entry(
+                archive,
+                &format!("{prefix}/realms_lines.bin.zst"),
+                index.line_bytes,
+            )?;
+            Some(SavedRegionRealms::from_archive(
+                index,
+                &lines,
+                world_realms_hash,
+            )?)
+        } else {
+            None
+        };
         regions.push(SavedRegion::from_archive(
             meta,
             snapshot,
             RegionTerrain { elevation_m, cover },
+            regional_realms,
         )?);
     }
     Ok(regions)
@@ -528,9 +573,31 @@ fn write_json_entry<W: Write + Seek>(
     writer.write_all(&json).map_err(|err| failed("write", &err))
 }
 
+/// Reads the saved political map; `None` for worlds without one and older files.
+fn read_realms<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<Option<SavedRealms>, EngineError> {
+    if archive.index_for_name(REALMS_INDEX_ENTRY).is_none() {
+        return Ok(None);
+    }
+    let index: RealmsIndex =
+        read_json_entry_with_limit(archive, REALMS_INDEX_ENTRY, MAX_REALMS_JSON_BYTES)?;
+    index.validate_header()?;
+    let lines = read_zstd_bytes_entry(archive, REALMS_LINES_ENTRY, index.line_bytes)?;
+    SavedRealms::from_archive(index, &lines).map(Some)
+}
+
 fn read_json_entry<T: DeserializeOwned, R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
+) -> Result<T, EngineError> {
+    read_json_entry_with_limit(archive, name, MAX_JSON_BYTES)
+}
+
+fn read_json_entry_with_limit<T: DeserializeOwned, R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    max_bytes: u64,
 ) -> Result<T, EngineError> {
     let entry = archive
         .by_name(name)
@@ -539,14 +606,14 @@ fn read_json_entry<T: DeserializeOwned, R: Read + Seek>(
         })?;
     let mut bytes = Vec::new();
     entry
-        .take(MAX_JSON_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| EngineError::InvalidProject {
             detail: format!("failed reading `{name}`: {err}"),
         })?;
-    if bytes.len() as u64 > MAX_JSON_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(EngineError::InvalidProject {
-            detail: format!("`{name}` exceeds {MAX_JSON_BYTES} byte safety limit"),
+            detail: format!("`{name}` exceeds {max_bytes} byte safety limit"),
         });
     }
     serde_json::from_slice(&bytes).map_err(|err| EngineError::InvalidProject {
@@ -748,6 +815,7 @@ pub fn encode_project_archive(
     elevation: &WorldElevation,
     plates: Option<&WorldPlates>,
     regions: &[SavedRegion],
+    realms: Option<&SavedRealms>,
 ) -> Result<Vec<u8>, EngineError> {
     let cursor = write_project_archive_to(
         Cursor::new(Vec::new()),
@@ -755,6 +823,7 @@ pub fn encode_project_archive(
         elevation,
         plates,
         regions,
+        realms,
     )?;
     Ok(cursor.into_inner())
 }
@@ -771,6 +840,7 @@ pub fn save_project_file(
     elevation: &WorldElevation,
     plates: Option<&WorldPlates>,
     regions: &[SavedRegion],
+    realms: Option<&SavedRealms>,
 ) -> Result<usize, EngineError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -782,8 +852,14 @@ pub fn save_project_file(
     let file = File::create(path).map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to create `{}`: {err}", path.display()),
     })?;
-    let mut writer =
-        write_project_archive_to(BufWriter::new(file), manifest, elevation, plates, regions)?;
+    let mut writer = write_project_archive_to(
+        BufWriter::new(file),
+        manifest,
+        elevation,
+        plates,
+        regions,
+        realms,
+    )?;
     writer.flush().map_err(|err| EngineError::InvalidProject {
         detail: format!("failed to flush `{}`: {err}", path.display()),
     })?;
@@ -840,12 +916,14 @@ mod tests {
             }],
         };
 
-        let bytes = encode_project_archive(&manifest, &elev, None, &[]).expect("encode .aether");
+        let bytes =
+            encode_project_archive(&manifest, &elev, None, &[], None).expect("encode .aether");
         // Zstd should compress smoothly varying f32 terrain noticeably smaller than raw 32 KB.
         assert!(bytes.len() < 128 * 64 * 4);
 
         let zip = ZipArchive::new(Cursor::new(&bytes)).expect("zip");
         assert!(zip.index_for_name(REGIONS_INDEX_ENTRY).is_none());
+        assert!(zip.index_for_name(REALMS_INDEX_ENTRY).is_none());
 
         let decoded = decode_project_archive(&bytes).expect("decode .aether");
         assert_eq!(decoded.manifest, manifest);
@@ -855,6 +933,7 @@ mod tests {
         );
         assert_eq!(decoded.plates, None, "this world has no plates");
         assert_eq!(decoded.regions, []);
+        assert_eq!(decoded.realms, None);
     }
 
     fn small_world() -> (ProjectManifest, WorldElevation) {
@@ -875,7 +954,7 @@ mod tests {
                 layout: Arc::new(layout.clone()),
                 sculpted,
             };
-            let bytes = encode_project_archive(&manifest, &elevation, Some(&plates), &[]);
+            let bytes = encode_project_archive(&manifest, &elevation, Some(&plates), &[], None);
             let decoded = decode_project_archive(&bytes.expect("encode")).expect("decode");
             assert_eq!(decoded.plates, Some(plates));
         }
@@ -887,8 +966,8 @@ mod tests {
         let mut layout = PlateLayout::generate(&TectonicParams::default()).expect("layout");
         layout.fragments[0].plate = Some(99);
         let plates = WorldPlates::fresh(layout);
-        let bytes =
-            encode_project_archive(&manifest, &elevation, Some(&plates), &[]).expect("encode");
+        let bytes = encode_project_archive(&manifest, &elevation, Some(&plates), &[], None)
+            .expect("encode");
         let err = decode_project_archive(&bytes).expect_err("must reject the layout");
         assert!(matches!(err, EngineError::InvalidProject { .. }), "{err}");
     }
@@ -969,6 +1048,7 @@ mod tests {
                 },
                 detail: RegionDetail::Draft,
                 settings: RegionSettings::default(),
+                focus: None,
             };
             let meta1 = session
                 .create_region(spec("West", 20.0), |_| {})
@@ -1078,6 +1158,7 @@ mod tests {
                     },
                     detail: RegionDetail::Draft,
                     settings: RegionSettings::default(),
+                    focus: None,
                 };
                 session.create_region(spec, |_| {}).expect("region");
                 session

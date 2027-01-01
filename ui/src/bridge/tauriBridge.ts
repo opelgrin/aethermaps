@@ -9,6 +9,7 @@ import {
   decodeLayerWire,
   decodeLayoutPreviewWire,
   decodePlatePreviewWire,
+  decodePoliticalMapWire,
   decodeRegionRiversWire,
   ERROR_CODES,
   slugifyFilename,
@@ -36,11 +37,21 @@ import type {
   PlateEditRequest,
   PlatePreview,
   PlatePreviewRequest,
+  PoliticalMap,
   ProgressCb,
+  RealmEdit,
+  RealmSettings,
+  RealmsProgress,
+  RealmsProgressCb,
+  RegionFocus,
+  RegionFrame,
   RegionProgress,
   RegionProgressCb,
+  RegionRealmsView,
   RegionRivers,
   RegionSpec,
+  RegionalEdit,
+  RegionalRealmSettings,
   RiverNetwork,
   SaveProjectOutcome,
   SimProgress,
@@ -56,6 +67,7 @@ const SIM_PROGRESS_EVENT = "sim-progress";
 const EROSION_PROGRESS_EVENT = "erosion-progress";
 const WORLD_BUILD_PROGRESS_EVENT = "world-build-progress";
 const REGION_PROGRESS_EVENT = "region-progress";
+const REALMS_PROGRESS_EVENT = "realms-progress";
 const MENU_ACTION_EVENT = "menu-action";
 const OPEN_FILE_EVENT = "open-file-requested";
 const IMPORT_CONFIG_HEADER = "x-aether-config";
@@ -106,6 +118,49 @@ export class TauriBridge implements EngineBridge {
     return invoke<RiverNetwork>("fetch_river_network", {
       minDischargeM3ps: minDischargeM3ps ?? null,
     });
+  }
+
+  async fetchPoliticalMap(): Promise<PoliticalMap> {
+    return decodePoliticalMapWire(toArrayBuffer(await invoke<BinaryIpcResult>("fetch_realms")));
+  }
+
+  generateRealms(settings: RealmSettings, onProgress: RealmsProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RealmsProgress, WorldMeta>(
+      REALMS_PROGRESS_EVENT,
+      onProgress,
+      "generate_realms",
+      { settings },
+    );
+  }
+
+  updateRealms(onProgress: RealmsProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RealmsProgress, WorldMeta>(
+      REALMS_PROGRESS_EVENT,
+      onProgress,
+      "update_realms",
+      {},
+    );
+  }
+
+  editRealms(edit: RealmEdit, onProgress: RealmsProgressCb): Promise<WorldMeta> {
+    return invokeWithProgress<RealmsProgress, WorldMeta>(
+      REALMS_PROGRESS_EVENT,
+      onProgress,
+      "edit_realms",
+      { edit },
+    );
+  }
+
+  undoRealms(): Promise<WorldMeta> {
+    return invoke<WorldMeta>("undo_realms");
+  }
+
+  redoRealms(): Promise<WorldMeta> {
+    return invoke<WorldMeta>("redo_realms");
+  }
+
+  async cancelRealms(): Promise<void> {
+    await invoke("cancel_realms");
   }
 
   async applyBrush(stroke: BrushStroke): Promise<DirtyPatch> {
@@ -210,6 +265,34 @@ export class TauriBridge implements EngineBridge {
 
   inspectRegionPoint(lat: number, lon: number): Promise<CellClimateReport> {
     return invoke<CellClimateReport>("inspect_region_point", { lat, lon });
+  }
+
+  regionFrameFromFocus(focus: RegionFocus): Promise<RegionFrame> {
+    return invoke<RegionFrame>("region_frame_from_focus", { focus });
+  }
+
+  fetchRegionRealms(): Promise<RegionRealmsView | null> {
+    return invoke<RegionRealmsView | null>("fetch_region_realms");
+  }
+
+  generateRegionRealms(settings?: RegionalRealmSettings): Promise<WorldMeta> {
+    return invoke<WorldMeta>("generate_region_realms", { settings: settings ?? null });
+  }
+
+  updateRegionRealms(): Promise<WorldMeta> {
+    return invoke<WorldMeta>("update_region_realms");
+  }
+
+  editRegionRealms(edit: RegionalEdit): Promise<WorldMeta> {
+    return invoke<WorldMeta>("edit_region_realms", { edit });
+  }
+
+  undoRegionRealms(): Promise<WorldMeta> {
+    return invoke<WorldMeta>("undo_region_realms");
+  }
+
+  redoRegionRealms(): Promise<WorldMeta> {
+    return invoke<WorldMeta>("redo_region_realms");
   }
 
   async cancelCreateWorld(): Promise<void> {

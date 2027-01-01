@@ -8,6 +8,7 @@ import {
   decodeLayerWire,
   decodeLayoutPreviewWire,
   decodePlatePreviewWire,
+  decodePoliticalMapWire,
   ERROR_CODES,
   errorText,
   hasErrorCode,
@@ -44,9 +45,12 @@ describe("HttpDevBridge", () => {
       land_fraction: 0.28,
       undo_depth: 0,
       redo_depth: 0,
+      realms_undo_depth: 0,
+      realms_redo_depth: 0,
       bookmarks: [],
       region: null,
       regions: [],
+      realms: null,
     };
 
     const rawElev = new Float32Array([-1200, -50, 250, 3100, -500, 0, 120, 900]);
@@ -203,6 +207,37 @@ describe("HttpDevBridge", () => {
     expect(Array.from(layout.plate)).toEqual([5, 6]);
     expect(Array.from(layout.boundary)).toEqual([0, 2]);
     expect(() => decodeLayoutPreviewWire(frame.slice(0, 20))).toThrow("length mismatch");
+  });
+
+  it("splits a political map frame into lines and what they belong to", () => {
+    const info = {
+      revision: 3,
+      cities: [],
+      provinces: [],
+      realms: [],
+      borders: [{ provinces: [1, null] }],
+      routes: [{ cities: [1, 2], way: "road", level: "common" }],
+    };
+    const json = new TextEncoder().encode(JSON.stringify(info));
+    const lines = [[10, 20, 11, 21], [5, 6, 7, 8, 9, 10]];
+    const lineBytes = lines.reduce((sum, line) => sum + 4 + 4 * line.length, 0);
+    const frame = new ArrayBuffer(8 + lineBytes + json.length);
+    const view = new DataView(frame);
+    view.setUint32(0, lineBytes, true);
+    view.setUint32(4, json.length, true);
+    let at = 8;
+    for (const line of lines) {
+      view.setUint32(at, line.length / 2, true);
+      line.forEach((value, i) => view.setFloat32(at + 4 + 4 * i, value, true));
+      at += 4 + 4 * line.length;
+    }
+    new Uint8Array(frame, at).set(json);
+
+    const map = decodePoliticalMapWire(frame);
+    expect(map.revision).toBe(3);
+    expect(map.borders[0]).toEqual({ provinces: [1, null], line: new Float32Array([10, 20, 11, 21]) });
+    expect(Array.from(map.routes[0]?.line ?? [])).toEqual([5, 6, 7, 8, 9, 10]);
+    expect(() => decodePoliticalMapWire(frame.slice(0, -1))).toThrow(/length mismatch/);
   });
 
   it("splits a plate preview frame into rasters, boundaries, and plates", () => {
@@ -410,9 +445,12 @@ describe("HttpDevBridge", () => {
         land_fraction: 0.3,
         undo_depth: 1,
         redo_depth: 0,
+        realms_undo_depth: 0,
+        realms_redo_depth: 0,
         bookmarks: [],
         region: null,
       regions: [],
+      realms: null,
       },
       summary: {
         iterations: 16,

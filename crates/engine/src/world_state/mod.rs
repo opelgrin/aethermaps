@@ -7,6 +7,8 @@
 
 mod cache;
 mod plates;
+mod realms;
+mod region_realms;
 mod regions;
 mod runner;
 mod types;
@@ -38,6 +40,7 @@ use crate::project::{
     AETHER_PROJECT_SCHEMA_VERSION, ProjectArchive, ProjectManifest, ViewportBookmark,
     decode_project_archive, encode_project_archive, load_project_file, save_project_file,
 };
+use crate::realms::SavedRealms;
 use crate::sculpt::{
     BrushStroke, DirtyPatch, DirtyRect, TileUndoStack, apply_brush_to_grid,
     encode_dirty_patch_wire_bytes, encode_effective_rect_f32,
@@ -51,6 +54,12 @@ use crate::{DEFAULT_EDIT_HEIGHT, DEFAULT_EDIT_WIDTH};
 
 pub use plates::{PlateEditRequest, PlatePreviewRequest};
 pub(crate) use plates::{build_from_plates, preview_plates_wire};
+use realms::RealmsHistory;
+pub(crate) use realms::{PreparedRealms, RealmsStep, RealmsTask};
+pub use realms::{RealmsMeta, RealmsProgress};
+pub use region_realms::{
+    RegionRealmsView, RegionalRealmsMeta, RegionalRouteView, RegionalSettlementView,
+};
 pub(crate) use regions::PreparedRegion;
 use regions::SavedRegions;
 pub use regions::{RegionMap, RegionMeta, RegionProgress, RegionSpec, SavedRegion};
@@ -89,6 +98,9 @@ pub struct WorldState {
     plates: Option<WorldPlates>,
     /// Saved regional maps and the one currently open. They keep showing the world as it was when made.
     regions: SavedRegions,
+    /// Saved political map (cities, routes, provinces, realms, borders, settings, and user edits).
+    realms: Option<SavedRealms>,
+    realms_history: RealmsHistory,
     /// Last [`elevation_stats`] result for `meta()`, keyed on its inputs' identity. Every terrain
     /// mutation bumps `terrain_revision`; the sea level is keyed separately because committing a
     /// simulation can adopt new params without a terrain revision bump.
@@ -119,6 +131,8 @@ impl WorldState {
             bookmarks: Vec::new(),
             plates: None,
             regions: SavedRegions::default(),
+            realms: None,
+            realms_history: RealmsHistory::default(),
             elevation_stats_cache: Mutex::new(None),
         }
     }
@@ -201,6 +215,9 @@ impl WorldState {
             has_plates: self.plates.is_some(),
             region: self.regions.active_meta(),
             regions: self.regions.all_metas(),
+            realms: self.realms_meta(),
+            realms_undo_depth: self.realms_history.undo_depth(),
+            realms_redo_depth: self.realms_history.redo_depth(),
         }
     }
 
@@ -249,6 +266,7 @@ impl WorldState {
         }
         if changed {
             self.simulation_stale = true;
+            self.refresh_realms_outdated();
         }
         Ok(self.meta())
     }
@@ -331,6 +349,7 @@ impl WorldState {
             &self.elevation,
             self.plates.as_ref(),
             self.saved_regions(),
+            self.realms.as_ref(),
         )
     }
 
@@ -343,6 +362,7 @@ impl WorldState {
             &self.elevation,
             self.plates.as_ref(),
             self.saved_regions(),
+            self.realms.as_ref(),
         )
     }
 
@@ -364,6 +384,7 @@ impl WorldState {
             elevation,
             plates,
             regions,
+            realms,
         } = archive;
         self.name = manifest.name;
         self.elevation = elevation;
@@ -372,11 +393,14 @@ impl WorldState {
         self.bookmarks = manifest.bookmarks;
         self.plates = plates;
         self.regions = SavedRegions::from_loaded(regions);
+        self.realms_history = RealmsHistory::of_loaded(realms.as_ref());
+        self.realms = realms;
         self.terrain_revision = self.terrain_revision.saturating_add(1);
         self.sim_revision = self.sim_revision.saturating_add(1);
         self.simulation_stale = true;
         self.cache = None;
         self.history.clear();
+        self.refresh_realms_on_load();
     }
 
     fn replace_elevation(&mut self, name: String, elevation: WorldElevation) {
@@ -390,6 +414,8 @@ impl WorldState {
         self.bookmarks.clear();
         self.plates = None;
         self.regions = SavedRegions::default();
+        self.realms = None;
+        self.realms_history = RealmsHistory::default();
         self.sim_revision = self.sim_revision.saturating_add(1);
     }
 
@@ -461,6 +487,7 @@ impl WorldState {
             self.elevation = WorldElevation::new(output.eroded_sculpted_m)?;
             self.terrain_revision = self.terrain_revision.saturating_add(1);
             self.simulation_stale = true;
+            self.refresh_realms_outdated();
         }
         Ok(ErosionRunResult {
             meta: self.meta(),
@@ -503,6 +530,7 @@ impl WorldState {
         self.cache = Some(output.cache);
         self.sim_revision = self.sim_revision.saturating_add(1);
         self.refresh_regions_outdated();
+        self.refresh_realms_outdated();
         output.summary
     }
 
@@ -541,9 +569,14 @@ impl WorldState {
             ));
         }
 
+        if layer == LayerId::Realms {
+            return Ok(encode_u8_wire(&self.realms_class_grid()?));
+        }
+
         let cache = self.cache.as_mut().ok_or(EngineError::SimulationRequired)?;
         let bytes = match layer {
-            LayerId::Elevation => unreachable!(),
+            LayerId::Elevation | LayerId::Realms => unreachable!("encoded above"),
+            LayerId::Population => return Ok(encode_f32_wire(&self.realms_population_grid()?)),
             LayerId::Biome => encode_u8_wire(&cache.edit_products.classification.biome),
             LayerId::Koppen => encode_u8_wire(&cache.edit_products.classification.koppen),
             LayerId::Zone => encode_u8_wire(&cache.edit_products.classification.zone),
@@ -746,6 +779,7 @@ impl WorldState {
     ) -> DirtyPatch {
         self.terrain_revision = self.terrain_revision.saturating_add(1);
         self.simulation_stale = true;
+        self.refresh_realms_outdated();
         let rect = DirtyRect {
             x,
             y,
@@ -772,6 +806,7 @@ impl WorldState {
     ) -> Vec<u8> {
         self.terrain_revision = self.terrain_revision.saturating_add(1);
         self.simulation_stale = true;
+        self.refresh_realms_outdated();
         let rect = DirtyRect {
             x,
             y,
@@ -880,8 +915,8 @@ impl WorldState {
             params: self.params,
             effective_edit,
             climate_elev_m,
-            climate: self.cache.as_ref().map(|c| &c.climate),
-            edit_products: self.cache.as_ref().map(|c| &c.edit_products),
+            climate: self.cache.as_ref().map(|c| &*c.climate),
+            edit_products: self.cache.as_ref().map(|c| &*c.edit_products),
             cached,
         };
         f(&src)

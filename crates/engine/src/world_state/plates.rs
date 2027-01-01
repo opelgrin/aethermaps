@@ -231,6 +231,7 @@ impl WorldState {
             // A climate of continents that are no longer there is of no use to anyone.
             self.cache = None;
             self.simulation_stale = true;
+            self.refresh_realms_outdated();
         }
         self.plates = Some(after);
         Ok(self.meta())

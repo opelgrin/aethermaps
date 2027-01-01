@@ -64,6 +64,7 @@ pub use archive::{
 };
 pub use borders::{Border, ProvinceFinder, ProvinceRow};
 pub use display::NameAnchor;
+pub(crate) use edit::EditEffect;
 pub use edit::{MAX_NAME_CHARS, RealmEdit};
 pub(crate) use fixed::ClosedLand;
 pub use fixed::{FixedCity, FixedProvince, FixedRealm, OverlordChoice, RealmEdits};

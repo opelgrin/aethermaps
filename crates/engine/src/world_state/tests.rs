@@ -160,8 +160,8 @@ fn exports_reusing_cached_downscales_match_fresh_downscales_bytewise() {
         params: state.params,
         effective_edit: &cache.effective_edit,
         climate_elev_m: cache.climate_elev_m(),
-        climate: Some(&cache.climate),
-        edit_products: Some(&cache.edit_products),
+        climate: Some(&*cache.climate),
+        edit_products: Some(&*cache.edit_products),
         cached: CachedEditClimate::default(),
     };
     let base = ExportRequest {
