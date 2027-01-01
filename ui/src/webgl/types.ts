@@ -37,6 +37,7 @@ export interface OverlayOptions {
   winds: boolean;
   oceanCurrents: boolean;
   graticule: boolean;
+  plateBoundaries: boolean;
 }
 
 export const DEFAULT_CAMERA_2D: Camera2D = {
@@ -60,4 +61,5 @@ export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
   winds: false,
   oceanCurrents: false,
   graticule: true,
+  plateBoundaries: false,
 };

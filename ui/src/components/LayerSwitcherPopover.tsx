@@ -7,17 +7,26 @@ import { shortcutLabel } from "../lib/shortcuts";
 import type { OverlayOptions } from "../webgl/types";
 
 const NEEDS_SIMULATION_HINT = `Run simulation first (${shortcutLabel("world.simulate")})`;
+const NEEDS_PLATES_HINT = "Only worlds built from plates have them";
 
 const OVERLAY_TOGGLES: readonly {
   key: keyof OverlayOptions;
   label: string;
   requiresSimulation: boolean;
   worldOnly?: boolean;
+  requiresPlates?: boolean;
 }[] = [
   { key: "hillshade", label: "Hillshade", requiresSimulation: false },
   { key: "coastlines", label: "Coastlines", requiresSimulation: false },
   { key: "isolines", label: "Isolines", requiresSimulation: false },
   { key: "graticule", label: "Graticule", requiresSimulation: false },
+  {
+    key: "plateBoundaries",
+    label: "Plate Lines",
+    requiresSimulation: false,
+    worldOnly: true,
+    requiresPlates: true,
+  },
   { key: "lakes", label: "Lakes", requiresSimulation: true },
   { key: "rivers", label: "Rivers", requiresSimulation: true },
   { key: "winds", label: "Wind Flow", requiresSimulation: true, worldOnly: true },
@@ -28,6 +37,11 @@ interface LayerSwitcherPopoverProps {
   /** Offers only what regional maps show. */
   regional?: boolean;
   hasSimulation: boolean;
+  /** Whether the world has tectonic plates to view. */
+  hasPlates?: boolean;
+  /** Whether the read-only Plates base layer is active. */
+  platesLayerActive?: boolean;
+  onSelectPlatesLayer?: () => void;
   activeLayer: LayerId;
   overlays: OverlayOptions;
   onSelectLayer: (layer: LayerId) => void;
@@ -38,6 +52,9 @@ interface LayerSwitcherPopoverProps {
 export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
   regional = false,
   hasSimulation,
+  hasPlates = false,
+  platesLayerActive = false,
+  onSelectPlatesLayer,
   activeLayer,
   overlays,
   onSelectLayer,
@@ -82,7 +99,7 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
               </div>
               {group.layers.map((layer) => {
                 const disabled = layer.requiresSimulation && !hasSimulation;
-                const active = activeLayer === layer.id;
+                const active = !platesLayerActive && activeLayer === layer.id;
                 return (
                   <button
                     key={layer.id}
@@ -107,6 +124,28 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
                   </button>
                 );
               })}
+              {!regional && group.label === "Terrain" && onSelectPlatesLayer && (
+                <button
+                  type="button"
+                  data-testid="layer-btn-plates"
+                  disabled={!hasPlates}
+                  title={hasPlates ? undefined : NEEDS_PLATES_HINT}
+                  onClick={onSelectPlatesLayer}
+                  className={`flex items-center gap-2 rounded-sm border px-2 py-1 text-left text-xs font-medium transition ${
+                    platesLayerActive && hasPlates
+                      ? "border-verdigris-line bg-verdigris-soft text-ink"
+                      : "border-transparent text-ink-muted hover:bg-hover hover:text-ink"
+                  } disabled:cursor-not-allowed disabled:opacity-40`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full transition ${
+                      platesLayerActive && hasPlates ? "bg-verdigris" : "bg-line-strong"
+                    }`}
+                  />
+                  <span className="truncate">Plates</span>
+                </button>
+              )}
             </div>
           ))}
         </section>
@@ -118,7 +157,14 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
           </div>
           <div className="grid grid-cols-2 gap-1">
             {toggles.map((item) => {
-              const disabled = item.requiresSimulation && !hasSimulation;
+              const disabled =
+                (item.requiresSimulation && !hasSimulation) || (item.requiresPlates && !hasPlates);
+              const hint =
+                item.requiresSimulation && !hasSimulation
+                  ? NEEDS_SIMULATION_HINT
+                  : item.requiresPlates && !hasPlates
+                    ? NEEDS_PLATES_HINT
+                    : undefined;
               const enabled = overlays[item.key] && !disabled;
               return (
                 <button
@@ -126,7 +172,7 @@ export const LayerSwitcherPopover = memo(function LayerSwitcherPopover({
                   type="button"
                   data-testid={`overlay-btn-${item.key}`}
                   disabled={disabled}
-                  title={disabled ? NEEDS_SIMULATION_HINT : undefined}
+                  title={hint}
                   onClick={() => onToggleOverlay(item.key)}
                   className={`flex items-center gap-1.5 rounded-sm border px-2 py-1 text-left text-[11px] font-medium transition ${
                     enabled

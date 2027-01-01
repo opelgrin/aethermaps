@@ -4,6 +4,7 @@ import type {
   DirtyPatch,
   GeoCropBounds,
   LayerId,
+  PlateInfo,
   RegionFrame,
   RiverNetwork,
   ViewportBookmark,
@@ -52,6 +53,7 @@ import type {
 import { BrushRing, type BrushRingHandle } from "./BrushRing";
 import { MapHudOverlay } from "./MapHudOverlay";
 import { MapPin } from "./MapPin";
+import { PlateMotionArrows } from "./plates/PlateArrow";
 import { PlateHandles, type PlateHandlesProps } from "./plates/PlateHandles";
 import { frameCursor, startFrameDrag, type FrameDrag } from "./regions/frameDrag";
 import { RegionFrames, type RegionCanvasView } from "./regions/RegionFrames";
@@ -149,6 +151,13 @@ interface WebGLMapCanvasProps {
   bottomCenterSlot?: React.ReactNode;
   /** Set while plates are being edited. */
   plateView?: PlateCanvasView | null;
+  /** Read-only tectonic plates layer and/or boundary lines over the normal map. */
+  plateOverlay?: {
+    lut: LayerShaderParams | null;
+    boundaries: Float32Array | null;
+    plates: readonly PlateInfo[] | null;
+    showBoundaryKey?: boolean;
+  } | null;
   /** Set while the user picks the place of a regional map. */
   regionView?: RegionCanvasView | null;
   onHover: (sample: HoverSample | null) => void;
@@ -218,6 +227,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   onCloseLayerPopover,
   bottomCenterSlot,
   plateView = null,
+  plateOverlay = null,
   regionView = null,
   onHover,
   onSelectPoint,
@@ -242,11 +252,16 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
   const unitSystem = useUnitSystem();
   const spec = LAYER_SPECS[layer];
   const layerLut = useMemo(() => buildLayerLut(layer, month !== null), [layer, month]);
-  const lutPreview = plateView?.lut ?? layerLut;
-  const dtype = plateView ? "u8" : spec.dtype;
+  const plateLut = plateView?.lut ?? plateOverlay?.lut ?? null;
+  const lutPreview = plateLut ?? layerLut;
+  const dtype = plateLut ? "u8" : spec.dtype;
+  const isReadOnlyPlates = !plateView && Boolean(plateOverlay?.lut);
   const legendLabels = useMemo(
-    () => getLayerLegendLabels(layer, month !== null, unitSystem),
-    [layer, month, unitSystem],
+    () =>
+      isReadOnlyPlates
+        ? { minLabel: "Tectonic Plates", maxLabel: "Categorical" }
+        : getLayerLegendLabels(layer, month !== null, unitSystem),
+    [isReadOnlyPlates, layer, month, unitSystem],
   );
 
   // Memoize typed-array views per buffer identity (zero allocations on 120 Hz pointermove)
@@ -273,10 +288,10 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
   const classKey = useMemo(
     () =>
-      !plateView && (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
+      !plateLut && (layer === "biome" || layer === "koppen") && dataView instanceof Uint8Array
         ? { layer, presentIds: presentClassIds(dataView) }
         : null,
-    [plateView, layer, dataView],
+    [plateLut, layer, dataView],
   );
 
   const { active, zoom: markZoom, startDrag, endDrag } = useMapInteraction();
@@ -530,7 +545,7 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
     );
   }, [rendererRef, oceanCurrentField, contextVersion]);
 
-  const plateBoundaries = plateView?.boundaries ?? null;
+  const plateBoundaries = plateView?.boundaries ?? plateOverlay?.boundaries ?? null;
   useEffect(() => {
     rendererRef.current?.setPlateBoundaries(plateBoundaries);
   }, [rendererRef, plateBoundaries, contextVersion]);
@@ -903,6 +918,17 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
         />
       )}
 
+      {!plateView && plateOverlay?.plates && (
+        <PlateMotionArrows
+          plates={plateOverlay.plates}
+          viewMode={viewMode}
+          widthPx={viewport.width}
+          heightPx={viewport.height}
+          cam2d={cam2d}
+          cam3d={cam3d}
+        />
+      )}
+
       {plateView && (
         <PlateHandles
           plates={plateView.plates}
@@ -923,13 +949,14 @@ export const WebGLMapCanvas = memo(function WebGLMapCanvas({
 
       <MapHudOverlay
         legend={plateView?.legend}
-        layerLabel={spec.label}
+        layerLabel={isReadOnlyPlates ? "Plates" : spec.label}
         viewMode={viewMode}
         zoom2d={cam2d.zoom}
         lutPreview={lutPreview}
         legendMinLabel={legendLabels.minLabel}
         legendMaxLabel={legendLabels.maxLabel}
         classKey={classKey}
+        showBoundaryKey={!plateView && Boolean(plateOverlay?.showBoundaryKey)}
         hudInsetLeftPx={hudInsetLeftPx}
         hudInsetRightPx={hudInsetRightPx}
         hudTransitionDisabled={hudTransitionDisabled}

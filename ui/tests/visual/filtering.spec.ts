@@ -44,6 +44,7 @@ for (const manual of [false, true]) {
             hillshade,
             coastlines: false,
             graticule: false,
+            plateBoundaries: false,
             lakes: false,
             rivers: false,
             winds: false,

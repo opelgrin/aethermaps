@@ -36,6 +36,7 @@ import { WebGLMapCanvas } from "./components/WebGLMapCanvas";
 import type { GraphicsInfo, HoverSample, WebGLMapCanvasHandle } from "./components/WebGLMapCanvas";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { useActiveHistory, usePlateMode } from "./hooks/usePlateMode";
+import { usePlateSnapshot } from "./hooks/usePlateSnapshot";
 import { usePanelLayout } from "./hooks/usePanelLayout";
 import { useRegionMap } from "./hooks/useRegionMap";
 import { useRegionMode } from "./hooks/useRegionMode";
@@ -334,10 +335,44 @@ export function App() {
     setErosionPopoverOpen(false);
     toggleLayersPopover();
   }, [toggleLayersPopover]);
+  const [platesLayerActive, setPlatesLayerActive] = useState(false);
   const selectLayer = useCallback(
-    (layer: LayerId) => void handleSelectLayer(layer),
+    (layer: LayerId) => {
+      setPlatesLayerActive(false);
+      void handleSelectLayer(layer);
+    },
     [handleSelectLayer],
   );
+  const selectPlatesLayer = useCallback(() => {
+    setPlatesLayerActive(true);
+  }, []);
+  const plateSnapshot = usePlateSnapshot({
+    bridge,
+    worldCount: session.worldCount,
+    hasPlates: plates.available,
+    rebuilding: plates.rebuilding,
+    enabled: !editingPlates && (platesLayerActive || session.overlays.plateBoundaries),
+    onError: session.reportError,
+  });
+  const viewingPlatesLayer =
+    !editingPlates && plates.available && platesLayerActive && plateSnapshot !== null;
+  const plateOverlay = useMemo(() => {
+    if (editingPlates || !plates.available || !plateSnapshot) return null;
+    const showBoundaries = session.overlays.plateBoundaries;
+    if (!platesLayerActive && !showBoundaries) return null;
+    return {
+      lut: platesLayerActive ? plateSnapshot.lut : null,
+      boundaries: showBoundaries ? plateSnapshot.boundaries : null,
+      plates: plateSnapshot.preview.plates,
+      showBoundaryKey: showBoundaries,
+    };
+  }, [
+    editingPlates,
+    plateSnapshot,
+    plates.available,
+    platesLayerActive,
+    session.overlays.plateBoundaries,
+  ]);
 
   const handleJumpToBookmark = useCallback((bm: ViewportBookmark) => {
     setViewMode("2d");
@@ -504,6 +539,9 @@ export function App() {
     () => (
       <LayerSwitcherPopover
         hasSimulation={hasSimulation}
+        hasPlates={plates.available}
+        platesLayerActive={platesLayerActive && plates.available}
+        onSelectPlatesLayer={selectPlatesLayer}
         activeLayer={session.activeLayer}
         overlays={session.overlays}
         onSelectLayer={selectLayer}
@@ -511,7 +549,17 @@ export function App() {
         onClose={closeLayersPopover}
       />
     ),
-    [closeLayersPopover, hasSimulation, selectLayer, session.activeLayer, session.overlays, session.toggleOverlay],
+    [
+      closeLayersPopover,
+      hasSimulation,
+      plates.available,
+      platesLayerActive,
+      selectLayer,
+      selectPlatesLayer,
+      session.activeLayer,
+      session.overlays,
+      session.toggleOverlay,
+    ],
   );
 
   // Not on `plateMap` itself: that changes with every drag, and new overlays redraw the whole map.
@@ -614,14 +662,47 @@ export function App() {
             spacePanActive={spacePanActive}
             layer={worldLayer}
             month={session.loadedRaster?.month ?? null}
-            editWidth={plateMap?.width ?? session.elevation?.width ?? 0}
-            editHeight={plateMap?.height ?? session.elevation?.height ?? 0}
-            dataWidth={plateMap?.width ?? session.loadedRaster?.width ?? 0}
-            dataHeight={plateMap?.height ?? session.loadedRaster?.height ?? 0}
-            elevationBuffer={plateMap?.elevation ?? session.elevation?.bytes ?? null}
-            dataBuffer={plateMap?.classIds ?? session.loadedRaster?.bytes ?? null}
-            lakeMaskBuffer={plateMap ? null : (session.lakeMask?.bytes ?? null)}
+            editWidth={
+              plateMap?.width ??
+              (viewingPlatesLayer ? plateSnapshot.preview.width : null) ??
+              session.elevation?.width ??
+              0
+            }
+            editHeight={
+              plateMap?.height ??
+              (viewingPlatesLayer ? plateSnapshot.preview.height : null) ??
+              session.elevation?.height ??
+              0
+            }
+            dataWidth={
+              plateMap?.width ??
+              (viewingPlatesLayer ? plateSnapshot.preview.width : null) ??
+              session.loadedRaster?.width ??
+              0
+            }
+            dataHeight={
+              plateMap?.height ??
+              (viewingPlatesLayer ? plateSnapshot.preview.height : null) ??
+              session.loadedRaster?.height ??
+              0
+            }
+            elevationBuffer={
+              plateMap?.elevation ??
+              (viewingPlatesLayer ? plateSnapshot.preview.elevation : null) ??
+              session.elevation?.bytes ??
+              null
+            }
+            dataBuffer={
+              plateMap?.classIds ??
+              (viewingPlatesLayer ? plateSnapshot.classIds : null) ??
+              session.loadedRaster?.bytes ??
+              null
+            }
+            lakeMaskBuffer={
+              plateMap || viewingPlatesLayer ? null : (session.lakeMask?.bytes ?? null)
+            }
             plateView={plateMap?.view}
+            plateOverlay={plateOverlay}
             regionView={regions.canvasView}
             rivers={session.rivers}
             windField={session.windField}
@@ -786,6 +867,7 @@ export function App() {
         renderedLayer={renderedLayer}
         showBrushBar={showBrushBar}
         editingPlates={showsPlates}
+        viewingPlates={viewingPlatesLayer}
         region={viewedRegion ? "view" : pickingRegion ? "pick" : null}
         meta={session.meta}
         runtimeMode={runtimeMode}

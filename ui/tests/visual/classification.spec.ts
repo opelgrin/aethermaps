@@ -37,6 +37,7 @@ test("cartographic boundaries round corners while preserving class centers, coas
           hillshade: false,
           coastlines: true,
           graticule: false,
+          plateBoundaries: false,
           lakes: false,
           rivers: false,
           winds: false,
