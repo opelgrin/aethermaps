@@ -19,10 +19,12 @@ pub(super) struct Talus {
     pub(super) protect_ocean: bool,
 }
 
+/// Minimum cell count before splitting Rayon parallel loops across worker threads.
+const PAR_MIN_CELLS: usize = 16_384;
+
 /// Reusable `f32` scratch buffers for [`Talus::relax_with`].
 #[derive(Debug, Default)]
 pub(super) struct TalusScratch {
-    before: Vec<f32>,
     after: Vec<f32>,
     previous: Vec<f32>,
 }
@@ -62,15 +64,14 @@ impl Talus {
         scratch: &mut TalusScratch,
     ) {
         let n = elevation_m.len();
-        scratch.before.resize(n, 0.0);
         scratch.after.resize(n, 0.0);
         scratch.previous.resize(n, 0.0);
         scratch
-            .before
+            .after
             .par_iter_mut()
             .zip(&*elevation_m)
+            .with_min_len(PAR_MIN_CELLS)
             .for_each(|(dst, &e)| *dst = to_f32(e - sea_level_m));
-        scratch.after.copy_from_slice(&scratch.before);
         for _ in 0..self.passes {
             std::mem::swap(&mut scratch.previous, &mut scratch.after);
             self.pass(&scratch.previous, &mut scratch.after, geom);
@@ -78,8 +79,11 @@ impl Talus {
         elevation_m
             .par_iter_mut()
             .zip(&scratch.after)
-            .zip(&scratch.before)
-            .for_each(|((e, after), before)| *e += f64::from(after - before));
+            .with_min_len(PAR_MIN_CELLS)
+            .for_each(|(e, &after)| {
+                let before = to_f32(*e - sea_level_m);
+                *e += f64::from(after - before);
+            });
     }
 
     /// One symmetric, spherically volume-conserving parallel pass from `src` to `dst`.
@@ -94,30 +98,33 @@ impl Talus {
             return;
         }
         let coeff = self.rate / 8.0;
-        dst.par_iter_mut().enumerate().for_each(|(idx, dst_cell)| {
-            let h_i = src[idx];
-            if self.protect_ocean && h_i < 0.0 {
-                *dst_cell = h_i;
-                return;
-            }
-            let area_i = geom.cell_area_m2(idx);
-            let mut net_vol_m3 = 0.0_f64;
-            geom.for_each_neighbor(idx, |n_idx, dist_m| {
-                let h_n = src[n_idx];
-                if self.protect_ocean && h_n < 0.0 {
+        dst.par_iter_mut()
+            .with_min_len(PAR_MIN_CELLS)
+            .enumerate()
+            .for_each(|(idx, dst_cell)| {
+                let h_i = src[idx];
+                if self.protect_ocean && h_i < 0.0 {
+                    *dst_cell = h_i;
                     return;
                 }
-                let thresh_m = self.slope * dist_m;
-                let dh = f64::from(h_i) - f64::from(h_n);
-                let pair_area = area_i.min(geom.cell_area_m2(n_idx));
-                if dh > thresh_m {
-                    net_vol_m3 -= coeff * (dh - thresh_m) * pair_area;
-                } else if -dh > thresh_m {
-                    net_vol_m3 += coeff * (-dh - thresh_m) * pair_area;
-                }
+                let area_i = geom.cell_area_m2(idx);
+                let mut net_vol_m3 = 0.0_f64;
+                geom.for_each_neighbor(idx, |n_idx, dist_m| {
+                    let h_n = src[n_idx];
+                    if self.protect_ocean && h_n < 0.0 {
+                        return;
+                    }
+                    let thresh_m = self.slope * dist_m;
+                    let dh = f64::from(h_i) - f64::from(h_n);
+                    let pair_area = area_i.min(geom.cell_area_m2(n_idx));
+                    if dh > thresh_m {
+                        net_vol_m3 -= coeff * (dh - thresh_m) * pair_area;
+                    } else if -dh > thresh_m {
+                        net_vol_m3 += coeff * (-dh - thresh_m) * pair_area;
+                    }
+                });
+                *dst_cell = h_i + to_f32(net_vol_m3 * (1.0 / area_i));
             });
-            *dst_cell = h_i + to_f32(net_vol_m3 * (1.0 / area_i));
-        });
     }
 
     /// Planar fast path where all cells have equal area and uniform cardinal/diagonal distances.
@@ -144,6 +151,7 @@ impl Talus {
         };
 
         dst.par_chunks_exact_mut(w)
+            .with_min_len(PAR_MIN_CELLS.div_ceil(w.max(1)))
             .enumerate()
             .for_each(|(y, dst_row)| {
                 let row = y * w;

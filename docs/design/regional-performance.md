@@ -1,6 +1,6 @@
 # Regional Map & Realms Performance: Profiling Report and Optimization Plan
 
-> **Status:** In progress (Quick wins + Passes 1–4 shipped on `perf/regional-realms-quick-wins`; Pass 5 optional polish/RSS pending.)
+> **Status:** Complete (Quick wins + Passes 1–5 shipped on `perf/regional-realms-quick-wins`.)
 
 ## 1. Summary & Methodology
 
@@ -189,11 +189,26 @@ After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits 
   - **Plates Ocean realms:** `259 ms (base) → 167 ms (QW) →` **`170 ms`** (`1.52×` vs baseline).
   - Exact settlement, footprint, route, fallback, and dry-boat counts preserved 100% identically across all four frames; peak memory footprint **`2.85 GB`**; verified exact planar EDT against brute-force Euclidean reference (`realms::display::tests`).
 
-### Pass 5: Algorithmic & Memory-Bandwidth Follow-Ups (Evaluate Visually)
-- **Finest-level carving rounds (`ROUNDS = 8` in `regional/terrain.rs`):** Every round at `16.5M` cells costs ~`1.3 s` even after quick wins. Visually compare `ROUNDS = 8` on coarse levels vs `4–6` on the finest (`16M`) level using `region-preview --gallery --overlap`.
-- **Cache `FlowWindow::land_area_m2` across rounds** when sea level and sea mask are fixed (`~80 ms` saved).
-- **Skip Rayon dispatch on tiny coarse levels (`< 16k` cells)** (`~60–80 ms` saved on levels 0–3).
-- **Peak RSS reduction (`2.86 GB`):** `Surface` holds `height_m: Vec<f64>` (`132 MB`), `waters.level_m: Vec<f64>` (`132 MB`), `Rivers` holds `erodibility: Vec<f64>` (`132 MB`), `DrainageNetwork` holds `~400 MB`, and `FlowWindow` holds `~200 MB` — auditing lifetime overlap between `coarse` and `finest` `Surface` during `level()` (dropping `coarse` right after `refined` + `bumps` before allocating `Rivers`!) immediately trims peak RSS by ~`200–300 MB`.
+### Pass 5: Memory-Bandwidth, Peak RSS & Coarse-Level Polish — **Shipped**
+- **Targets:** `crates/engine/src/erosion/{drainage/mod.rs,flow_width.rs,thermal.rs,rivers/mod.rs}`, `crates/engine/src/regional/{terrain.rs,water.rs,plains.rs,riverside.rs}`
+- **Implementation (100% bit-exact, keeping `ROUNDS = 8` untouched):**
+  1. **Peak RSS & buffer elimination (`~474 MB` trimmed at `16.5M` cells):**
+     - `Builder::level` takes `coarse: Option<Surface>` by value, drops `base_m` early, applies `add_bumps` directly in place on `height_m` (no `132 MB` `bumps` or re-collected `height_m` allocations), and drops `coarse` (`~144 MB`) before `carve()`.
+     - Added `Rivers::carve_in_place` so `regional/terrain.rs` (`settling == 0.0`) avoids allocating and atomically writing `132 MB` `lost_m` on every carving round (`1.06 GB` of wasted writes across 8 rounds).
+     - Removed redundant `TalusScratch::before` (`66 MB`), recomputing `to_f32(*e - sea_level_m)` directly when applying the delta (saves `1.58 GB` of memory traffic across 8 rounds).
+     - Omitted `D8Geometry::row_of_cell` (`33 MB × 2 = 66 MB`) on planar grids (`y = cell / w`) with a branchless L1-hot planar interior neighbor fast path.
+     - Omitted `FlowWindow::gathered_raster_m2` (`66 MB`) on planar grids (`merged == 1`), gathering directly into `out` without an intermediate copy.
+     - Dropped `Waters::level_m` (`132 MB`) via `release_levels()` once `terrain::build` finishes, and replaced `riverside::add_marshes`'s `132 MB` `Vec<f64>` copy with a compact `2 MB` `silted` bitset (zero alloc when empty).
+  2. **Cached `FlowWindow::land_area_m2`:** Tracks a `1 bit/cell` (`2 MB`) `land_mask: Vec<u64>` updated in parallel and skips recomputing `land_area_m2`'s `sum_window` whenever no cell flipped between land and sea (`7/8` of regional carving rounds + unchanged global/tectonic rounds), with unit test `flow_window_land_area_cache_reuses_and_invalidates_on_single_cell_flip`.
+  3. **Coarse-level Rayon threshold (`PAR_MIN_CELLS = 16_384`):** Added `.with_min_len(...)` / serial threshold across `drainage`, `flow_width`, `thermal`, `rivers`, `terrain`, `water`, and `plains` so tiny coarse levels (`0–2`) stay inline on the calling thread with zero thread-pool wakeup overhead.
+- **Measured Results (`18` threads, Apple M5 Pro, `--release`):**
+  - **Peak memory footprint (`Ukraine + Alps`):** **`2.85 GB → 2.48 GB`** (`maximum resident set size` `2.61 GB`, **`-370 MB` peak memory footprint**, page reclaims down sharply).
+  - **Earth Ukraine (`Detailed`):** terrain **`5.0 s`** (`4.96×` vs `24.8 s`), realms **`1,493 ms`** (`5.04×` vs `7,529 ms`), combined **`6.5 s`** (**`4.97×`** vs `32.3 s`).
+  - **Earth Alps (`Detailed`):** terrain **`5.1 s`** (`5.16×` vs `26.3 s`), realms **`391 ms`** (`1.89×` vs `739 ms`), combined **`5.5 s`** (**`4.91×`** vs `27.0 s`).
+  - **Earth France (`Detailed`):** terrain **`4.3 s`** (`4.19×` vs `18.0 s`), realms **`1,055 ms`** (`3.69×` vs `3,898 ms`), combined **`5.4 s`** (**`4.06×`** vs `21.9 s`).
+  - **Plates Ocean (`Detailed`):** terrain **`2.1 s`** (`2.52×` vs `5.3 s`), realms **`167 ms`** (`1.55×` vs `259 ms`), combined **`2.3 s`** (**`2.43×`** vs `5.6 s`).
+  - **Combined `Ukraine + Alps` wall clock:** **`61.33 s → 14.21 s`** (**`4.32×`** faster end-to-end).
+  - Verified bit-exact `earth_report.json` / `plates_report.json` match across all four frames and exact settlement/route counts.
 
 ---
 

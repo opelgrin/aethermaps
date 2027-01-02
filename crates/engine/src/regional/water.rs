@@ -16,6 +16,8 @@ use super::warp::{Bends, Octaves};
 const STEPS_PER_CELL: f64 = 3.0;
 /// Rivers from outside start this many cells inside the open edge, which would swallow them.
 const EDGE_CELLS: usize = 2;
+/// Minimum cell count before splitting Rayon parallel loops across worker threads.
+const PAR_MIN_CELLS: usize = 16_384;
 
 /// What covers a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,7 @@ impl Waters {
         let (cover, level_m): (Vec<_>, Vec<_>) = sites
             .par_iter()
             .zip(base_m)
+            .with_min_len(PAR_MIN_CELLS)
             .map(|(site, &base_m)| standing_water(world, site, base_m))
             .unzip();
         let sinks = (0..cover.len())
@@ -160,7 +163,13 @@ impl Waters {
             sinks,
         };
         waters.add_rivers(world, grid, bends);
+        waters.release_levels();
         waters
+    }
+
+    /// Drops `level_m` once terrain building no longer needs fixed-water levels (saves `8 B/cell`).
+    pub(super) fn release_levels(&mut self) {
+        self.level_m = Vec::new();
     }
 
     fn add_rivers(&mut self, world: &RegionSnapshot, grid: &MapGrid, bends: &Bends) {
@@ -340,6 +349,7 @@ fn standing_water(world: &RegionSnapshot, site: &Site, base_m: f32) -> (Cover, f
 pub(super) fn base_heights(world: &RegionSnapshot, sites: &[Site]) -> Vec<f32> {
     sites
         .par_iter()
+        .with_min_len(PAR_MIN_CELLS)
         .map(|site| {
             world
                 .layout

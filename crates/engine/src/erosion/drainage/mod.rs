@@ -65,6 +65,8 @@ struct CellRow {
 
 /// Fewest cells around the parallel next to a pole.
 const MIN_CELLS_PER_ROW: usize = 4;
+/// Minimum cell count before dispatching Rayon parallel workers on simple per-cell passes.
+const PAR_MIN_CELLS: usize = 16_384;
 /// Largest width of a merged cell relative to its height. Widths double with every merge, so this
 /// keeps every merged cell as close to square as possible (`1/√2..=√2`).
 const WIDEST_MERGED_CELL: f64 = std::f64::consts::SQRT_2;
@@ -134,7 +136,8 @@ impl D8Geometry {
             wraps: false,
             row_d8_dist: vec![dist_m; h],
             row_area_m2: vec![area_m2; h],
-            row_of_cell: rows_of_cells(&rows),
+            // Planar grids have uniform rows (`y = cell / w`), so omit the `2 B/cell` table.
+            row_of_cell: Vec::new(),
             rows,
         }
     }
@@ -175,26 +178,42 @@ impl D8Geometry {
 
     /// Number of merged cells.
     pub(crate) const fn cell_count(&self) -> usize {
-        self.row_of_cell.len()
+        if self.wraps {
+            self.row_of_cell.len()
+        } else {
+            self.w * self.h
+        }
     }
 
     /// Area of merged cell `cell` (`m²`).
     #[inline]
     pub(crate) fn cell_area_m2(&self, cell: usize) -> f64 {
-        self.rows[usize::from(self.row_of_cell[cell])].merged_area_m2
+        if self.wraps {
+            self.rows[usize::from(self.row_of_cell[cell])].merged_area_m2
+        } else {
+            self.row_area_m2[0]
+        }
     }
 
     /// Merged cell that contains raster cell `idx`, and how many raster cells it spans.
     #[inline]
     pub(crate) fn cell_at(&self, idx: usize) -> (usize, usize) {
-        let row = &self.rows[idx / self.w];
-        (row.start + idx % self.w / row.merged, row.merged)
+        if self.wraps {
+            let row = &self.rows[idx / self.w];
+            (row.start + idx % self.w / row.merged, row.merged)
+        } else {
+            (idx, 1)
+        }
     }
 
     /// Raster row of merged cell `cell`.
     #[inline]
     pub(crate) fn row_of(&self, cell: usize) -> usize {
-        usize::from(self.row_of_cell[cell])
+        if self.wraps {
+            usize::from(self.row_of_cell[cell])
+        } else {
+            cell / self.w
+        }
     }
 
     /// Index of the first merged cell of row `y`, and the number of merged cells in the row.
@@ -215,6 +234,9 @@ impl D8Geometry {
     /// Raster cell in the middle of merged cell `cell`.
     #[inline]
     pub(crate) fn raster_index(&self, cell: usize) -> usize {
+        if !self.wraps {
+            return cell;
+        }
         let y = usize::from(self.row_of_cell[cell]);
         let row = &self.rows[y];
         y * self.w + (cell - row.start) * row.merged + row.merged / 2
@@ -226,9 +248,18 @@ impl D8Geometry {
         raster: &[T],
         out: &mut Vec<f64>,
     ) {
+        if !self.wraps {
+            out.resize(self.w * self.h, 0.0);
+            out.par_iter_mut()
+                .zip(raster)
+                .with_min_len(PAR_MIN_CELLS)
+                .for_each(|(slot, &v)| *slot = v.into());
+            return;
+        }
         out.resize(self.row_of_cell.len(), 0.0);
         out.par_iter_mut()
             .zip(&self.row_of_cell)
+            .with_min_len(PAR_MIN_CELLS)
             .enumerate()
             .for_each(|(cell, (slot, &y))| {
                 let y = usize::from(y);
@@ -244,9 +275,15 @@ impl D8Geometry {
 
     /// Averages a `f32` raster field over the merged cells directly into `out`.
     pub(crate) fn merge_into_f32(&self, raster: &[f32], out: &mut Vec<f32>) {
+        if !self.wraps {
+            out.resize(self.w * self.h, 0.0);
+            out.copy_from_slice(raster);
+            return;
+        }
         out.resize(self.row_of_cell.len(), 0.0);
         out.par_iter_mut()
             .zip(&self.row_of_cell)
+            .with_min_len(PAR_MIN_CELLS)
             .enumerate()
             .for_each(|(cell, (slot, &y))| {
                 let y = usize::from(y);
@@ -307,6 +344,25 @@ impl D8Geometry {
     /// in hot callers that only need `1.0 / distance_m`.
     #[inline]
     pub(crate) fn for_each_neighbor_inv(&self, cell: usize, mut visit: impl FnMut(usize, f64)) {
+        if !self.wraps {
+            let w = self.w;
+            let y = cell / w;
+            let x = cell - y * w;
+            if y > 0 && y + 1 < self.h && x > 0 && x + 1 < w {
+                let inv = self.rows[0].inv_dist_m;
+                visit(cell - w, inv[0]);
+                visit(cell - w + 1, inv[1]);
+                visit(cell + 1, inv[2]);
+                visit(cell + w + 1, inv[3]);
+                visit(cell + w, inv[4]);
+                visit(cell + w - 1, inv[5]);
+                visit(cell - 1, inv[6]);
+                visit(cell - w - 1, inv[7]);
+                return;
+            }
+            self.for_each_neighbor(cell, |n, dist_m| visit(n, 1.0 / dist_m));
+            return;
+        }
         let y = usize::from(self.row_of_cell[cell]);
         let row = &self.rows[y];
         let k = cell - row.start;
@@ -333,7 +389,23 @@ impl D8Geometry {
     /// Calls `visit(neighbor, distance_m)` for every cell that touches `cell`, corners included.
     #[inline]
     pub(crate) fn for_each_neighbor(&self, cell: usize, mut visit: impl FnMut(usize, f64)) {
-        let y = usize::from(self.row_of_cell[cell]);
+        let y = self.row_of(cell);
+        if !self.wraps {
+            let w = self.w;
+            let x = cell - y * w;
+            if y > 0 && y + 1 < self.h && x > 0 && x + 1 < w {
+                let d = self.rows[0].dist_m;
+                visit(cell - w, d[0]);
+                visit(cell - w + 1, d[1]);
+                visit(cell + 1, d[2]);
+                visit(cell + w + 1, d[3]);
+                visit(cell + w, d[4]);
+                visit(cell + w - 1, d[5]);
+                visit(cell - 1, d[6]);
+                visit(cell - w - 1, d[7]);
+                return;
+            }
+        }
         let row = &self.rows[y];
         let k = cell - row.start;
         if self.has_plain_neighbors(row, k) {
@@ -537,54 +609,77 @@ fn seed_priority_flood(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetw
     flow.heap.clear();
     flow.pit.clear();
 
-    // Mark ocean cells (`rank = 0`) and collect coastal seeds in parallel.
-    let (seeds, has_ocean, lowest) = flow
-        .flood_rank
-        .par_chunks_mut(4096)
-        .enumerate()
-        .map(|(chunk_idx, ranks)| {
-            let base = chunk_idx * 4096;
-            let mut local_seeds = Vec::new();
-            let mut local_ocean = false;
-            let mut local_lowest = (0_usize, f32::INFINITY);
-            for (offset, rank) in ranks.iter_mut().enumerate() {
-                let idx = base + offset;
-                let elev = eff_m[idx];
-                if elev < local_lowest.1 {
-                    local_lowest = (idx, elev);
-                }
-                if elev < 0.0 {
-                    local_ocean = true;
-                    *rank = 0;
-                    let mut touches_land = false;
-                    geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
-                    if touches_land {
-                        local_seeds.push(cell_u32(idx));
-                    }
-                } else {
-                    *rank = NOT_FLOODED;
-                }
+    // Mark ocean cells (`rank = 0`) and collect coastal seeds (serial on tiny coarse grids).
+    let (seeds, has_ocean, lowest) = if eff_m.len() < PAR_MIN_CELLS {
+        let mut local_seeds = Vec::new();
+        let mut local_ocean = false;
+        let mut local_lowest = (0_usize, f32::INFINITY);
+        for (idx, rank) in flow.flood_rank.iter_mut().enumerate() {
+            let elev = eff_m[idx];
+            if elev < local_lowest.1 {
+                local_lowest = (idx, elev);
             }
-            (local_seeds, local_ocean, local_lowest)
-        })
-        .reduce(
-            || (Vec::new(), false, (0_usize, f32::INFINITY)),
-            |(mut sa, oa, la), (sb, ob, lb)| {
-                sa.extend(sb);
-                let lowest = match la.1.total_cmp(&lb.1) {
-                    std::cmp::Ordering::Less => la,
-                    std::cmp::Ordering::Greater => lb,
-                    std::cmp::Ordering::Equal => {
-                        if la.0 <= lb.0 {
-                            la
-                        } else {
-                            lb
-                        }
+            if elev < 0.0 {
+                local_ocean = true;
+                *rank = 0;
+                let mut touches_land = false;
+                geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
+                if touches_land {
+                    local_seeds.push(cell_u32(idx));
+                }
+            } else {
+                *rank = NOT_FLOODED;
+            }
+        }
+        (local_seeds, local_ocean, local_lowest)
+    } else {
+        flow.flood_rank
+            .par_chunks_mut(4096)
+            .enumerate()
+            .map(|(chunk_idx, ranks)| {
+                let base = chunk_idx * 4096;
+                let mut local_seeds = Vec::new();
+                let mut local_ocean = false;
+                let mut local_lowest = (0_usize, f32::INFINITY);
+                for (offset, rank) in ranks.iter_mut().enumerate() {
+                    let idx = base + offset;
+                    let elev = eff_m[idx];
+                    if elev < local_lowest.1 {
+                        local_lowest = (idx, elev);
                     }
-                };
-                (sa, oa || ob, lowest)
-            },
-        );
+                    if elev < 0.0 {
+                        local_ocean = true;
+                        *rank = 0;
+                        let mut touches_land = false;
+                        geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
+                        if touches_land {
+                            local_seeds.push(cell_u32(idx));
+                        }
+                    } else {
+                        *rank = NOT_FLOODED;
+                    }
+                }
+                (local_seeds, local_ocean, local_lowest)
+            })
+            .reduce(
+                || (Vec::new(), false, (0_usize, f32::INFINITY)),
+                |(mut sa, oa, la), (sb, ob, lb)| {
+                    sa.extend(sb);
+                    let lowest = match la.1.total_cmp(&lb.1) {
+                        std::cmp::Ordering::Less => la,
+                        std::cmp::Ordering::Greater => lb,
+                        std::cmp::Ordering::Equal => {
+                            if la.0 <= lb.0 {
+                                la
+                            } else {
+                                lb
+                            }
+                        }
+                    };
+                    (sa, oa || ob, lowest)
+                },
+            )
+    };
 
     for idx in seeds {
         flow.heap.push(0.0, idx);
@@ -736,6 +831,7 @@ fn assign_d8_receivers(geom: &D8Geometry, flow: &mut DrainageNetwork) {
     flow.receiver
         .par_iter_mut()
         .zip(flow.receiver_dist_m.par_iter_mut())
+        .with_min_len(PAR_MIN_CELLS)
         .enumerate()
         .for_each(|(idx, (receiver, receiver_dist_m))| {
             *receiver = NO_RECEIVER;

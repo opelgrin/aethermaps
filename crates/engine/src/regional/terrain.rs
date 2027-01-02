@@ -52,6 +52,8 @@ const RAIN_RANGE: (f64, f64) = (0.18, 4.0);
 const RAISE_PASSES: u32 = 2;
 /// Share of a world cell that has to be on the grid for its average to count.
 const COVERED_SHARE: f64 = 0.9;
+/// Minimum cell count before splitting Rayon parallel loops across worker threads.
+const PAR_MIN_CELLS: usize = 16_384;
 
 /// Least and greatest ruggedness. At zero, all land would be as smooth as on the world map.
 const MIN_RUGGEDNESS: f32 = 0.25;
@@ -161,12 +163,15 @@ pub(super) fn build(
     let mut surface = builder.level(0, None, |carved| progress(share_after(0) * carved))?;
     for level in 1..=last {
         let (from, to) = (share_after(level - 1), share_after(level));
-        surface = builder.level(level, Some(&surface), |carved| {
+        surface = builder.level(level, Some(surface), |carved| {
             progress(from + (to - from) * carved)
         })?;
     }
     lakes::add_lakes(world, settings.variation, &mut surface);
     plains::level_out(world, settings.variation, &mut surface);
+    // `waters.level_m` is only needed during carving, lake digging, and plain leveling; release it
+    // before `discharge::route` allocates the final `DrainageNetwork`.
+    surface.waters.release_levels();
     progress(1.0)?;
     Ok(surface)
 }
@@ -176,7 +181,7 @@ impl Builder<'_> {
     fn level(
         &self,
         level: u32,
-        coarse: Option<&Surface>,
+        coarse: Option<Surface>,
         carving: impl FnMut(f64) -> Result<(), EngineError>,
     ) -> Result<Surface, EngineError> {
         let grid = self.world.levels.grid(level);
@@ -184,21 +189,21 @@ impl Builder<'_> {
         let sites = self.sites(&grid, octaves);
         let base_m = base_heights(self.world, &sites);
         let waters = Waters::new(self.world, &grid, &self.bends, &sites, &base_m);
-        let height_m = match coarse {
+        let mut height_m = match coarse.as_ref() {
             None => base_m.iter().map(|&e| f64::from(e)).collect(),
             Some(coarse) => self.refined(&grid, coarse, octaves),
         };
-        let bumps = self.bumps(&grid, coarse, &height_m);
+        drop(base_m);
+        self.add_bumps(&grid, coarse.as_ref(), &mut height_m);
+        // Drop the coarser level before allocating carving buffers (`Rivers`, `DrainageNetwork`,
+        // `FlowWindow`) to keep peak RSS down on the finest level.
+        drop(coarse);
         let mut surface = Surface {
             geom: D8Geometry::planar(grid.w, grid.h, grid.cell_m),
             grid,
             sites,
             waters,
-            height_m: height_m
-                .into_par_iter()
-                .zip(bumps)
-                .map(|(e, bump)| (e + bump).max(LOWEST_LAND_M))
-                .collect(),
+            height_m,
             silted: Vec::new(),
         };
         self.carve(&mut surface, carving)?;
@@ -222,6 +227,7 @@ impl Builder<'_> {
         };
         (0..grid.w * grid.h)
             .into_par_iter()
+            .with_min_len(PAR_MIN_CELLS)
             .map(|i| {
                 let source = self.bends.source(self.point(grid, i), new);
                 let (east_m, north_m) = self.world.projection.to_map(source);
@@ -234,8 +240,8 @@ impl Builder<'_> {
             .collect()
     }
 
-    /// Uneven ground that guides new valleys (`m`).
-    fn bumps(&self, grid: &MapGrid, coarse: Option<&Surface>, height_m: &[f64]) -> Vec<f64> {
+    /// Adds uneven ground that guides new valleys (`m`) directly onto `height_m` in place.
+    fn add_bumps(&self, grid: &MapGrid, coarse: Option<&Surface>, height_m: &mut [f64]) {
         let octaves = |cell_m: f64| self.bump_octaves(cell_m);
         let first = coarse.map_or(0, |coarse| octaves(coarse.grid.cell_m));
         let end = octaves(grid.cell_m);
@@ -244,9 +250,11 @@ impl Builder<'_> {
             None => (*grid, relief_m(grid, height_m)),
         };
         let level_ground_m = LEVEL_GROUND_BUMPS_M * (grid.cell_m * 1.0e-3).sqrt();
-        (0..height_m.len())
-            .into_par_iter()
-            .map(|i| {
+        height_m
+            .par_iter_mut()
+            .with_min_len(PAR_MIN_CELLS)
+            .enumerate()
+            .for_each(|(i, e)| {
                 let p = self.point(grid, i);
                 let noise: f64 = (first..end)
                     .map(|octave| {
@@ -259,11 +267,11 @@ impl Builder<'_> {
                     .sum();
                 let (east_m, north_m) = grid.center_of(i);
                 let around_m = sample_map(&relief_grid, &relief, relief_grid.frac(east_m, north_m));
-                f64::from(self.settings.ruggedness)
+                let bump = f64::from(self.settings.ruggedness)
                     * noise
-                    * (ROUGHNESS * around_m.max(0.0) + level_ground_m)
-            })
-            .collect()
+                    * (ROUGHNESS * around_m.max(0.0) + level_ground_m);
+                *e = (*e + bump).max(LOWEST_LAND_M);
+            });
     }
 
     /// Wavelength of the first octave of bumps: two world cells.
@@ -307,7 +315,7 @@ impl Builder<'_> {
         let averages = WorldAverages::new(self.world, surface);
         for round in 0..ROUNDS {
             progress(f64::from(round) / f64::from(ROUNDS))?;
-            rivers.carve(&mut surface.height_m, &step);
+            rivers.carve_in_place(&mut surface.height_m, &step);
             rivers.slide(&mut surface.height_m, step.sea_level_m);
             for _ in 0..RAISE_PASSES {
                 surface.raise_to_world(self.world, &averages);
@@ -325,6 +333,7 @@ impl Builder<'_> {
         let frequency = 1.0e3 * ROCK_KM / EARTH_RADIUS_M;
         (0..grid.w * grid.h)
             .into_par_iter()
+            .with_min_len(PAR_MIN_CELLS)
             .map(|i| {
                 let q = self.point(grid, i).map(|c| c / frequency);
                 let noise = self.rock.fbm_sphere(q, 1.0, 3, 2.1, 0.5);
@@ -338,6 +347,7 @@ impl Builder<'_> {
         let mut rain: Vec<f32> = surface
             .sites
             .par_iter()
+            .with_min_len(PAR_MIN_CELLS)
             .map(|site| {
                 let relative = self.world.runoff_mm(site) / USUAL_RUNOFF_MM;
                 to_f32(relative.clamp(RAIN_RANGE.0, RAIN_RANGE.1))
@@ -399,6 +409,7 @@ impl Surface {
         self.height_m
             .par_iter_mut()
             .zip(&self.waters.level_m)
+            .with_min_len(PAR_MIN_CELLS)
             .for_each(|(e, &level)| {
                 if !level.is_nan() {
                     *e = level;
@@ -421,6 +432,7 @@ impl Surface {
         let (waters, geom) = (&self.waters, &self.geom);
         (0..self.height_m.len())
             .into_par_iter()
+            .with_min_len(PAR_MIN_CELLS)
             .filter(|&i| !waters.is_fixed(i))
             .filter_map(|i| {
                 let mut water_m = f64::NEG_INFINITY;
@@ -445,6 +457,7 @@ impl Surface {
         self.height_m
             .par_iter_mut()
             .zip(&self.sites)
+            .with_min_len(PAR_MIN_CELLS)
             .enumerate()
             .for_each(|(i, (e, site))| {
                 if cover[i] == Cover::Land {
@@ -482,10 +495,12 @@ impl WorldAverages {
         let patch_cell: Vec<u32> = surface
             .sites
             .par_iter()
+            .with_min_len(PAR_MIN_CELLS)
             .map(|site| cell_u32(world.layout.nearest(site.here())))
             .collect();
         let group_of_cell: Vec<u32> = patch_cell
             .par_iter()
+            .with_min_len(PAR_MIN_CELLS)
             .map(|&cell| square.of[cell as usize])
             .collect();
         let mut cells = vec![0_u32; group_count];
@@ -594,6 +609,7 @@ fn grid_sites(
     };
     (0..grid.w * grid.h)
         .into_par_iter()
+        .with_min_len(PAR_MIN_CELLS)
         .map(|i| {
             let p = world.point(grid, i);
             Site {
@@ -645,6 +661,7 @@ pub(super) fn sample_map(grid: &MapGrid, field: &[f64], place: (f64, f64)) -> f6
 fn relief_m(grid: &MapGrid, height_m: &[f64]) -> Vec<f64> {
     (0..height_m.len())
         .into_par_iter()
+        .with_min_len(PAR_MIN_CELLS)
         .map(|i| {
             let (x, y) = (i % grid.w, i / grid.w);
             let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);

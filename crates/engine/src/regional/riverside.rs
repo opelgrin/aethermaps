@@ -149,25 +149,42 @@ pub(super) fn add_marshes(
 ) {
     let noise = SphericalNoise::new(variation.wrapping_add(MARSH_SALT));
     let patch_rad = 1.0e3 * MARSH_KM / EARTH_RADIUS_M;
-    let mut wetness: Vec<f64> = wetness.iter().map(|&w| f64::from(w)).collect();
-    for &cell in &surface.silted {
-        let wet = &mut wetness[cell as usize];
-        *wet = wet.max(SILTED_WETNESS);
-    }
+    let silted_bits = if surface.silted.is_empty() {
+        Vec::new()
+    } else {
+        let mut bits = vec![0_u64; wetness.len().div_ceil(64)];
+        for &cell in &surface.silted {
+            let idx = cell as usize;
+            bits[idx >> 6] |= 1_u64 << (idx & 63);
+        }
+        bits
+    };
     let (grid, sites) = (surface.grid, &surface.sites);
     surface
         .waters
         .cover
         .par_iter_mut()
         .enumerate()
-        .filter(|(i, cover)| **cover == Cover::Land && wetness[*i] > 0.0)
+        .filter(|(i, cover)| {
+            **cover == Cover::Land
+                && (wetness[*i] > 0.0
+                    || (!silted_bits.is_empty()
+                        && (silted_bits[*i >> 6] & (1_u64 << (*i & 63))) != 0))
+        })
         .for_each(|(i, cover)| {
+            let is_silted =
+                !silted_bits.is_empty() && (silted_bits[i >> 6] & (1_u64 << (i & 63))) != 0;
+            let wet = if is_silted {
+                f64::from(wetness[i]).max(SILTED_WETNESS)
+            } else {
+                f64::from(wetness[i])
+            };
             let humidity = world.runoff_mm(&sites[i]) / world.pet_mm(&sites[i]).max(1.0);
             let climate = (humidity / MARSH_RUNOFF).min(1.0);
             let p = world.point(&grid, i).map(|c| c / patch_rad);
             let rough = noise.fbm_sphere(p, 1.0, 5, 2.1, 0.55);
             let needed = MARSH_WETNESS.1.mul_add(rough, MARSH_WETNESS.0);
-            if climate * wetness[i] > needed.max(DRIEST_MARSH) {
+            if climate * wet > needed.max(DRIEST_MARSH) {
                 *cover = Cover::Marsh;
             }
         });

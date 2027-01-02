@@ -29,6 +29,8 @@ const WINDING_SALT: u64 = 0x7769_6e64;
 
 /// Minimum cell count before dispatching to the parallel tiled solver.
 const TILED_MIN_CELLS: usize = 65_536;
+/// Minimum cell count before splitting Rayon parallel loops across worker threads.
+const PAR_MIN_CELLS: usize = 16_384;
 /// Minimum grid side before dispatching to the parallel tiled solver.
 const TILED_MIN_SIDE: usize = 64;
 /// Target tile edge length in cells (`~576×598 = 344k` cells at `16.5M` → `48` tiles: keeps
@@ -362,6 +364,7 @@ fn mark_outlets_and_init(
     let n = cover.len();
     outlet_bits
         .par_iter_mut()
+        .with_min_len(PAR_MIN_CELLS / 64)
         .enumerate()
         .for_each(|(word_idx, word)| {
             let base = word_idx * 64;
@@ -390,17 +393,20 @@ fn mark_outlets_and_init(
         set_bit(outlet_bits, idx as usize);
     }
 
-    dist.par_iter_mut().enumerate().for_each(|(i, slot)| {
-        if is_bit_set(outlet_bits, i) {
-            *slot = if cover[i] == Cover::Sea {
-                0.0
+    dist.par_iter_mut()
+        .with_min_len(PAR_MIN_CELLS)
+        .enumerate()
+        .for_each(|(i, slot)| {
+            if is_bit_set(outlet_bits, i) {
+                *slot = if cover[i] == Cover::Sea {
+                    0.0
+                } else {
+                    height_m[i].max(0.0)
+                };
             } else {
-                height_m[i].max(0.0)
-            };
-        } else {
-            *slot = f64::INFINITY;
-        }
-    });
+                *slot = f64::INFINITY;
+            }
+        });
 }
 
 /// Round 0 for one tile: seeds all local outlets (skipping interior sea cells) and runs local
@@ -660,6 +666,7 @@ fn climbs(world: &RegionSnapshot, variation: u64, surface: &Surface) -> Vec<f32>
     let waters = &surface.waters;
     (0..waters.cover.len())
         .into_par_iter()
+        .with_min_len(PAR_MIN_CELLS)
         .map(|i| {
             if waters.cover[i] != Cover::Land {
                 return 0.0;
