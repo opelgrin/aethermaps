@@ -16,4 +16,3 @@ Use one file per feature, starting with its status:
 |---|---|
 | [Settlements and Realms](settlements-and-realms.md) | Built |
 | [Settlements and Routes](settlements-and-routes.md) | Draft |
-| [Regional Map & Realms Performance](regional-performance.md) | Draft |
