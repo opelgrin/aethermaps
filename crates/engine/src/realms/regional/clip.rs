@@ -50,11 +50,23 @@ mod tests {
     #[test]
     fn a_line_is_cut_at_the_edges_it_crosses() {
         let half = (10.0, 5.0);
-        // In from the west, out to the north, and back in between two outside points.
-        let line = [(-20.0, 0.0), (0.0, 0.0), (0.0, 20.0), (40.0, -20.0)];
+        // In from the west, out to the north, and back in through the north edge from outside.
+        // Using y: 20 -> 0 makes the north-edge crossing t = 0.75 exact in binary floating point.
+        let line = [
+            (-20.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 20.0),
+            (4.0, 20.0),
+            (4.0, 0.0),
+        ];
         let runs = clip_runs(&line, half);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0], vec![(-10.0, 0.0), (0.0, 0.0), (0.0, 5.0)]);
+        assert_eq!(
+            runs,
+            vec![
+                vec![(-10.0, 0.0), (0.0, 0.0), (0.0, 5.0)],
+                vec![(4.0, 5.0), (4.0, 0.0)],
+            ]
+        );
 
         let corner = clip_runs(&[(0.0, 9.0), (14.0, -5.0)], half);
         assert_eq!(corner, vec![vec![(4.0, 5.0), (10.0, -1.0)]]);

@@ -107,7 +107,7 @@ fn check(map: &SavedRealms) {
         let above = std::iter::successors(Some(r), |r| Some(realm(map, r.overlord?)));
         assert!(above.take(map.realms.len() + 1).count() <= map.realms.len());
         let overlord = r.overlord.map(|id| realm(map, id));
-        assert!(overlord.is_none_or(|o| o.color == r.color || r.overlord.is_none()));
+        assert!(overlord.is_none_or(|o| o.color == r.color));
     }
     let edits = &map.edits;
     assert!(edits.cities.iter().all(|c| cities.contains(&c.id)));

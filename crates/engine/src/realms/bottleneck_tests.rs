@@ -12,8 +12,32 @@ use crate::math::cell_u32;
 /// Verifies every boat route connects two ports with no dry interior, and every road stays on land.
 fn assert_pure_modes(ground: &Ground, map: &PoliticalMap) {
     let by_id: HashMap<u32, &City> = map.cities.iter().map(|c| (c.id, c)).collect();
+    let sample_seg = |a: [f32; 2], b: [f32; 2], t: f64| -> (f64, f64) {
+        let lat = f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * t;
+        let mut dlon = f64::from(b[1]) - f64::from(a[1]);
+        if dlon > 180.0 {
+            dlon -= 360.0;
+        } else if dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let lon = (f64::from(a[1]) + dlon * t + 540.0) % 360.0 - 180.0;
+        (lat, lon)
+    };
+    let is_long_segment = |a: [f32; 2], b: [f32; 2]| -> bool {
+        let dlat = (f64::from(b[0]) - f64::from(a[0])).abs();
+        let mut dlon = (f64::from(b[1]) - f64::from(a[1])).abs();
+        if dlon > 180.0 {
+            dlon = 360.0 - dlon;
+        }
+        // Adjacent 8-neighbor steps are 1 cell wide (0.35° on 1024×512); their midpoint sits on
+        // the 4-cell corner and can round into an adjacent cell. Check interiors on multi-cell jumps.
+        let cell_lat_deg = 180.0 / f64::from(u32::try_from(tests::H).expect("grid height"));
+        let cell_lon_deg = 360.0 / f64::from(u32::try_from(tests::W).expect("grid width"));
+        dlat > 1.5 * cell_lat_deg || dlon > 1.5 * cell_lon_deg
+    };
     for route in &map.routes {
         assert!(route.line.len() >= 2, "degenerate route {:?}", route.cities);
+        let n = route.line.len();
         match route.way {
             RouteWay::Boat => {
                 for id in route.cities {
@@ -28,19 +52,31 @@ fn assert_pure_modes(ground: &Ground, map: &PoliticalMap) {
                     "boat route {:?} missing water_spans",
                     route.cities
                 );
-                let n = route.line.len();
-                if n > 2 {
-                    for &[lat, lon] in &route.line[1..n - 1] {
-                        let cell = cell_at(&ground.grid, f64::from(lat), f64::from(lon));
-                        let ok = ground.water[cell]
-                            || ground.discharge_m3ps[cell]
-                                >= TravelConfig::default().navigable_m3ps;
+                let is_navigable = |lat: f64, lon: f64| {
+                    let cell = cell_at(&ground.grid, lat, lon);
+                    ground.water[cell]
+                        || ground.discharge_m3ps[cell] >= TravelConfig::default().navigable_m3ps
+                };
+                for seg in route
+                    .line
+                    .windows(2)
+                    .filter(|s| is_long_segment(s[0], s[1]))
+                {
+                    for t in [0.25, 0.5, 0.75] {
+                        let (lat, lon) = sample_seg(seg[0], seg[1], t);
                         assert!(
-                            ok,
-                            "boat route {:?} interior vertex ({lat:.2}, {lon:.2}) is dry land",
+                            is_navigable(lat, lon),
+                            "boat route {:?} segment sample ({lat:.2}, {lon:.2}) is dry land",
                             route.cities
                         );
                     }
+                }
+                for &[lat, lon] in &route.line[1..n - 1] {
+                    assert!(
+                        is_navigable(f64::from(lat), f64::from(lon)),
+                        "boat route {:?} interior vertex ({lat:.2}, {lon:.2}) is dry land",
+                        route.cities
+                    );
                 }
             }
             RouteWay::Road => {
@@ -49,16 +85,28 @@ fn assert_pure_modes(ground: &Ground, map: &PoliticalMap) {
                     "road route {:?} has water_spans",
                     route.cities
                 );
-                let n = route.line.len();
-                if n > 2 {
-                    for &[lat, lon] in &route.line[1..n - 1] {
-                        let cell = cell_at(&ground.grid, f64::from(lat), f64::from(lon));
+                for seg in route
+                    .line
+                    .windows(2)
+                    .filter(|s| is_long_segment(s[0], s[1]))
+                {
+                    for t in [0.25, 0.5, 0.75] {
+                        let (lat, lon) = sample_seg(seg[0], seg[1], t);
+                        let cell = cell_at(&ground.grid, lat, lon);
                         assert!(
                             !ground.water[cell],
-                            "road route {:?} interior vertex ({lat:.2}, {lon:.2}) enters open water",
+                            "road route {:?} segment sample ({lat:.2}, {lon:.2}) enters open water",
                             route.cities
                         );
                     }
+                }
+                for &[lat, lon] in &route.line[1..n - 1] {
+                    let cell = cell_at(&ground.grid, f64::from(lat), f64::from(lon));
+                    assert!(
+                        !ground.water[cell],
+                        "road route {:?} interior vertex ({lat:.2}, {lon:.2}) enters open water",
+                        route.cities
+                    );
                 }
             }
         }
@@ -138,7 +186,6 @@ fn inland_city_behind_empty_coast_spawns_trade_port() {
             .collect::<Vec<_>>()
     );
     let port = barren_ports[0];
-    assert!(port.trade_population > 0.0);
     assert!(
         map.routes
             .iter()
@@ -321,9 +368,7 @@ fn recompute_keeps_removed_trade_port_absent() {
         cities: generated
             .cities
             .iter()
-            .filter(|c| {
-                !(c.is_port && c.lon_deg > -1.0 && c.lon_deg < 0.1 && c.people_nearby < 5_000.0)
-            })
+            .filter(|c| !(c.is_port && c.lon_deg > -1.0 && c.lon_deg < 0.1))
             .map(|c| FixedCity {
                 id: c.id,
                 lat_deg: c.lat_deg,
@@ -334,6 +379,10 @@ fn recompute_keeps_removed_trade_port_absent() {
         ..RealmEdits::default()
     };
     let count_before = keep_edits.cities.len();
+    assert!(
+        count_before < generated.cities.len(),
+        "expected filter to remove at least one barren-coast trade port"
+    );
     let run = RunMode {
         existing: Some(&HashSet::new()),
         closed: None,

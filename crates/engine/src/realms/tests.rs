@@ -747,6 +747,10 @@ fn overlords_never_form_cycles_even_when_user_edits_request_one() {
     let map = generate_with_seed(&continent(), 1, &edits);
     let overlord_of: BTreeMap<u32, Option<u32>> =
         map.realms.iter().map(|r| (r.id, r.overlord)).collect();
+    assert!(
+        overlord_of.contains_key(&10) && overlord_of.contains_key(&20),
+        "expected edited cycle pair realms 10 and 20 in map.realms"
+    );
     for realm in &map.realms {
         let mut cursor = realm.overlord;
         let mut steps = 0;

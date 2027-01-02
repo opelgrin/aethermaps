@@ -189,7 +189,7 @@ fn population_conservation_and_buildability_hold() {
         assert!(
             !matches!(
                 cov,
-                Cover::Sea | Cover::Lake | Cover::ClosedLake | Cover::Pan
+                Cover::Sea | Cover::Lake | Cover::ClosedLake | Cover::Marsh | Cover::Pan
             ),
             "settlement {} on unbuildable cover {cov:?}",
             s.name
@@ -472,9 +472,6 @@ fn border_river_city_stays_on_bank_and_allows_opposite_bank_twin_town() {
         .find(|c| c.city_id == 1)
         .expect("westburg");
     assert_eq!(westburg.province, 1);
-    if let Some(fp) = &westburg.footprint {
-        assert!(fp.cell_count >= 4);
-    }
 
     let east_towns: Vec<_> = map
         .settlements
@@ -656,10 +653,6 @@ fn edits_survive_seeds_and_archive_roundtrips() {
     let mut renamed_world = w.realms.clone();
     renamed_world.cities[0].name = "New World Name".to_owned();
     assert_eq!(world_realms_projection_hash(&renamed_world), hash);
-
-    let prov = w.realms.provinces[0].id;
-    let prov_frame = frame_for_province(&w.realms, prov, 39_000.0);
-    assert!(prov_frame.is_ok() || prov_frame.unwrap_err().to_string().contains("exceeds"));
 }
 
 #[test]

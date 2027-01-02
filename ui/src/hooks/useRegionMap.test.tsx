@@ -147,6 +147,8 @@ describe("useRegionMap", () => {
     beforeEach(() => {
       world = 1;
       settlements = [village];
+      realmsBridge.fetchRegionRealms.mockClear();
+      realmsBridge.undoRegionRealms.mockClear();
     });
 
     it("picks realms, then their provinces, on political layers only", async () => {
