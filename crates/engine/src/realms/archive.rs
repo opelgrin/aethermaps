@@ -473,6 +473,8 @@ mod tests {
         let mut saved = sample_saved();
         // Even if a stored counter lags behind an edit id, decode advances past it.
         saved.next_ids = RealmIdCounters::default();
+        saved.outdated = true;
+        saved.revision = 9;
         let (index, lines) = saved.encode_archive();
         assert_eq!(index.schema_version, REALMS_SCHEMA_VERSION);
         let decoded = SavedRealms::from_archive(index, &lines).expect("decode");
@@ -484,6 +486,8 @@ mod tests {
         assert_eq!(decoded.settings, saved.settings);
         assert_eq!(decoded.edits, saved.edits);
         assert_eq!(decoded.input_hash, saved.input_hash);
+        assert!(!decoded.outdated);
+        assert_eq!(decoded.revision, 1);
         assert_eq!(
             decoded.next_ids,
             RealmIdCounters {
@@ -515,6 +519,10 @@ mod tests {
 
         let mut truncated = lines.clone();
         truncated.pop();
+        assert!(matches!(
+            SavedRealms::from_archive(index.clone(), &truncated),
+            Err(EngineError::BufferLengthMismatch { .. })
+        ));
         let mut short_index = index.clone();
         short_index.line_bytes = truncated.len();
         assert!(matches!(
@@ -524,6 +532,10 @@ mod tests {
 
         let mut trailing = lines.clone();
         trailing.push(0);
+        assert!(matches!(
+            SavedRealms::from_archive(index.clone(), &trailing),
+            Err(EngineError::BufferLengthMismatch { .. })
+        ));
         let mut long_index = index.clone();
         long_index.line_bytes = trailing.len();
         assert!(matches!(
@@ -531,19 +543,37 @@ mod tests {
             Err(EngineError::InvalidProject { .. })
         ));
 
-        let mut nan_lines = lines.clone();
-        // Overwrite first point's latitude bytes (after 4-byte point count header).
-        nan_lines[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(matches!(
-            SavedRealms::from_archive(index.clone(), &nan_lines),
-            Err(EngineError::NonFiniteValue { .. })
-        ));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_lines = lines.clone();
+            // Overwrite first point's latitude bytes (after 4-byte point count header).
+            bad_lines[4..8].copy_from_slice(&bad.to_le_bytes());
+            assert!(matches!(
+                SavedRealms::from_archive(index.clone(), &bad_lines),
+                Err(EngineError::NonFiniteValue { .. })
+            ));
+        }
 
-        let mut dup_city = index;
+        let mut dup_city = index.clone();
         let clone = dup_city.cities[0].clone();
         dup_city.cities.push(clone);
         assert!(matches!(
             SavedRealms::from_archive(dup_city, &lines),
+            Err(EngineError::InvalidProject { .. })
+        ));
+
+        let mut dup_prov = index.clone();
+        let clone = dup_prov.provinces[0].clone();
+        dup_prov.provinces.push(clone);
+        assert!(matches!(
+            SavedRealms::from_archive(dup_prov, &lines),
+            Err(EngineError::InvalidProject { .. })
+        ));
+
+        let mut dup_realm = index;
+        let clone = dup_realm.realms[0].clone();
+        dup_realm.realms.push(clone);
+        assert!(matches!(
+            SavedRealms::from_archive(dup_realm, &lines),
             Err(EngineError::InvalidProject { .. })
         ));
     }

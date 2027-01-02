@@ -991,3 +991,47 @@ fn villages_in_a_ring_next_to_a_capital_form_loops_on_land() {
         "all ring links should stay on land"
     );
 }
+
+#[test]
+fn generated_political_map_outputs_are_finite_and_non_negative() {
+    let map = generate_with_seed(continent(), 1, &RealmEdits::default());
+    assert_ne!(map.cities.len(), 0);
+    for c in &map.cities {
+        assert!(
+            c.lat_deg.is_finite()
+                && c.lon_deg.is_finite()
+                && c.population.is_finite()
+                && c.population >= 0.0
+                && c.trade_population.is_finite()
+                && c.trade_population >= 0.0
+                && c.people_nearby.is_finite()
+                && c.people_nearby >= 0.0,
+            "invalid city numeric field: {c:?}"
+        );
+    }
+    for p in &map.provinces {
+        assert!(
+            p.population.is_finite()
+                && p.population >= 0.0
+                && p.area_km2.is_finite()
+                && p.area_km2 >= 0.0,
+            "invalid province numeric field: {p:?}"
+        );
+    }
+    for r in &map.routes {
+        assert!(
+            r.days.is_finite() && r.days >= 0.0 && r.traffic.is_finite() && r.traffic >= 0.0,
+            "invalid route numeric field: {r:?}"
+        );
+        assert!(
+            r.line.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "non-finite route coordinate"
+        );
+    }
+    for b in &map.borders {
+        assert!(
+            b.line.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "non-finite border coordinate"
+        );
+    }
+}

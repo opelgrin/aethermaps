@@ -2124,3 +2124,77 @@ fn river_route_follows_fine_meander_polyline_without_chording() {
         line.len()
     );
 }
+
+#[test]
+fn regional_realms_outputs_are_finite_and_handle_antimeridian_and_ocean_regions() {
+    let w = test_world();
+    let frame = RegionFrame {
+        center_lat_deg: 20.0,
+        center_lon_deg: 179.9,
+        width_km: 240.0,
+        height_km: 180.0,
+    };
+    let mut region = build_test_region(frame, 12_000, 5);
+    region.rivers.clear();
+    let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
+    for i in 0..fw * fh {
+        region.elevation_m.as_mut_slice()[i] = -200.0;
+        region.cover.as_mut_slice()[i] = Cover::Sea.id();
+        region.discharge_m3ps.as_mut_slice()[i] = 0.0;
+    }
+    let (ocean_map, _) = generate_regional_realms(
+        &region,
+        &PlanetParams::default(),
+        &w.realms,
+        &w.world_density,
+        None,
+        RegionalRealmSettings::default(),
+        &RegionalEdits::default(),
+        0,
+        &mut |_| Ok(()),
+    )
+    .expect("ocean-only antimeridian region");
+    assert_eq!(ocean_map.settlements.len(), 0);
+    assert_eq!(ocean_map.routes.len(), 0);
+
+    // Land frame across the antimeridian with finite, non-negative outputs.
+    for i in 0..fw * fh {
+        region.elevation_m.as_mut_slice()[i] = 60.0;
+        region.cover.as_mut_slice()[i] = Cover::Land.id();
+    }
+    let (land_map, _) = generate_regional_realms(
+        &region,
+        &PlanetParams::default(),
+        &w.realms,
+        &w.world_density,
+        None,
+        RegionalRealmSettings::default(),
+        &RegionalEdits::default(),
+        0,
+        &mut |_| Ok(()),
+    )
+    .expect("land antimeridian region");
+    for s in &land_map.settlements {
+        assert!(
+            s.lat_deg.is_finite()
+                && s.lon_deg.is_finite()
+                && s.population.is_finite()
+                && s.population >= 0.0
+                && s.trade_population.is_finite()
+                && s.trade_population >= 0.0
+                && s.people_nearby.is_finite()
+                && s.people_nearby >= 0.0,
+            "invalid settlement numeric field: {s:?}"
+        );
+    }
+    for r in &land_map.routes {
+        assert!(
+            r.days.is_finite() && r.days >= 0.0 && r.traffic.is_finite() && r.traffic >= 0.0,
+            "invalid regional route numeric field: {r:?}"
+        );
+        assert!(
+            r.line.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "non-finite regional route coordinate"
+        );
+    }
+}

@@ -4,6 +4,7 @@ import type { PoliticalMap, RouteLevel, RouteWay } from "../bridge";
 import {
   buildPoliticalLines,
   buildRegionalLines,
+  buildRegionalOutline,
   buildSelectionOutline,
   POLITICAL_LINE_STRIDE,
 } from "./politicalLines";
@@ -82,6 +83,53 @@ describe("buildPoliticalLines", () => {
     const { points } = routesOf(["road", "common", [0, 0, 0, 1, 1, 1, 0, 0]]);
     const [first, last] = [points[0], points.at(-1)];
     expect([last?.east, last?.north]).toEqual([first?.east, first?.north]);
+  });
+
+  it("keeps polar segments finite without NaN or Inf", () => {
+    const { points, indices } = routesOf(["road", "common", [90, 0, 89, 90, -90, -180]]);
+    expect(indices.length).toBeGreaterThan(0);
+    for (const p of points) {
+      expect(Object.values(p).every(Number.isFinite)).toBe(true);
+    }
+  });
+
+  it("orders borders from province to realm to sovereign", () => {
+    const province = (id: number, realm: number | null) => ({
+      id,
+      capital: id,
+      name: `P${id}`,
+      realm,
+      area_km2: 1,
+      population: 1,
+      anchor: null,
+    });
+    const realm = (id: number, overlord: number | null) => ({
+      id,
+      capital: id,
+      name: `R${id}`,
+      overlord,
+      color: id,
+      anchor: null,
+    });
+    const map: PoliticalMap = {
+      revision: 1,
+      kept: { provinces: [], realms: [], locked: [] },
+      cities: [],
+      provinces: [province(1, 1), province(2, 1), province(3, 2), province(4, 3)],
+      realms: [realm(1, null), realm(2, 1), realm(3, null)],
+      routes: [],
+      borders: [
+        { provinces: [1, 4], line: new Float32Array([0, 0, 1, 0]) },
+        { provinces: [1, 2], line: new Float32Array([0, 1, 1, 1]) },
+        { provinces: [1, 3], line: new Float32Array([0, 2, 1, 2]) },
+      ],
+    };
+    const { vertices } = buildPoliticalLines(map).borders;
+    const kinds: string[] = [];
+    for (let i = 0; i < vertices.length; i += 2 * POLITICAL_LINE_STRIDE) {
+      kinds.push(LINE_KINDS[vertices[i + 5] ?? -1] ?? "");
+    }
+    expect(kinds).toEqual(["province", "province", "realm", "realm", "sovereign", "sovereign"]);
   });
 });
 
@@ -194,6 +242,22 @@ describe("buildSelectionOutline", () => {
     expect(outlineLons(2)).toEqual([0, 10]);
     expect(outlineLons(2, 3)).toEqual([0, 20]);
     expect(outlineLons(1, 2, 3)).toEqual([20]);
+  });
+
+  it("builds open regional outlines excluding shared interior borders", () => {
+    const projectedBorders = [
+      { provinces: [1, 2] as [number, number], line_m: [[0, 0], [5000, 0]] as [number, number][] },
+      { provinces: [2, 3] as [number, number], line_m: [[5000, 0], [10000, 0]] as [number, number][] },
+      { provinces: [3, null] as [number, number | null], line_m: [[10000, 0], [15000, 0]] as [number, number][] },
+    ];
+    const { vertices } = buildRegionalOutline({ borders: projectedBorders }, [2, 3]);
+    const segments = new Set<string>();
+    for (let i = 0; i < vertices.length; i += 4 * POLITICAL_LINE_STRIDE) {
+      const a = vertices[i] ?? NaN;
+      const b = vertices[i + 2 * POLITICAL_LINE_STRIDE] ?? NaN;
+      segments.add(`${a}..${b}`);
+    }
+    expect([...segments].sort()).toEqual(["0..5", "10..15"]);
   });
 });
 

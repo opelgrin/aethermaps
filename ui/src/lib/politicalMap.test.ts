@@ -77,6 +77,15 @@ describe("provinceAt", () => {
     expect(nameAt({ lat: 5, lon: 179 })).toBe("R1 · P1 province");
     expect(nameAt({ lat: 5, lon: 0 })).toBeNull();
   });
+
+  it("handles empty borders and polar latitudes safely", () => {
+    const empty = { ...MAP, borders: [] };
+    expect(provinceAt(empty, { lat: 0, lon: 0 })).toBeNull();
+    expect(provinceAt(empty, { lat: 90, lon: 0 })).toBeNull();
+    expect(provinceAt(empty, { lat: -90, lon: 0 })).toBeNull();
+    expect(provinceAt(MAP, { lat: 90, lon: 175 })).toBeNull();
+    expect(provinceAt(MAP, { lat: -90, lon: -175 })).toBeNull();
+  });
 });
 
 describe("borderRank", () => {

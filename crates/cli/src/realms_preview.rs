@@ -626,8 +626,16 @@ mod tests {
     fn views_are_parsed() {
         assert!(matches!(
             parse_view("-12.5, 179, 40"),
-            Ok(View::Flat { span_deg, .. }) if (span_deg - 40.0).abs() < f64::EPSILON
+            Ok(View::Flat {
+                lat_deg,
+                lon_deg,
+                span_deg,
+            }) if (lat_deg + 12.5).abs() < f64::EPSILON
+                && (lon_deg - 179.0).abs() < f64::EPSILON
+                && (span_deg - 40.0).abs() < f64::EPSILON
         ));
-        assert!(parse_view("1,2").is_err());
+        for bad in ["1,2", "1,2,3,4", "bad,0,10"] {
+            assert!(parse_view(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }
