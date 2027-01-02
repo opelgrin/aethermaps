@@ -40,7 +40,12 @@ impl Plain {
     }
 
     /// Adds a river that flows south along the meridian at `lon_deg`.
-    fn with_river(mut self, lon_deg: f64, (north, south): (f64, f64), discharge: f32) -> Self {
+    pub(super) fn with_river(
+        mut self,
+        lon_deg: f64,
+        (north, south): (f64, f64),
+        discharge: f32,
+    ) -> Self {
         let (x, first) = self.elevation_m.nearest_cell(north, lon_deg);
         let last = self.elevation_m.nearest_cell(south, lon_deg).1;
         for y in first..=last {

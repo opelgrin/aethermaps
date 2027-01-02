@@ -21,7 +21,7 @@ const PATCH_KM: f64 = 60.0;
 /// Smallest distance between cities relative to the flat-plain spacing, even across a ridge or
 /// strait, so two world-scale cities do not stack on neighbouring cells.
 pub(super) const CLOSEST_SHARE: f64 = 0.4;
-/// Distance (`km`) at which a new city can no longer change what another site is worth.
+/// Distance (`km`) from which a new city hardly changes what another site is worth.
 const INFLUENCE_KM: f64 = 1_000.0;
 
 /// Discharge (`m³/s`) from which a river mouth is worth most.
@@ -57,7 +57,8 @@ pub(super) struct PlacementConfig {
     pub(super) spacing_days: f32,
     /// Smallest physical spacing relative to the flat-plain spacing.
     pub(super) closest_share: f64,
-    /// Distance (`km`) within which placing a settlement invalidates nearby cached scores.
+    /// Distance (`km`) within which a new settlement marks cached scores as stale. Fast rivers can
+    /// carry its effect farther, so this only decides which scores are refreshed early.
     pub(super) influence_km: f64,
     /// Amplitude of site-quality seed variation.
     pub(super) chance: f64,
@@ -284,9 +285,9 @@ pub(super) fn place_with_config(
                 remaining,
                 cfg,
                 &mut candidates,
-                i as usize,
-                &mut search,
-                &mut spacing_search,
+                &mut queue,
+                (negative_score, i),
+                [&mut search, &mut spacing_search],
             )
         };
         let Some(site) = settled_site else {
@@ -318,14 +319,7 @@ fn reassess_stale_candidate(
     let cell = candidate.cell;
     let near = people_near(travel, cell, remaining, cfg.market_days, search);
     candidate.stale = false;
-    let score = to_f32(-near * candidate.bonus);
-    if score > negative_score {
-        if near >= cfg.fewest_people {
-            queue.push(score, i);
-        }
-        return None;
-    }
-    if near < cfg.fewest_people {
+    if !keeps_rank(candidate, near, cfg, queue, (negative_score, i)) {
         return None;
     }
     let kind = candidate.kind;
@@ -338,18 +332,44 @@ fn reassess_stale_candidate(
     })
 }
 
+/// Whether a top candidate with `near` people around it is still worth what it was ranked by.
+/// Otherwise queues it again with its new score, or drops it if too few people are left.
+///
+/// People are only ever taken away, so queued scores never understate a site. Checking each site
+/// right before it settles thus always picks the best one, no matter which others were refreshed
+/// before, and so regardless of the number of threads.
+fn keeps_rank(
+    candidate: &Candidate,
+    near: f64,
+    cfg: PlacementConfig,
+    queue: &mut FloodQueue,
+    (negative_score, i): (f32, u32),
+) -> bool {
+    if near < cfg.fewest_people {
+        return false;
+    }
+    let score = to_f32(-near * candidate.bonus);
+    if score > negative_score {
+        queue.push(score, i);
+        return false;
+    }
+    true
+}
+
 /// Evaluates a non-stale top candidate by overlapping its exact `people_near` check with
-/// `Spacing::around`, then settles and blocks neighbors if still viable.
+/// `Spacing::around`, then settles and blocks neighbors if it keeps its rank. It may not, since
+/// settlements beyond `influence_km` can share its people along a fast river.
 fn settle_fresh_candidate(
     travel: &Travel<'_>,
     remaining: &mut [f64],
     cfg: PlacementConfig,
     candidates: &mut [Candidate],
-    idx: usize,
-    search: &mut Search,
-    spacing_search: &mut Search,
+    queue: &mut FloodQueue,
+    (negative_score, i): (f32, u32),
+    [search, spacing_search]: [&mut Search; 2],
 ) -> Option<Site> {
-    let cell = candidates[idx].cell;
+    let candidate = &candidates[i as usize];
+    let cell = candidate.cell;
     let (near, spacing) = rayon::join(
         || people_near(travel, cell, remaining, cfg.market_days, search),
         || {
@@ -362,10 +382,10 @@ fn settle_fresh_candidate(
             )
         },
     );
-    if near < cfg.fewest_people {
+    if !keeps_rank(candidate, near, cfg, queue, (negative_score, i)) {
         return None;
     }
-    let kind = candidates[idx].kind;
+    let kind = candidate.kind;
     take_reached(search, remaining, cfg.market_days);
     apply_blocking(travel, cell, cfg, &spacing, candidates, spacing_search);
     Some(Site {
@@ -950,7 +970,7 @@ pub(super) fn cell_at(grid: &TravelGrid, lat_deg: f64, lon_deg: f64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::Plain;
+    use super::super::tests::{Plain, even};
     use super::super::travel::TravelConfig;
     use super::*;
 
@@ -1007,5 +1027,69 @@ mod tests {
             !exempt[east],
             "can_block must still be able to exempt cells across water"
         );
+    }
+
+    /// Names of the sites placed along a fast river by a pool of `threads`, in order.
+    ///
+    /// `hub` settles first and makes `second` and `lower` stale. `upper` and `lower` then compete
+    /// for the people at `SHARED`, although they are farther apart than `influence_km`. Without
+    /// these people, `rival` is a better site than `lower`, and there is only room for one.
+    fn place_on_fast_river(threads: usize) -> Vec<&'static str> {
+        const SHARED: (f64, f64) = (0.0, 0.0);
+        // Name, place, people, and worth of the location.
+        let open = [
+            ("hub", (-1.8, 1.08), 1.0e6, 20.0),
+            ("second", (-1.8, 2.16), 1.0e6, 10.0),
+            ("upper", (0.9, 0.0), 1.0e5, 3.0),
+            ("lower", (-1.8, 0.0), 1.0e5, 1.0),
+            ("rival", (-1.8, -0.7), 2.0e5, 1.5),
+        ];
+        let ground = Plain::new(|_, _| 10.0)
+            .with_river(0.0, (4.0, -6.0), 400.0)
+            .ground();
+        let travel = Travel::new(&ground, even());
+        let cell = |(lat, lon)| cell_at(&ground.grid, lat, lon);
+        let sites = open.map(|(name, place, people, bonus)| (name, cell(place), people, bonus));
+        let mut remaining = vec![0.0; ground.grid.len()];
+        remaining[cell(SHARED)] = 1.0e6;
+        for &(_, cell, people, _) in &sites {
+            remaining[cell] = people;
+        }
+        let cfg = PlacementConfig {
+            spacing_days: 3.0,
+            influence_km: 150.0,
+            chance: 0.0,
+            ..PlacementConfig::world(&RealmSettings::default())
+        };
+        let site_of = |cell| sites.iter().find(|site| site.1 == cell);
+        let (upper, lower) = (sites[2].1, sites[3].1);
+        assert!(ground.grid.distance_km(upper, lower) > cfg.influence_km);
+        let hooks = PlacementHooks {
+            is_closed: &|cell| site_of(cell).is_none(),
+            scorer: &|_, cell| (SiteKind::Plain, site_of(cell).map_or(1.0, |site| site.3)),
+            can_block: &|_, _| true,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let placed = pool
+            .install(|| {
+                place_with_config(&travel, &mut remaining, cfg, &[], &[], &hooks, &mut |_| {
+                    Ok(())
+                })
+            })
+            .unwrap();
+        placed
+            .iter()
+            .map(|site| site_of(site.cell).unwrap().0)
+            .collect()
+    }
+
+    #[test]
+    fn placement_does_not_depend_on_the_number_of_threads() {
+        let placed = [1, 2, 4, 18].map(place_on_fast_river);
+        let best_first = ["hub", "second", "upper", "rival"];
+        assert_eq!(placed, [best_first; 4]);
     }
 }
