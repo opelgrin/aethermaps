@@ -1,6 +1,6 @@
 # Regional Map & Realms Performance: Profiling Report and Optimization Plan
 
-> **Status:** In progress (Quick wins + Passes 1, 2, 3 shipped on `perf/regional-realms-quick-wins`; Passes 4 & 5 pending.)
+> **Status:** In progress (Quick wins + Passes 1–4 shipped on `perf/regional-realms-quick-wins`; Pass 5 optional polish/RSS pending.)
 
 ## 1. Summary & Methodology
 
@@ -172,11 +172,22 @@ After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits 
   - Combined `Ukraine + Alps` wall clock: **`61.33 s → 42.82 s → 25.60 s → 19.96 s`** (**`3.07×`** faster overall); peak memory footprint **`2.89 GB`**.
   - Verified bit-for-bit equivalence on a `256×256` single-outlet funnel + spherical globe (`drainage/tests.rs`) and bit-exact `1T` vs `18T` `earth_report.json` determinism.
 
-### Pass 4: Remaining Regional Realms Parallelism (`1.8 s → ~0.7–0.9 s`)
-- **Targets:**
-  1. **`project_routes` (`crates/engine/src/realms/regional/project/routes.rs`, `100–127 ms`):** Pass temporary per-run gate harbours as a small `[Option<usize>; 2]` override to `trace_leg` instead of mutating `travel.harbour`, then trace all clipped world-route runs in parallel with thread-local `Search` and reusable `corridor` buffers.
-  2. **`neighbor_links` & `exploratory_pass` (`crates/engine/src/realms/routes/{legs.rs,exploratory.rs}`, `~350–450 ms`):** Currently run single-threaded multi-source Dijkstra per mode (`LandOnly` / `Boat` / `Mixed`). Investigate parallel Δ-stepping (Meyer & Sanders 2003) or multi-source batched searches with deterministic tie-breaking, plus caching `Search` buffers across passes.
-  3. **`farthest_from_edges` (`crates/engine/src/realms/display.rs`, `35 ms`):** Replace full-grid `FloodQueue` Dijkstra on planar grids with a parallel 2-pass Felzenszwalb & Huttenlocher `O(N)` exact Euclidean distance transform (`< 2 ms`).
+### Pass 4: Remaining Regional Realms Parallelism — **Shipped**
+- **Targets:** `crates/engine/src/realms/{display.rs,settlements.rs,travel/{mod.rs,steps.rs,search.rs},regional/{names.rs,trace.rs,project/{gates.rs,routes.rs},placement/graph.rs}}`
+- **Implementation:**
+  1. **Parallel `project_routes`:** Replaced temporary `travel.harbour` mutations with a non-mutating 2-slot `extra_harbours: [usize; 2]` override on `Trip` / `Travel`, added a generation-stamped reusable `CorridorBuf` (eliminating per-run `467 KB` `Vec<bool>` allocations and `.hypot()` calls), and traced all clipped world-route runs in parallel with per-worker reusable `Search` buffers.
+  2. **Parallel 2-pass exact planar EDT (`farthest_from_edges_planar`):** Replaced full-grid serial `FloodQueue` Dijkstra in `regional::names::place_names` with a parallel Felzenszwalb & Huttenlocher (2012) multi-label Euclidean distance transform (parallel row runs + parallel column parabola lower envelopes) + parallel label-raster construction.
+  3. **Settlement placement & `Search` micro-optimizations:**
+     - Added `TRACK_PARENT: bool` const generic on `Search::explore` so `people_near` and `Spacing::around` skip `parent` writes across `43,000+` Dijkstra calls.
+     - Overlapped `people_near` and `Spacing::around` via `rayon::join` whenever a non-stale candidate settles.
+     - Extended `pop_stale_batch` to look ahead past non-stale entries (restoring them immediately after `reassess_batch`) so stale reassessment batches saturate all cores.
+     - Used planar squared-distance bounds in `Spacing::around` and `apply_blocking`, and batched `Travel::mark_regional_road_steps` in `connect_towns`.
+- **Measured Results (`18` threads, Apple M5 Pro, `--release`):**
+  - **Earth Ukraine realms:** `7,529 ms (base) → 1,805 ms (QW) →` **`1,533 ms`** (`p: 180 → 105 ms`, `pl: 1,568 → 1,389 ms`; **`4.91×`** vs baseline; combined w/ terrain **`32.3 s → 6.7 s`**, **`4.82×`**).
+  - **Earth France realms:** `3,898 ms (base) → 1,302 ms (QW) →` **`1,069 ms`** (`p: 198 → 108 ms`, `pl: 1,069 → 922 ms`; **`3.65×`** vs baseline; combined w/ terrain **`21.9 s → 5.6 s`**, **`3.91×`**).
+  - **Earth Alps realms:** `739 ms (base) → 438 ms (QW) →` **`377 ms`** (`p: 128 → 95 ms`; **`1.96×`** vs baseline; combined w/ terrain **`27.0 s → 5.8 s`**, **`4.66×`**).
+  - **Plates Ocean realms:** `259 ms (base) → 167 ms (QW) →` **`170 ms`** (`1.52×` vs baseline).
+  - Exact settlement, footprint, route, fallback, and dry-boat counts preserved 100% identically across all four frames; peak memory footprint **`2.85 GB`**; verified exact planar EDT against brute-force Euclidean reference (`realms::display::tests`).
 
 ### Pass 5: Algorithmic & Memory-Bandwidth Follow-Ups (Evaluate Visually)
 - **Finest-level carving rounds (`ROUNDS = 8` in `regional/terrain.rs`):** Every round at `16.5M` cells costs ~`1.3 s` even after quick wins. Visually compare `ROUNDS = 8` on coarse levels vs `4–6` on the finest (`16M`) level using `region-preview --gallery --overlap`.

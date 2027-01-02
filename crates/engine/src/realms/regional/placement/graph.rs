@@ -187,14 +187,16 @@ impl RegionalGraph {
         let links = self.connect(travel, &self.locked_legs, RouteConfig::regional_towns());
         let ground = travel.ground;
         let mut road_cells = vec![false; ground.grid.len()];
+        let mut steps = Vec::new();
         for link in links.iter().filter(|l| l.way == RouteWay::Road) {
             for pair in link.cells.windows(2) {
-                travel.mark_regional_road_step(pair[0], pair[1]);
+                steps.push((pair[0], pair[1]));
                 for &c in pair {
                     road_cells[c] |= !ground.water[c];
                 }
             }
         }
+        travel.mark_regional_road_steps(steps);
         (links, road_cells)
     }
 

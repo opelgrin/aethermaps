@@ -44,6 +44,9 @@ pub(super) enum Direction {
     RoundTrip,
 }
 
+/// Sentinel array indicating no temporary per-search harbour overrides.
+pub(in crate::realms) const NO_EXTRA_HARBOURS: [usize; 2] = [usize::MAX; 2];
+
 /// Travel times between neighbouring nodes. Nodes below [`Ground`]'s cell count are cells; the
 /// rest are the boats of navigable rivers.
 pub(super) struct Travel<'a> {
@@ -210,6 +213,7 @@ impl<'a> Travel<'a> {
 
     /// Marks `from`, `to`, and any intermediate `via` cells of a `StepKind::Long` step as
     /// regional road so highway speed bonuses apply to 16-direction steps too.
+    #[cfg(test)]
     pub(super) fn mark_regional_road_step(&mut self, from: usize, to: usize) {
         let mut changed = Vec::new();
         mark_step(self.ground, &mut self.regional_road, from, to, &mut changed);
@@ -232,17 +236,45 @@ impl<'a> Travel<'a> {
             .collect();
     }
 
+    /// Marks the land cells of many regional road steps in one batch and refreshes cached planar
+    /// edges once per affected cell.
+    pub(in crate::realms) fn mark_regional_road_steps(
+        &mut self,
+        steps: impl IntoIterator<Item = (usize, usize)>,
+    ) {
+        let mut changed = Vec::new();
+        for (from, to) in steps {
+            mark_step(self.ground, &mut self.regional_road, from, to, &mut changed);
+        }
+        if !changed.is_empty() {
+            self.refresh_planar_edges_around(&changed);
+        }
+    }
+
     /// Recomputes cached planar edges for every cell within `±2` of `changed` (the maximum reach
-    /// of [`super::grid::OFFSETS`] and its `via` cells).
+    /// of [`super::grid::OFFSETS`] and its `via` cells), deduplicating overlapping neighbourhoods.
     fn refresh_planar_edges_around(&mut self, changed: &[usize]) {
         if self.planar_edges.is_empty() || changed.is_empty() {
             return;
         }
         let (w, h) = (self.ground.grid.geom.w, self.ground.grid.geom.h);
-        if changed.len() * 25 >= self.planar_edges.len() {
-            self.rebuild_planar_edges();
+        if changed.len() <= 8 {
+            for &center in changed {
+                let (cx, cy) = (center % w, center / w);
+                let y0 = cy.saturating_sub(2);
+                let y1 = (cy + 2).min(h - 1);
+                let x0 = cx.saturating_sub(2);
+                let x1 = (cx + 2).min(w - 1);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let cell = y * w + x;
+                        self.planar_edges[cell] = self.compute_planar_cell_edges(cell);
+                    }
+                }
+            }
             return;
         }
+        let mut dirty = vec![false; w * h];
         for &center in changed {
             let (cx, cy) = (center % w, center / w);
             let y0 = cy.saturating_sub(2);
@@ -250,23 +282,39 @@ impl<'a> Travel<'a> {
             let x0 = cx.saturating_sub(2);
             let x1 = (cx + 2).min(w - 1);
             for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let cell = y * w + x;
-                    self.planar_edges[cell] = self.compute_planar_cell_edges(cell);
-                }
+                dirty[y * w + x0..=y * w + x1].fill(true);
             }
+        }
+        let updated: Vec<(usize, [f32; 16])> = dirty
+            .par_iter()
+            .enumerate()
+            .filter_map(|(cell, &is_dirty)| {
+                is_dirty.then(|| (cell, self.compute_planar_cell_edges(cell)))
+            })
+            .collect();
+        for (cell, edges) in updated {
+            self.planar_edges[cell] = edges;
         }
     }
 
     #[inline]
-    fn boarding_days(&self, cell: usize) -> f32 {
-        let (wild, city) = self.cfg.boarding_days;
-        if self.harbour[cell] { city } else { wild }
+    pub(super) fn is_harbour(&self, cell: usize, extra: [usize; 2]) -> bool {
+        self.harbour[cell] || cell == extra[0] || cell == extra[1]
     }
 
     #[inline]
-    fn river_boarding_days(&self, cell: usize) -> f32 {
-        if self.harbour[cell] {
+    fn boarding_days_with(&self, cell: usize, extra: [usize; 2]) -> f32 {
+        let (wild, city) = self.cfg.boarding_days;
+        if self.is_harbour(cell, extra) {
+            city
+        } else {
+            wild
+        }
+    }
+
+    #[inline]
+    fn river_boarding_days_with(&self, cell: usize, extra: [usize; 2]) -> f32 {
+        if self.is_harbour(cell, extra) {
             self.cfg.river_boarding_days
         } else {
             self.cfg.boarding_days.0

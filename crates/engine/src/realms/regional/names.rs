@@ -2,23 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
+
 use super::super::SavedRealms;
-use super::super::display::{NAMELESS, NameAnchor, farthest_from_edges};
+use super::super::display::{NAMELESS, NameAnchor, farthest_from_edges_planar};
 use super::super::grid::TravelGrid;
 use super::super::ground::Ground;
 use super::ProjectedName;
-
-/// Columns and rows from a cell to the eight around it.
-const AROUND: [(isize, isize); 8] = [
-    (-1, -1),
-    (0, -1),
-    (1, -1),
-    (-1, 0),
-    (1, 0),
-    (-1, 1),
-    (0, 1),
-    (1, 1),
-];
 
 /// Names of the provinces and realms on a map, each on dry land and far from the edges of what the
 /// map shows of it. `province_of` holds the province of each cell of `ground`.
@@ -36,6 +26,7 @@ pub(super) fn place_names(
     let names = |ids: Vec<u32>, land_of: &(dyn Fn(u32) -> Option<u32> + Sync)| {
         let index: BTreeMap<u32, u32> = ids.iter().copied().zip(0..).collect();
         let land: Vec<u32> = (0..ground.grid.len())
+            .into_par_iter()
             .map(|cell| {
                 let id = on_land(cell).and_then(land_of);
                 id.and_then(|id| index.get(&id).copied())
@@ -59,14 +50,7 @@ fn anchors_on_map(grid: &TravelGrid, land: &[u32], ids: &[u32]) -> Vec<Projected
         return Vec::new();
     };
     let (w, h) = (grid.geom.w, grid.geom.h);
-    let farthest = farthest_from_edges(land, ids.len(), |cell, visit| {
-        for (dx, dy) in AROUND {
-            let x = (cell % w).checked_add_signed(dx).filter(|&x| x < w);
-            let y = (cell / w).checked_add_signed(dy).filter(|&y| y < h);
-            let to = x.zip(y).map(|(x, y)| y * w + x);
-            visit(to, cell_m * (dx as f64).hypot(dy as f64));
-        }
-    });
+    let farthest = farthest_from_edges_planar(land, w, h, cell_m, ids.len());
     let named = ids.iter().zip(farthest);
     named
         .filter_map(|(&id, farthest)| {

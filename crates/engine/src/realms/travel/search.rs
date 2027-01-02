@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::{Direction, Travel, TravelMode};
+use super::{Direction, NO_EXTRA_HARBOURS, Travel, TravelMode};
 use crate::d8::FloodQueue;
 use crate::math::cell_u32;
 
@@ -69,10 +69,38 @@ impl Search {
         mode: TravelMode,
         max_days: f32,
     ) -> bool {
+        self.run_to_with_mode_and_harbours(
+            travel,
+            start,
+            goal,
+            direction,
+            mode,
+            max_days,
+            NO_EXTRA_HARBOURS,
+        )
+    }
+
+    /// Like [`Self::run_to_with_mode`], additionally treating `extra_harbours` as harbours without
+    /// mutating `travel`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors run_to_with_mode plus a 2-slot temporary harbour override"
+    )]
+    pub(in crate::realms) fn run_to_with_mode_and_harbours(
+        &mut self,
+        travel: &Travel<'_>,
+        start: usize,
+        goal: usize,
+        direction: Direction,
+        mode: TravelMode,
+        max_days: f32,
+        extra_harbours: [usize; 2],
+    ) -> bool {
         let trip = Trip {
             direction,
             mode,
             max_days,
+            extra_harbours,
         };
         let settle = |node| {
             if node == goal {
@@ -81,7 +109,7 @@ impl Search {
                 Settled::Open
             }
         };
-        self.explore::<true>(travel, [start], trip, |_, _, days| days, settle)
+        self.explore::<true, true>(travel, [start], trip, |_, _, days| days, settle)
             .is_some()
     }
 
@@ -111,7 +139,37 @@ impl Search {
         weigh: impl Fn(usize, usize, f32) -> f32,
         is_goal: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        let trip = Trip::mixed(direction, max_days);
+        self.run_to_first_with_harbours(
+            travel,
+            start,
+            direction,
+            max_days,
+            NO_EXTRA_HARBOURS,
+            weigh,
+            is_goal,
+        )
+    }
+
+    /// Like [`Self::run_to_first`], additionally treating `extra_harbours` as harbours without
+    /// mutating `travel`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors run_to_first plus a 2-slot temporary harbour override"
+    )]
+    pub(in crate::realms) fn run_to_first_with_harbours(
+        &mut self,
+        travel: &Travel<'_>,
+        start: usize,
+        direction: Direction,
+        max_days: f32,
+        extra_harbours: [usize; 2],
+        weigh: impl Fn(usize, usize, f32) -> f32,
+        is_goal: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let trip = Trip {
+            extra_harbours,
+            ..Trip::mixed(direction, max_days)
+        };
         let settle = |node| {
             if is_goal(node) {
                 Settled::Goal
@@ -119,7 +177,7 @@ impl Search {
                 Settled::Open
             }
         };
-        self.explore::<true>(travel, [start], trip, weigh, settle)
+        self.explore::<true, true>(travel, [start], trip, weigh, settle)
     }
 
     /// Finds all nodes within `max_days` of the starts, passing only through those that `enter`.
@@ -131,7 +189,20 @@ impl Search {
         max_days: f32,
         enter: impl Fn(usize) -> bool,
     ) {
-        self.run_all::<true>(travel, starts, Trip::mixed(direction, max_days), enter);
+        self.run_all::<true, true>(travel, starts, Trip::mixed(direction, max_days), enter);
+    }
+
+    /// Like [`Self::run`], skipping parent-pointer writes for callers that only need `reached()`
+    /// and `days()`.
+    pub(in crate::realms) fn run_distances(
+        &mut self,
+        travel: &Travel<'_>,
+        starts: impl IntoIterator<Item = usize>,
+        direction: Direction,
+        max_days: f32,
+        enter: impl Fn(usize) -> bool,
+    ) {
+        self.run_all::<true, false>(travel, starts, Trip::mixed(direction, max_days), enter);
     }
 
     /// Like [`Self::run`], restricting steps to `mode`.
@@ -148,8 +219,9 @@ impl Search {
             direction,
             mode,
             max_days,
+            extra_harbours: NO_EXTRA_HARBOURS,
         };
-        self.run_all::<true>(travel, starts, trip, enter);
+        self.run_all::<true, true>(travel, starts, trip, enter);
     }
 
     /// Like [`Self::run`], using terrain relief and river crossings without climate drag.
@@ -161,10 +233,10 @@ impl Search {
         max_days: f32,
         enter: impl Fn(usize) -> bool,
     ) {
-        self.run_all::<false>(travel, starts, Trip::mixed(direction, max_days), enter);
+        self.run_all::<false, false>(travel, starts, Trip::mixed(direction, max_days), enter);
     }
 
-    fn run_all<const WITH_CLIMATE: bool>(
+    fn run_all<const WITH_CLIMATE: bool, const TRACK_PARENT: bool>(
         &mut self,
         travel: &Travel<'_>,
         starts: impl IntoIterator<Item = usize>,
@@ -178,13 +250,13 @@ impl Search {
                 Settled::Closed
             }
         };
-        self.explore::<WITH_CLIMATE>(travel, starts, trip, |_, _, days| days, settle);
+        self.explore::<WITH_CLIMATE, TRACK_PARENT>(travel, starts, trip, |_, _, days| days, settle);
     }
 
     /// Reaches nodes from the starts, nearest first, until `settle` finds the goal, and returns it.
     /// A step counts as `weigh(from, to, days)`.
     #[inline]
-    fn explore<const WITH_CLIMATE: bool>(
+    fn explore<const WITH_CLIMATE: bool, const TRACK_PARENT: bool>(
         &mut self,
         travel: &Travel<'_>,
         starts: impl IntoIterator<Item = usize>,
@@ -195,7 +267,9 @@ impl Search {
         self.clear();
         for start in starts {
             self.time_bits[start] = UNREACHED_BITS;
-            self.parent[start] = cell_u32(start);
+            if TRACK_PARENT {
+                self.parent[start] = cell_u32(start);
+            }
             self.queue.push(0.0, cell_u32(start));
         }
         while let Some((days, node)) = self.queue.pop() {
@@ -209,7 +283,7 @@ impl Search {
                 Settled::Closed => continue,
                 Settled::Open => {}
             }
-            if self.ends_leg(travel, trip.mode, at) {
+            if TRACK_PARENT && self.ends_leg(travel, trip.mode, at) {
                 continue;
             }
             let visit = |next: u32, step_days: f32| {
@@ -217,11 +291,19 @@ impl Search {
                 let total = days + weigh(at, to, step_days);
                 if total <= trip.max_days && total < self.days(to) {
                     self.time_bits[to] = total.to_bits() ^ UNREACHED_BITS;
-                    self.parent[to] = node;
+                    if TRACK_PARENT {
+                        self.parent[to] = node;
+                    }
                     self.queue.push(total, next);
                 }
             };
-            travel.for_each_way_mode::<WITH_CLIMATE>(at, trip.direction, trip.mode, visit);
+            travel.for_each_way_mode::<WITH_CLIMATE>(
+                at,
+                trip.direction,
+                trip.mode,
+                trip.extra_harbours,
+                visit,
+            );
         }
         None
     }
@@ -257,6 +339,7 @@ struct Trip {
     direction: Direction,
     mode: TravelMode,
     max_days: f32,
+    extra_harbours: [usize; 2],
 }
 
 impl Trip {
@@ -265,6 +348,7 @@ impl Trip {
             direction,
             mode: TravelMode::Mixed,
             max_days,
+            extra_harbours: NO_EXTRA_HARBOURS,
         }
     }
 }
