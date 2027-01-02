@@ -360,18 +360,21 @@ fn river_valleys_ease_travel_along_their_banks_without_weakening_crossings() {
 }
 
 /// A continent of `50 people/km²` with hills, about 60° wide, without rivers.
-pub(super) fn continent() -> (Ground, Vec<f32>) {
-    let ground = Plain::new(|lat, lon| {
-        let coast = 1.0 - (lat / 22.0).powi(2) - (lon / 30.0).powi(2) + 0.2 * (lat + lon).sin();
-        if coast < 0.0 {
-            -100.0
-        } else {
-            to_f32(200.0 + 150.0 * (0.4 * lat).sin() * (0.5 * lon).cos())
-        }
+pub(super) fn continent() -> &'static (Ground, Vec<f32>) {
+    static CONTINENT: std::sync::OnceLock<(Ground, Vec<f32>)> = std::sync::OnceLock::new();
+    CONTINENT.get_or_init(|| {
+        let ground = Plain::new(|lat, lon| {
+            let coast = 1.0 - (lat / 22.0).powi(2) - (lon / 30.0).powi(2) + 0.2 * (lat + lon).sin();
+            if coast < 0.0 {
+                -100.0
+            } else {
+                to_f32(200.0 + 150.0 * (0.4 * lat).sin() * (0.5 * lon).cos())
+            }
+        })
+        .ground();
+        let density = populated(&ground, 50.0);
+        (ground, density)
     })
-    .ground();
-    let density = populated(&ground, 50.0);
-    (ground, density)
 }
 
 pub(super) fn populated(ground: &Ground, people_per_km2: f32) -> Vec<f32> {
@@ -466,9 +469,9 @@ fn two_islands_within_reach_are_connected_by_sea() {
 fn equal_input_gives_equal_output_and_seeds_differ() {
     let world = continent();
     let edits = RealmEdits::default();
-    let map = generate_with_seed(&world, 1, &edits);
-    assert_eq!(map, generate_with_seed(&world, 1, &edits));
-    assert_ne!(map.cities, generate_with_seed(&world, 2, &edits).cities);
+    let map = generate_with_seed(world, 1, &edits);
+    assert_eq!(map, generate_with_seed(world, 1, &edits));
+    assert_ne!(map.cities, generate_with_seed(world, 2, &edits).cities);
 }
 
 #[test]
@@ -518,7 +521,7 @@ fn what_the_user_fixed_survives_every_seed() {
     };
     let world = continent();
     for seed in 1..=4 {
-        let map = generate_with_seed(&world, seed, &edits);
+        let map = generate_with_seed(world, seed, &edits);
         for fixed in &edits.cities {
             let city = map.cities.iter().find(|c| c.id == fixed.id).unwrap();
             assert_eq!((city.lat_deg, city.lon_deg), (fixed.lat_deg, fixed.lon_deg));
@@ -584,7 +587,7 @@ fn every_city_and_land_has_a_name_of_its_own() {
         cities: vec![named, unnamed],
         ..RealmEdits::default()
     };
-    let map = generate_with_seed(&world, 1, &edits);
+    let map = generate_with_seed(world, 1, &edits);
     let cities = map.cities.iter().map(|c| &c.name);
     let provinces = map.provinces.iter().map(|p| &p.name);
     let names: Vec<&String> = cities
@@ -625,7 +628,7 @@ fn neighbors_on_land(ground: &Ground, map: &PoliticalMap) -> BTreeSet<(usize, us
 fn neighbouring_domains_differ_in_color_and_vassals_follow_their_overlord() {
     let world = continent();
     for seed in 1..=4 {
-        let map = generate_with_seed(&world, seed, &RealmEdits::default());
+        let map = generate_with_seed(world, seed, &RealmEdits::default());
         let overlord = |r: usize| {
             let id = map.realms[r].overlord;
             id.map_or(r, |id| map.realms.iter().position(|o| o.id == id).unwrap())
@@ -648,7 +651,7 @@ fn neighbouring_domains_differ_in_color_and_vassals_follow_their_overlord() {
 #[test]
 fn provinces_hold_the_people_and_land_inside_their_borders() {
     let world = continent();
-    let map = generate_with_seed(&world, 1, &RealmEdits::default());
+    let map = generate_with_seed(world, 1, &RealmEdits::default());
     let grid = &world.0.grid;
     let (mut people, mut area_km2) = (
         vec![0.0; map.provinces.len()],
@@ -744,9 +747,13 @@ fn overlords_never_form_cycles_even_when_user_edits_request_one() {
         ],
         ..RealmEdits::default()
     };
-    let map = generate_with_seed(&continent(), 1, &edits);
+    let map = generate_with_seed(continent(), 1, &edits);
     let overlord_of: BTreeMap<u32, Option<u32>> =
         map.realms.iter().map(|r| (r.id, r.overlord)).collect();
+    assert!(
+        overlord_of.contains_key(&10) && overlord_of.contains_key(&20),
+        "expected edited cycle pair realms 10 and 20 in map.realms"
+    );
     for realm in &map.realms {
         let mut cursor = realm.overlord;
         let mut steps = 0;
@@ -869,7 +876,7 @@ fn rugged_terrain_allows_closer_cities_than_flat_plains() {
 #[test]
 fn wilderness_leaves_no_enclosed_single_province_hole() {
     let world = continent();
-    let map = generate_with_seed(&world, 1, &RealmEdits::default());
+    let map = generate_with_seed(world, 1, &RealmEdits::default());
     let grid = &world.0.grid;
     let owners = &map.province_of;
     let (w, h) = (owners.width(), owners.height());
@@ -983,4 +990,48 @@ fn villages_in_a_ring_next_to_a_capital_form_loops_on_land() {
         links.iter().all(|l| l.way == RouteWay::Road),
         "all ring links should stay on land"
     );
+}
+
+#[test]
+fn generated_political_map_outputs_are_finite_and_non_negative() {
+    let map = generate_with_seed(continent(), 1, &RealmEdits::default());
+    assert_ne!(map.cities.len(), 0);
+    for c in &map.cities {
+        assert!(
+            c.lat_deg.is_finite()
+                && c.lon_deg.is_finite()
+                && c.population.is_finite()
+                && c.population >= 0.0
+                && c.trade_population.is_finite()
+                && c.trade_population >= 0.0
+                && c.people_nearby.is_finite()
+                && c.people_nearby >= 0.0,
+            "invalid city numeric field: {c:?}"
+        );
+    }
+    for p in &map.provinces {
+        assert!(
+            p.population.is_finite()
+                && p.population >= 0.0
+                && p.area_km2.is_finite()
+                && p.area_km2 >= 0.0,
+            "invalid province numeric field: {p:?}"
+        );
+    }
+    for r in &map.routes {
+        assert!(
+            r.days.is_finite() && r.days >= 0.0 && r.traffic.is_finite() && r.traffic >= 0.0,
+            "invalid route numeric field: {r:?}"
+        );
+        assert!(
+            r.line.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "non-finite route coordinate"
+        );
+    }
+    for b in &map.borders {
+        assert!(
+            b.line.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "non-finite border coordinate"
+        );
+    }
 }

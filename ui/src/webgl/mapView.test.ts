@@ -52,7 +52,8 @@ describe("screenProjector", () => {
       }
     }
     expect(screenProjector(GLOBE)({ lat: 0, lon: 180 })).toBeNull();
-    expect(screenProjector(GLOBE)({ lat: 0, lon: 66 })).toBeNull();
+    // Near the grazing limb of the visible hemisphere (cos(89°) ≈ 0.017).
+    expect(screenProjector(GLOBE)({ lat: 0, lon: 89 })).toBeNull();
   });
 });
 

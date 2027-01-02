@@ -138,4 +138,37 @@ describe("layoutLabels", () => {
     const hidden = { project: () => null, kmPerPx: 5, periodPx: null };
     expect(layoutLabels(PLACES, hidden, measure, ALL)).toEqual({ cities: [], labels: [] });
   });
+
+  it("handles empty maps and polar coordinates safely", () => {
+    const flat = flatLayoutProjection(10);
+    const empty = namedPlaces({ ...MAP, cities: [], provinces: [], realms: [] });
+    expect(layoutLabels(empty, flat, measure, ALL)).toEqual({ cities: [], labels: [] });
+    const base: City = {
+      id: 1,
+      lat_deg: 90,
+      lon_deg: 0,
+      name: "North",
+      population: 40_000,
+      trade_population: 0,
+      province: 0,
+      site: "coast",
+      people_nearby: 1,
+      is_port: false,
+      is_fixed: false,
+      is_flooded: false,
+    };
+    const polarCities: City[] = [base, { ...base, id: 2, name: "South", lat_deg: -90, lon_deg: 180 }];
+    const polar = namedPlaces({ ...MAP, cities: polarCities, provinces: [], realms: [] });
+    const laid = layoutLabels(polar, flat, measure, ALL);
+    for (const item of laid.cities) {
+      const px = flat.project(item.place.at);
+      expect(px).not.toBeNull();
+      expect(Number.isFinite(px?.x) && Number.isFinite(px?.y)).toBe(true);
+    }
+    for (const item of laid.labels) {
+      const px = flat.project(item.at);
+      expect(px).not.toBeNull();
+      expect(Number.isFinite(px?.x) && Number.isFinite(px?.y)).toBe(true);
+    }
+  });
 });

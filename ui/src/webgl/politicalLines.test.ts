@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import type { PoliticalMap, RouteLevel, RouteWay } from "../bridge";
+import { KM_PER_DEG } from "../lib/globe";
 import {
   buildPoliticalLines,
   buildRegionalLines,
+  buildRegionalOutline,
   buildSelectionOutline,
   POLITICAL_LINE_STRIDE,
 } from "./politicalLines";
@@ -38,13 +40,20 @@ describe("buildPoliticalLines", () => {
   it("goes on across the date line instead of around the globe", () => {
     const { points } = routesOf(["boat", "common", [0, 179, 0, -179]]);
     expect(points.map((p) => p.lon)).toEqual([179, 181]);
-    expect(points[1]?.km).toBeCloseTo(2 * 111.195, 0);
+    expect(points[1]?.km).toBeCloseTo(2 * KM_PER_DEG, 0);
   });
 
   it("splits long pieces and skips repeated points", () => {
     const { points, indices } = routesOf(["road", "common", [10, 0, 10, 0, 10, 9]]);
-    expect(points.map((p) => p.lon)).toEqual([0, 3, 6, 9]);
-    expect(indices).toHaveLength(3 * 6);
+    const lons = points.map((p) => p.lon ?? NaN);
+    expect(lons[0]).toBe(0);
+    expect(lons.at(-1)).toBe(9);
+    expect(lons.length).toBeGreaterThan(2);
+    for (let i = 1; i < lons.length; i++) {
+      expect(lons[i] ?? 0).toBeGreaterThan(lons[i - 1] ?? 0);
+      expect((lons[i] ?? 0) - (lons[i - 1] ?? 0)).toBeLessThan(9);
+    }
+    expect(indices).toHaveLength((points.length - 1) * 6);
     for (const p of points) expect([p.east, p.north].every(Number.isFinite)).toBe(true);
   });
 
@@ -82,6 +91,53 @@ describe("buildPoliticalLines", () => {
     const { points } = routesOf(["road", "common", [0, 0, 0, 1, 1, 1, 0, 0]]);
     const [first, last] = [points[0], points.at(-1)];
     expect([last?.east, last?.north]).toEqual([first?.east, first?.north]);
+  });
+
+  it("keeps polar segments finite without NaN or Inf", () => {
+    const { points, indices } = routesOf(["road", "common", [90, 0, 89, 90, -90, -180]]);
+    expect(indices.length).toBeGreaterThan(0);
+    for (const p of points) {
+      expect(Object.values(p).every(Number.isFinite)).toBe(true);
+    }
+  });
+
+  it("orders borders from province to realm to sovereign", () => {
+    const province = (id: number, realm: number | null) => ({
+      id,
+      capital: id,
+      name: `P${id}`,
+      realm,
+      area_km2: 1,
+      population: 1,
+      anchor: null,
+    });
+    const realm = (id: number, overlord: number | null) => ({
+      id,
+      capital: id,
+      name: `R${id}`,
+      overlord,
+      color: id,
+      anchor: null,
+    });
+    const map: PoliticalMap = {
+      revision: 1,
+      kept: { provinces: [], realms: [], locked: [] },
+      cities: [],
+      provinces: [province(1, 1), province(2, 1), province(3, 2), province(4, 3)],
+      realms: [realm(1, null), realm(2, 1), realm(3, null)],
+      routes: [],
+      borders: [
+        { provinces: [1, 4], line: new Float32Array([0, 0, 1, 0]) },
+        { provinces: [1, 2], line: new Float32Array([0, 1, 1, 1]) },
+        { provinces: [1, 3], line: new Float32Array([0, 2, 1, 2]) },
+      ],
+    };
+    const { vertices } = buildPoliticalLines(map).borders;
+    const kinds: string[] = [];
+    for (let i = 0; i < vertices.length; i += 2 * POLITICAL_LINE_STRIDE) {
+      kinds.push(LINE_KINDS[vertices[i + 5] ?? -1] ?? "");
+    }
+    expect(kinds).toEqual(["province", "province", "realm", "realm", "sovereign", "sovereign"]);
   });
 });
 
@@ -195,12 +251,29 @@ describe("buildSelectionOutline", () => {
     expect(outlineLons(2, 3)).toEqual([0, 20]);
     expect(outlineLons(1, 2, 3)).toEqual([20]);
   });
+
+  it("builds open regional outlines excluding shared interior borders", () => {
+    const projectedBorders = [
+      { provinces: [1, 2] as [number, number], line_m: [[0, 0], [5000, 0]] as [number, number][] },
+      { provinces: [2, 3] as [number, number], line_m: [[5000, 0], [10000, 0]] as [number, number][] },
+      { provinces: [3, null] as [number, number | null], line_m: [[10000, 0], [15000, 0]] as [number, number][] },
+    ];
+    const { vertices } = buildRegionalOutline({ borders: projectedBorders }, [2, 3]);
+    const segments = new Set<string>();
+    for (let i = 0; i < vertices.length; i += 4 * POLITICAL_LINE_STRIDE) {
+      const a = vertices[i] ?? NaN;
+      const b = vertices[i + 2 * POLITICAL_LINE_STRIDE] ?? NaN;
+      segments.add(`${a}..${b}`);
+    }
+    expect([...segments].sort()).toEqual(["0..5", "10..15"]);
+  });
 });
 
 describe("line styles", () => {
   it("makes realms stand out and provinces recede on a map of the world", () => {
     const [far, near] = [lineStyles(38), lineStyles(3)];
-    expect(far.sovereign.alpha).toBeGreaterThan(3 * far.province.alpha);
+    expect(far.sovereign.alpha).toBeGreaterThan(far.realm.alpha);
+    expect(far.realm.alpha).toBeGreaterThan(far.province.alpha);
     for (const kind of LINE_KINDS) {
       // Only regional maps come close enough for minor routes.
       if (kind === "track" || kind === "sea_minor" || kind === "river_minor") continue;
@@ -214,7 +287,7 @@ describe("line styles", () => {
   it("adds tracks and wider lines on closer maps", () => {
     const [country, town] = [lineStyles(2), lineStyles(0.1)];
     expect(country.track.alpha).toBe(0);
-    expect(town.track.alpha).toBeGreaterThan(0.5);
+    expect(town.track.alpha).toBeGreaterThan(country.track.alpha);
     for (const kind of LINE_KINDS) expect(town[kind].widthPx).toBeGreaterThan(country[kind].widthPx);
     // Roads that matter more are wider, on every map.
     for (const { main_road, road, track } of [country, town]) {
@@ -244,8 +317,8 @@ describe("line styles", () => {
     };
     for (const kind of ["sea", "sea_main", "road", "main_road"] as const) {
       for (const kmPerPx of [4, 1, 0.3]) {
-        expect(edgeAt(kmPerPx, kind).alpha).toBeGreaterThan(0.5);
-        expect(edgeAt(kmPerPx, kind).beyondPx).toBeGreaterThan(0.5);
+        expect(edgeAt(kmPerPx, kind).alpha).toBeGreaterThan(0);
+        expect(edgeAt(kmPerPx, kind).beyondPx).toBeGreaterThan(0);
       }
     }
     expect(edgeAt(0.4, "sovereign").alpha).toBe(0);

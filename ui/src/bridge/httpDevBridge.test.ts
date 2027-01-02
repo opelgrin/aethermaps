@@ -236,8 +236,29 @@ describe("HttpDevBridge", () => {
     const map = decodePoliticalMapWire(frame);
     expect(map.revision).toBe(3);
     expect(map.borders[0]).toEqual({ provinces: [1, null], line: new Float32Array([10, 20, 11, 21]) });
+    expect(map.borders[0]?.line.buffer).toBe(frame);
     expect(Array.from(map.routes[0]?.line ?? [])).toEqual([5, 6, 7, 8, 9, 10]);
+    expect(map.routes[0]?.line.buffer).toBe(frame);
     expect(() => decodePoliticalMapWire(frame.slice(0, -1))).toThrow(/length mismatch/);
+    expect(() => decodePoliticalMapWire(new ArrayBuffer(4))).toThrow(/too small/);
+
+    const buildFrame = (rawJson: Uint8Array, packedLines: number[][]) => {
+      const len = packedLines.reduce((sum, line) => sum + 4 + 4 * line.length, 0);
+      const buf = new ArrayBuffer(8 + len + rawJson.length);
+      const dv = new DataView(buf);
+      dv.setUint32(0, len, true);
+      dv.setUint32(4, rawJson.length, true);
+      let pos = 8;
+      for (const line of packedLines) {
+        dv.setUint32(pos, line.length / 2, true);
+        line.forEach((value, i) => dv.setFloat32(pos + 4 + 4 * i, value, true));
+        pos += 4 + 4 * line.length;
+      }
+      new Uint8Array(buf, pos).set(rawJson);
+      return buf;
+    };
+    expect(() => decodePoliticalMapWire(buildFrame(json, [[10, 20, 11, 21]]))).toThrow(/too few lines/);
+    expect(() => decodePoliticalMapWire(buildFrame(new TextEncoder().encode("{bad"), []))).toThrow();
   });
 
   it("splits a plate preview frame into rasters, boundaries, and plates", () => {

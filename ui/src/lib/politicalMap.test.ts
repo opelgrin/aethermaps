@@ -43,11 +43,22 @@ const MAP: PoliticalMap = {
 };
 
 describe("realmRgb", () => {
-  it("gives vassals the lighter tint of the same colour, and starts over after the last", () => {
+  it("gives vassals a distinct tint from sovereigns, wraps safely, and avoids sea/unclaimed colours", () => {
+    const reserved = new Set(REALM_CLASS_COLORS.slice(0, 2));
+    const palette = new Set(REALM_CLASS_COLORS);
+    for (let color = 0; color < REALM_CLASS_COLORS.length; color++) {
+      const s = realmRgb({ color, overlord: null });
+      const v = realmRgb({ color, overlord: 9 });
+      expect(palette.has(s)).toBe(true);
+      expect(palette.has(v)).toBe(true);
+      expect(reserved.has(s)).toBe(false);
+      expect(reserved.has(v)).toBe(false);
+      expect(v).not.toBe(s);
+    }
+    // Sovereign colours cycle cleanly once the palette is exhausted.
     const count = (REALM_CLASS_COLORS.length - 2) / 2;
-    expect(realmRgb({ color: 1, overlord: null })).toBe(REALM_CLASS_COLORS[3]);
-    expect(realmRgb({ color: 1, overlord: 9 })).toBe(REALM_CLASS_COLORS[3 + count]);
-    expect(realmRgb({ color: count + 1, overlord: null })).toBe(REALM_CLASS_COLORS[3]);
+    expect(realmRgb({ color: count + 1, overlord: null })).toBe(realmRgb({ color: 1, overlord: null }));
+    expect(realmRgb({ color: count + 1, overlord: 9 })).toBe(realmRgb({ color: 1, overlord: 9 }));
   });
 });
 
@@ -76,6 +87,15 @@ describe("provinceAt", () => {
     const nameAt = createPlaceNamer(MAP);
     expect(nameAt({ lat: 5, lon: 179 })).toBe("R1 · P1 province");
     expect(nameAt({ lat: 5, lon: 0 })).toBeNull();
+  });
+
+  it("handles empty borders and polar latitudes safely", () => {
+    const empty = { ...MAP, borders: [] };
+    expect(provinceAt(empty, { lat: 0, lon: 0 })).toBeNull();
+    expect(provinceAt(empty, { lat: 90, lon: 0 })).toBeNull();
+    expect(provinceAt(empty, { lat: -90, lon: 0 })).toBeNull();
+    expect(provinceAt(MAP, { lat: 90, lon: 175 })).toBeNull();
+    expect(provinceAt(MAP, { lat: -90, lon: -175 })).toBeNull();
   });
 });
 

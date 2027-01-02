@@ -1,6 +1,7 @@
 import { act, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { formatPeople } from "../../lib/units";
 import { PlaceReason } from "./PickFacts";
 
 describe("PlaceReason", () => {
@@ -34,7 +35,9 @@ describe("PlaceReason", () => {
           partnerName="Cegdell"
         />,
       ),
-    ).toContain("Meeting of two rivers · farmland (~1,600) & trade (~370 via Cegdell).");
+    ).toContain(
+      `Meeting of two rivers · farmland (~${formatPeople(1600)}) & trade (~${formatPeople(370)} via Cegdell).`,
+    );
   });
 
   it("shows mostly trade for trade-dominated settlements", () => {
@@ -48,7 +51,9 @@ describe("PlaceReason", () => {
           partnerName="Benor"
         />,
       ),
-    ).toContain("Sheltered coast · mostly trade (~18,400 via Benor).");
+    ).toContain(
+      `Sheltered coast · mostly trade (~${formatPeople(18_400)} via Benor).`,
+    );
   });
 
   it("shows local food carrying capacity when there is no trade population", () => {
@@ -61,6 +66,6 @@ describe("PlaceReason", () => {
           peopleNearby={1_200_000}
         />,
       ),
-    ).toContain("River mouth · food from about 1.2 million people nearby.");
+    ).toContain(`River mouth · food from about ${formatPeople(1_200_000)} people nearby.`);
   });
 });

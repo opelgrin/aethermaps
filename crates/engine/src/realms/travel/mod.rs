@@ -413,23 +413,25 @@ mod tests {
         }
         uncached.planar_edges.clear();
 
-        for mode in [
-            TravelMode::LandOnly,
-            TravelMode::WaterOnly,
-            TravelMode::Mixed,
-        ] {
-            for node in 0..cached.node_count() {
-                let mut a = Vec::new();
-                let mut b = Vec::new();
-                cached.for_each_way_with_mode(node, Direction::RoundTrip, mode, |to, d| {
-                    a.push((to, d.to_bits()));
-                });
-                uncached.for_each_way_with_mode(node, Direction::RoundTrip, mode, |to, d| {
-                    b.push((to, d.to_bits()));
-                });
-                a.sort_unstable();
-                b.sort_unstable();
-                assert_eq!(a, b, "mismatch for mode={mode:?} node={node}");
+        for dir in [Direction::RoundTrip, Direction::Inbound] {
+            for mode in [
+                TravelMode::LandOnly,
+                TravelMode::WaterOnly,
+                TravelMode::Mixed,
+            ] {
+                for node in 0..cached.node_count() {
+                    let mut a = Vec::new();
+                    let mut b = Vec::new();
+                    cached.for_each_way_with_mode(node, dir, mode, |to, d| {
+                        a.push((to, d.to_bits()));
+                    });
+                    uncached.for_each_way_with_mode(node, dir, mode, |to, d| {
+                        b.push((to, d.to_bits()));
+                    });
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    assert_eq!(a, b, "mismatch for dir={dir:?} mode={mode:?} node={node}");
+                }
             }
         }
     }

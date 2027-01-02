@@ -169,6 +169,7 @@ describe("useWorldSession engine runs with a pending parameter edit", () => {
 
   beforeEach(async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    showToast.mockClear();
     bridge = createBridge();
     root = createRoot(document.createElement("div"));
     await act(async () => {
@@ -509,6 +510,7 @@ describe("useWorldSession political map", () => {
 
   beforeEach(() => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    showToast.mockClear();
     bridge = createBridge();
     root = createRoot(document.createElement("div"));
   });
@@ -601,7 +603,6 @@ describe("useWorldSession political map", () => {
 
   it("tells why a change makes no sense without raising an error", async () => {
     await open(withRealms());
-    showToast.mockClear();
     const refusal = new BridgeError("invalid_realm_edit", "cities stand on dry land");
     bridge.editRealms.mockRejectedValueOnce(refusal);
     const edit = { kind: "add_city", lat_deg: 0, lon_deg: 0 } as const;
