@@ -1,6 +1,6 @@
 # Regional Map & Realms Performance: Profiling Report and Optimization Plan
 
-> **Status:** In progress (Quick wins + Pass 1 parallel tiled Priority-Flood shipped on `perf/regional-realms-quick-wins`; Passes 2–5 pending.)
+> **Status:** In progress (Quick wins + Pass 1 parallel tiled Priority-Flood + Pass 3 parallel basin DAG shipped on `perf/regional-realms-quick-wins`; Passes 2, 4, 5 pending.)
 
 ## 1. Summary & Methodology
 
@@ -148,18 +148,23 @@ After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits 
 - **Risks & Regression Tests:**
   - Verify bit-for-bit equivalence of final `height_m` against serial `plains::level_out` on synthetic multi-tile basins, lakes (`climb == 0`), and high-altitude main rivers (`climb = 1.5e-7`).
 
-### Pass 3: Parallel Basin DAG Passes (`topo`, `incise`, `accumulate`, `lakes::decide`, `wetness`)
-- **Target:** `crates/engine/src/erosion/{drainage.rs,rivers/mod.rs}`, `crates/engine/src/regional/{lakes.rs,discharge.rs,riverside.rs}`
-- **Remaining cost:** ~`3.2 s` of 100% serial sweeps (`topo` 10× = `1.35 s`, `incise` 8× = `1.15 s`, `accumulate` 8× = `0.46 s`, `lakes::decide` 3× = `0.18 s`, `wetness` = `0.14 s`).
-- **Estimated speedup:** **3–6×** → **`~2.0–2.5 s` saved**.
-- **Design (Braun & Willett 2013 parallel drainage trees):**
-  1. Compute `donor_offsets` / `donors` adjacency in parallel (each cell has `<= 8` donors; count per cell by checking its 8 neighbors `receiver[nb] == cell` in parallel — zero atomic scatter!).
-  2. Identify independent outlet roots (`receiver[u] == NO_RECEIVER` with `>= 1` donor, typically thousands on a regional grid's open edges + coast + sinks).
-  3. Partition roots across threads (using a parallel stack DFS / Braun-Willett `stack` order per root; for giant single-trunk basins spanning >10% of the grid, split at high-degree confluences into sub-trees so one major river never bottlenecks one core).
-  4. Run `accumulate_drainage_area`, `Rivers::incise`, `downstream_sums`, and `riverside::wetness` directly over independent sub-trees in parallel!
-- **Risks & Regression Tests:**
-  - Floating-point summation order in `accumulate_drainage_area` / `downstream_sums` must remain deterministic regardless of thread scheduling (guaranteed if each node sums its donors in fixed D8 direction order `0..8`!).
-  - Test thread-count invariance (`RAYON_NUM_THREADS=1` vs `18` bit-for-bit identical) on Cordillera, Alps, and a single-outlet synthetic funnel basin.
+### Pass 3: Parallel Basin DAG Passes (`topo`, `incise`, `accumulate`, `discharge`, `lakes::decide`, `wetness`) — **Shipped**
+- **Target:** `crates/engine/src/erosion/drainage/waves.rs`, `crates/engine/src/erosion/rivers/mod.rs`, `crates/engine/src/regional/{discharge.rs,lakes.rs,riverside.rs}`
+- **Implementation:**
+  1. **Zero-atomic parallel donor adjacency (`DonorGraph`):** Compact `1 byte/cell` D8 bitmasks on planar grids (branchless, zero bounds checks, replacing `donor_count: Vec<u8>` with zero net memory increase) and flat CSR `(offsets, donors)` on spherical grids.
+  2. **Wavefront budgeted parallel DFS (`BasinWaves`):** Batches independent subtrees per wave (`<= 128` batches, dynamic `2,048 → 65,536` node budget) so tiny edge rivulets coalesce while giant single-trunk basins (such as the Dnieper or a single-outlet funnel) fan out within 1–2 waves across all cores. Waves pack directly into `flow.order` (Wave `W-1` down to Wave `0`, each chunk reversed to upstream → downstream) so sequential callers retain a valid global topological order with zero extra `order` buffer.
+  3. **Parallel wave passes (zero `unsafe`, `bytemuck` + `AtomicU32`/`AtomicU64`):**
+     - `accumulate_drainage_area_parallel` & `discharge::downstream_sums`: upstream → downstream waves gathering donors in fixed D8 direction order (`0..8`) for bit-exact `1T` vs `18T` determinism.
+     - `Rivers::incise`, `discharge::match_gauges::below`, and `riverside::wetness` (storing controlling river cell index directly in `near` with a chunk-local `NearWater` cache): downstream → upstream waves.
+     - `lakes::decide` (3 rounds): upstream → downstream gather waves + parallel `hollow.inflow_m3ps` exit summation.
+     - `Rivers::settle` (`settling > 0`, global erosion only): keeps a headwaters-first Kahn BFS order so neighboring valleys sharing a bank settle symmetrically across longitudes.
+- **Measured Results (`18` threads, Apple M5 Pro, `--release`):**
+  - **Earth Ukraine (`600×450`, `16.5M` cells):** terrain `24.8 s → 18.8 s → 10.5 s →` **`7.7 s`** (`-2.8 s` vs Pass 1, **`3.22×`** vs baseline; combined `32.3 s → 9.5 s`, **`3.40×`**).
+  - **Earth Alps (`400×300`, `16.5M` cells):** terrain `26.3 s → 19.8 s → 11.0 s →` **`8.0 s`** (`-3.0 s` vs Pass 1, **`3.29×`** vs baseline; combined `27.0 s → 8.4 s`, **`3.21×`**).
+  - **Earth France (`800×600`, `15.6M` cells):** terrain `18.0 s → 13.3 s → 8.0 s →` **`6.0 s`** (`-2.0 s` vs Pass 1, **`3.00×`** vs baseline; combined `21.9 s → 7.3 s`, **`3.00×`**).
+  - **Plates Ocean (`800×600`, `13.1M` cells, 5% land):** terrain `2.3 s` (`2.30×` vs baseline).
+  - Combined `Ukraine + Alps` wall clock: **`61.33 s → 42.82 s → 25.60 s → 19.96 s`** (**`3.07×`** faster overall); peak memory footprint **`2.89 GB`**.
+  - Verified bit-for-bit equivalence on a `256×256` single-outlet funnel + spherical globe (`drainage/tests.rs`) and bit-exact `1T` vs `18T` `earth_report.json` determinism.
 
 ### Pass 4: Remaining Regional Realms Parallelism (`1.8 s → ~0.7–0.9 s`)
 - **Targets:**

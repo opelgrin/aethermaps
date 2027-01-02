@@ -1,5 +1,8 @@
 //! Sediment on its way to the sea: banks, river beds, and floodplains.
 
+use crate::math::cell_u32;
+
+use super::super::config::NO_RECEIVER;
 use super::{ErosionStep, Rivers};
 
 /// How readily rivers drop their load (dimensionless `G` of Davy & Lague 2009).
@@ -23,9 +26,12 @@ impl Rivers {
     ) {
         self.load_m3.resize(elevation_m.len(), 0.0);
         self.load_m3.fill(0.0);
+        // Build a headwaters-first Kahn BFS order so neighboring valleys sharing a bank settle at
+        // matching elevations rather than one entire basin draining to sea level before the next.
+        self.build_settle_order();
         let mut neighbors = [(0_usize, 0.0_f64); MAX_NEIGHBORS];
-        for i in 0..self.flow.order.len() {
-            let u = self.flow.order[i] as usize;
+        for i in 0..self.settle_order.len() {
+            let u = self.settle_order[i] as usize;
             let area = self.geom.cell_area_m2(u);
             let inv_area = 1.0 / area;
             let settling_per_m3 = self.settling / f64::from(self.flow.drainage_m2[u]).max(area);
@@ -105,6 +111,37 @@ impl Rivers {
             }
 
             self.load_m3[receiver] += load.max(0.0);
+        }
+    }
+
+    /// Builds a headwaters-first Kahn BFS order into `self.settle_order` from `self.flow`.
+    fn build_settle_order(&mut self) {
+        let n = self.flow.receiver.len();
+        self.settle_rem.resize(n, 0);
+        self.settle_order.clear();
+        self.settle_order.reserve(self.flow.order.len());
+        for (idx, &receiver) in self.flow.receiver.iter().enumerate() {
+            if receiver == NO_RECEIVER {
+                continue;
+            }
+            let count = self.flow.donor_count(idx);
+            self.settle_rem[idx] = count;
+            if count == 0 {
+                self.settle_order.push(cell_u32(idx));
+            }
+        }
+        let mut head = 0_usize;
+        while head < self.settle_order.len() {
+            let r = self.flow.receiver[self.settle_order[head] as usize];
+            head += 1;
+            let r_idx = r as usize;
+            if self.flow.receiver[r_idx] == NO_RECEIVER {
+                continue;
+            }
+            self.settle_rem[r_idx] = self.settle_rem[r_idx].saturating_sub(1);
+            if self.settle_rem[r_idx] == 0 {
+                self.settle_order.push(r);
+            }
         }
     }
 

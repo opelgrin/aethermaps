@@ -4,6 +4,8 @@
 //! ridges, so small catchments differ. Gauges on the main rivers make up for it: the runoff of the
 //! land between two gauges is scaled until the lower one shows the discharge of the world.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
 use rayon::prelude::*;
 
 use crate::climate::MM_YR_M2_TO_M3PS;
@@ -94,12 +96,26 @@ pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
     }
 }
 
-/// Adds up a quantity along rivers.
+/// Adds up a quantity along rivers in parallel over basin waves (deterministic donor gather).
 fn downstream_sums(network: &DrainageNetwork, mut amount: Vec<f64>) -> Vec<f64> {
-    for &cell in &network.order {
-        if let Some(next) = network.downstream(cell as usize) {
-            amount[next] += amount[cell as usize];
+    let bits = AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(&mut amount));
+    network.for_each_wave_upstream(|chunk| {
+        for &u_u32 in chunk {
+            let u = u_u32 as usize;
+            let mut sum = f64::from_bits(bits[u].load(Ordering::Relaxed));
+            network.for_each_donor(u, |d| {
+                sum += f64::from_bits(bits[d].load(Ordering::Relaxed));
+            });
+            bits[u].store(sum.to_bits(), Ordering::Relaxed);
         }
+    });
+    for &outlet_u32 in network.outlet_roots() {
+        let outlet = outlet_u32 as usize;
+        let mut sum = f64::from_bits(bits[outlet].load(Ordering::Relaxed));
+        network.for_each_donor(outlet, |d| {
+            sum += f64::from_bits(bits[d].load(Ordering::Relaxed));
+        });
+        bits[outlet].store(sum.to_bits(), Ordering::Relaxed);
     }
     amount
 }
@@ -112,27 +128,50 @@ fn match_gauges(
     runoff: &mut [f64],
     inflow: &mut [f64],
 ) {
+    const CHUNK: usize = 65_536;
     let mut gauge_at = vec![NO_GAUGE; runoff.len()];
     for (i, gauge) in gauges.iter().enumerate() {
         gauge_at[gauge.cell as usize] = cell_u32(i);
     }
     // First gauge downstream of every cell, itself included.
     let mut below = gauge_at.clone();
-    for &cell in network.order.iter().rev() {
-        let cell = cell as usize;
-        if below[cell] == NO_GAUGE
-            && let Some(next) = network.downstream(cell)
-        {
-            below[cell] = below[next];
+    let below_atom = AtomicU32::from_mut_slice(&mut below);
+    network.for_each_wave_downstream(|chunk| {
+        for &cell_u32 in chunk.iter().rev() {
+            let cell = cell_u32 as usize;
+            if below_atom[cell].load(Ordering::Relaxed) == NO_GAUGE
+                && let Some(next) = network.downstream(cell)
+            {
+                let next_gauge = below_atom[next].load(Ordering::Relaxed);
+                if next_gauge != NO_GAUGE {
+                    below_atom[cell].store(next_gauge, Ordering::Relaxed);
+                }
+            }
         }
-    }
-    // Runoff of the land between gauges, and rivers that enter there.
-    let mut between = vec![(0.0_f64, 0.0_f64); gauges.len()];
-    for (cell, &gauge) in below.iter().enumerate() {
-        if gauge != NO_GAUGE {
-            let sums = &mut between[gauge as usize];
-            sums.0 += runoff[cell];
-            sums.1 += inflow[cell];
+    });
+    // Runoff of the land between gauges, and rivers that enter there (deterministic chunk sum).
+    let gauge_count = gauges.len();
+    let partials: Vec<Vec<(f64, f64)>> = below
+        .par_chunks(CHUNK)
+        .zip(runoff.par_chunks(CHUNK))
+        .zip(inflow.par_chunks(CHUNK))
+        .map(|((b_chunk, r_chunk), i_chunk)| {
+            let mut local = vec![(0.0_f64, 0.0_f64); gauge_count];
+            for ((&gauge, &r), &inf) in b_chunk.iter().zip(r_chunk).zip(i_chunk) {
+                if gauge != NO_GAUGE {
+                    let sums = &mut local[gauge as usize];
+                    sums.0 += r;
+                    sums.1 += inf;
+                }
+            }
+            local
+        })
+        .collect();
+    let mut between = vec![(0.0_f64, 0.0_f64); gauge_count];
+    for part in partials {
+        for (dst, src) in between.iter_mut().zip(part) {
+            dst.0 += src.0;
+            dst.1 += src.1;
         }
     }
     let mut change = vec![1.0_f64; gauges.len()];

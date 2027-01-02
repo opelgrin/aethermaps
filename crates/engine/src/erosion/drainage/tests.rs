@@ -22,7 +22,7 @@ fn assert_geom_tiled_equivalent(
     serial.sinks = sinks.to_vec();
     priority_flood_serial(eff_m, geom, &mut serial);
     assign_d8_receivers(geom, &mut serial);
-    build_topological_order(&mut serial);
+    build_topological_order(geom, &mut serial);
 
     let expected_active = serial
         .receiver
@@ -50,7 +50,7 @@ fn assert_geom_tiled_equivalent(
             &mut tiled.flood_rank,
         );
         assign_d8_receivers(geom, &mut tiled);
-        build_topological_order(&mut tiled);
+        build_topological_order(geom, &mut tiled);
 
         // 1. `filled_elev` must be bit-for-bit identical to serial Priority-Flood.
         for (idx, (&got, &want)) in tiled
@@ -356,4 +356,155 @@ fn tiled_spherical_banded_matches_serial_across_antimeridian_poles_and_all_land(
     let mut flat_globe = vec![120.0_f32; n];
     flat_globe[n / 2] = 100.0;
     assert_geom_tiled_equivalent(&geom, &flat_globe, &[], &[8, 16, 32, 64]);
+}
+
+#[test]
+fn parallel_waves_match_serial_on_single_outlet_funnel_and_spherical_globe() {
+    // 1. Planar 256×256 (`65,536` cells > `PARALLEL_MIN_CELLS`) funnel draining EVERY interior cell
+    //    into a single central sink — exercises multi-wave fanout from 1 root.
+    let (w, h) = (256, 256);
+    let geom_planar = D8Geometry::planar(w, h, 100.0);
+    let cx = w / 2;
+    let cy = h / 2;
+    let mut eff_planar = vec![0.0_f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx as f32;
+            let dy = y as f32 - cy as f32;
+            // Bowl sloping inward toward the central sink, surrounded by a high outer rim.
+            eff_planar[y * w + x] = 50.0 + dx.hypot(dy) * 5.0;
+        }
+    }
+    let sink = cell_u32(cy * w + cx);
+    eff_planar[sink as usize] = 1.0;
+
+    let mut flow = DrainageNetwork::new(w * h);
+    flow.sinks = vec![sink];
+    let rain: Vec<f32> = (0..w * h).map(|i| 0.5 + (i % 7) as f32 * 0.2).collect();
+    flow.route(&eff_planar, &geom_planar, &rain);
+
+    assert_valid_wave_order_and_exact_gather(&geom_planar, &flow, &rain);
+
+    // 2. Spherical 256×128 (`~24k`–`32k` merged cells) + 384×192 (`> 48k` merged cells >
+    //    `PARALLEL_MIN_CELLS`) exercising spherical CSR donors + multi-wave passes.
+    let raster = Grid::new(384, 192, 0.0_f32).expect("spherical grid");
+    let geom_sphere = D8Geometry::from_grid(&raster);
+    let ns = geom_sphere.cell_count();
+    let mut state = 0xCAFE_BABE_1122_3344_u64;
+    let eff_sphere: Vec<f32> = (0..ns)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 32) as u32 as f32 / u32::MAX as f32) * 1000.0 - 150.0
+        })
+        .collect();
+    let rain_sphere: Vec<f32> = (0..ns).map(|i| 0.4 + (i % 5) as f32 * 0.3).collect();
+    let mut flow_sphere = DrainageNetwork::new(ns);
+    flow_sphere.route(&eff_sphere, &geom_sphere, &rain_sphere);
+
+    assert_valid_wave_order_and_exact_gather(&geom_sphere, &flow_sphere, &rain_sphere);
+}
+
+fn assert_valid_wave_order_and_exact_gather(
+    geom: &D8Geometry,
+    flow: &DrainageNetwork,
+    rain: &[f32],
+) {
+    let n = flow.receiver.len();
+    let active_count = flow.receiver.iter().filter(|&&r| r != NO_RECEIVER).count();
+    assert_eq!(
+        flow.order.len(),
+        active_count,
+        "order must cover all active cells"
+    );
+
+    // Verify `flow.order` is a valid upstream → downstream topological ordering (every cell
+    // appears strictly before its receiver).
+    let mut pos = vec![usize::MAX; n];
+    for (p, &u) in flow.order.iter().enumerate() {
+        assert_eq!(pos[u as usize], usize::MAX, "duplicate cell in flow.order");
+        pos[u as usize] = p;
+    }
+    for &u_u32 in &flow.order {
+        let u = u_u32 as usize;
+        let r = flow.receiver[u] as usize;
+        if flow.receiver[r] != NO_RECEIVER {
+            assert!(
+                pos[u] < pos[r],
+                "cell {u} (pos {}) must precede its receiver {r} (pos {})",
+                pos[u],
+                pos[r]
+            );
+        }
+    }
+
+    // Compare parallel wave-gathered `drainage_m2` bit-for-bit against a serial donor gather.
+    let mut ref_area: Vec<f32> = (0..n)
+        .map(|i| {
+            if flow.receiver[i] == NO_RECEIVER {
+                0.0
+            } else {
+                crate::grid::to_f32(geom.cell_area_m2(i) * f64::from(rain[i]))
+            }
+        })
+        .collect();
+    for &u_u32 in &flow.order {
+        let u = u_u32 as usize;
+        let mut sum = ref_area[u];
+        flow.for_each_donor(u, |d| sum += ref_area[d]);
+        ref_area[u] = sum;
+    }
+    for &o_u32 in flow.outlet_roots() {
+        let o = o_u32 as usize;
+        let mut sum = ref_area[o];
+        flow.for_each_donor(o, |d| sum += ref_area[d]);
+        ref_area[o] = sum;
+    }
+    for (i, (&got, &want)) in flow.drainage_m2.iter().zip(&ref_area).enumerate() {
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "drainage_m2 mismatch at cell {i}: got {got}, want {want}"
+        );
+    }
+
+    // Compare a downstream → upstream nonlinear recurrence (same shape as `Rivers::incise`)
+    // executed via `for_each_wave_downstream` bit-for-bit against a serial `.rev()` sweep.
+    let initial: Vec<f64> = (0..n).map(|i| 500.0 + (i % 97) as f64).collect();
+    let mut serial_h = initial.clone();
+    for &u_u32 in flow.order.iter().rev() {
+        let u = u_u32 as usize;
+        let r = flow.receiver[u] as usize;
+        let bed = serial_h[r].max(0.0);
+        if serial_h[u] > bed {
+            let f = 0.05 * f64::from(flow.drainage_m2[u]).sqrt() / 100.0;
+            serial_h[u] = f.mul_add(bed, serial_h[u]) / (1.0 + f);
+        }
+    }
+    let mut par_h = initial;
+    let par_bits = std::sync::atomic::AtomicU64::from_mut_slice(
+        bytemuck::cast_slice_mut::<f64, u64>(&mut par_h),
+    );
+    flow.for_each_wave_downstream(|chunk| {
+        for &u_u32 in chunk.iter().rev() {
+            let u = u_u32 as usize;
+            let r = flow.receiver[u] as usize;
+            let bed =
+                f64::from_bits(par_bits[r].load(std::sync::atomic::Ordering::Relaxed)).max(0.0);
+            let h = f64::from_bits(par_bits[u].load(std::sync::atomic::Ordering::Relaxed));
+            if h > bed {
+                let f = 0.05 * f64::from(flow.drainage_m2[u]).sqrt() / 100.0;
+                let lowered = f.mul_add(bed, h) / (1.0 + f);
+                par_bits[u].store(lowered.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    for (i, (&got, &want)) in par_h.iter().zip(&serial_h).enumerate() {
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "downstream wave recurrence mismatch at cell {i}: got {got}, want {want}"
+        );
+    }
 }

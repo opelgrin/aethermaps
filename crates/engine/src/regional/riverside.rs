@@ -1,9 +1,10 @@
 //! Ground that rivers and lakes keep wet: green valleys in dry land and marshes in wet land.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use rayon::prelude::*;
 
 use crate::grid::{EARTH_RADIUS_M, to_f32};
-use crate::math::cell_u32;
 use crate::noise::SphericalNoise;
 
 use super::discharge::Flow;
@@ -77,39 +78,65 @@ pub(super) fn wetness(surface: &Surface, flow: &Flow) -> Vec<f32> {
         );
         to_f32((dx as f64).hypot(dy as f64) * grid.cell_m)
     };
-    // Few cells hold water, but most have some near them.
-    let mut waters: Vec<NearWater> = Vec::new();
-    let mut near = vec![NO_WATER; surface.height_m.len()];
-    let mut wetness = vec![0.0_f32; near.len()];
-    // Downstream first, so that the water below is known.
-    for &cell in flow.network.order.iter().rev() {
-        let cell = cell as usize;
+    let water_for = |cell: usize| {
         let discharge_m3ps = match surface.waters.cover[cell] {
             Cover::Lake => SHORE_M3PS,
             Cover::Land | Cover::Marsh => to_f32(flow.discharge_m3ps[cell]),
-            _ => continue,
+            _ => 0.0,
         };
-        let height_m = to_f32(surface.height_m[cell]);
-        let near_below = flow
-            .network
-            .downstream(cell)
-            .map_or(NO_WATER, |next| near[next]);
-        let below = waters.get(near_below as usize).copied();
-        let far_m = below.map_or(0.0, |water| distance_m(cell, water.cell));
-        let from_below = below.map_or(0.0, |water| water.wetness(far_m, height_m));
-        near[cell] = near_below;
-        wetness[cell] = from_below;
-        if discharge_m3ps >= SMALLEST_RIVER_M3PS {
-            let own = NearWater::new(cell, height_m, discharge_m3ps);
-            // Streams on the floodplain of a larger river do not hold back its floods.
-            let left_m = below.map_or(0.0, |water| water.reach_m - far_m);
-            if from_below <= 0.0 || own.reach_m >= left_m {
-                near[cell] = cell_u32(waters.len());
-                waters.push(own);
+        NearWater::new(cell, to_f32(surface.height_m[cell]), discharge_m3ps)
+    };
+    // `near[cell]` stores the grid index of the controlling river/lake cell (or `NO_WATER`).
+    let mut near = vec![NO_WATER; surface.height_m.len()];
+    let mut wetness = vec![0.0_f32; near.len()];
+    let near_atom = AtomicU32::from_mut_slice(&mut near);
+    let wet_bits = AtomicU32::from_mut_slice(bytemuck::cast_slice_mut::<f32, u32>(&mut wetness));
+
+    // Downstream first in parallel over basin waves, caching the last resolved `NearWater` per
+    // chunk (consecutive cells along a DFS branch usually share the same controlling river cell).
+    flow.network.for_each_wave_downstream(|chunk| {
+        let mut cached: Option<(u32, NearWater)> = None;
+        for &cell_u32 in chunk.iter().rev() {
+            let cell = cell_u32 as usize;
+            let discharge_m3ps = match surface.waters.cover[cell] {
+                Cover::Lake => SHORE_M3PS,
+                Cover::Land | Cover::Marsh => to_f32(flow.discharge_m3ps[cell]),
+                _ => continue,
+            };
+            let height_m = to_f32(surface.height_m[cell]);
+            let near_below = flow
+                .network
+                .downstream(cell)
+                .map_or(NO_WATER, |next| near_atom[next].load(Ordering::Relaxed));
+            let below = if near_below == NO_WATER {
+                None
+            } else if let Some((id, w)) = cached
+                && id == near_below
+            {
+                Some(w)
+            } else {
+                let w = water_for(near_below as usize);
+                cached = Some((near_below, w));
+                Some(w)
+            };
+            let far_m = below.map_or(0.0, |water| distance_m(cell, water.cell));
+            let from_below = below.map_or(0.0, |water| water.wetness(far_m, height_m));
+            let mut chosen_near = near_below;
+            let mut chosen_wet = from_below;
+            if discharge_m3ps >= SMALLEST_RIVER_M3PS {
+                let own = NearWater::new(cell, height_m, discharge_m3ps);
+                // Streams on the floodplain of a larger river do not hold back its floods.
+                let left_m = below.map_or(0.0, |water| water.reach_m - far_m);
+                if from_below <= 0.0 || own.reach_m >= left_m {
+                    chosen_near = cell_u32;
+                    cached = Some((cell_u32, own));
+                }
+                chosen_wet = 1.0;
             }
-            wetness[cell] = 1.0;
+            near_atom[cell].store(chosen_near, Ordering::Relaxed);
+            wet_bits[cell].store(chosen_wet.to_bits(), Ordering::Relaxed);
         }
-    }
+    });
     wetness
 }
 

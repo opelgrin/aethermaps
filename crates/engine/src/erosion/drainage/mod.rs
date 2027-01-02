@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod tests;
+mod waves;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -17,6 +18,7 @@ use crate::grid::{Grid, to_f32};
 use crate::math::cell_u32;
 
 use super::config::NO_RECEIVER;
+use waves::{BasinWaves, DonorGraph};
 
 /// Cells that rivers and landslides work on, on the whole globe or on a flat local map.
 ///
@@ -442,7 +444,10 @@ pub(crate) struct DrainageNetwork {
     pub(crate) receiver: Vec<u32>,
     /// Distance to the receiver (`m`).
     pub(crate) receiver_dist_m: Vec<f32>,
-    donor_count: Vec<u8>,
+    /// Parallel donor adjacency (planar `u8` bitmask or spherical CSR).
+    donors: DonorGraph,
+    /// Wavefront chunk decomposition backing [`Self::order`].
+    waves: BasinWaves,
     /// Cells with a receiver, upstream before downstream.
     pub(crate) order: Vec<u32>,
     /// Rainfall-weighted upstream area including the cell itself (`m²`).
@@ -464,7 +469,8 @@ impl DrainageNetwork {
             flood_rank: vec![NOT_FLOODED; n],
             receiver: vec![NO_RECEIVER; n],
             receiver_dist_m: vec![1.0; n],
-            donor_count: vec![0; n],
+            donors: DonorGraph::default(),
+            waves: BasinWaves::default(),
             order: Vec::with_capacity(n),
             drainage_m2: vec![0.0; n],
             sinks: Vec::new(),
@@ -478,14 +484,44 @@ impl DrainageNetwork {
     /// the open edges of a flat map. Without any of these, everything drains to the lowest cell.
     pub(crate) fn route(&mut self, eff_m: &[f32], geom: &D8Geometry, rain_weights: &[f32]) {
         self.find_ways(eff_m, geom);
-        accumulate_drainage_area(geom, rain_weights, self);
+        waves::accumulate_drainage_area_parallel(geom, rain_weights, self);
     }
 
     /// [`Self::route`] for callers that add up water themselves: leaves [`Self::drainage_m2`] alone.
     pub(crate) fn find_ways(&mut self, eff_m: &[f32], geom: &D8Geometry) {
         priority_flood_order(eff_m, geom, self);
         assign_d8_receivers(geom, self);
-        build_topological_order(self);
+        waves::build_topological_waves(geom, self);
+    }
+
+    /// Number of donors draining directly into `cell`.
+    #[inline]
+    pub(crate) fn donor_count(&self, cell: usize) -> u8 {
+        self.donors.donor_count(cell)
+    }
+
+    /// Visits every donor draining into `cell` in deterministic direction order.
+    #[inline]
+    pub(crate) fn for_each_donor(&self, cell: usize, visit: impl FnMut(usize)) {
+        self.donors.for_each_donor(cell, visit);
+    }
+
+    /// Runs `f(chunk)` in parallel over waves from downstream (outlets) to upstream (headwaters).
+    /// Within each `chunk`, iterate `.iter().rev()` to visit parents before children.
+    pub(crate) fn for_each_wave_downstream(&self, f: impl Fn(&[u32]) + Sync) {
+        self.waves.for_each_wave_downstream(&self.order, f);
+    }
+
+    /// Runs `f(chunk)` in parallel over waves from upstream (headwaters) to downstream (outlets).
+    /// Within each `chunk`, iterate `.iter()` to visit children before parents.
+    pub(crate) fn for_each_wave_upstream(&self, f: impl Fn(&[u32]) + Sync) {
+        self.waves.for_each_wave_upstream(&self.order, f);
+    }
+
+    /// Outlet cells (`receiver == NO_RECEIVER`) that receive inflow from at least one donor.
+    #[inline]
+    pub(crate) fn outlet_roots(&self) -> &[u32] {
+        self.waves.outlet_roots()
     }
 
     /// Cell that `cell` drains into; `None` where rivers end.
@@ -732,54 +768,8 @@ fn assign_d8_receivers(geom: &D8Geometry, flow: &mut DrainageNetwork) {
         });
 }
 
-/// Builds an `O(N)` Kahn topological ordering (`flow.order`, upstream → downstream).
-fn build_topological_order(flow: &mut DrainageNetwork) {
-    flow.donor_count.fill(0);
-    for &receiver in &flow.receiver {
-        if receiver != NO_RECEIVER {
-            let donors = &mut flow.donor_count[receiver as usize];
-            *donors = donors.saturating_add(1);
-        }
-    }
-
-    flow.order.clear();
-    for (idx, &receiver) in flow.receiver.iter().enumerate() {
-        if receiver != NO_RECEIVER && flow.donor_count[idx] == 0 {
-            flow.order.push(cell_u32(idx));
-        }
-    }
-
-    let mut head = 0_usize;
-    while head < flow.order.len() {
-        let receiver = flow.receiver[flow.order[head] as usize];
-        head += 1;
-        let r = receiver as usize;
-        if flow.receiver[r] == NO_RECEIVER {
-            continue;
-        }
-        flow.donor_count[r] = flow.donor_count[r].saturating_sub(1);
-        if flow.donor_count[r] == 0 {
-            flow.order.push(receiver);
-        }
-    }
-}
-
-/// Accumulates rainfall-weighted spherical drainage area (`m²`) upstream → downstream.
-fn accumulate_drainage_area(geom: &D8Geometry, rain_weights: &[f32], flow: &mut DrainageNetwork) {
-    let receiver = &flow.receiver;
-    flow.drainage_m2
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(idx, drainage_m2)| {
-            *drainage_m2 = if receiver[idx] == NO_RECEIVER {
-                0.0
-            } else {
-                to_f32(geom.cell_area_m2(idx) * f64::from(rain_weights[idx]))
-            };
-        });
-    for &u_u32 in &flow.order {
-        let u = u_u32 as usize;
-        let receiver = flow.receiver[u] as usize;
-        flow.drainage_m2[receiver] += flow.drainage_m2[u];
-    }
+/// Builds the parallel wavefront topological ordering (`flow.order`, upstream → downstream).
+#[cfg(test)]
+fn build_topological_order(geom: &D8Geometry, flow: &mut DrainageNetwork) {
+    waves::build_topological_waves(geom, flow);
 }
