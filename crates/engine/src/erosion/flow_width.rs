@@ -12,12 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 use crate::grid::to_f32;
+use crate::math::PAR_MIN_CELLS;
 
 use super::config::NO_RECEIVER;
 use super::drainage::{D8Geometry, DrainageNetwork};
-
-/// Minimum cell count before splitting Rayon parallel loops across worker threads.
-const PAR_MIN_CELLS: usize = 16_384;
 
 /// Square averaging window centred on each raster cell, with reusable raster scratch buffers.
 pub(super) struct FlowWindow {
@@ -28,9 +26,9 @@ pub(super) struct FlowWindow {
     row_half_cells: Vec<f64>,
     zonal_sums: Vec<f32>,
     land_area_m2: Vec<f32>,
-    /// Compact `1 bit/cell` raster land mask from the last `land_area_m2` computation.
+    /// Compact `1 bit/cell` raster land mask that `land_area_m2` was computed from. Both start out
+    /// without any land.
     land_mask: Vec<u64>,
-    land_area_valid: bool,
     /// Spherical-only raster staging buffer (planar grids write directly into `out`).
     gathered_raster_m2: Vec<f32>,
 }
@@ -67,7 +65,6 @@ impl FlowWindow {
             zonal_sums: vec![0.0_f32; raster_len],
             land_area_m2: vec![0.0_f32; raster_len],
             land_mask: vec![0_u64; raster_len.div_ceil(64)],
-            land_area_valid: false,
             gathered_raster_m2: if geom.wraps {
                 vec![0.0_f32; raster_len]
             } else {
@@ -87,8 +84,7 @@ impl FlowWindow {
     ) {
         let w = geom.w;
         let raster_len = geom.w * geom.h;
-        let land_changed = self.refresh_land_mask(geom, &is_land, raster_len);
-        if !self.land_area_valid || land_changed {
+        if self.refresh_land_mask(geom, &is_land) {
             sum_window(
                 geom,
                 &self.row_coverage,
@@ -103,7 +99,6 @@ impl FlowWindow {
                     }
                 },
             );
-            self.land_area_valid = true;
         }
         let width_m = to_f32(self.width_m);
         if !geom.wraps {
@@ -153,8 +148,8 @@ impl FlowWindow {
         &mut self,
         geom: &D8Geometry,
         is_land: &(impl Fn(usize) -> bool + Sync),
-        raster_len: usize,
     ) -> bool {
+        let raster_len = self.land_area_m2.len();
         let changed = AtomicBool::new(false);
         self.land_mask
             .par_iter_mut()
@@ -164,17 +159,9 @@ impl FlowWindow {
                 let base = word_idx * 64;
                 let end = (base + 64).min(raster_len);
                 let mut word = 0_u64;
-                if geom.wraps {
-                    for idx in base..end {
-                        if is_land(geom.cell_at(idx).0) {
-                            word |= 1_u64 << (idx - base);
-                        }
-                    }
-                } else {
-                    for idx in base..end {
-                        if is_land(idx) {
-                            word |= 1_u64 << (idx - base);
-                        }
+                for idx in base..end {
+                    if is_land(geom.cell_at(idx).0) {
+                        word |= 1_u64 << (idx - base);
                     }
                 }
                 if *slot != word {

@@ -183,7 +183,7 @@ fn anchors_on_globe(land_at: &Grid<u32>, count: usize) -> Anchors {
     let step_m = precompute_row_d8_distances(land_at);
     let farthest = farthest_from_edges(land_at.as_slice(), count, |cell, visit| {
         for (dir, to) in d8_neighbor_indices(cell, width, height) {
-            visit(Some(to), step_m[cell / width][dir]);
+            visit(to, step_m[cell / width][dir]);
         }
     });
     let anchor = |(cell, radius_km): (usize, f64)| NameAnchor {
@@ -194,22 +194,21 @@ fn anchors_on_globe(land_at: &Grid<u32>, count: usize) -> Anchors {
     farthest.into_iter().map(|at| at.map(anchor)).collect()
 }
 
-/// For each of `count` lands, the cell that lies farthest from all cells of other lands, the sea,
-/// and the edge of the map, with its distance to them (`km`).
+/// For each of `count` lands, the cell that lies farthest from all cells of other lands and the
+/// sea, with its distance to them (`km`).
 ///
-/// `for_each_step(cell, visit)` visits the cells around a cell with the way there (`m`), and `None`
-/// where the map ends.
-pub(super) fn farthest_from_edges(
+/// `for_each_step(cell, visit)` visits the cells around a cell with the way there (`m`).
+fn farthest_from_edges(
     land: &[u32],
     count: usize,
-    for_each_step: impl Fn(usize, &mut dyn FnMut(Option<usize>, f64)),
+    for_each_step: impl Fn(usize, &mut dyn FnMut(usize, f64)),
 ) -> Vec<Option<(usize, f64)>> {
     let mut edge_km = vec![f32::INFINITY; land.len()];
     let mut queue = FloodQueue::default();
     for cell in (0..land.len()).filter(|&c| land[c] != NAMELESS) {
         let mut nearest_km = f32::INFINITY;
         for_each_step(cell, &mut |to, step_m| {
-            if to.is_none_or(|to| land[to] != land[cell]) {
+            if land[to] != land[cell] {
                 // The edge runs halfway between the two cells.
                 nearest_km = nearest_km.min(to_f32(0.5e-3 * step_m));
             }
@@ -225,9 +224,9 @@ pub(super) fn farthest_from_edges(
             continue;
         }
         for_each_step(cell, &mut |to, step_m| {
-            let Some(to) = to.filter(|&to| land[to] == land[cell]) else {
+            if land[to] != land[cell] {
                 return;
-            };
+            }
             let there = km + to_f32(1.0e-3 * step_m);
             if there < edge_km[to] {
                 edge_km[to] = there;

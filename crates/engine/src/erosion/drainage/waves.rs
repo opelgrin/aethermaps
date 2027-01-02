@@ -11,7 +11,7 @@
 //!    single-outlet funnel) fan out within 1–2 waves across all cores.
 //!
 //! Every downstream → upstream pass (`Rivers::incise`, `riverside::wetness`, `match_gauges`) and
-//! every upstream → downstream gather pass (`accumulate_drainage_area`, `downstream_sums`,
+//! every upstream → downstream gather pass (`accumulate_drainage_area`, `sum_downstream`,
 //! `lakes::decide`) runs in parallel over waves with zero data races and bit-exact determinism
 //! across thread counts (`1T` vs `18T`).
 
@@ -446,34 +446,20 @@ fn build_spherical_donors(
     donors.is_planar = false;
 
     // Pass 1: count donors per cell in parallel without atomics.
-    let counts: Vec<u8> = if n >= PARALLEL_MIN_CELLS {
-        (0..n)
-            .into_par_iter()
-            .map(|v| {
-                let v_u32 = cell_u32(v);
-                let mut c = 0_u8;
-                geom.for_each_neighbor(v, |nb, _| {
-                    if receiver[nb] == v_u32 {
-                        c = c.saturating_add(1);
-                    }
-                });
-                c
-            })
-            .collect()
-    } else {
-        (0..n)
-            .map(|v| {
-                let v_u32 = cell_u32(v);
-                let mut c = 0_u8;
-                geom.for_each_neighbor(v, |nb, _| {
-                    if receiver[nb] == v_u32 {
-                        c = c.saturating_add(1);
-                    }
-                });
-                c
-            })
-            .collect()
-    };
+    let counts: Vec<u8> = (0..n)
+        .into_par_iter()
+        .with_min_len(PARALLEL_MIN_CELLS)
+        .map(|v| {
+            let v_u32 = cell_u32(v);
+            let mut c = 0_u8;
+            geom.for_each_neighbor(v, |nb, _| {
+                if receiver[nb] == v_u32 {
+                    c = c.saturating_add(1);
+                }
+            });
+            c
+        })
+        .collect();
 
     // Prefix sum into `csr_offsets` and collect outlet roots.
     donors.csr_offsets.clear();
@@ -546,24 +532,17 @@ pub(super) fn accumulate_drainage_area_parallel(
         AtomicU32::from_mut_slice(bytemuck::cast_slice_mut::<f32, u32>(&mut flow.drainage_m2));
     let donors = &flow.donors;
 
-    flow.waves.for_each_wave_upstream(&flow.order, |chunk| {
-        for &u_u32 in chunk {
-            let u = u_u32 as usize;
+    let gather = |cells: &[u32]| {
+        for &cell in cells {
+            let u = cell as usize;
             let mut sum = f32::from_bits(area_bits[u].load(Ordering::Relaxed));
             donors.for_each_donor(u, |d| {
                 sum += f32::from_bits(area_bits[d].load(Ordering::Relaxed));
             });
             area_bits[u].store(sum.to_bits(), Ordering::Relaxed);
         }
-    });
-
+    };
+    flow.waves.for_each_wave_upstream(&flow.order, gather);
     // Outlets also collect inflow from their direct donors.
-    for &outlet_u32 in flow.waves.outlet_roots() {
-        let outlet = outlet_u32 as usize;
-        let mut sum = f32::from_bits(area_bits[outlet].load(Ordering::Relaxed));
-        donors.for_each_donor(outlet, |d| {
-            sum += f32::from_bits(area_bits[d].load(Ordering::Relaxed));
-        });
-        area_bits[outlet].store(sum.to_bits(), Ordering::Relaxed);
-    }
+    gather(flow.waves.outlet_roots());
 }

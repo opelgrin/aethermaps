@@ -69,39 +69,23 @@ impl Search {
         mode: TravelMode,
         max_days: f32,
     ) -> bool {
-        self.run_to_with_mode_and_harbours(
-            travel,
-            start,
-            goal,
-            direction,
-            mode,
-            max_days,
-            NO_EXTRA_HARBOURS,
-        )
-    }
-
-    /// Like [`Self::run_to_with_mode`], additionally treating `extra_harbours` as harbours without
-    /// mutating `travel`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors run_to_with_mode plus a 2-slot temporary harbour override"
-    )]
-    pub(in crate::realms) fn run_to_with_mode_and_harbours(
-        &mut self,
-        travel: &Travel<'_>,
-        start: usize,
-        goal: usize,
-        direction: Direction,
-        mode: TravelMode,
-        max_days: f32,
-        extra_harbours: [usize; 2],
-    ) -> bool {
         let trip = Trip {
             direction,
             mode,
             max_days,
-            extra_harbours,
+            extra_harbours: NO_EXTRA_HARBOURS,
         };
+        self.run_trip_to(travel, start, goal, trip)
+    }
+
+    /// Finds the shortest path from `start` to `goal` on `trip`. Returns whether `goal` was reached.
+    pub(in crate::realms) fn run_trip_to(
+        &mut self,
+        travel: &Travel<'_>,
+        start: usize,
+        goal: usize,
+        trip: Trip,
+    ) -> bool {
         let settle = |node| {
             if node == goal {
                 Settled::Goal
@@ -139,37 +123,19 @@ impl Search {
         weigh: impl Fn(usize, usize, f32) -> f32,
         is_goal: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        self.run_to_first_with_harbours(
-            travel,
-            start,
-            direction,
-            max_days,
-            NO_EXTRA_HARBOURS,
-            weigh,
-            is_goal,
-        )
+        let trip = Trip::mixed(direction, max_days);
+        self.run_trip_to_first(travel, start, trip, weigh, is_goal)
     }
 
-    /// Like [`Self::run_to_first`], additionally treating `extra_harbours` as harbours without
-    /// mutating `travel`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors run_to_first plus a 2-slot temporary harbour override"
-    )]
-    pub(in crate::realms) fn run_to_first_with_harbours(
+    /// Like [`Self::run_to_first`], on `trip`.
+    pub(in crate::realms) fn run_trip_to_first(
         &mut self,
         travel: &Travel<'_>,
         start: usize,
-        direction: Direction,
-        max_days: f32,
-        extra_harbours: [usize; 2],
+        trip: Trip,
         weigh: impl Fn(usize, usize, f32) -> f32,
         is_goal: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        let trip = Trip {
-            extra_harbours,
-            ..Trip::mixed(direction, max_days)
-        };
         let settle = |node| {
             if is_goal(node) {
                 Settled::Goal
@@ -335,15 +301,16 @@ impl Search {
 
 /// Which steps a search may take, and how far it goes.
 #[derive(Clone, Copy)]
-struct Trip {
-    direction: Direction,
-    mode: TravelMode,
-    max_days: f32,
-    extra_harbours: [usize; 2],
+pub(in crate::realms) struct Trip {
+    pub(in crate::realms) direction: Direction,
+    pub(in crate::realms) mode: TravelMode,
+    pub(in crate::realms) max_days: f32,
+    /// Cells that count as harbours on this trip only, or [`NO_EXTRA_HARBOURS`].
+    pub(in crate::realms) extra_harbours: [usize; 2],
 }
 
 impl Trip {
-    const fn mixed(direction: Direction, max_days: f32) -> Self {
+    pub(in crate::realms) const fn mixed(direction: Direction, max_days: f32) -> Self {
         Self {
             direction,
             mode: TravelMode::Mixed,

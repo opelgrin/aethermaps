@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 
 use crate::grid::to_f32;
+use crate::math::PAR_MIN_CELLS;
 
 use super::config::MAX_THERMAL_RATE;
 use super::drainage::{D8Geometry, DrainageNetwork};
@@ -28,8 +29,6 @@ const STEEPEST_SLOPE: f64 = 0.036;
 const SLOPE_REF_M: f64 = 40_000.0;
 /// Landslide rounds per erosion step.
 const SLIDE_PASSES: u32 = 4;
-/// Minimum cell count before splitting Rayon parallel loops across worker threads.
-const PAR_MIN_CELLS: usize = 16_384;
 
 /// Time that rivers and waves work at one sea level.
 #[derive(Debug, Clone, Copy)]

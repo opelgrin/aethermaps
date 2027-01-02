@@ -1,5 +1,8 @@
 //! Shared numerical smoothers and compact index primitives.
 
+/// Fewest cells worth splitting a simple per-cell pass across worker threads.
+pub(crate) const PAR_MIN_CELLS: usize = 16_384;
+
 /// `C¹` Hermite smoothstep transitioning from `0.0` at `edge0` to `1.0` at `edge1`.
 #[inline]
 #[must_use]

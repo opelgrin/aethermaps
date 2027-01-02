@@ -1,10 +1,10 @@
-use crate::d8::tiled_flood::priority_flood_tiled;
+use crate::d8::tiled_flood::priority_flood_with_tile_side;
 use crate::grid::Grid;
 use crate::math::cell_u32;
 
 use super::{
-    D8Geometry, DrainageNetwork, NO_RECEIVER, assign_d8_receivers, build_topological_order,
-    priority_flood_serial,
+    D8Geometry, DrainageNetwork, NO_RECEIVER, assign_d8_receivers, priority_flood_serial,
+    waves::build_topological_waves,
 };
 
 /// Runs the tiled solver + D8 receivers + topological sort on any [`D8Geometry`] (planar or
@@ -22,7 +22,7 @@ fn assert_geom_tiled_equivalent(
     serial.sinks = sinks.to_vec();
     priority_flood_serial(eff_m, geom, &mut serial);
     assign_d8_receivers(geom, &mut serial);
-    build_topological_order(geom, &mut serial);
+    build_topological_waves(geom, &mut serial);
 
     let expected_active = serial
         .receiver
@@ -40,17 +40,16 @@ fn assert_geom_tiled_equivalent(
     for &tile_side in tile_sides {
         let mut tiled = DrainageNetwork::new(eff_m.len());
         tiled.sinks = sinks.to_vec();
-        priority_flood_tiled(
+        priority_flood_with_tile_side(
             eff_m,
             &topo,
             &tiled.sinks,
             tile_side,
-            &mut tiled.visited_bits,
             &mut tiled.filled_elev,
             &mut tiled.flood_rank,
         );
         assign_d8_receivers(geom, &mut tiled);
-        build_topological_order(geom, &mut tiled);
+        build_topological_waves(geom, &mut tiled);
 
         // 1. `filled_elev` must be bit-for-bit identical to serial Priority-Flood.
         for (idx, (&got, &want)) in tiled

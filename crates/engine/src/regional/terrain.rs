@@ -12,7 +12,7 @@ use crate::climate::MM_YR_M2_TO_M3PS;
 use crate::erosion::{D8Geometry, DrainageNetwork, ErosionStep, GROUND_PER_MYR, Rivers};
 use crate::error::EngineError;
 use crate::grid::{EARTH_RADIUS_M, to_f32};
-use crate::math::cell_u32;
+use crate::math::{PAR_MIN_CELLS, cell_u32};
 use crate::noise::SphericalNoise;
 use crate::params::BoundedParam;
 
@@ -52,8 +52,6 @@ const RAIN_RANGE: (f64, f64) = (0.18, 4.0);
 const RAISE_PASSES: u32 = 2;
 /// Share of a world cell that has to be on the grid for its average to count.
 const COVERED_SHARE: f64 = 0.9;
-/// Minimum cell count before splitting Rayon parallel loops across worker threads.
-const PAR_MIN_CELLS: usize = 16_384;
 
 /// Least and greatest ruggedness. At zero, all land would be as smooth as on the world map.
 const MIN_RUGGEDNESS: f32 = 0.25;

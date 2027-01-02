@@ -7,15 +7,17 @@ mod waves;
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
-use crate::d8::tiled_flood::{self, NOT_FLOODED, TiledTopology};
+use crate::d8::tiled_flood::{self, NOT_FLOODED};
+use crate::d8::tiles::TiledTopology;
 use crate::d8::{
-    D8_OFFSETS, FloodQueue, d8_neighbor, d8_row_distances, precompute_row_d8_distances,
+    D8_OFFSETS, FloodQueue, d8_neighbor, d8_row_distances, open_edges, precompute_row_d8_distances,
 };
 use crate::grid::{Grid, to_f32};
-use crate::math::cell_u32;
+use crate::math::{PAR_MIN_CELLS, cell_u32};
 
 use super::config::NO_RECEIVER;
 use waves::{BasinWaves, DonorGraph};
@@ -65,8 +67,6 @@ struct CellRow {
 
 /// Fewest cells around the parallel next to a pole.
 const MIN_CELLS_PER_ROW: usize = 4;
-/// Minimum cell count before dispatching Rayon parallel workers on simple per-cell passes.
-const PAR_MIN_CELLS: usize = 16_384;
 /// Largest width of a merged cell relative to its height. Widths double with every merge, so this
 /// keeps every merged cell as close to square as possible (`1/√2..=√2`).
 const WIDEST_MERGED_CELL: f64 = std::f64::consts::SQRT_2;
@@ -153,16 +153,8 @@ impl D8Geometry {
 
     /// Cells along the open edges of a flat map; none on the globe.
     pub(crate) fn open_edges(&self) -> impl Iterator<Item = usize> {
-        let (w, h) = (self.w, self.h);
-        let rows = if self.wraps { 0..0 } else { 0..h };
-        rows.flat_map(move |y| {
-            let step = if y == 0 || y + 1 == h {
-                1
-            } else {
-                (w - 1).max(1)
-            };
-            (0..w).step_by(step).map(move |x| y * w + x)
-        })
+        let h = if self.wraps { 0 } else { self.h };
+        open_edges(self.w, h)
     }
 
     /// Whether every neighbor of cell `k` of `row` is found by plain index offsets.
@@ -530,17 +522,16 @@ pub(crate) struct DrainageNetwork {
     heap: FloodQueue,
     /// Reusable Barnes (2014) FIFO pit queue for depression/flat cells.
     pit: VecDeque<(f32, u32)>,
-    /// Compact `1 bit / cell` visited mask used by the planar Priority-Flood fast path.
-    visited_bits: Vec<u64>,
 }
 
 impl DrainageNetwork {
     pub(crate) fn new(n: usize) -> Self {
         Self {
             filled_elev: vec![0.0; n],
-            flood_rank: vec![NOT_FLOODED; n],
-            receiver: vec![NO_RECEIVER; n],
-            receiver_dist_m: vec![1.0; n],
+            // `find_ways` overwrites these three in parallel, so leave the pages untouched here.
+            flood_rank: vec![0; n],
+            receiver: vec![0; n],
+            receiver_dist_m: vec![0.0; n],
             donors: DonorGraph::default(),
             waves: BasinWaves::default(),
             order: Vec::with_capacity(n),
@@ -548,7 +539,6 @@ impl DrainageNetwork {
             sinks: Vec::new(),
             heap: FloodQueue::default(),
             pit: VecDeque::new(),
-            visited_bits: vec![0; n.div_ceil(64)],
         }
     }
 
@@ -590,9 +580,34 @@ impl DrainageNetwork {
         self.waves.for_each_wave_upstream(&self.order, f);
     }
 
+    /// Adds up `amount` along rivers in parallel over basin waves, outlets included. Every cell
+    /// gathers its donors in direction order, which keeps the sums exact across thread counts.
+    /// Water flows from a donor to its cell only where `passes(donor, cell)`.
+    pub(crate) fn sum_downstream(
+        &self,
+        amount: &mut [f64],
+        passes: impl Fn(usize, usize) -> bool + Sync,
+    ) {
+        let bits = AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(amount));
+        let gather = |cells: &[u32]| {
+            for &cell in cells {
+                let u = cell as usize;
+                let mut sum = f64::from_bits(bits[u].load(Ordering::Relaxed));
+                self.for_each_donor(u, |d| {
+                    if passes(d, u) {
+                        sum += f64::from_bits(bits[d].load(Ordering::Relaxed));
+                    }
+                });
+                bits[u].store(sum.to_bits(), Ordering::Relaxed);
+            }
+        };
+        self.for_each_wave_upstream(gather);
+        gather(self.waves.outlet_roots());
+    }
+
     /// Outlet cells (`receiver == NO_RECEIVER`) that receive inflow from at least one donor.
-    #[inline]
-    pub(crate) fn outlet_roots(&self) -> &[u32] {
+    #[cfg(test)]
+    fn outlet_roots(&self) -> &[u32] {
         self.waves.outlet_roots()
     }
 
@@ -609,82 +624,26 @@ fn seed_priority_flood(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetw
     flow.heap.clear();
     flow.pit.clear();
 
-    // Mark ocean cells (`rank = 0`) and collect coastal seeds (serial on tiny coarse grids).
-    let (seeds, has_ocean, lowest) = if eff_m.len() < PAR_MIN_CELLS {
-        let mut local_seeds = Vec::new();
-        let mut local_ocean = false;
-        let mut local_lowest = (0_usize, f32::INFINITY);
-        for (idx, rank) in flow.flood_rank.iter_mut().enumerate() {
-            let elev = eff_m[idx];
-            if elev < local_lowest.1 {
-                local_lowest = (idx, elev);
-            }
-            if elev < 0.0 {
-                local_ocean = true;
-                *rank = 0;
-                let mut touches_land = false;
-                geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
-                if touches_land {
-                    local_seeds.push(cell_u32(idx));
-                }
-            } else {
-                *rank = NOT_FLOODED;
-            }
+    let mut has_outlet = false;
+    let mut lowest = (0_usize, f32::INFINITY);
+    for (idx, rank) in flow.flood_rank.iter_mut().enumerate() {
+        let elev = eff_m[idx];
+        if elev < lowest.1 {
+            lowest = (idx, elev);
         }
-        (local_seeds, local_ocean, local_lowest)
-    } else {
-        flow.flood_rank
-            .par_chunks_mut(4096)
-            .enumerate()
-            .map(|(chunk_idx, ranks)| {
-                let base = chunk_idx * 4096;
-                let mut local_seeds = Vec::new();
-                let mut local_ocean = false;
-                let mut local_lowest = (0_usize, f32::INFINITY);
-                for (offset, rank) in ranks.iter_mut().enumerate() {
-                    let idx = base + offset;
-                    let elev = eff_m[idx];
-                    if elev < local_lowest.1 {
-                        local_lowest = (idx, elev);
-                    }
-                    if elev < 0.0 {
-                        local_ocean = true;
-                        *rank = 0;
-                        let mut touches_land = false;
-                        geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
-                        if touches_land {
-                            local_seeds.push(cell_u32(idx));
-                        }
-                    } else {
-                        *rank = NOT_FLOODED;
-                    }
-                }
-                (local_seeds, local_ocean, local_lowest)
-            })
-            .reduce(
-                || (Vec::new(), false, (0_usize, f32::INFINITY)),
-                |(mut sa, oa, la), (sb, ob, lb)| {
-                    sa.extend(sb);
-                    let lowest = match la.1.total_cmp(&lb.1) {
-                        std::cmp::Ordering::Less => la,
-                        std::cmp::Ordering::Greater => lb,
-                        std::cmp::Ordering::Equal => {
-                            if la.0 <= lb.0 {
-                                la
-                            } else {
-                                lb
-                            }
-                        }
-                    };
-                    (sa, oa || ob, lowest)
-                },
-            )
-    };
-
-    for idx in seeds {
-        flow.heap.push(0.0, idx);
+        if elev < 0.0 {
+            has_outlet = true;
+            *rank = 0;
+            let mut touches_land = false;
+            geom.for_each_neighbor(idx, |n, _| touches_land |= eff_m[n] >= 0.0);
+            if touches_land {
+                flow.heap.push(0.0, cell_u32(idx));
+            }
+        } else {
+            *rank = NOT_FLOODED;
+        }
     }
-    let mut has_outlet = has_ocean;
+
     let sinks = flow.sinks.iter().map(|&i| i as usize);
     for idx in geom.open_edges().chain(sinks) {
         has_outlet = true;
@@ -703,14 +662,12 @@ fn seed_priority_flood(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetw
 /// `flood_rank` for acyclic flat D8 routing. Uses the parallel tiled solver for large planar and
 /// spherical grids.
 fn priority_flood_order(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
-    if eff_m.len() >= tiled_flood::TILED_MIN_CELLS && geom.h >= tiled_flood::TILED_MIN_ROWS {
+    if tiled_flood::worth_tiling(eff_m.len(), geom.h) {
         let topo = geom.tiled_topology();
         tiled_flood::priority_flood_tiled(
             eff_m,
             &topo,
             &flow.sinks,
-            tiled_flood::default_tile_side(eff_m.len()),
-            &mut flow.visited_bits,
             &mut flow.filled_elev,
             &mut flow.flood_rank,
         );
@@ -719,14 +676,10 @@ fn priority_flood_order(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNet
     priority_flood_serial(eff_m, geom, flow);
 }
 
-/// Serial Barnes (2014) Priority-Flood (spherical grids and small planar grids).
+/// Serial Barnes (2014) Priority-Flood for grids too small for tiles.
 fn priority_flood_serial(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
     flow.filled_elev.copy_from_slice(eff_m);
     seed_priority_flood(eff_m, geom, flow);
-    if !geom.wraps {
-        priority_flood_planar(eff_m, geom, flow);
-        return;
-    }
     let mut rank_counter = 1_u32;
 
     while let Some((u_fill, u_idx)) = flow.pit.pop_front().or_else(|| flow.heap.pop()) {
@@ -745,81 +698,6 @@ fn priority_flood_serial(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNe
                 flow.heap.push(e_v, cell_u32(v));
             }
         });
-    }
-}
-
-/// Planar fast path for [`priority_flood_order`]: checks an L2-resident 1-bit visited mask before
-/// touching `flood_rank` / `eff_m` / `filled_elev`, and uses direct index offsets on interior cells
-/// to avoid per-cell `row_of_cell` table lookups.
-fn priority_flood_planar(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
-    let (w, h) = (geom.w, geom.h);
-    let n = eff_m.len();
-    flow.visited_bits.resize(n.div_ceil(64), 0);
-    let flood_rank = &flow.flood_rank;
-    flow.visited_bits
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(word_idx, word)| {
-            let base = word_idx * 64;
-            let end = (base + 64).min(n);
-            let mut bits = 0_u64;
-            for (offset, &rank) in flood_rank[base..end].iter().enumerate() {
-                if rank != NOT_FLOODED {
-                    bits |= 1_u64 << offset;
-                }
-            }
-            *word = bits;
-        });
-
-    let mut rank_counter = 1_u32;
-    while let Some((u_fill, u_idx)) = flow.pit.pop_front().or_else(|| flow.heap.pop()) {
-        let u = u_idx as usize;
-        let x = u % w;
-        let y = u / w;
-        if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-            for v in [
-                u - w,
-                u - w + 1,
-                u + 1,
-                u + w + 1,
-                u + w,
-                u + w - 1,
-                u - 1,
-                u - w - 1,
-            ] {
-                visit_planar_neighbor(eff_m, v, u_fill, &mut rank_counter, flow);
-            }
-        } else {
-            geom.for_each_neighbor(u, |v, _| {
-                visit_planar_neighbor(eff_m, v, u_fill, &mut rank_counter, flow);
-            });
-        }
-    }
-}
-
-#[inline]
-fn visit_planar_neighbor(
-    eff_m: &[f32],
-    v: usize,
-    u_fill: f32,
-    rank_counter: &mut u32,
-    flow: &mut DrainageNetwork,
-) {
-    let word = &mut flow.visited_bits[v >> 6];
-    let mask = 1_u64 << (v & 63);
-    if (*word & mask) != 0 {
-        return;
-    }
-    *word |= mask;
-    let e_v = eff_m[v];
-    flow.flood_rank[v] = *rank_counter;
-    *rank_counter += 1;
-    if e_v <= u_fill {
-        flow.filled_elev[v] = u_fill;
-        flow.pit.push_back((u_fill, cell_u32(v)));
-    } else {
-        flow.filled_elev[v] = e_v;
-        flow.heap.push(e_v, cell_u32(v));
     }
 }
 
@@ -862,10 +740,4 @@ fn assign_d8_receivers(geom: &D8Geometry, flow: &mut DrainageNetwork) {
                 *receiver_dist_m = to_f32(best.3.max(1.0));
             }
         });
-}
-
-/// Builds the parallel wavefront topological ordering (`flow.order`, upstream → downstream).
-#[cfg(test)]
-fn build_topological_order(geom: &D8Geometry, flow: &mut DrainageNetwork) {
-    waves::build_topological_waves(geom, flow);
 }

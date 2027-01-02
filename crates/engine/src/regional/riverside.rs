@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
+use crate::d8::tiles::{is_bit_set, set_bit};
 use crate::grid::{EARTH_RADIUS_M, to_f32};
 use crate::noise::SphericalNoise;
 
@@ -78,13 +79,15 @@ pub(super) fn wetness(surface: &Surface, flow: &Flow) -> Vec<f32> {
         );
         to_f32((dx as f64).hypot(dy as f64) * grid.cell_m)
     };
+    // Discharge that keeps the ground at a cell wet; `None` where there is no ground to keep wet.
+    let discharge_at = |cell: usize| match surface.waters.cover[cell] {
+        Cover::Lake => Some(SHORE_M3PS),
+        Cover::Land | Cover::Marsh => Some(to_f32(flow.discharge_m3ps[cell])),
+        _ => None,
+    };
     let water_for = |cell: usize| {
-        let discharge_m3ps = match surface.waters.cover[cell] {
-            Cover::Lake => SHORE_M3PS,
-            Cover::Land | Cover::Marsh => to_f32(flow.discharge_m3ps[cell]),
-            _ => 0.0,
-        };
-        NearWater::new(cell, to_f32(surface.height_m[cell]), discharge_m3ps)
+        let height_m = to_f32(surface.height_m[cell]);
+        NearWater::new(cell, height_m, discharge_at(cell).unwrap_or(0.0))
     };
     // `near[cell]` stores the grid index of the controlling river/lake cell (or `NO_WATER`).
     let mut near = vec![NO_WATER; surface.height_m.len()];
@@ -98,10 +101,8 @@ pub(super) fn wetness(surface: &Surface, flow: &Flow) -> Vec<f32> {
         let mut cached: Option<(u32, NearWater)> = None;
         for &cell_u32 in chunk.iter().rev() {
             let cell = cell_u32 as usize;
-            let discharge_m3ps = match surface.waters.cover[cell] {
-                Cover::Lake => SHORE_M3PS,
-                Cover::Land | Cover::Marsh => to_f32(flow.discharge_m3ps[cell]),
-                _ => continue,
+            let Some(discharge_m3ps) = discharge_at(cell) else {
+                continue;
             };
             let height_m = to_f32(surface.height_m[cell]);
             let near_below = flow
@@ -149,16 +150,10 @@ pub(super) fn add_marshes(
 ) {
     let noise = SphericalNoise::new(variation.wrapping_add(MARSH_SALT));
     let patch_rad = 1.0e3 * MARSH_KM / EARTH_RADIUS_M;
-    let silted_bits = if surface.silted.is_empty() {
-        Vec::new()
-    } else {
-        let mut bits = vec![0_u64; wetness.len().div_ceil(64)];
-        for &cell in &surface.silted {
-            let idx = cell as usize;
-            bits[idx >> 6] |= 1_u64 << (idx & 63);
-        }
-        bits
-    };
+    let mut silted_bits = vec![0_u64; wetness.len().div_ceil(64)];
+    for &cell in &surface.silted {
+        set_bit(&mut silted_bits, cell as usize);
+    }
     let (grid, sites) = (surface.grid, &surface.sites);
     surface
         .waters
@@ -166,15 +161,10 @@ pub(super) fn add_marshes(
         .par_iter_mut()
         .enumerate()
         .filter(|(i, cover)| {
-            **cover == Cover::Land
-                && (wetness[*i] > 0.0
-                    || (!silted_bits.is_empty()
-                        && (silted_bits[*i >> 6] & (1_u64 << (*i & 63))) != 0))
+            **cover == Cover::Land && (wetness[*i] > 0.0 || is_bit_set(&silted_bits, *i))
         })
         .for_each(|(i, cover)| {
-            let is_silted =
-                !silted_bits.is_empty() && (silted_bits[i >> 6] & (1_u64 << (i & 63))) != 0;
-            let wet = if is_silted {
+            let wet = if is_bit_set(&silted_bits, i) {
                 f64::from(wetness[i]).max(SILTED_WETNESS)
             } else {
                 f64::from(wetness[i])

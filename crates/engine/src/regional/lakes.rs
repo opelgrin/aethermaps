@@ -4,8 +4,6 @@
 //! sediment, and those that are young or deep enough to survive hold a lake, a salt lake, or a dry
 //! pan, depending on how much water flows in and evaporates. See `docs/ARCHITECTURE.md` (Regional Maps).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use rayon::prelude::*;
 
 use crate::climate::MM_YR_M2_TO_M3PS;
@@ -300,28 +298,11 @@ fn decide(
     let mut water_m3ps = vec![0.0_f64; own_m3ps.len()];
     for _ in 0..ROUNDS {
         water_m3ps.copy_from_slice(own_m3ps);
-        let water_bits =
-            AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(&mut water_m3ps));
-        let fates_ref = &fates;
-        network.for_each_wave_upstream(|chunk| {
-            for &cell_u32 in chunk {
-                let u = cell_u32 as usize;
-                let u_hollow = hollow_of[u];
-                let mut sum = f64::from_bits(water_bits[u].load(Ordering::Relaxed));
-                network.for_each_donor(u, |d| {
-                    let d_hollow = hollow_of[d];
-                    let blocked = d_hollow != NO_HOLLOW
-                        && d_hollow != u_hollow
-                        && matches!(
-                            fates_ref[d_hollow as usize],
-                            Fate::ClosedLake(_) | Fate::Pan(_)
-                        );
-                    if !blocked {
-                        sum += f64::from_bits(water_bits[d].load(Ordering::Relaxed));
-                    }
-                });
-                water_bits[u].store(sum.to_bits(), Ordering::Relaxed);
-            }
+        network.sum_downstream(&mut water_m3ps, |donor, cell| {
+            let hollow = hollow_of[donor];
+            hollow == NO_HOLLOW
+                || hollow == hollow_of[cell]
+                || !fates[hollow as usize].keeps_water()
         });
         hollows
             .par_iter_mut()
@@ -339,12 +320,28 @@ fn decide(
                 }
                 hollow.inflow_m3ps = inflow;
             });
-        fates = hollows
+        let next: Vec<Fate> = hollows
             .par_iter()
             .map(|hollow| hollow.fate(world.hollow_climate(surface, hollow.cells[0] as usize)))
             .collect();
+        // Water depends on the fates only through the hollows that keep it.
+        let settled = fates
+            .iter()
+            .zip(&next)
+            .all(|(old, new)| old.keeps_water() == new.keeps_water());
+        fates = next;
+        if settled {
+            break;
+        }
     }
     fates
+}
+
+impl Fate {
+    /// Whether the hollow keeps its water from those below it.
+    const fn keeps_water(self) -> bool {
+        matches!(self, Self::ClosedLake(_) | Self::Pan(_))
+    }
 }
 
 impl Hollow {

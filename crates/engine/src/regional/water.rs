@@ -2,8 +2,9 @@
 
 use rayon::prelude::*;
 
+use crate::d8::open_edges;
 use crate::hydrology::LakeKind;
-use crate::math::cell_u32;
+use crate::math::{PAR_MIN_CELLS, cell_u32};
 
 use super::frame::{MapGrid, Vec3, normalized};
 use super::patch::catmull_rom_weights;
@@ -16,8 +17,6 @@ use super::warp::{Bends, Octaves};
 const STEPS_PER_CELL: f64 = 3.0;
 /// Rivers from outside start this many cells inside the open edge, which would swallow them.
 const EDGE_CELLS: usize = 2;
-/// Minimum cell count before splitting Rayon parallel loops across worker threads.
-const PAR_MIN_CELLS: usize = 16_384;
 
 /// What covers a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,18 +183,9 @@ impl Waters {
     fn close_lakes_at_edges(&mut self, grid: &MapGrid) {
         /// Less than the height of banks, over which water would leave otherwise.
         const RIM_M: f64 = 0.25;
-        let (w, h) = (grid.w, grid.h);
-        for y in 0..h {
-            let step = if y == 0 || y + 1 == h {
-                1
-            } else {
-                (w - 1).max(1)
-            };
-            for x in (0..w).step_by(step) {
-                let i = y * w + x;
-                if self.cover[i] == Cover::Lake {
-                    self.level_m[i] += RIM_M;
-                }
+        for i in open_edges(grid.w, grid.h) {
+            if self.cover[i] == Cover::Lake {
+                self.level_m[i] += RIM_M;
             }
         }
     }

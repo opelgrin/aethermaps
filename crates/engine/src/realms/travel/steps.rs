@@ -92,17 +92,26 @@ impl Travel<'_> {
         out
     }
 
+    /// Index offsets and cached durations of the steps that leave `cell`, encoded as in
+    /// [`Self::compute_planar_cell_edges`]; `None` on the globe and for travel without climate.
+    #[inline]
+    fn cached_edges<const WITH_CLIMATE: bool>(
+        &self,
+        cell: usize,
+    ) -> Option<(&[isize; 16], &[f32; 16])> {
+        if !WITH_CLIMATE {
+            return None;
+        }
+        self.planar_deltas.as_ref().zip(self.planar_edges.get(cell))
+    }
+
     #[inline]
     fn visit_land_steps<const WITH_CLIMATE: bool>(
         &self,
         cell: usize,
         visit: &mut impl FnMut(u32, f32),
     ) {
-        if WITH_CLIMATE
-            && let Some(deltas) = self.planar_deltas
-            && !self.planar_edges.is_empty()
-        {
-            let edges = &self.planar_edges[cell];
+        if let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
             for i in 0..16 {
                 let d = edges[i];
                 if d >= 0.0 && d.is_finite() {
@@ -145,11 +154,7 @@ impl Travel<'_> {
                     self.river_boarding_days_with(cell, extra_harbours),
                 );
             }
-            if WITH_CLIMATE
-                && let Some(deltas) = self.planar_deltas
-                && !self.planar_edges.is_empty()
-            {
-                let edges = &self.planar_edges[cell];
+            if let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
                 let board = self.boarding_days_with(cell, extra_harbours);
                 for i in 0..4 {
                     let d = edges[i];
@@ -167,12 +172,7 @@ impl Travel<'_> {
             });
             return;
         }
-        if !on_river
-            && WITH_CLIMATE
-            && let Some(deltas) = self.planar_deltas
-            && !self.planar_edges.is_empty()
-        {
-            let edges = &self.planar_edges[cell];
+        if !on_river && let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
             for i in 0..16 {
                 let d = edges[i];
                 if !d.is_finite() {
@@ -231,12 +231,7 @@ impl Travel<'_> {
                 self.river_boarding_days_with(cell, extra_harbours),
             );
         }
-        if !on_river
-            && WITH_CLIMATE
-            && let Some(deltas) = self.planar_deltas
-            && !self.planar_edges.is_empty()
-        {
-            let edges = &self.planar_edges[cell];
+        if !on_river && let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
             let from_water = self.ground.water[cell];
             for i in 0..16 {
                 let d = edges[i];

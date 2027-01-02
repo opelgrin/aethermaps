@@ -2,6 +2,7 @@
 //! distances, the Priority-Flood queue, and parallel tiled Priority-Flood.
 
 pub(crate) mod tiled_flood;
+pub(crate) mod tiles;
 
 use crate::grid::Grid;
 
@@ -92,6 +93,18 @@ pub(crate) const fn d8_neighbor(
     Some((nx, ny))
 }
 
+/// Cells along the open edges of a planar `w x h` grid, in index order.
+pub(crate) fn open_edges(w: usize, h: usize) -> impl Iterator<Item = usize> {
+    (0..h).flat_map(move |y| {
+        let step = if y == 0 || y + 1 == h {
+            1
+        } else {
+            (w - 1).max(1)
+        };
+        (0..w).step_by(step).map(move |x| y * w + x)
+    })
+}
+
 /// Wrapped D8 neighbors `(dir, neighbor_idx)` of flat row-major cell `(x, y)`, in direction order.
 #[inline]
 pub(crate) fn d8_neighbor_indices_xy(
@@ -161,26 +174,22 @@ impl FloodEntry {
     }
 }
 
-/// Priority-Flood 4-ary min-queue: pops the lowest cell first, and the lowest index among equals.
+/// 4-ary min-heap with deterministic pop order for totally ordered entries.
 ///
 /// A 4-ary heap halves tree depth and improves cache locality over a binary heap when routing
 /// millions of cells at `4096×2048`.
-#[derive(Debug, Default)]
-pub(crate) struct FloodQueue(Vec<u64>);
+#[derive(Debug)]
+pub(crate) struct QuadHeap<T>(Vec<T>);
 
-impl FloodQueue {
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
+impl<T> Default for QuadHeap<T> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
+}
 
-    /// Empties the queue and returns the indices that were left, in no particular order.
-    pub(crate) fn drain_indices(&mut self) -> impl Iterator<Item = u32> + '_ {
-        self.0.drain(..).map(|entry| FloodEntry(entry).unpack().1)
-    }
-
+impl<T: Copy + Ord> QuadHeap<T> {
     #[inline]
-    pub(crate) fn push(&mut self, elev_m: f32, idx: u32) {
-        let entry = FloodEntry::new(elev_m, idx).0;
+    pub(crate) fn push(&mut self, entry: T) {
         let mut i = self.0.len();
         self.0.push(entry);
         while i > 0 {
@@ -195,9 +204,9 @@ impl FloodQueue {
         self.0[i] = entry;
     }
 
-    /// Removes and returns the lowest `(elev_m, idx)`.
+    /// Removes and returns the lowest entry.
     #[inline]
-    pub(crate) fn pop(&mut self) -> Option<(f32, u32)> {
+    pub(crate) fn pop(&mut self) -> Option<T> {
         let top = *self.0.first()?;
         let last = self.0.pop()?;
         let len = self.0.len();
@@ -225,7 +234,37 @@ impl FloodQueue {
             }
             self.0[i] = last;
         }
-        Some(FloodEntry(top).unpack())
+        Some(top)
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Priority-Flood min-queue: pops the lowest cell first, and the lowest index among equals.
+#[derive(Debug, Default)]
+pub(crate) struct FloodQueue(QuadHeap<FloodEntry>);
+
+impl FloodQueue {
+    pub(crate) fn clear(&mut self) {
+        self.0.0.clear();
+    }
+
+    /// Empties the queue and returns the indices that were left, in no particular order.
+    pub(crate) fn drain_indices(&mut self) -> impl Iterator<Item = u32> + '_ {
+        self.0.0.drain(..).map(|entry| entry.unpack().1)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, elev_m: f32, idx: u32) {
+        self.0.push(FloodEntry::new(elev_m, idx));
+    }
+
+    /// Removes and returns the lowest `(elev_m, idx)`.
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<(f32, u32)> {
+        self.0.pop().map(FloodEntry::unpack)
     }
 
     pub(crate) const fn is_empty(&self) -> bool {

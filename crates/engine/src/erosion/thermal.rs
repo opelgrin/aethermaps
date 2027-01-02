@@ -3,6 +3,7 @@
 use rayon::prelude::*;
 
 use crate::grid::to_f32;
+use crate::math::PAR_MIN_CELLS;
 
 use super::config::MAX_THERMAL_RATE;
 use super::drainage::D8Geometry;
@@ -18,9 +19,6 @@ pub(super) struct Talus {
     /// Whether ground below sea level stays as it is.
     pub(super) protect_ocean: bool,
 }
-
-/// Minimum cell count before splitting Rayon parallel loops across worker threads.
-const PAR_MIN_CELLS: usize = 16_384;
 
 /// Reusable `f32` scratch buffers for [`Talus::relax_with`].
 #[derive(Debug, Default)]
@@ -130,25 +128,9 @@ impl Talus {
     /// Planar fast path where all cells have equal area and uniform cardinal/diagonal distances.
     fn pass_planar(&self, src: &[f32], dst: &mut [f32], geom: &D8Geometry) {
         let (w, h) = (geom.w, geom.h);
-        let coeff = self.rate / 8.0;
         let card_m = geom.dy_m();
         let card_thresh = self.slope * card_m;
         let diag_thresh = self.slope * card_m.hypot(card_m);
-        let protect = self.protect_ocean;
-
-        let flux = |h_i: f64, h_n: f32, thresh: f64| -> f64 {
-            if protect && h_n < 0.0 {
-                return 0.0;
-            }
-            let dh = h_i - f64::from(h_n);
-            if dh > thresh {
-                -coeff * (dh - thresh)
-            } else if -dh > thresh {
-                coeff * (-dh - thresh)
-            } else {
-                0.0
-            }
-        };
 
         dst.par_chunks_exact_mut(w)
             .with_min_len(PAR_MIN_CELLS.div_ceil(w.max(1)))
@@ -160,60 +142,60 @@ impl Talus {
                     let row_s = row + w;
                     for (x, dst_cell) in dst_row.iter_mut().enumerate().take(w - 1).skip(1) {
                         let h_i = src[row + x];
-                        if protect && h_i < 0.0 {
+                        if self.protect_ocean && h_i < 0.0 {
                             *dst_cell = h_i;
                             continue;
                         }
                         let hi = f64::from(h_i);
-                        let net = flux(hi, src[row_n + x], card_thresh)
-                            + flux(hi, src[row_n + x + 1], diag_thresh)
-                            + flux(hi, src[row + x + 1], card_thresh)
-                            + flux(hi, src[row_s + x + 1], diag_thresh)
-                            + flux(hi, src[row_s + x], card_thresh)
-                            + flux(hi, src[row_s + x - 1], diag_thresh)
-                            + flux(hi, src[row + x - 1], card_thresh)
-                            + flux(hi, src[row_n + x - 1], diag_thresh);
+                        let net = self.planar_flux_m(hi, src[row_n + x], card_thresh)
+                            + self.planar_flux_m(hi, src[row_n + x + 1], diag_thresh)
+                            + self.planar_flux_m(hi, src[row + x + 1], card_thresh)
+                            + self.planar_flux_m(hi, src[row_s + x + 1], diag_thresh)
+                            + self.planar_flux_m(hi, src[row_s + x], card_thresh)
+                            + self.planar_flux_m(hi, src[row_s + x - 1], diag_thresh)
+                            + self.planar_flux_m(hi, src[row + x - 1], card_thresh)
+                            + self.planar_flux_m(hi, src[row_n + x - 1], diag_thresh);
                         *dst_cell = h_i + to_f32(net);
                     }
                     for x in [0, w - 1] {
                         let idx = row + x;
-                        dst_row[x] = self.planar_edge_cell(src, idx, geom, coeff, protect);
+                        dst_row[x] = self.planar_edge_cell(src, idx, geom);
                     }
                 } else {
                     for (x, dst_cell) in dst_row.iter_mut().enumerate() {
-                        *dst_cell = self.planar_edge_cell(src, row + x, geom, coeff, protect);
+                        *dst_cell = self.planar_edge_cell(src, row + x, geom);
                     }
                 }
             });
     }
 
-    fn planar_edge_cell(
-        &self,
-        src: &[f32],
-        idx: usize,
-        geom: &D8Geometry,
-        coeff: f64,
-        protect: bool,
-    ) -> f32 {
+    /// Height (`m`) that a cell at `h_i` gains from a neighbour of equal area at `h_n`, beyond a
+    /// height difference of `thresh_m`.
+    #[inline]
+    fn planar_flux_m(&self, h_i: f64, h_n: f32, thresh_m: f64) -> f64 {
+        if self.protect_ocean && h_n < 0.0 {
+            return 0.0;
+        }
+        let coeff = self.rate / 8.0;
+        let dh = h_i - f64::from(h_n);
+        if dh > thresh_m {
+            -coeff * (dh - thresh_m)
+        } else if -dh > thresh_m {
+            coeff * (-dh - thresh_m)
+        } else {
+            0.0
+        }
+    }
+
+    fn planar_edge_cell(&self, src: &[f32], idx: usize, geom: &D8Geometry) -> f32 {
         let h_i = src[idx];
-        if protect && h_i < 0.0 {
+        if self.protect_ocean && h_i < 0.0 {
             return h_i;
         }
-        let hi = f64::from(h_i);
-        let mut net = 0.0_f64;
-        geom.for_each_neighbor(idx, |n_idx, dist_m| {
-            let h_n = src[n_idx];
-            if protect && h_n < 0.0 {
-                return;
-            }
-            let thresh = self.slope * dist_m;
-            let dh = hi - f64::from(h_n);
-            if dh > thresh {
-                net -= coeff * (dh - thresh);
-            } else if -dh > thresh {
-                net += coeff * (-dh - thresh);
-            }
+        let mut net_m = 0.0_f64;
+        geom.for_each_neighbor(idx, |n, dist_m| {
+            net_m += self.planar_flux_m(f64::from(h_i), src[n], self.slope * dist_m);
         });
-        h_i + to_f32(net)
+        h_i + to_f32(net_m)
     }
 }

@@ -6,7 +6,8 @@ use std::collections::{HashMap, VecDeque};
 use rayon::prelude::*;
 
 use crate::climate::SECONDS_PER_YEAR;
-use crate::d8::tiled_flood::{self, TiledTopology};
+use crate::d8::tiled_flood;
+use crate::d8::tiles::TiledTopology;
 use crate::d8::{
     FloodQueue, d8_dir_code, d8_neighbor_indices, d8_neighbor_indices_xy,
     precompute_row_d8_distances,
@@ -80,20 +81,11 @@ pub(super) struct FilledSurface {
 /// large grids (`>= 65k` cells).
 pub(super) fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
     let n = grid.len();
-    if n >= tiled_flood::TILED_MIN_CELLS && grid.h >= tiled_flood::TILED_MIN_ROWS {
+    if tiled_flood::worth_tiling(n, grid.h) {
         let topo = TiledTopology::spherical_uniform(grid.w, grid.h);
         let mut filled_m = vec![0.0_f32; n];
         let mut flat_step = vec![0_u32; n];
-        let mut outlet_bits = Vec::new();
-        tiled_flood::priority_flood_tiled(
-            grid.elev_s,
-            &topo,
-            &[],
-            tiled_flood::default_tile_side(n),
-            &mut outlet_bits,
-            &mut filled_m,
-            &mut flat_step,
-        );
+        tiled_flood::priority_flood_tiled(grid.elev_s, &topo, &[], &mut filled_m, &mut flat_step);
         return FilledSurface {
             filled_m,
             flat_step,
@@ -102,7 +94,7 @@ pub(super) fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
     priority_flood_fill_serial(grid)
 }
 
-/// Serial Barnes (2014) Priority-Flood (small test grids and equivalence reference).
+/// Serial Barnes (2014) Priority-Flood (grids too small for tiles, and the equivalence reference).
 pub(super) fn priority_flood_fill_serial(grid: &RoutingGrid<'_>) -> FilledSurface {
     let elev_s = grid.elev_s;
     let n = grid.len();
@@ -586,13 +578,11 @@ mod tests {
             for tile_side in [12, 24, 48] {
                 let mut filled_m = vec![0.0_f32; w * h];
                 let mut flat_step = vec![0_u32; w * h];
-                let mut bits = Vec::new();
-                tiled_flood::priority_flood_tiled(
+                tiled_flood::priority_flood_with_tile_side(
                     grid.elev_s,
                     &topo,
                     &[],
                     tile_side,
-                    &mut bits,
                     &mut filled_m,
                     &mut flat_step,
                 );

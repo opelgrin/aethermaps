@@ -252,6 +252,9 @@ pub(super) fn place_with_config(
                 batch_limit,
                 &mut kept_fresh,
             );
+            for (score, idx) in kept_fresh.drain(..) {
+                queue.push(score, idx);
+            }
             if batch.len() >= 2 {
                 reassess_batch(
                     travel,
@@ -262,13 +265,7 @@ pub(super) fn place_with_config(
                     &batch,
                     &mut pool,
                 );
-                for (score, idx) in kept_fresh.drain(..) {
-                    queue.push(score, idx);
-                }
                 continue;
-            }
-            for (score, idx) in kept_fresh.drain(..) {
-                queue.push(score, idx);
             }
         }
         let settled_site = if candidates[i as usize].stale {

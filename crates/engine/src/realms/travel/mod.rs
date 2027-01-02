@@ -19,7 +19,7 @@ use crate::grid::{EARTH_RADIUS_KM, to_f32};
 
 pub(super) use config::NAVIGABLE_M3PS;
 pub use config::TravelConfig;
-pub(super) use search::{NOBODY, Search};
+pub(super) use search::{NOBODY, Search, Trip};
 
 /// Seed of the random differences in speed. They belong to the land, so they are the same for every variation.
 const UNEVEN_SEED: u64 = 0x7472_6176;
@@ -43,6 +43,11 @@ pub(super) enum Direction {
     /// The mean of both directions.
     RoundTrip,
 }
+
+/// Farthest that a step leads along either axis, in cells (see [`super::grid::OFFSETS`]).
+const STEP_REACH_CELLS: usize = 2;
+/// Most changed cells whose surroundings are refreshed one by one, without a mask of the grid.
+const FEW_CHANGED_CELLS: usize = 8;
 
 /// Sentinel array indicating no temporary per-search harbour overrides.
 pub(in crate::realms) const NO_EXTRA_HARBOURS: [usize; 2] = [usize::MAX; 2];
@@ -179,15 +184,6 @@ impl<'a> Travel<'a> {
         self.cfg.land_km_per_day
     }
 
-    /// Marks a single cell as part of a main road and refreshes any affected cached planar edges.
-    #[cfg(test)]
-    pub(super) fn mark_main_road_cell(&mut self, cell: usize) {
-        if !self.road[cell] {
-            self.road[cell] = true;
-            self.refresh_planar_edges_around(&[cell]);
-        }
-    }
-
     /// Marks cells from boolean masks as main or regional roads and refreshes affected cached
     /// planar edges in one pass.
     pub(super) fn mark_road_masks(
@@ -208,15 +204,6 @@ impl<'a> Travel<'a> {
                 changed.push(c);
             }
         }
-        self.refresh_planar_edges_around(&changed);
-    }
-
-    /// Marks `from`, `to`, and any intermediate `via` cells of a `StepKind::Long` step as
-    /// regional road so highway speed bonuses apply to 16-direction steps too.
-    #[cfg(test)]
-    pub(super) fn mark_regional_road_step(&mut self, from: usize, to: usize) {
-        let mut changed = Vec::new();
-        mark_step(self.ground, &mut self.regional_road, from, to, &mut changed);
         self.refresh_planar_edges_around(&changed);
     }
 
@@ -246,44 +233,33 @@ impl<'a> Travel<'a> {
         for (from, to) in steps {
             mark_step(self.ground, &mut self.regional_road, from, to, &mut changed);
         }
-        if !changed.is_empty() {
-            self.refresh_planar_edges_around(&changed);
-        }
+        self.refresh_planar_edges_around(&changed);
     }
 
-    /// Recomputes cached planar edges for every cell within `±2` of `changed` (the maximum reach
-    /// of [`super::grid::OFFSETS`] and its `via` cells), deduplicating overlapping neighbourhoods.
+    /// Recomputes cached planar edges for every cell within [`STEP_REACH_CELLS`] of `changed`, deduplicating overlapping neighbourhoods.
     fn refresh_planar_edges_around(&mut self, changed: &[usize]) {
         if self.planar_edges.is_empty() || changed.is_empty() {
             return;
         }
         let (w, h) = (self.ground.grid.geom.w, self.ground.grid.geom.h);
-        if changed.len() <= 8 {
-            for &center in changed {
-                let (cx, cy) = (center % w, center / w);
-                let y0 = cy.saturating_sub(2);
-                let y1 = (cy + 2).min(h - 1);
-                let x0 = cx.saturating_sub(2);
-                let x1 = (cx + 2).min(w - 1);
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let cell = y * w + x;
-                        self.planar_edges[cell] = self.compute_planar_cell_edges(cell);
-                    }
-                }
+        // Row by row, the cells whose steps may touch `center`.
+        let rows_around = |center: usize| {
+            let (cx, cy) = (center % w, center / w);
+            let x0 = cx.saturating_sub(STEP_REACH_CELLS);
+            let x1 = (cx + STEP_REACH_CELLS).min(w - 1);
+            let y0 = cy.saturating_sub(STEP_REACH_CELLS);
+            let y1 = (cy + STEP_REACH_CELLS).min(h - 1);
+            (y0..=y1).map(move |y| y * w + x0..y * w + x1 + 1)
+        };
+        if changed.len() <= FEW_CHANGED_CELLS {
+            for cell in changed.iter().flat_map(|&c| rows_around(c)).flatten() {
+                self.planar_edges[cell] = self.compute_planar_cell_edges(cell);
             }
             return;
         }
         let mut dirty = vec![false; w * h];
-        for &center in changed {
-            let (cx, cy) = (center % w, center / w);
-            let y0 = cy.saturating_sub(2);
-            let y1 = (cy + 2).min(h - 1);
-            let x0 = cx.saturating_sub(2);
-            let x1 = (cx + 2).min(w - 1);
-            for y in y0..=y1 {
-                dirty[y * w + x0..=y * w + x1].fill(true);
-            }
+        for row in changed.iter().flat_map(|&c| rows_around(c)) {
+            dirty[row].fill(true);
         }
         let updated: Vec<(usize, [f32; 16])> = dirty
             .par_iter()
@@ -433,7 +409,7 @@ mod tests {
         uncached.harbour[4 * w + 3] = true;
         for t in [&mut cached, &mut uncached] {
             t.mark_main_road_step(5 * w + 4, 5 * w + 6);
-            t.mark_regional_road_step(2 * w + 4, 3 * w + 6);
+            t.mark_regional_road_steps([(2 * w + 4, 3 * w + 6)]);
         }
         uncached.planar_edges.clear();
 

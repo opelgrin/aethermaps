@@ -389,22 +389,7 @@ impl TravelGrid {
                     visit(regular_step(cell, i, (dx, dy), km, at));
                 }
             }
-            GridKind::Planar { lengths_km, .. } => {
-                let (w, h) = (self.geom.w.cast_signed(), self.geom.h.cast_signed());
-                let (cx, cy) = (
-                    (cell % self.geom.w).cast_signed(),
-                    (cell / self.geom.w).cast_signed(),
-                );
-                let at =
-                    |dx: isize, dy: isize| cell_u32(((cy + dy) * w + (cx + dx)).cast_unsigned());
-                for (i, (&(dx, dy), &km)) in OFFSETS.iter().zip(lengths_km).enumerate() {
-                    let (nx, ny) = (cx + dx, cy + dy);
-                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                        continue;
-                    }
-                    visit(regular_step(cell, i, (dx, dy), km, at));
-                }
-            }
+            GridKind::Planar { .. } => self.for_each_planar_step(cell, |_, step| visit(step)),
         }
     }
 

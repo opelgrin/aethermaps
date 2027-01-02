@@ -3,7 +3,7 @@
 use crate::realms::ground::Ground;
 use crate::realms::regional::clip::PointM;
 use crate::realms::regional::trace::{BOAT_CORRIDOR_M, ROAD_CORRIDOR_M, world_river_floor_m3ps};
-use crate::realms::travel::Travel;
+use crate::realms::travel::{NO_EXTRA_HARBOURS, Travel};
 use crate::realms::{Route, RouteWay};
 
 /// A frame-edge crossing where a world route leaves the regional map toward an external city.
@@ -149,7 +149,7 @@ pub(super) fn snap_run_gates(
         RouteWay::Road => ROAD_CORRIDOR_M,
     };
     let at_city = bent.ends_at_city(run);
-    let mut extra_harbours = [usize::MAX; 2];
+    let mut extra_harbours = NO_EXTRA_HARBOURS;
     for end in [0_usize, 1] {
         if at_city[end] {
             continue;

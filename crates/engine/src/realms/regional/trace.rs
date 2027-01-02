@@ -9,7 +9,7 @@ use crate::regional::Region;
 use super::super::grid::{TravelGrid, floor_index};
 use super::super::ground::Ground;
 use super::super::routes::{cells_along, way_to};
-use super::super::travel::{Direction, Search, Travel, TravelMode};
+use super::super::travel::{Direction, Search, Travel, TravelMode, Trip};
 use super::super::{RouteWay, TravelConfig, WaterSpanKind};
 use super::banks::RiverBankIndex;
 use super::clip::PointM;
@@ -223,6 +223,10 @@ impl CorridorBuf {
                 let n = north_m - y as f64 * cell_m;
                 let dn_a = n - a.1;
                 for x in column(a.0.min(b.0) - reach_m)..=column(a.0.max(b.0) + reach_m) {
+                    // Neighbouring segments overlap widely.
+                    if self.stamps[row_off + x] == epoch {
+                        continue;
+                    }
                     let e = west_m + x as f64 * cell_m;
                     let de_a = e - a.0;
                     let t = ((de_a * dx + dn_a * dy) / length_sq).clamp(0.0, 1.0);
@@ -349,16 +353,13 @@ fn trace_boat(
     ) {
         return Some(goal);
     }
-    let by = Direction::RoundTrip;
-    if search.run_to_with_mode_and_harbours(
-        travel,
-        start,
-        end,
-        by,
-        TravelMode::WaterOnly,
+    let afloat = Trip {
+        direction: Direction::RoundTrip,
+        mode: TravelMode::WaterOnly,
         max_days,
         extra_harbours,
-    ) {
+    };
+    if search.run_trip_to(travel, start, end, afloat) {
         return Some(end);
     }
     // Relax corridor while staying strictly on water or navigable river channels (never land).
@@ -377,12 +378,14 @@ fn search_boat_gorge(
     let nav_floor = world_river_floor_m3ps();
     let ground = travel.ground;
     let grid = &ground.grid;
-    search.run_to_first_with_harbours(
+    let trip = Trip {
+        extra_harbours,
+        ..Trip::mixed(Direction::RoundTrip, max_days)
+    };
+    search.run_trip_to_first(
         travel,
         start,
-        Direction::RoundTrip,
-        max_days,
-        extra_harbours,
+        trip,
         |from, to, days| {
             let (a, b) = (travel.cell_of(from), travel.cell_of(to));
             if let Some((stamps, epoch)) = corridor

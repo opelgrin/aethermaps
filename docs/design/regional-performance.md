@@ -77,7 +77,7 @@ All changes below preserve deterministic, exact simulation output (`report.json`
 1. **Precomputed 16-direction planar edge cache (`Travel::planar_edges`)** in `crates/engine/src/realms/travel/{mod.rs,steps.rs}` and `grid.rs`:
    - Stores `[f32; 16]` per travel cell (`≤ 32 MB`, one cache line per cell) for `WITH_CLIMATE == true` on planar regional grids.
    - Encodes cardinal shore transitions as negative finite `-(km * ends)` so `harbour[cell]` stays dynamic without invalidating the cache.
-   - Incremental `5×5` cell refresh on `mark_road_masks`, `mark_main_road_step`, and `mark_regional_road_step` guarantees consistency (verified by unit test `planar_edge_cache_matches_uncached_steps_across_roads_and_harbours`).
+   - Incremental `5×5` cell refresh on `mark_road_masks`, `mark_main_road_step`, and `mark_regional_road_steps` guarantees consistency (verified by unit test `planar_edge_cache_matches_uncached_steps_across_roads_and_harbours`).
 2. **Parallel batch reassessment in `place_with_config`** in `crates/engine/src/realms/settlements.rs`:
    - Reuses a single per-worker `Vec<Search>` pool across `assess_all` and the greedy loop (eliminating redundant `~72 MB` allocations).
    - When the top of the heap is `stale`, drains up to `num_threads` consecutive unblocked `stale` entries, evaluates `people_near` in parallel against the read-only `remaining` slice, and re-inserts viable candidates with `stale = false`. Because `remaining` is monotonically non-increasing, tightening stale upper bounds before settling is mathematically equivalent to the serial lazy-heap loop.
@@ -94,8 +94,8 @@ All changes below preserve deterministic, exact simulation output (`report.json`
 2. **Parallel `WorldAverages::missing_heights` & non-polar `PatchLayout::index` fast path** (`crates/engine/src/regional/{terrain.rs,patch.rs}`):
    - Precomputes `group_of_cell` and `target_sum_m` once in `WorldAverages::new`, then sums `height_m` per group in deterministic `par_chunks(65_536)` slices.
    - Adds an `#[inline]` non-polar fast path to `PatchLayout::index` (`self.w != self.world_w`), removing `rem_euclid` / pole-reflection branches from `~1B` calls per build.
-3. **Planar fast path with compact `1 bit / cell` visited mask in `DrainageNetwork::priority_flood_order`** (`crates/engine/src/erosion/drainage.rs`):
-   - Checks an L2-resident `2 MB` bitset before touching `flood_rank`/`eff_m`/`filled_elev` and avoids `row_of_cell` lookups on interior cells.
+3. **Planar fast path with compact `1 bit / cell` visited mask in `DrainageNetwork::priority_flood_order`** (`crates/engine/src/erosion/drainage.rs`; since removed, as Pass 1 replaced it on large grids):
+   - Checked an L2-resident `2 MB` bitset before touching `flood_rank`/`eff_m`/`filled_elev` and avoided `row_of_cell` lookups on interior cells.
 4. **Planar fast path in `Talus::pass`** (`crates/engine/src/erosion/thermal.rs`):
    - Exploits uniform cell areas and constant cardinal/diagonal distances on planar grids, processing rows in parallel without `for_each_neighbor` / `cell_area_m2` lookups.
 5. **Perimeter-only `Waters::close_lakes_at_edges`** (`crates/engine/src/regional/water.rs`):
@@ -141,7 +141,7 @@ After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits 
 ### Pass 2: Parallel Tiled `plains::level_out` — **Shipped**
 - **Target:** `crates/engine/src/regional/plains.rs` (`level_out_tiled`)
 - **Implementation:**
-  - Partitions planar grids (`>= 65,536` cells, sides `>= 64`) into `~576×598` tiles (`8×6 = 48` tiles at `16.5M` cells) and solves the exact global `f64` shortest-path fixed point $H^*(v) = \max(h_0(v), \min_{u \in N(v)} (H^*(u) + \text{climb}(v) \cdot d(u, v)))$ using zero-`unsafe` `bytemuck` + `AtomicU64` over a shared `dist` buffer:
+  - Partitions planar grids into `~576×598` tiles (`8×6 = 48` tiles at `16.5M` cells; small grids are one tile) and solves the exact global `f64` shortest-path fixed point $H^*(v) = \max(h_0(v), \min_{u \in N(v)} (H^*(u) + \text{climb}(v) \cdot d(u, v)))$ using zero-`unsafe` `bytemuck` + `AtomicU64` over a shared `dist` buffer:
     1. **Round 0 (parallel per tile):** Tiles containing global outlets (coastal sea, open edges, or sinks) run monotone 4-ary `LevelQueue` Dijkstra strictly inside each tile.
     2. **Rounds `1..K` (parallel boundary relaxation):** Tiles adjacent to any changed tile scan only their perimeter cells for strictly lower cross-seam paths and re-relax locally until no perimeter cell improves anywhere.
     3. Converges to the unique mathematical `f64` fixed point — bit-for-bit invariant across tile sizes and thread counts (`1T` vs `18T`), preserving full 53-bit `f64` precision for `1.5e-7 m/m` main rivers and `climb == 0` lakes.
@@ -160,9 +160,9 @@ After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits 
   1. **Zero-atomic parallel donor adjacency (`DonorGraph`):** Compact `1 byte/cell` D8 bitmasks on planar grids (branchless, zero bounds checks, replacing `donor_count: Vec<u8>` with zero net memory increase) and flat CSR `(offsets, donors)` on spherical grids.
   2. **Wavefront budgeted parallel DFS (`BasinWaves`):** Batches independent subtrees per wave (`<= 128` batches, dynamic `2,048 → 65,536` node budget) so tiny edge rivulets coalesce while giant single-trunk basins (such as the Dnieper or a single-outlet funnel) fan out within 1–2 waves across all cores. Waves pack directly into `flow.order` (Wave `W-1` down to Wave `0`, each chunk reversed to upstream → downstream) so sequential callers retain a valid global topological order with zero extra `order` buffer.
   3. **Parallel wave passes (zero `unsafe`, `bytemuck` + `AtomicU32`/`AtomicU64`):**
-     - `accumulate_drainage_area_parallel` & `discharge::downstream_sums`: upstream → downstream waves gathering donors in fixed D8 direction order (`0..8`) for bit-exact `1T` vs `18T` determinism.
+     - `accumulate_drainage_area_parallel` & `DrainageNetwork::sum_downstream`: upstream → downstream waves gathering donors in fixed D8 direction order (`0..8`) for bit-exact `1T` vs `18T` determinism.
      - `Rivers::incise`, `discharge::match_gauges::below`, and `riverside::wetness` (storing controlling river cell index directly in `near` with a chunk-local `NearWater` cache): downstream → upstream waves.
-     - `lakes::decide` (3 rounds): upstream → downstream gather waves + parallel `hollow.inflow_m3ps` exit summation.
+     - `lakes::decide` (at most 3 rounds): upstream → downstream gather waves + parallel `hollow.inflow_m3ps` exit summation.
      - `Rivers::settle` (`settling > 0`, global erosion only): keeps a headwaters-first Kahn BFS order so neighboring valleys sharing a bank settle symmetrically across longitudes.
 - **Measured Results (`18` threads, Apple M5 Pro, `--release`):**
   - **Earth Ukraine (`600×450`, `16.5M` cells):** terrain `24.8 s → 18.8 s → 10.5 s →` **`7.7 s`** (`-2.8 s` vs Pass 1, **`3.22×`** vs baseline; combined `32.3 s → 9.5 s`, **`3.40×`**).

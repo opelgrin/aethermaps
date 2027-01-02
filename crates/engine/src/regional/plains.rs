@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::d8::tiles::{
+    TileGrid, TileRect, TiledTopology, is_bit_set, neighbor_tile_changed, set_bit,
+};
+use crate::d8::{QuadHeap, open_edges};
 use crate::grid::EARTH_RADIUS_M;
-use crate::math::cell_u32;
+use crate::math::{PAR_MIN_CELLS, cell_u32};
 use crate::noise::SphericalNoise;
 
 use super::snapshot::RegionSnapshot;
@@ -27,153 +31,13 @@ const BEND_CELLS: f64 = 24.0;
 /// Seed salt of the winding.
 const WINDING_SALT: u64 = 0x7769_6e64;
 
-/// Minimum cell count before dispatching to the parallel tiled solver.
-const TILED_MIN_CELLS: usize = 65_536;
-/// Minimum cell count before splitting Rayon parallel loops across worker threads.
-const PAR_MIN_CELLS: usize = 16_384;
-/// Minimum grid side before dispatching to the parallel tiled solver.
-const TILED_MIN_SIDE: usize = 64;
 /// Target tile edge length in cells (`~576×598 = 344k` cells at `16.5M` → `48` tiles: keeps
 /// boundary-relaxation diameter small while saturating 18+ cores).
 const DEFAULT_TILE_SIDE: usize = 576;
 
-/// 4-ary min-heap of `(f64_bits, cell_u32)` keeping full `f64` precision for gentle river slopes
-/// while halving heap depth compared with `std::collections::BinaryHeap`.
-#[derive(Default)]
-struct LevelQueue(Vec<(u64, u32)>);
-
-impl LevelQueue {
-    #[inline]
-    fn push(&mut self, key: u64, cell: u32) {
-        let entry = (key, cell);
-        let mut i = self.0.len();
-        self.0.push(entry);
-        while i > 0 {
-            let parent = (i - 1) >> 2;
-            let parent_val = self.0[parent];
-            if entry >= parent_val {
-                break;
-            }
-            self.0[i] = parent_val;
-            i = parent;
-        }
-        self.0[i] = entry;
-    }
-
-    #[inline]
-    fn pop(&mut self) -> Option<(u64, u32)> {
-        let top = *self.0.first()?;
-        let last = self.0.pop()?;
-        let len = self.0.len();
-        if len > 0 {
-            let mut i = 0;
-            loop {
-                let first = (i << 2) + 1;
-                if first >= len {
-                    break;
-                }
-                let end = (first + 4).min(len);
-                let mut best = first;
-                let mut best_val = self.0[first];
-                for (offset, &v) in self.0[first + 1..end].iter().enumerate() {
-                    if v < best_val {
-                        best = first + 1 + offset;
-                        best_val = v;
-                    }
-                }
-                if last <= best_val {
-                    break;
-                }
-                self.0[i] = best_val;
-                i = best;
-            }
-            self.0[i] = last;
-        }
-        Some(top)
-    }
-}
-
-/// One non-overlapping tile `[x0..x0+tw) × [y0..y0+th)` of a planar grid.
-#[derive(Debug, Clone, Copy)]
-struct TileRect {
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-    tx: usize,
-    ty: usize,
-}
-
-impl TileRect {
-    #[inline]
-    const fn perim_count(&self) -> usize {
-        2 * self.tw + 2 * (self.th - 2)
-    }
-
-    #[inline]
-    const fn perim_to_local(&self, k: usize) -> (usize, usize) {
-        if k < self.tw {
-            (k, 0)
-        } else if k < 2 * self.tw {
-            (k - self.tw, self.th - 1)
-        } else if k < 2 * self.tw + (self.th - 2) {
-            (0, 1 + (k - 2 * self.tw))
-        } else {
-            (self.tw - 1, 1 + (k - 2 * self.tw - (self.th - 2)))
-        }
-    }
-}
-
-struct TileGrid {
-    tx_count: usize,
-    ty_count: usize,
-    tiles: Vec<TileRect>,
-}
-
-impl TileGrid {
-    fn new(w: usize, h: usize, target_side: usize) -> Self {
-        let target = target_side.max(2);
-        let tx_count = w.div_ceil(target).clamp(1, (w / 2).max(1));
-        let ty_count = h.div_ceil(target).clamp(1, (h / 2).max(1));
-        let mut tiles = Vec::with_capacity(tx_count * ty_count);
-        for ty in 0..ty_count {
-            let y0 = ty * h / ty_count;
-            let y1 = (ty + 1) * h / ty_count;
-            for tx in 0..tx_count {
-                let x0 = tx * w / tx_count;
-                let x1 = (tx + 1) * w / tx_count;
-                tiles.push(TileRect {
-                    x0,
-                    y0,
-                    tw: x1 - x0,
-                    th: y1 - y0,
-                    tx,
-                    ty,
-                });
-            }
-        }
-        Self {
-            tx_count,
-            ty_count,
-            tiles,
-        }
-    }
-
-    #[inline]
-    const fn tile_idx(&self, tx: usize, ty: usize) -> usize {
-        ty * self.tx_count + tx
-    }
-}
-
-#[inline]
-const fn is_bit_set(bits: &[u64], idx: usize) -> bool {
-    (bits[idx >> 6] & (1_u64 << (idx & 63))) != 0
-}
-
-#[inline]
-const fn set_bit(bits: &mut [u64], idx: usize) {
-    bits[idx >> 6] |= 1_u64 << (idx & 63);
-}
+/// Cells by level (bits of a level of at least zero, `m`), lowest first. Full `f64` precision
+/// keeps gentle river slopes apart.
+type LevelQueue = QuadHeap<(u64, u32)>;
 
 struct LevelOutInputs<'a> {
     w: usize,
@@ -189,7 +53,6 @@ struct LevelOutInputs<'a> {
 pub(super) fn level_out(world: &RegionSnapshot, variation: u64, surface: &mut Surface) {
     let climb = climbs(world, variation, surface);
     let (w, h) = (surface.grid.w, surface.grid.h);
-    let n = surface.height_m.len();
     let inputs = LevelOutInputs {
         w,
         h,
@@ -198,70 +61,7 @@ pub(super) fn level_out(world: &RegionSnapshot, variation: u64, surface: &mut Su
         sinks: &surface.waters.sinks,
         climb: &climb,
     };
-    if n >= TILED_MIN_CELLS && w >= TILED_MIN_SIDE && h >= TILED_MIN_SIDE {
-        level_out_tiled(&inputs, &mut surface.height_m, DEFAULT_TILE_SIDE);
-    } else {
-        level_out_serial(&inputs, &mut surface.height_m);
-    }
-}
-
-/// Serial exact Dijkstra `level_out` for small coarse grids and equivalence testing.
-fn level_out_serial(inputs: &LevelOutInputs<'_>, height_m: &mut [f64]) {
-    let (w, h, cover, climb) = (inputs.w, inputs.h, inputs.cover, inputs.climb);
-    let n = height_m.len();
-    let mut outlet_bits = vec![0_u64; n.div_ceil(64)];
-    let mut dist = vec![f64::INFINITY; n];
-    let mut queue = LevelQueue::default();
-
-    mark_outlets_and_init(inputs, height_m, &mut outlet_bits, &mut dist);
-    for i in 0..n {
-        if !is_bit_set(&outlet_bits, i) {
-            continue;
-        }
-        if cover[i] == Cover::Sea && !touches_non_sea(cover, i, w, h) {
-            continue;
-        }
-        queue.push(dist[i].to_bits(), cell_u32(i));
-    }
-
-    let card_m = inputs.cell_m;
-    let diag_m = inputs.cell_m.hypot(inputs.cell_m);
-    while let Some((level_bits, cell)) = queue.pop() {
-        let level_m = f64::from_bits(level_bits);
-        let u = cell as usize;
-        if level_m > dist[u] {
-            continue;
-        }
-        let x = u % w;
-        let y = u / w;
-        let y0 = y.saturating_sub(1);
-        let y1 = (y + 1).min(h - 1);
-        let x0 = x.saturating_sub(1);
-        let x1 = (x + 1).min(w - 1);
-        for ny in y0..=y1 {
-            let row = ny * w;
-            let dy = ny != y;
-            for nx in x0..=x1 {
-                let nb = row + nx;
-                if nb == u || is_bit_set(&outlet_bits, nb) {
-                    continue;
-                }
-                let step_m = if dy && nx != x { diag_m } else { card_m };
-                let lowest_m = f64::from(climb[nb]).mul_add(step_m, level_m);
-                let cand = height_m[nb].max(lowest_m);
-                if cand < dist[nb] {
-                    dist[nb] = cand;
-                    queue.push(cand.to_bits(), cell_u32(nb));
-                }
-            }
-        }
-    }
-
-    for i in 0..n {
-        if !is_bit_set(&outlet_bits, i) {
-            height_m[i] = dist[i];
-        }
-    }
+    level_out_tiled(&inputs, &mut surface.height_m, DEFAULT_TILE_SIDE);
 }
 
 /// Parallel tiled exact `level_out`: solves the unique global `f64` shortest-path fixed point via
@@ -277,7 +77,7 @@ fn level_out_tiled(inputs: &LevelOutInputs<'_>, height_m: &mut [f64], target_til
     let mut dist = vec![f64::INFINITY; n];
     mark_outlets_and_init(inputs, height_m, &mut outlet_bits, &mut dist);
 
-    let grid = TileGrid::new(w, h, target_tile_side);
+    let grid = TileGrid::new(&TiledTopology::planar(w, h), target_tile_side);
     let dist_bits = AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(&mut dist));
     let ctx = TileLevelCtx {
         w,
@@ -379,15 +179,8 @@ fn mark_outlets_and_init(
         });
 
     // Open outer edges of the planar grid.
-    for y in 0..h {
-        let step = if y == 0 || y + 1 == h {
-            1
-        } else {
-            (w - 1).max(1)
-        };
-        for x in (0..w).step_by(step) {
-            set_bit(outlet_bits, y * w + x);
-        }
+    for cell in open_edges(w, h) {
+        set_bit(outlet_bits, cell);
     }
     for &idx in sinks {
         set_bit(outlet_bits, idx as usize);
@@ -418,7 +211,7 @@ fn seed_and_relax_tile(tile: TileRect, ctx: &TileLevelCtx<'_>) -> bool {
 
     for ly in 0..th {
         let on_y_edge = ly == 0 || ly + 1 == th;
-        let row_g = (tile.y0 + ly) * ctx.w + tile.x0;
+        let row_g = tile.global_idx(0, ly);
         for lx in 0..tw {
             let g = row_g + lx;
             if !is_bit_set(ctx.outlet_bits, g) {
@@ -427,15 +220,15 @@ fn seed_and_relax_tile(tile: TileRect, ctx: &TileLevelCtx<'_>) -> bool {
             if on_y_edge || lx == 0 || lx + 1 == tw {
                 perim_changed = true;
             }
-            if ctx.cover[g] == Cover::Sea && !tile_touches_non_sea(ctx.cover, tile, lx, ly, ctx.w) {
+            if ctx.cover[g] == Cover::Sea && !tile_touches_non_sea(ctx.cover, tile, lx, ly) {
                 continue;
             }
             let d_bits = ctx.dist_bits[g].load(Ordering::Relaxed);
-            queue.push(d_bits, cell_u32(ly * tw + lx));
+            queue.push((d_bits, cell_u32(ly * tw + lx)));
         }
     }
 
-    if !queue.0.is_empty() {
+    if !queue.is_empty() {
         perim_changed |= run_tile_dijkstra(tile, ctx, &mut queue);
     }
     perim_changed
@@ -445,7 +238,7 @@ fn seed_and_relax_tile(tile: TileRect, ctx: &TileLevelCtx<'_>) -> bool {
 /// tiles.
 fn collect_tile_seam_seeds(tile: TileRect, ctx: &TileLevelCtx<'_>) -> Vec<(u32, u64)> {
     let mut seeds = Vec::new();
-    let (x0, y0) = (tile.x0, tile.y0);
+    let (x0, y0) = (tile.x0, tile.y0_in_band);
     let (x1, y1) = (x0 + tile.tw, y0 + tile.th);
 
     for k in 0..tile.perim_count() {
@@ -502,16 +295,16 @@ fn relax_tile_from_seeds(tile: TileRect, ctx: &TileLevelCtx<'_>, seeds: Vec<(u32
     for (local_u, bits) in seeds {
         let u = local_u as usize;
         let (lx, ly) = (u % tile.tw, u / tile.tw);
-        let g = (tile.y0 + ly) * ctx.w + (tile.x0 + lx);
+        let g = tile.global_idx(lx, ly);
         let new_val = f64::from_bits(bits);
         let old_val = f64::from_bits(ctx.dist_bits[g].load(Ordering::Relaxed));
         if new_val < old_val {
             ctx.dist_bits[g].store(bits, Ordering::Relaxed);
-            queue.push(bits, local_u);
+            queue.push((bits, local_u));
             perim_changed = true;
         }
     }
-    if !queue.0.is_empty() {
+    if !queue.is_empty() {
         perim_changed |= run_tile_dijkstra(tile, ctx, &mut queue);
     }
     perim_changed
@@ -529,7 +322,7 @@ fn run_tile_dijkstra(tile: TileRect, ctx: &TileLevelCtx<'_>, queue: &mut LevelQu
         let u = local_u as usize;
         let lx = u % tw;
         let ly = u / tw;
-        let g = (tile.y0 + ly) * w + (tile.x0 + lx);
+        let g = tile.global_idx(lx, ly);
         let level_m = f64::from_bits(level_bits);
         if level_m > f64::from_bits(ctx.dist_bits[g].load(Ordering::Relaxed)) {
             continue;
@@ -556,7 +349,7 @@ fn run_tile_dijkstra(tile: TileRect, ctx: &TileLevelCtx<'_>, queue: &mut LevelQu
                 if cand < cur {
                     let bits = cand.to_bits();
                     ctx.dist_bits[nb_g].store(bits, Ordering::Relaxed);
-                    queue.push(bits, cell_u32(nb_l));
+                    queue.push((bits, cell_u32(nb_l)));
                     perim_changed |= on_perim;
                 }
             }
@@ -567,7 +360,7 @@ fn run_tile_dijkstra(tile: TileRect, ctx: &TileLevelCtx<'_>, queue: &mut LevelQu
             let x1 = (lx + 1).min(tw - 1);
             for ny in y0..=y1 {
                 let on_y_edge = ny == 0 || ny + 1 == th;
-                let row_g = (tile.y0 + ny) * w + tile.x0;
+                let row_g = tile.global_idx(0, ny);
                 let row_l = ny * tw;
                 let dy = ny != ly;
                 for nx in x0..=x1 {
@@ -585,7 +378,7 @@ fn run_tile_dijkstra(tile: TileRect, ctx: &TileLevelCtx<'_>, queue: &mut LevelQu
                     if cand < cur {
                         let bits = cand.to_bits();
                         ctx.dist_bits[nb_g].store(bits, Ordering::Relaxed);
-                        queue.push(bits, cell_u32(row_l + nx));
+                        queue.push((bits, cell_u32(row_l + nx)));
                         if on_y_edge || nx == 0 || nx + 1 == tw {
                             perim_changed = true;
                         }
@@ -598,60 +391,16 @@ fn run_tile_dijkstra(tile: TileRect, ctx: &TileLevelCtx<'_>, queue: &mut LevelQu
     perim_changed
 }
 
-fn neighbor_tile_changed(grid: &TileGrid, tile: TileRect, prev_changed: &[bool]) -> bool {
-    let (tx, ty) = (tile.tx, tile.ty);
-    let y0 = ty.saturating_sub(1);
-    let y1 = (ty + 1).min(grid.ty_count - 1);
-    let x0 = tx.saturating_sub(1);
-    let x1 = (tx + 1).min(grid.tx_count - 1);
-    for ny in y0..=y1 {
-        for nx in x0..=x1 {
-            if (nx != tx || ny != ty) && prev_changed[grid.tile_idx(nx, ny)] {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[inline]
-fn tile_touches_non_sea(cover: &[Cover], tile: TileRect, lx: usize, ly: usize, w: usize) -> bool {
+fn tile_touches_non_sea(cover: &[Cover], tile: TileRect, lx: usize, ly: usize) -> bool {
     let y0 = ly.saturating_sub(1);
     let y1 = (ly + 1).min(tile.th - 1);
     let x0 = lx.saturating_sub(1);
     let x1 = (lx + 1).min(tile.tw - 1);
     for ny in y0..=y1 {
-        let row_g = (tile.y0 + ny) * w + tile.x0;
+        let row_g = tile.global_idx(0, ny);
         for nx in x0..=x1 {
             if cover[row_g + nx] != Cover::Sea {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[inline]
-fn touches_non_sea(cover: &[Cover], i: usize, w: usize, h: usize) -> bool {
-    let x = i % w;
-    let y = i / w;
-    if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-        return cover[i - w] != Cover::Sea
-            || cover[i - w + 1] != Cover::Sea
-            || cover[i + 1] != Cover::Sea
-            || cover[i + w + 1] != Cover::Sea
-            || cover[i + w] != Cover::Sea
-            || cover[i + w - 1] != Cover::Sea
-            || cover[i - 1] != Cover::Sea
-            || cover[i - w - 1] != Cover::Sea;
-    }
-    let y0 = y.saturating_sub(1);
-    let y1 = (y + 1).min(h - 1);
-    let x0 = x.saturating_sub(1);
-    let x1 = (x + 1).min(w - 1);
-    for ny in y0..=y1 {
-        for nx in x0..=x1 {
-            if cover[ny * w + nx] != Cover::Sea {
                 return true;
             }
         }
@@ -686,6 +435,82 @@ mod tests {
     use crate::grid::to_f32;
 
     use super::*;
+
+    /// Plain Dijkstra over the whole grid, the reference for the tiled solver.
+    fn level_out_serial(inputs: &LevelOutInputs<'_>, height_m: &mut [f64]) {
+        let (w, h, cover, climb) = (inputs.w, inputs.h, inputs.cover, inputs.climb);
+        let n = height_m.len();
+        let mut outlet_bits = vec![0_u64; n.div_ceil(64)];
+        let mut dist = vec![f64::INFINITY; n];
+        let mut queue = LevelQueue::default();
+
+        mark_outlets_and_init(inputs, height_m, &mut outlet_bits, &mut dist);
+        for i in 0..n {
+            if !is_bit_set(&outlet_bits, i) {
+                continue;
+            }
+            if cover[i] == Cover::Sea && !touches_non_sea(cover, i, w, h) {
+                continue;
+            }
+            queue.push((dist[i].to_bits(), cell_u32(i)));
+        }
+
+        let card_m = inputs.cell_m;
+        let diag_m = inputs.cell_m.hypot(inputs.cell_m);
+        while let Some((level_bits, cell)) = queue.pop() {
+            let level_m = f64::from_bits(level_bits);
+            let u = cell as usize;
+            if level_m > dist[u] {
+                continue;
+            }
+            let x = u % w;
+            let y = u / w;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            for ny in y0..=y1 {
+                let row = ny * w;
+                let dy = ny != y;
+                for nx in x0..=x1 {
+                    let nb = row + nx;
+                    if nb == u || is_bit_set(&outlet_bits, nb) {
+                        continue;
+                    }
+                    let step_m = if dy && nx != x { diag_m } else { card_m };
+                    let lowest_m = f64::from(climb[nb]).mul_add(step_m, level_m);
+                    let cand = height_m[nb].max(lowest_m);
+                    if cand < dist[nb] {
+                        dist[nb] = cand;
+                        queue.push((cand.to_bits(), cell_u32(nb)));
+                    }
+                }
+            }
+        }
+
+        for i in 0..n {
+            if !is_bit_set(&outlet_bits, i) {
+                height_m[i] = dist[i];
+            }
+        }
+    }
+
+    fn touches_non_sea(cover: &[Cover], i: usize, w: usize, h: usize) -> bool {
+        let x = i % w;
+        let y = i / w;
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let x0 = x.saturating_sub(1);
+        let x1 = (x + 1).min(w - 1);
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                if cover[ny * w + nx] != Cover::Sea {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 
     fn assert_tiled_level_out_exact(
         inputs: &LevelOutInputs<'_>,
@@ -758,13 +583,13 @@ mod tests {
             sinks: &[],
             climb: &climb,
         };
-        assert_tiled_level_out_exact(&no_sinks, &height_m, &[8, 12, 19, 37]);
+        assert_tiled_level_out_exact(&no_sinks, &height_m, &[8, 12, 19, 37, DEFAULT_TILE_SIDE]);
 
         let with_sinks = LevelOutInputs {
             sinks: &sinks,
             ..no_sinks
         };
-        assert_tiled_level_out_exact(&with_sinks, &height_m, &[8, 12, 19, 37]);
+        assert_tiled_level_out_exact(&with_sinks, &height_m, &[8, 12, 19, 37, DEFAULT_TILE_SIDE]);
     }
 
     #[test]
@@ -827,6 +652,6 @@ mod tests {
             sinks: &r_sinks,
             climb: &r_climb,
         };
-        assert_tiled_level_out_exact(&rand_inputs, &r_height, &[8, 13, 21, 34]);
+        assert_tiled_level_out_exact(&rand_inputs, &r_height, &[8, 13, 21, 34, DEFAULT_TILE_SIDE]);
     }
 }

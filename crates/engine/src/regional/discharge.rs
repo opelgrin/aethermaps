@@ -4,7 +4,7 @@
 //! ridges, so small catchments differ. Gauges on the main rivers make up for it: the runoff of the
 //! land between two gauges is scaled until the lower one shows the discharge of the world.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rayon::prelude::*;
 
@@ -87,37 +87,15 @@ pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
     let mut gauges = gauges(world, &surface.grid, 1);
     gauges.retain(|gauge| surface.waters.cover[gauge.cell as usize].has_rivers());
     match_gauges(&network, &gauges, &mut runoff, &mut inflow);
-    for (own, inflow) in runoff.iter_mut().zip(inflow) {
-        *own += inflow;
-    }
+    runoff
+        .par_iter_mut()
+        .zip(&inflow)
+        .for_each(|(own, inflow)| *own += inflow);
+    network.sum_downstream(&mut runoff, |_, _| true);
     Flow {
-        discharge_m3ps: downstream_sums(&network, runoff),
+        discharge_m3ps: runoff,
         network,
     }
-}
-
-/// Adds up a quantity along rivers in parallel over basin waves (deterministic donor gather).
-fn downstream_sums(network: &DrainageNetwork, mut amount: Vec<f64>) -> Vec<f64> {
-    let bits = AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(&mut amount));
-    network.for_each_wave_upstream(|chunk| {
-        for &u_u32 in chunk {
-            let u = u_u32 as usize;
-            let mut sum = f64::from_bits(bits[u].load(Ordering::Relaxed));
-            network.for_each_donor(u, |d| {
-                sum += f64::from_bits(bits[d].load(Ordering::Relaxed));
-            });
-            bits[u].store(sum.to_bits(), Ordering::Relaxed);
-        }
-    });
-    for &outlet_u32 in network.outlet_roots() {
-        let outlet = outlet_u32 as usize;
-        let mut sum = f64::from_bits(bits[outlet].load(Ordering::Relaxed));
-        network.for_each_donor(outlet, |d| {
-            sum += f64::from_bits(bits[d].load(Ordering::Relaxed));
-        });
-        bits[outlet].store(sum.to_bits(), Ordering::Relaxed);
-    }
-    amount
 }
 
 /// Scales `runoff` so that gauges show the discharge of the world. Where even the least runoff is
@@ -175,12 +153,14 @@ fn match_gauges(
         }
     }
     let mut change = vec![1.0_f64; gauges.len()];
-    for &cell in &network.order {
-        let gauge = gauge_at[cell as usize];
-        if gauge == NO_GAUGE {
-            continue;
-        }
-        let i = gauge as usize;
+    let gauge_cells: Vec<u32> = network
+        .order
+        .par_iter()
+        .copied()
+        .filter(|&cell| gauge_at[cell as usize] != NO_GAUGE)
+        .collect();
+    for cell in gauge_cells {
+        let i = gauge_at[cell as usize] as usize;
         let (land, rivers) = between[i];
         let wanted = gauges[i].discharge_m3ps - rivers;
         if land > 0.0 {
