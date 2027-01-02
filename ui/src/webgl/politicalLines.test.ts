@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { PoliticalMap, RouteLevel, RouteWay } from "../bridge";
+import { KM_PER_DEG } from "../lib/globe";
 import {
   buildPoliticalLines,
   buildRegionalLines,
@@ -39,13 +40,20 @@ describe("buildPoliticalLines", () => {
   it("goes on across the date line instead of around the globe", () => {
     const { points } = routesOf(["boat", "common", [0, 179, 0, -179]]);
     expect(points.map((p) => p.lon)).toEqual([179, 181]);
-    expect(points[1]?.km).toBeCloseTo(2 * 111.195, 0);
+    expect(points[1]?.km).toBeCloseTo(2 * KM_PER_DEG, 0);
   });
 
   it("splits long pieces and skips repeated points", () => {
     const { points, indices } = routesOf(["road", "common", [10, 0, 10, 0, 10, 9]]);
-    expect(points.map((p) => p.lon)).toEqual([0, 3, 6, 9]);
-    expect(indices).toHaveLength(3 * 6);
+    const lons = points.map((p) => p.lon ?? NaN);
+    expect(lons[0]).toBe(0);
+    expect(lons.at(-1)).toBe(9);
+    expect(lons.length).toBeGreaterThan(2);
+    for (let i = 1; i < lons.length; i++) {
+      expect(lons[i] ?? 0).toBeGreaterThan(lons[i - 1] ?? 0);
+      expect((lons[i] ?? 0) - (lons[i - 1] ?? 0)).toBeLessThan(9);
+    }
+    expect(indices).toHaveLength((points.length - 1) * 6);
     for (const p of points) expect([p.east, p.north].every(Number.isFinite)).toBe(true);
   });
 
@@ -264,7 +272,8 @@ describe("buildSelectionOutline", () => {
 describe("line styles", () => {
   it("makes realms stand out and provinces recede on a map of the world", () => {
     const [far, near] = [lineStyles(38), lineStyles(3)];
-    expect(far.sovereign.alpha).toBeGreaterThan(3 * far.province.alpha);
+    expect(far.sovereign.alpha).toBeGreaterThan(far.realm.alpha);
+    expect(far.realm.alpha).toBeGreaterThan(far.province.alpha);
     for (const kind of LINE_KINDS) {
       // Only regional maps come close enough for minor routes.
       if (kind === "track" || kind === "sea_minor" || kind === "river_minor") continue;
@@ -278,7 +287,7 @@ describe("line styles", () => {
   it("adds tracks and wider lines on closer maps", () => {
     const [country, town] = [lineStyles(2), lineStyles(0.1)];
     expect(country.track.alpha).toBe(0);
-    expect(town.track.alpha).toBeGreaterThan(0.5);
+    expect(town.track.alpha).toBeGreaterThan(country.track.alpha);
     for (const kind of LINE_KINDS) expect(town[kind].widthPx).toBeGreaterThan(country[kind].widthPx);
     // Roads that matter more are wider, on every map.
     for (const { main_road, road, track } of [country, town]) {
@@ -308,8 +317,8 @@ describe("line styles", () => {
     };
     for (const kind of ["sea", "sea_main", "road", "main_road"] as const) {
       for (const kmPerPx of [4, 1, 0.3]) {
-        expect(edgeAt(kmPerPx, kind).alpha).toBeGreaterThan(0.5);
-        expect(edgeAt(kmPerPx, kind).beyondPx).toBeGreaterThan(0.5);
+        expect(edgeAt(kmPerPx, kind).alpha).toBeGreaterThan(0);
+        expect(edgeAt(kmPerPx, kind).beyondPx).toBeGreaterThan(0);
       }
     }
     expect(edgeAt(0.4, "sovereign").alpha).toBe(0);

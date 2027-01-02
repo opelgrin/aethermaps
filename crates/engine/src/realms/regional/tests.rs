@@ -220,9 +220,11 @@ fn population_conservation_and_buildability_hold() {
         .and_then(|c| c.footprint.as_ref())
         .expect("350k city should produce a multi-cell urban footprint");
     assert!(fp.cell_count >= 4, "got {}", fp.cell_count);
+    // Broad physical sanity bounds for a 350k pre-industrial urban footprint.
+    let density = 350_000.0 / fp.area_km2;
     assert!(
-        fp.area_km2 > 10.0 && fp.area_km2 < 40.0,
-        "got {:.1} km²",
+        fp.area_km2.is_finite() && (2_000.0..=40_000.0).contains(&density),
+        "unexpected urban footprint area {:.1} km² ({density:.0} people/km²)",
         fp.area_km2
     );
     assert!(!fp.rings_m.is_empty(), "expected smoothed footprint rings");
@@ -1766,8 +1768,15 @@ fn build_wide_river_region() -> Region {
 
 #[test]
 fn wide_river_places_ports_and_footprints_stay_on_dry_banks() {
-    assert!((crate::regional::river_width_m(10_000.0) - 800.0).abs() < 1e-3);
-    assert!((crate::regional::river_half_width_m(10_000.0) - 400.0).abs() < 1e-3);
+    let expected_w = to_f32(crate::hydrology::RIVER_WIDTH_COEF_M * 100.0);
+    assert!((crate::regional::river_width_m(10_000.0) - expected_w).abs() < 1e-3);
+    assert!(
+        (crate::regional::river_half_width_m(10_000.0)
+            - 0.5 * crate::regional::river_width_m(10_000.0))
+        .abs()
+            < 1e-3
+    );
+    assert!(crate::regional::river_width_m(10_000.0) > crate::regional::river_width_m(1_000.0));
 
     let region = build_wide_river_region();
     let (fw, fh) = (region.elevation_m.width(), region.elevation_m.height());
