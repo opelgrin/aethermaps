@@ -1,6 +1,6 @@
 # Settlements and Realms
 
-> **Status:** Built — Steps 1–2 complete. The [border brush](#editing) waits until later steps are done, and is only built if missed. [Settlements and Routes](settlements-and-routes.md) (draft) proposes a unified replacement for Sections 3 and 4. See [findings](#findings-of-the-prototype).
+> **Status:** Built — Steps 1–2 complete. The [border brush](#editing) waits until later steps are done, and is only built if missed. [Settlements and Routes](settlements-and-routes.md) (built) replaces Sections 3 and 4. See [findings](#findings-of-the-prototype).
 
 Place cities, routes, provinces, and realms where the simulated world makes them plausible, then let the user rename and change them.
 
@@ -98,7 +98,7 @@ Only cities are placed on the world map. Towns belong to regional maps.
 
 ### 4. Routes
 
-> [Settlements and Routes](settlements-and-routes.md) (draft) proposes to replace Sections 3 and 4.
+> [Settlements and Routes](settlements-and-routes.md) (built) replaces Sections 3 and 4.
 
 1. **Find neighbours.** One search outward from all cities at once gives each piece of land its nearest city (and exact pre-road province populations for Step 2). Two cities are neighbours where their land or waters meet, and the search also gives the fastest path between them. Paths to the same city merge on the way, because they belong to the same search.
 2. **Share out the traffic.** Each pair of cities within `30` days trades by their populations and the round-trip travel time between them, along the fastest way through the network. Busy links then become faster, and the traffic is shared out once more, so it gathers on main roads.

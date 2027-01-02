@@ -15,4 +15,4 @@ Use one file per feature, starting with its status:
 | Spec | Status |
 |---|---|
 | [Settlements and Realms](settlements-and-realms.md) | Built |
-| [Settlements and Routes](settlements-and-routes.md) | Draft |
+| [Settlements and Routes](settlements-and-routes.md) | Built |

@@ -1,6 +1,6 @@
 # Settlements and Routes
 
-> **Status:** Draft — for review. Once accepted, it replaces [Settlements](settlements-and-realms.md#3-settlements) and [Routes](settlements-and-realms.md#4-routes) in Settlements and Realms, and unifies regional settlement placement and routing with the world model.
+> **Status:** Built — replaces [Settlements](settlements-and-realms.md#3-settlements) and [Routes](settlements-and-realms.md#4-routes) in Settlements and Realms, and unifies regional settlement placement and routing with the world model.
 
 One coherent model for where people settle and how goods travel between them, shared across every scale: the cities of the world, the towns of a region, and its villages.
 
