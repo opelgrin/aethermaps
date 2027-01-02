@@ -116,7 +116,7 @@ fn assert_pure_modes(ground: &Ground, map: &PoliticalMap) {
 #[test]
 fn pure_modes_hold_on_continent_and_archipelago() {
     let world = tests::continent();
-    let map = generate_with_seed(&world, 1, &RealmEdits::default());
+    let map = generate_with_seed(world, 1, &RealmEdits::default());
     assert_pure_modes(&world.0, &map);
 
     let islands = Plain::new(|lat, lon| {

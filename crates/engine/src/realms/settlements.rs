@@ -1034,7 +1034,8 @@ mod tests {
     /// `hub` settles first and makes `second` and `lower` stale. `upper` and `lower` then compete
     /// for the people at `SHARED`, although they are farther apart than `influence_km`. Without
     /// these people, `rival` is a better site than `lower`, and there is only room for one.
-    fn place_on_fast_river(threads: usize) -> Vec<&'static str> {
+    #[test]
+    fn placement_does_not_depend_on_the_number_of_threads() {
         const SHARED: (f64, f64) = (0.0, 0.0);
         // Name, place, people, and worth of the location.
         let open = [
@@ -1050,11 +1051,6 @@ mod tests {
         let travel = Travel::new(&ground, even());
         let cell = |(lat, lon)| cell_at(&ground.grid, lat, lon);
         let sites = open.map(|(name, place, people, bonus)| (name, cell(place), people, bonus));
-        let mut remaining = vec![0.0; ground.grid.len()];
-        remaining[cell(SHARED)] = 1.0e6;
-        for &(_, cell, people, _) in &sites {
-            remaining[cell] = people;
-        }
         let cfg = PlacementConfig {
             spacing_days: 3.0,
             influence_km: 150.0,
@@ -1069,26 +1065,29 @@ mod tests {
             scorer: &|_, cell| (SiteKind::Plain, site_of(cell).map_or(1.0, |site| site.3)),
             can_block: &|_, _| true,
         };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap();
-        let placed = pool
-            .install(|| {
-                place_with_config(&travel, &mut remaining, cfg, &[], &[], &hooks, &mut |_| {
-                    Ok(())
+        let place_with_threads = |threads: usize| -> Vec<&'static str> {
+            let mut remaining = vec![0.0; ground.grid.len()];
+            remaining[cell(SHARED)] = 1.0e6;
+            for &(_, cell, people, _) in &sites {
+                remaining[cell] = people;
+            }
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let placed = pool
+                .install(|| {
+                    place_with_config(&travel, &mut remaining, cfg, &[], &[], &hooks, &mut |_| {
+                        Ok(())
+                    })
                 })
-            })
-            .unwrap();
-        placed
-            .iter()
-            .map(|site| site_of(site.cell).unwrap().0)
-            .collect()
-    }
-
-    #[test]
-    fn placement_does_not_depend_on_the_number_of_threads() {
-        let placed = [1, 2, 4, 18].map(place_on_fast_river);
+                .unwrap();
+            placed
+                .iter()
+                .map(|site| site_of(site.cell).unwrap().0)
+                .collect()
+        };
+        let placed = [1, 2, 4, 18].map(place_with_threads);
         let best_first = ["hub", "second", "upper", "rival"];
         assert_eq!(placed, [best_first; 4]);
     }

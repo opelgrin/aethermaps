@@ -217,6 +217,13 @@ fn borders_along_two_rivers_meet_where_the_rivers_join() {
         *world.flow_dir.get_mut(x, joined.1) = 6;
     }
     let ground = world.ground();
+    // The app draws the last point of a tributary in the middle of the cell where it joins.
+    let center = (row_lat(joined.1), column_lon(joined.0));
+    let points: Vec<_> = drawn_rivers(&world)
+        .into_iter()
+        .filter(|p| p.0.abs() < 9.0 && p.1 < column_lon(W / 2 + 25))
+        .filter(|p| (p.0 - center.0).hypot(p.1 - center.1) > 1.0e-4)
+        .collect();
     for seed in 0..20 {
         let coin = |x: usize, y: usize| hash_unit(seed, (y * W + x) as u64) < 0.5;
         let owners = painted(|x, y| {
@@ -235,13 +242,6 @@ fn borders_along_two_rivers_meet_where_the_rivers_join() {
         let between: Vec<Border> = borders
             .into_iter()
             .filter(|b| b.provinces.iter().all(Option::is_some))
-            .collect();
-        // The app draws the last point of a tributary in the middle of the cell where it joins.
-        let center = (row_lat(joined.1), column_lon(joined.0));
-        let points: Vec<_> = drawn_rivers(&world)
-            .into_iter()
-            .filter(|p| p.0.abs() < 9.0 && p.1 < column_lon(W / 2 + 25))
-            .filter(|p| (p.0 - center.0).hypot(p.1 - center.1) > 1.0e-4)
             .collect();
         assert_on_borders(&points, &between);
     }
@@ -373,7 +373,7 @@ fn borders_never_cross_even_between_random_cells() {
 fn borders_cross_coasts_only_where_the_raster_does() {
     let world = continent();
     let ground = &world.0;
-    let map = generate_with_seed(&world, 1, &RealmEdits::default());
+    let map = generate_with_seed(world, 1, &RealmEdits::default());
     assert_sound(&map.borders);
     let on_water = |at: (f64, f64)| ground.water[ground.grid.cell_containing(unit_at(at))];
     let mut coasts = 0;
@@ -399,7 +399,7 @@ fn borders_cross_coasts_only_where_the_raster_does() {
 fn every_city_lies_inside_the_borders_of_its_province() {
     let world = continent();
     for seed in 1..4 {
-        let map = generate_with_seed(&world, seed, &RealmEdits::default());
+        let map = generate_with_seed(world, seed, &RealmEdits::default());
         assert_sound(&map.borders);
         let finder = ProvinceFinder::new(&map.borders);
         for city in &map.cities {
