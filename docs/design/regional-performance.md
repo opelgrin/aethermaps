@@ -1,6 +1,6 @@
 # Regional Map & Realms Performance: Profiling Report and Optimization Plan
 
-> **Status:** In progress (Quick wins + Pass 1 parallel tiled Priority-Flood + Pass 3 parallel basin DAG shipped on `perf/regional-realms-quick-wins`; Passes 2, 4, 5 pending.)
+> **Status:** In progress (Quick wins + Passes 1, 2, 3 shipped on `perf/regional-realms-quick-wins`; Passes 4 & 5 pending.)
 
 ## 1. Summary & Methodology
 
@@ -138,15 +138,21 @@ After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits 
   - **Stage 5 World Hydrology (`4096×2048`, `8.4M` cells):** `route_hydrology` `973 ms (1T) → 339 ms (18T)` (**2.87×** across the full hydrology pass including serial lake basins & Kahn accumulation).
   - Verified bit-for-bit `filled_elev` equivalence vs serial, zero cycles, and tile-size invariance across planar, antimeridian, polar-band, all-land, and hydrology tests (`drainage/tests.rs`, `hydrology/routing.rs`).
 
-### Pass 2: Parallel Tiled `plains::level_out`
-- **Target:** `crates/engine/src/regional/plains.rs`
-- **Remaining cost:** ~`2.2–2.8 s` across 2 calls at `16.5M` + coarse levels.
-- **Estimated speedup:** **3–5×** → **`~1.5–2.2 s` saved**.
-- **Design:**
-  - Same planar tile decomposition as Pass 1, propagating exact `f64` Dijkstra lower bounds across tile boundaries: each tile computes local lower bounds from its own outlets/sinks/sea AND computes perimeter-to-perimeter shortest paths (or runs a bounded multi-round boundary relaxation loop: parallel local `level_out` per tile → exchange boundary `height_m` minima → repeat only for tiles whose boundary dropped, typically converging in 2–4 rounds!).
-  - Note: Iterative tile-boundary relaxation is far simpler than explicit all-pairs boundary graphs and stays `100%` exact because `height_m` monotonically lowers to the global shortest-path fixed point when initialized from `∞` on non-outlet interior cells.
-- **Risks & Regression Tests:**
-  - Verify bit-for-bit equivalence of final `height_m` against serial `plains::level_out` on synthetic multi-tile basins, lakes (`climb == 0`), and high-altitude main rivers (`climb = 1.5e-7`).
+### Pass 2: Parallel Tiled `plains::level_out` — **Shipped**
+- **Target:** `crates/engine/src/regional/plains.rs` (`level_out_tiled`)
+- **Implementation:**
+  - Partitions planar grids (`>= 65,536` cells, sides `>= 64`) into `~576×598` tiles (`8×6 = 48` tiles at `16.5M` cells) and solves the exact global `f64` shortest-path fixed point $H^*(v) = \max(h_0(v), \min_{u \in N(v)} (H^*(u) + \text{climb}(v) \cdot d(u, v)))$ using zero-`unsafe` `bytemuck` + `AtomicU64` over a shared `dist` buffer:
+    1. **Round 0 (parallel per tile):** Tiles containing global outlets (coastal sea, open edges, or sinks) run monotone 4-ary `LevelQueue` Dijkstra strictly inside each tile.
+    2. **Rounds `1..K` (parallel boundary relaxation):** Tiles adjacent to any changed tile scan only their perimeter cells for strictly lower cross-seam paths and re-relax locally until no perimeter cell improves anywhere.
+    3. Converges to the unique mathematical `f64` fixed point — bit-for-bit invariant across tile sizes and thread counts (`1T` vs `18T`), preserving full 53-bit `f64` precision for `1.5e-7 m/m` main rivers and `climb == 0` lakes.
+- **Measured Results (`18` threads, Apple M5 Pro, `--release`):**
+  - **Earth Ukraine (`600×450`, `16.5M` cells):** terrain `24.8 s → 18.8 s → 10.5 s → 7.7 s →` **`5.2 s`** (`-2.5 s` vs Pass 3, **`4.77×`** vs baseline; combined `32.3 s → 7.0 s`, **`4.61×`**).
+  - **Earth Alps (`400×300`, `16.5M` cells):** terrain `26.3 s → 19.8 s → 11.0 s → 8.0 s →` **`5.2 s`** (`-2.8 s` vs Pass 3, **`5.06×`** vs baseline; combined `27.0 s → 5.6 s`, **`4.82×`**).
+  - **Earth France (`800×600`, `15.6M` cells):** terrain `18.0 s → 13.3 s → 8.0 s → 6.0 s →` **`4.5 s`** (`-1.5 s` vs Pass 3, **`4.00×`** vs baseline; combined `21.9 s → 5.8 s`, **`3.78×`**).
+  - **Plates Ocean (`800×600`, `13.1M` cells, 5% land):** terrain `5.3 s →` **`2.2 s`** (`2.41×` vs baseline).
+  - Combined `Ukraine + Alps` wall clock: **`61.33 s → 42.82 s → 25.60 s → 19.96 s → 14.73 s`** (**`4.16×`** faster overall); peak memory footprint **`2.90 GB`**.
+  - `Standard` detail (`1T → 18T`): Ukraine **`11.8 s → 1.50 s`** (`7.86×`), France **`10.8 s → 1.47 s`** (`7.37×`) with bit-for-bit identical `earth_report.json`.
+  - Verified bit-for-bit equivalence vs serial exact Dijkstra across tile sizes on multi-tile basins, flat lakes, high-altitude main rivers, 4-tile diagonal corridors, and random ocean/sink terrains (`regional::plains::tests`).
 
 ### Pass 3: Parallel Basin DAG Passes (`topo`, `incise`, `accumulate`, `discharge`, `lakes::decide`, `wetness`) — **Shipped**
 - **Target:** `crates/engine/src/erosion/drainage/waves.rs`, `crates/engine/src/erosion/rivers/mod.rs`, `crates/engine/src/regional/{discharge.rs,lakes.rs,riverside.rs}`
