@@ -98,6 +98,9 @@ fn missing_ports(
     own: &[Site],
     hooks: &PlacementHooks<'_>,
 ) -> Vec<Site> {
+    if !state.travel.has_navigable_rivers() && !ctx.surface.ground.water.iter().any(|&w| w) {
+        return Vec::new();
+    }
     let mut sites: Vec<Site> = Vec::new();
     let mut populations: Vec<f64> = Vec::new();
     for anchor in &ctx.projected.cities {

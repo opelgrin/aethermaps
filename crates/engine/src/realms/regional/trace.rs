@@ -9,7 +9,7 @@ use crate::regional::Region;
 use super::super::grid::{TravelGrid, floor_index};
 use super::super::ground::Ground;
 use super::super::routes::{cells_along, way_to};
-use super::super::travel::{Direction, Search, Travel, TravelMode};
+use super::super::travel::{Direction, Search, Travel, TravelMode, Trip};
 use super::super::{RouteWay, TravelConfig, WaterSpanKind};
 use super::banks::RiverBankIndex;
 use super::clip::PointM;
@@ -186,18 +186,80 @@ pub(super) fn world_river_floor_m3ps() -> f32 {
     TravelConfig::default().navigable_m3ps * WORLD_RIVER_DISCHARGE_FACTOR
 }
 
+/// Reusable generation-stamped corridor mask avoiding per-run `Vec<bool>` allocations.
+pub(super) struct CorridorBuf {
+    stamps: Vec<u32>,
+    epoch: u32,
+}
+
+impl CorridorBuf {
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            stamps: vec![0; len],
+            epoch: 0,
+        }
+    }
+
+    fn mark(&mut self, grid: &TravelGrid, line: &[PointM], reach_m: f64) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        let (w, h) = (grid.geom.w, grid.geom.h);
+        let (Some(cell_m), Some((west_m, north_m))) = (grid.cell_m(), grid.cell_center_m(0)) else {
+            return epoch;
+        };
+        let reach_sq = reach_m * reach_m;
+        for pair in line.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let length_sq = (dx * dx + dy * dy).max(f64::MIN_POSITIVE);
+            let column = |east_m: f64| floor_index((east_m - west_m) / cell_m, w);
+            let row = |north: f64| floor_index((north_m - north) / cell_m, h);
+            for y in row(a.1.max(b.1) + reach_m)..=row(a.1.min(b.1) - reach_m) {
+                let row_off = y * w;
+                let n = north_m - y as f64 * cell_m;
+                let dn_a = n - a.1;
+                for x in column(a.0.min(b.0) - reach_m)..=column(a.0.max(b.0) + reach_m) {
+                    // Neighbouring segments overlap widely.
+                    if self.stamps[row_off + x] == epoch {
+                        continue;
+                    }
+                    let e = west_m + x as f64 * cell_m;
+                    let de_a = e - a.0;
+                    let t = ((de_a * dx + dn_a * dy) / length_sq).clamp(0.0, 1.0);
+                    let de = de_a - t * dx;
+                    let dn = dn_a - t * dy;
+                    if de * de + dn * dn <= reach_sq {
+                        self.stamps[row_off + x] = epoch;
+                    }
+                }
+            }
+        }
+        epoch
+    }
+}
+
 /// Traces a world leg again on the travel grid of a region.
 ///
 /// Always stays strictly land-only (`RouteWay::Road`) or water-only (`RouteWay::Boat`). Never
 /// drags boats across dry land. River legs fall back to discharge-based navigable river continuity
 /// (`0.5 × navigable_m3ps`) only when coarse sills break `receiver` links.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses per-worker Search and CorridorBuf across parallel route runs"
+)]
 pub(super) fn trace_leg(
     region: &Region,
     travel: &Travel<'_>,
     search: &mut Search,
+    corridor_buf: &mut CorridorBuf,
     rivers: &RiverLines,
     way: RouteWay,
     run: &[PointM],
+    extra_harbours: [usize; 2],
 ) -> Option<TracedLeg> {
     let grid = &travel.ground.grid;
     let (start_m, end_m) = (*run.first()?, *run.last()?);
@@ -207,8 +269,16 @@ pub(super) fn trace_leg(
         return None;
     }
     let goal = match way {
-        RouteWay::Road => trace_road(travel, search, run, start, end)?,
-        RouteWay::Boat => trace_boat(travel, search, run, start, end)?,
+        RouteWay::Road => trace_road(travel, search, corridor_buf, run, start, end)?,
+        RouteWay::Boat => trace_boat(
+            travel,
+            search,
+            corridor_buf,
+            run,
+            start,
+            end,
+            extra_harbours,
+        )?,
     };
     let days = f64::from(search.days(goal));
     let (cells, cell_water_kinds) = cells_along(travel, &way_to(search, goal), way);
@@ -233,15 +303,17 @@ pub(super) fn trace_leg(
 fn trace_road(
     travel: &Travel<'_>,
     search: &mut Search,
+    corridor_buf: &mut CorridorBuf,
     run: &[PointM],
     start: usize,
     end: usize,
 ) -> Option<usize> {
     let grid = &travel.ground.grid;
     let max_days = to_f32((grid.distance_km(start, end) / 2.5).max(8.0));
-    let near = corridor(grid, run, ROAD_CORRIDOR_M);
+    let epoch = corridor_buf.mark(grid, run, ROAD_CORRIDOR_M);
+    let stamps = &corridor_buf.stamps;
     let in_corridor = |_: usize, to: usize, days: f32| {
-        if !near[travel.cell_of(to)] || travel.is_afloat(to) {
+        if stamps[travel.cell_of(to)] != epoch || travel.is_afloat(to) {
             f32::INFINITY
         } else {
             days
@@ -261,22 +333,37 @@ fn trace_road(
 fn trace_boat(
     travel: &Travel<'_>,
     search: &mut Search,
+    corridor_buf: &mut CorridorBuf,
     run: &[PointM],
     start: usize,
     end: usize,
+    extra_harbours: [usize; 2],
 ) -> Option<usize> {
     let grid = &travel.ground.grid;
     let max_days = to_f32((grid.distance_km(start, end) / 8.0).max(8.0));
-    let near = corridor(grid, run, BOAT_CORRIDOR_M);
-    if let Some(goal) = search_boat_gorge(travel, search, start, end, max_days, Some(&near)) {
+    let epoch = corridor_buf.mark(grid, run, BOAT_CORRIDOR_M);
+    if let Some(goal) = search_boat_gorge(
+        travel,
+        search,
+        start,
+        end,
+        max_days,
+        extra_harbours,
+        Some((&corridor_buf.stamps, epoch)),
+    ) {
         return Some(goal);
     }
-    let by = Direction::RoundTrip;
-    if search.run_to_with_mode(travel, start, end, by, TravelMode::WaterOnly, max_days) {
+    let afloat = Trip {
+        direction: Direction::RoundTrip,
+        mode: TravelMode::WaterOnly,
+        max_days,
+        extra_harbours,
+    };
+    if search.run_trip_to(travel, start, end, afloat) {
         return Some(end);
     }
     // Relax corridor while staying strictly on water or navigable river channels (never land).
-    search_boat_gorge(travel, search, start, end, max_days, None)
+    search_boat_gorge(travel, search, start, end, max_days, extra_harbours, None)
 }
 
 fn search_boat_gorge(
@@ -285,20 +372,24 @@ fn search_boat_gorge(
     start: usize,
     end: usize,
     max_days: f32,
-    corridor: Option<&[bool]>,
+    extra_harbours: [usize; 2],
+    corridor: Option<(&[u32], u32)>,
 ) -> Option<usize> {
     let nav_floor = world_river_floor_m3ps();
     let ground = travel.ground;
     let grid = &ground.grid;
-    search.run_to_first(
+    let trip = Trip {
+        extra_harbours,
+        ..Trip::mixed(Direction::RoundTrip, max_days)
+    };
+    search.run_trip_to_first(
         travel,
         start,
-        Direction::RoundTrip,
-        max_days,
+        trip,
         |from, to, days| {
             let (a, b) = (travel.cell_of(from), travel.cell_of(to));
-            if let Some(mask) = corridor
-                && !mask[b]
+            if let Some((stamps, epoch)) = corridor
+                && stamps[b] != epoch
             {
                 return f32::INFINITY;
             }
@@ -499,29 +590,4 @@ fn chaikin_planar_fine(
         push_unique(&mut out, last, lw);
     }
     out
-}
-
-/// Cells within `reach_m` of a polyline.
-fn corridor(grid: &TravelGrid, line: &[PointM], reach_m: f64) -> Vec<bool> {
-    let mut near = vec![false; grid.len()];
-    let (w, h) = (grid.geom.w, grid.geom.h);
-    let (Some(cell_m), Some((west_m, north_m))) = (grid.cell_m(), grid.cell_center_m(0)) else {
-        return near;
-    };
-    for pair in line.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let length_sq = (dx * dx + dy * dy).max(f64::MIN_POSITIVE);
-        let column = |east_m: f64| floor_index((east_m - west_m) / cell_m, w);
-        let row = |north: f64| floor_index((north_m - north) / cell_m, h);
-        for y in row(a.1.max(b.1) + reach_m)..=row(a.1.min(b.1) - reach_m) {
-            for x in column(a.0.min(b.0) - reach_m)..=column(a.0.max(b.0) + reach_m) {
-                let (e, n) = (west_m + x as f64 * cell_m, north_m - y as f64 * cell_m);
-                let t = (((e - a.0) * dx + (n - a.1) * dy) / length_sq).clamp(0.0, 1.0);
-                let away_m = (e - a.0 - t * dx).hypot(n - a.1 - t * dy);
-                near[y * w + x] |= away_m <= reach_m;
-            }
-        }
-    }
-    near
 }

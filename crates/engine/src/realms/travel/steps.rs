@@ -2,7 +2,7 @@
 
 use super::super::grid::{Step, StepKind};
 use super::super::ground::Ground;
-use super::{Direction, Travel, TravelMode};
+use super::{Direction, NO_EXTRA_HARBOURS, Travel, TravelMode};
 use crate::math::cell_u32;
 
 /// Discharge (`m³/s`) at which river-valley land travel begins to benefit from gentle grades and
@@ -24,7 +24,13 @@ impl Travel<'_> {
         direction: Direction,
         visit: impl FnMut(u32, f32),
     ) {
-        self.for_each_way_mode::<true>(node, direction, TravelMode::Mixed, visit);
+        self.for_each_way_mode::<true>(
+            node,
+            direction,
+            TravelMode::Mixed,
+            NO_EXTRA_HARBOURS,
+            visit,
+        );
     }
 
     /// Calls `visit(neighbor, days)` for every node next to `node` allowed by `mode`.
@@ -36,17 +42,18 @@ impl Travel<'_> {
         mode: TravelMode,
         visit: impl FnMut(u32, f32),
     ) {
-        self.for_each_way_mode::<true>(node, direction, mode, visit);
+        self.for_each_way_mode::<true>(node, direction, mode, NO_EXTRA_HARBOURS, visit);
     }
 
-    /// Like [`Self::for_each_way`], restricting traversal to `mode` and optionally dropping
-    /// climate drag / open water (`WITH_CLIMATE == false`).
+    /// Like [`Self::for_each_way`], restricting traversal to `mode`, treating `extra_harbours` as
+    /// temporary harbours, and optionally dropping climate drag / open water (`WITH_CLIMATE == false`).
     #[inline]
     pub(super) fn for_each_way_mode<const WITH_CLIMATE: bool>(
         &self,
         node: usize,
         direction: Direction,
         mode: TravelMode,
+        extra_harbours: [usize; 2],
         mut visit: impl FnMut(u32, f32),
     ) {
         match mode {
@@ -56,12 +63,46 @@ impl Travel<'_> {
                 }
             }
             TravelMode::WaterOnly => {
-                self.visit_water_only::<WITH_CLIMATE>(node, direction, &mut visit);
+                self.visit_water_only::<WITH_CLIMATE>(node, direction, extra_harbours, &mut visit);
             }
             TravelMode::Mixed => {
-                self.visit_mixed::<WITH_CLIMATE>(node, direction, &mut visit);
+                self.visit_mixed::<WITH_CLIMATE>(node, direction, extra_harbours, &mut visit);
             }
         }
+    }
+
+    /// Computes the 16 cached outgoing step durations (`days`) for a planar cell (`WITH_CLIMATE`).
+    pub(super) fn compute_planar_cell_edges(&self, cell: usize) -> [f32; 16] {
+        let mut out = [f32::INFINITY; 16];
+        let water = &self.ground.water;
+        let from_water = water[cell];
+        self.ground.grid.for_each_planar_step(cell, |i, step| {
+            let to = step.to as usize;
+            if from_water == water[to] {
+                out[i] = self.step_days(cell, &step, true);
+            } else if step.kind == StepKind::Side {
+                let ends = f32::midpoint(self.pace[cell], self.pace[to]);
+                let base = step.km * ends;
+                if base.is_finite() {
+                    // Negative finite sentinel: caller adds dynamic `boarding_days(land)`.
+                    out[i] = -base;
+                }
+            }
+        });
+        out
+    }
+
+    /// Index offsets and cached durations of the steps that leave `cell`, encoded as in
+    /// [`Self::compute_planar_cell_edges`]; `None` on the globe and for travel without climate.
+    #[inline]
+    fn cached_edges<const WITH_CLIMATE: bool>(
+        &self,
+        cell: usize,
+    ) -> Option<(&[isize; 16], &[f32; 16])> {
+        if !WITH_CLIMATE {
+            return None;
+        }
+        self.planar_deltas.as_ref().zip(self.planar_edges.get(cell))
     }
 
     #[inline]
@@ -70,6 +111,15 @@ impl Travel<'_> {
         cell: usize,
         visit: &mut impl FnMut(u32, f32),
     ) {
+        if let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
+            for i in 0..16 {
+                let d = edges[i];
+                if d >= 0.0 && d.is_finite() {
+                    visit(cell_u32(cell.wrapping_add_signed(deltas[i])), d);
+                }
+            }
+            return;
+        }
         self.ground.grid.for_each_step(cell, |step| {
             if !self.ground.water[step.to as usize] {
                 self.visit_step::<WITH_CLIMATE>(cell, &step, visit);
@@ -82,37 +132,78 @@ impl Travel<'_> {
         &self,
         node: usize,
         direction: Direction,
+        extra_harbours: [usize; 2],
         visit: &mut impl FnMut(u32, f32),
     ) {
         let cell = self.cell_of(node);
         let on_river = node >= self.pace.len();
         if on_river {
-            if self.harbour[cell] {
-                visit(cell_u32(cell), self.river_boarding_days(cell));
+            if self.is_harbour(cell, extra_harbours) {
+                visit(
+                    cell_u32(cell),
+                    self.river_boarding_days_with(cell, extra_harbours),
+                );
             }
         } else if !self.is_afloat(node) {
-            if !self.harbour[cell] {
+            if !self.is_harbour(cell, extra_harbours) {
                 return;
             }
             if self.boats[cell] != 0 {
-                visit(self.boats[cell], self.river_boarding_days(cell));
+                visit(
+                    self.boats[cell],
+                    self.river_boarding_days_with(cell, extra_harbours),
+                );
+            }
+            if let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
+                let board = self.boarding_days_with(cell, extra_harbours);
+                for i in 0..4 {
+                    let d = edges[i];
+                    if d < 0.0 && d.is_finite() {
+                        visit(cell_u32(cell.wrapping_add_signed(deltas[i])), -d + board);
+                    }
+                }
+                return;
             }
             self.ground.grid.for_each_step(cell, |step| {
                 let to = step.to as usize;
                 if step.kind == StepKind::Side && self.ground.water[to] {
-                    self.visit_step::<WITH_CLIMATE>(cell, &step, visit);
+                    self.visit_step_with::<WITH_CLIMATE>(cell, &step, extra_harbours, visit);
                 }
             });
+            return;
+        }
+        if !on_river && let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
+            for i in 0..16 {
+                let d = edges[i];
+                if !d.is_finite() {
+                    continue;
+                }
+                let to = cell.wrapping_add_signed(deltas[i]);
+                if d >= 0.0 {
+                    visit(cell_u32(to), d);
+                } else if self.is_harbour(to, extra_harbours) {
+                    visit(
+                        cell_u32(to),
+                        -d + self.boarding_days_with(to, extra_harbours),
+                    );
+                }
+            }
+            if self.has_navigable_rivers() {
+                self.ground.grid.for_each_step(cell, |step| {
+                    self.visit_river_step(cell, false, &step, direction, visit);
+                });
+            }
             return;
         }
         self.ground.grid.for_each_step(cell, |step| {
             let to = step.to as usize;
             self.visit_river_step(cell, on_river, &step, direction, visit);
             if !on_river {
-                let entering_port =
-                    !self.ground.water[to] && step.kind == StepKind::Side && self.harbour[to];
+                let entering_port = !self.ground.water[to]
+                    && step.kind == StepKind::Side
+                    && self.is_harbour(to, extra_harbours);
                 if self.ground.water[to] || entering_port {
-                    self.visit_step::<WITH_CLIMATE>(cell, &step, visit);
+                    self.visit_step_with::<WITH_CLIMATE>(cell, &step, extra_harbours, visit);
                 }
             }
         });
@@ -123,15 +214,45 @@ impl Travel<'_> {
         &self,
         node: usize,
         direction: Direction,
+        extra_harbours: [usize; 2],
         visit: &mut impl FnMut(u32, f32),
     ) {
         let cell = self.cell_of(node);
         let afloat = self.is_afloat(node);
         let on_river = node >= self.pace.len();
         if on_river {
-            visit(cell_u32(cell), self.river_boarding_days(cell));
+            visit(
+                cell_u32(cell),
+                self.river_boarding_days_with(cell, extra_harbours),
+            );
         } else if self.boats[cell] != 0 {
-            visit(self.boats[cell], self.river_boarding_days(cell));
+            visit(
+                self.boats[cell],
+                self.river_boarding_days_with(cell, extra_harbours),
+            );
+        }
+        if !on_river && let Some((deltas, edges)) = self.cached_edges::<WITH_CLIMATE>(cell) {
+            let from_water = self.ground.water[cell];
+            for i in 0..16 {
+                let d = edges[i];
+                if !d.is_finite() {
+                    continue;
+                }
+                let to = cell.wrapping_add_signed(deltas[i]);
+                let days = if d >= 0.0 {
+                    d
+                } else {
+                    let land = if from_water { to } else { cell };
+                    -d + self.boarding_days_with(land, extra_harbours)
+                };
+                visit(cell_u32(to), days);
+            }
+            if from_water && self.has_navigable_rivers() {
+                self.ground.grid.for_each_step(cell, |step| {
+                    self.visit_river_step(cell, false, &step, direction, visit);
+                });
+            }
+            return;
         }
         self.ground.grid.for_each_step(cell, |step| {
             let to = step.to as usize;
@@ -142,7 +263,7 @@ impl Travel<'_> {
                 self.visit_river_step(cell, on_river, &step, direction, visit);
             }
             if !on_river {
-                self.visit_step::<WITH_CLIMATE>(cell, &step, visit);
+                self.visit_step_with::<WITH_CLIMATE>(cell, &step, extra_harbours, visit);
             }
         });
     }
@@ -184,7 +305,18 @@ impl Travel<'_> {
         step: &Step,
         visit: &mut impl FnMut(u32, f32),
     ) {
-        let days = self.step_days(cell, step, WITH_CLIMATE);
+        self.visit_step_with::<WITH_CLIMATE>(cell, step, NO_EXTRA_HARBOURS, visit);
+    }
+
+    #[inline]
+    fn visit_step_with<const WITH_CLIMATE: bool>(
+        &self,
+        cell: usize,
+        step: &Step,
+        extra_harbours: [usize; 2],
+        visit: &mut impl FnMut(u32, f32),
+    ) {
+        let days = self.step_days_with(cell, step, WITH_CLIMATE, extra_harbours);
         if days.is_finite() {
             visit(step.to, days);
         }
@@ -225,6 +357,17 @@ impl Travel<'_> {
     /// Days for a step that starts on foot on land or by boat on open water.
     #[inline]
     fn step_days(&self, from: usize, step: &Step, with_climate: bool) -> f32 {
+        self.step_days_with(from, step, with_climate, NO_EXTRA_HARBOURS)
+    }
+
+    #[inline]
+    fn step_days_with(
+        &self,
+        from: usize,
+        step: &Step,
+        with_climate: bool,
+        extra_harbours: [usize; 2],
+    ) -> f32 {
         let to = step.to as usize;
         let water = &self.ground.water;
         let (pace_from, pace_to) = (
@@ -235,7 +378,7 @@ impl Travel<'_> {
         if water[from] != water[to] {
             let land = if water[from] { to } else { from };
             return if step.kind == StepKind::Side {
-                step.km * ends + self.boarding_days(land)
+                step.km * ends + self.boarding_days_with(land, extra_harbours)
             } else {
                 f32::INFINITY
             };

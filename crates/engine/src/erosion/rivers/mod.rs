@@ -5,9 +5,12 @@ mod sediment;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rayon::prelude::*;
 
 use crate::grid::to_f32;
+use crate::math::PAR_MIN_CELLS;
 
 use super::config::MAX_THERMAL_RATE;
 use super::drainage::{D8Geometry, DrainageNetwork};
@@ -50,6 +53,9 @@ pub(crate) struct Rivers {
     gathered_m2: Vec<f32>,
     /// Reusable sediment-load buffer for [`Self::settle`] (`m³`).
     load_m3: Vec<f64>,
+    /// Reusable headwaters-first Kahn order scratch for [`Self::settle`] (only when `settling > 0`).
+    settle_order: Vec<u32>,
+    settle_rem: Vec<u8>,
     /// Reusable thermal-landslide scratch buffers.
     talus_scratch: TalusScratch,
 }
@@ -79,6 +85,8 @@ impl Rivers {
             } else {
                 Vec::new()
             },
+            settle_order: Vec::new(),
+            settle_rem: Vec::new(),
             talus_scratch: TalusScratch::default(),
         }
     }
@@ -124,9 +132,31 @@ impl Rivers {
     /// Lets rivers cut their beds and spread sediment. Returns the net rock removed per merged cell
     /// (`m`, negative where sediment settled).
     pub(crate) fn carve(&mut self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
+        self.prepare_carve(elevation_m, step);
+        let mut lost_m = vec![0.0; elevation_m.len()];
+        self.incise_into(elevation_m, step, Some(&mut lost_m));
+        if self.settling > 0.0 {
+            self.settle(elevation_m, &mut lost_m, step);
+        }
+        lost_m
+    }
+
+    /// Lets rivers cut their beds in place without allocating a `lost_m` return buffer when
+    /// `settling == 0.0`.
+    pub(crate) fn carve_in_place(&mut self, elevation_m: &mut [f64], step: &ErosionStep) {
+        if self.settling > 0.0 {
+            let _ = self.carve(elevation_m, step);
+            return;
+        }
+        self.prepare_carve(elevation_m, step);
+        self.incise_into(elevation_m, step, None);
+    }
+
+    fn prepare_carve(&mut self, elevation_m: &[f64], step: &ErosionStep) {
         self.above_sea_m
             .par_iter_mut()
-            .zip(&*elevation_m)
+            .zip(elevation_m)
+            .with_min_len(PAR_MIN_CELLS)
             .for_each(|(out, &e)| *out = to_f32(e - step.sea_level_m));
         let above_sea = &self.above_sea_m;
         self.flow.route(above_sea, &self.geom, &self.rain);
@@ -136,11 +166,6 @@ impl Rivers {
             &self.flow,
             &mut self.gathered_m2,
         );
-        let mut lost_m = self.incise(elevation_m, step);
-        if self.settling > 0.0 {
-            self.settle(elevation_m, &mut lost_m, step);
-        }
-        lost_m
     }
 
     /// Landslides: moves rock downhill wherever the ground stands too steeply.
@@ -159,25 +184,32 @@ impl Rivers {
         );
     }
 
-    /// Implicit stream-power incision, downstream to upstream.
-    fn incise(&self, elevation_m: &mut [f64], step: &ErosionStep) -> Vec<f64> {
-        let mut lost_m = vec![0.0; elevation_m.len()];
-        for &u in self.flow.order.iter().rev() {
-            let u = u as usize;
-            let receiver = self.flow.receiver[u] as usize;
-            let bed = elevation_m[receiver].max(step.sea_level_m);
-            let height = elevation_m[u];
-            if height <= bed {
-                continue;
+    /// Implicit stream-power incision, downstream to upstream in parallel over basin waves.
+    fn incise_into(&self, elevation_m: &mut [f64], step: &ErosionStep, lost_m: Option<&mut [f64]>) {
+        let elev_bits =
+            AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(elevation_m));
+        let lost_bits: Option<&[AtomicU64]> = lost_m
+            .map(|buf| &*AtomicU64::from_mut_slice(bytemuck::cast_slice_mut::<f64, u64>(buf)));
+        self.flow.for_each_wave_downstream(|chunk| {
+            for &u_u32 in chunk.iter().rev() {
+                let u = u_u32 as usize;
+                let receiver = self.flow.receiver[u] as usize;
+                let bed = f64::from_bits(elev_bits[receiver].load(Ordering::Relaxed))
+                    .max(step.sea_level_m);
+                let height = f64::from_bits(elev_bits[u].load(Ordering::Relaxed));
+                if height <= bed {
+                    continue;
+                }
+                let factor = self.erodibility[u]
+                    * step.duration_myr
+                    * f64::from(self.gathered_m2[u]).max(0.0).sqrt()
+                    / f64::from(self.flow.receiver_dist_m[u]).max(1.0);
+                let lowered = factor.mul_add(bed, height) / (1.0 + factor);
+                if let Some(lost_bits) = lost_bits {
+                    lost_bits[u].store((height - lowered).to_bits(), Ordering::Relaxed);
+                }
+                elev_bits[u].store(lowered.to_bits(), Ordering::Relaxed);
             }
-            let factor = self.erodibility[u]
-                * step.duration_myr
-                * f64::from(self.gathered_m2[u]).max(0.0).sqrt()
-                / f64::from(self.flow.receiver_dist_m[u]).max(1.0);
-            let lowered = factor.mul_add(bed, height) / (1.0 + factor);
-            lost_m[u] = height - lowered;
-            elevation_m[u] = lowered;
-        }
-        lost_m
+        });
     }
 }

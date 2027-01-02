@@ -21,7 +21,7 @@ const PATCH_KM: f64 = 60.0;
 /// Smallest distance between cities relative to the flat-plain spacing, even across a ridge or
 /// strait, so two world-scale cities do not stack on neighbouring cells.
 pub(super) const CLOSEST_SHARE: f64 = 0.4;
-/// Distance (`km`) at which a new city can no longer change what another site is worth.
+/// Distance (`km`) from which a new city hardly changes what another site is worth.
 const INFLUENCE_KM: f64 = 1_000.0;
 
 /// Discharge (`m³/s`) from which a river mouth is worth most.
@@ -57,7 +57,8 @@ pub(super) struct PlacementConfig {
     pub(super) spacing_days: f32,
     /// Smallest physical spacing relative to the flat-plain spacing.
     pub(super) closest_share: f64,
-    /// Distance (`km`) within which placing a settlement invalidates nearby cached scores.
+    /// Distance (`km`) within which a new settlement marks cached scores as stale. Fast rivers can
+    /// carry its effect farther, so this only decides which scores are refreshed early.
     pub(super) influence_km: f64,
     /// Amplitude of site-quality seed variation.
     pub(super) chance: f64,
@@ -210,7 +211,10 @@ pub(super) fn place_with_config(
         return Ok(Vec::new());
     }
     let mut candidates = find_candidates(travel, remaining, cfg, hooks, &pre_blocked);
-    let initial_people = assess_all(travel, remaining, cfg.market_days, &candidates);
+    let pool_len = rayon::current_num_threads().clamp(1, candidates.len().max(1));
+    let mut pool = Vec::with_capacity(pool_len);
+    let initial_people = assess_all(travel, remaining, cfg.market_days, &candidates, &mut pool);
+    let mut spacing_search = Search::new(travel);
     progress(ASSESSED)?;
     let mut told = ASSESSED;
     let mut best_score = cfg.fewest_people;
@@ -225,53 +229,71 @@ pub(super) fn place_with_config(
         }
     }
     let mut sites = Vec::new();
-    let mut settle =
-        |site: Site, candidates: &mut [Candidate], remaining: &mut [f64], s: &mut _| {
-            // `s` has just counted the people around the site.
-            take_reached(s, remaining, cfg.market_days);
-            block_neighbors(travel, site.cell, cfg, candidates, s);
-            sites.push(site);
-        };
     for &cell in fixed {
         let site = Site {
             cell,
             kind: (hooks.scorer)(travel, cell).0,
             people: people_near(travel, cell, remaining, cfg.market_days, &mut search),
         };
-        settle(site, &mut candidates, remaining, &mut search);
+        take_reached(&search, remaining, cfg.market_days);
+        block_neighbors(travel, site.cell, cfg, &mut candidates, &mut search);
+        sites.push(site);
     }
+    let batch_limit = pool.len();
+    let mut kept_fresh = Vec::with_capacity(batch_limit);
     while let Some((negative_score, i)) = queue.pop() {
-        let candidate = &mut candidates[i as usize];
-        if candidate.blocked {
+        if candidates[i as usize].blocked {
             continue;
         }
-        // Only viable (`>= fewest_people`) candidates ever enter `queue`, so re-checking here
-        // costs milliseconds while keeping populations exact even across fast river corridors
-        // beyond `influence_km`.
-        let near = people_near(
-            travel,
-            candidate.cell,
-            remaining,
-            cfg.market_days,
-            &mut search,
-        );
-        if candidate.stale {
-            candidate.stale = false;
-            let score = to_f32(-near * candidate.bonus);
-            if score > negative_score {
-                queue.push(score, i);
+        if candidates[i as usize].stale && batch_limit >= 2 {
+            let batch = pop_stale_batch(
+                &mut queue,
+                &candidates,
+                (negative_score, i),
+                batch_limit,
+                &mut kept_fresh,
+            );
+            for (score, idx) in kept_fresh.drain(..) {
+                queue.push(score, idx);
+            }
+            if batch.len() >= 2 {
+                reassess_batch(
+                    travel,
+                    remaining,
+                    cfg,
+                    &mut candidates,
+                    &mut queue,
+                    &batch,
+                    &mut pool,
+                );
                 continue;
             }
         }
-        if near < cfg.fewest_people {
-            continue;
-        }
-        let site = Site {
-            cell: candidate.cell,
-            kind: candidate.kind,
-            people: near,
+        let settled_site = if candidates[i as usize].stale {
+            reassess_stale_candidate(
+                travel,
+                remaining,
+                cfg,
+                &mut candidates,
+                &mut queue,
+                (negative_score, i),
+                &mut search,
+            )
+        } else {
+            settle_fresh_candidate(
+                travel,
+                remaining,
+                cfg,
+                &mut candidates,
+                &mut queue,
+                (negative_score, i),
+                [&mut search, &mut spacing_search],
+            )
         };
-        settle(site, &mut candidates, remaining, &mut search);
+        let Some(site) = settled_site else {
+            continue;
+        };
+        sites.push(site);
         let score = f64::from(-negative_score);
         let done = ASSESSED + (1.0 - ASSESSED) * placed_share(best_score, score, cfg.fewest_people);
         if done >= told + PROGRESS_STEP {
@@ -280,6 +302,159 @@ pub(super) fn place_with_config(
         }
     }
     Ok(sites)
+}
+
+/// Re-evaluates a single stale top candidate, re-queuing it if its score dropped or settling it
+/// immediately if it remained viable and undefeated.
+fn reassess_stale_candidate(
+    travel: &Travel<'_>,
+    remaining: &mut [f64],
+    cfg: PlacementConfig,
+    candidates: &mut [Candidate],
+    queue: &mut FloodQueue,
+    (negative_score, i): (f32, u32),
+    search: &mut Search,
+) -> Option<Site> {
+    let candidate = &mut candidates[i as usize];
+    let cell = candidate.cell;
+    let near = people_near(travel, cell, remaining, cfg.market_days, search);
+    candidate.stale = false;
+    if !keeps_rank(candidate, near, cfg, queue, (negative_score, i)) {
+        return None;
+    }
+    let kind = candidate.kind;
+    take_reached(search, remaining, cfg.market_days);
+    block_neighbors(travel, cell, cfg, candidates, search);
+    Some(Site {
+        cell,
+        kind,
+        people: near,
+    })
+}
+
+/// Whether a top candidate with `near` people around it is still worth what it was ranked by.
+/// Otherwise queues it again with its new score, or drops it if too few people are left.
+///
+/// People are only ever taken away, so queued scores never understate a site. Checking each site
+/// right before it settles thus always picks the best one, no matter which others were refreshed
+/// before, and so regardless of the number of threads.
+fn keeps_rank(
+    candidate: &Candidate,
+    near: f64,
+    cfg: PlacementConfig,
+    queue: &mut FloodQueue,
+    (negative_score, i): (f32, u32),
+) -> bool {
+    if near < cfg.fewest_people {
+        return false;
+    }
+    let score = to_f32(-near * candidate.bonus);
+    if score > negative_score {
+        queue.push(score, i);
+        return false;
+    }
+    true
+}
+
+/// Evaluates a non-stale top candidate by overlapping its exact `people_near` check with
+/// `Spacing::around`, then settles and blocks neighbors if it keeps its rank. It may not, since
+/// settlements beyond `influence_km` can share its people along a fast river.
+fn settle_fresh_candidate(
+    travel: &Travel<'_>,
+    remaining: &mut [f64],
+    cfg: PlacementConfig,
+    candidates: &mut [Candidate],
+    queue: &mut FloodQueue,
+    (negative_score, i): (f32, u32),
+    [search, spacing_search]: [&mut Search; 2],
+) -> Option<Site> {
+    let candidate = &candidates[i as usize];
+    let cell = candidate.cell;
+    let (near, spacing) = rayon::join(
+        || people_near(travel, cell, remaining, cfg.market_days, search),
+        || {
+            Spacing::around(
+                travel,
+                cell,
+                cfg.spacing_days,
+                cfg.closest_share,
+                spacing_search,
+            )
+        },
+    );
+    if !keeps_rank(candidate, near, cfg, queue, (negative_score, i)) {
+        return None;
+    }
+    let kind = candidate.kind;
+    take_reached(search, remaining, cfg.market_days);
+    apply_blocking(travel, cell, cfg, &spacing, candidates, spacing_search);
+    Some(Site {
+        cell,
+        kind,
+        people: near,
+    })
+}
+
+/// Drains up to `limit` unblocked `stale` candidates near the top of `queue`, starting with
+/// `first`. Non-stale entries skipped along the way (at most `limit`) are stored in `kept_fresh`
+/// for immediate restoration after parallel reassessment.
+fn pop_stale_batch(
+    queue: &mut FloodQueue,
+    candidates: &[Candidate],
+    first: (f32, u32),
+    limit: usize,
+    kept_fresh: &mut Vec<(f32, u32)>,
+) -> Vec<(f32, u32)> {
+    let mut batch = Vec::with_capacity(limit);
+    batch.push(first);
+    while batch.len() < limit && kept_fresh.len() < limit {
+        let Some(entry) = queue.pop() else {
+            break;
+        };
+        let cand = &candidates[entry.1 as usize];
+        if cand.blocked {
+            continue;
+        }
+        if !cand.stale {
+            kept_fresh.push(entry);
+            continue;
+        }
+        batch.push(entry);
+    }
+    batch
+}
+
+/// Recomputes `people_near` for a batch of top-of-heap stale candidates in parallel against the
+/// current read-only `remaining` slice, reusing `pool` searches, and re-inserts viable candidates.
+fn reassess_batch(
+    travel: &Travel<'_>,
+    remaining: &[f64],
+    cfg: PlacementConfig,
+    candidates: &mut [Candidate],
+    queue: &mut FloodQueue,
+    batch: &[(f32, u32)],
+    pool: &mut [Search],
+) {
+    let results: Vec<f64> = batch
+        .par_iter()
+        .zip(pool.par_iter_mut())
+        .map(|(&(_, idx), search)| {
+            people_near(
+                travel,
+                candidates[idx as usize].cell,
+                remaining,
+                cfg.market_days,
+                search,
+            )
+        })
+        .collect();
+    for (&(_, idx), near) in batch.iter().zip(results) {
+        let cand = &mut candidates[idx as usize];
+        cand.stale = false;
+        if near >= cfg.fewest_people {
+            queue.push(to_f32(-near * cand.bonus), idx);
+        }
+    }
 }
 
 fn apply_pre_seeded(
@@ -334,7 +509,7 @@ pub(super) fn people_near(
     market_days: f32,
     search: &mut Search,
 ) -> f64 {
-    search.run(travel, [cell], Direction::Inbound, market_days, |_| true);
+    search.run_distances(travel, [cell], Direction::Inbound, market_days, |_| true);
     let nodes = search.reached().iter().map(|&n| n as usize);
     nodes
         .filter(|&n| n < remaining.len())
@@ -349,7 +524,7 @@ fn take_people(
     market_days: f32,
     search: &mut Search,
 ) {
-    search.run(travel, [cell], Direction::Inbound, market_days, |_| true);
+    search.run_distances(travel, [cell], Direction::Inbound, market_days, |_| true);
     take_reached(search, remaining, market_days);
 }
 
@@ -387,6 +562,10 @@ fn mark_blocked(
         return;
     }
     let grid = &travel.ground.grid;
+    if let Some(cell_m) = grid.cell_m() {
+        mark_blocked_planar(grid, cell, cell_m, spacing.min_km, can_block, blocked);
+        return;
+    }
     let here = (cell, grid.unit(cell));
     for (n, is_blocked) in blocked.iter_mut().enumerate() {
         if *is_blocked {
@@ -398,6 +577,49 @@ fn mark_blocked(
             && can_block(cell, n)
         {
             *is_blocked = true;
+        }
+    }
+}
+
+/// Marks planar cells strictly within `min_km` of `cell` by scanning only its bounding box.
+fn mark_blocked_planar(
+    grid: &TravelGrid,
+    cell: usize,
+    cell_m: f64,
+    min_km: f64,
+    can_block: &(dyn Fn(usize, usize) -> bool + Sync),
+    blocked: &mut [bool],
+) {
+    let (w, h) = (grid.geom.w, grid.geom.h);
+    let (cx, cy) = (cell % w, cell / w);
+    let max_cells = min_km * 1.0e3 / cell_m;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped positive cell radius bounded by grid dimensions"
+    )]
+    let radius = max_cells.ceil().min(w.max(h) as f64) as usize;
+    let y0 = cy.saturating_sub(radius);
+    let y1 = (cy + radius).min(h - 1);
+    let x0 = cx.saturating_sub(radius);
+    let x1 = (cx + radius).min(w - 1);
+    let scale_km = cell_m * 1.0e-3;
+    for y in y0..=y1 {
+        let dy = y as f64 - cy as f64;
+        let dy_sq = dy * dy;
+        for x in x0..=x1 {
+            let n = y * w + x;
+            if blocked[n] {
+                continue;
+            }
+            let dx = x as f64 - cx as f64;
+            let dist_sq = dx * dx + dy_sq;
+            if dist_sq <= max_cells * max_cells
+                && dist_sq.sqrt() * scale_km < min_km
+                && can_block(cell, n)
+            {
+                blocked[n] = true;
+            }
         }
     }
 }
@@ -422,10 +644,25 @@ impl Spacing {
         let ground = travel.ground;
         let days = spacing_days.max(0.0);
         let max_km = f64::from(days * travel.land_km_per_day());
-        search.run_terrain(travel, [cell], Direction::RoundTrip, days, |n| {
-            let at = travel.cell_of(n);
-            !ground.water[at] && ground.grid.distance_km(cell, at) <= max_km
-        });
+        if let Some(cell_m) = ground.grid.cell_m() {
+            let w = ground.grid.geom.w;
+            let (cx, cy) = ((cell % w) as f64, (cell / w) as f64);
+            let max_cells_sq = (max_km * 1.0e3 / cell_m).powi(2);
+            search.run_terrain(travel, [cell], Direction::RoundTrip, days, |n| {
+                let at = travel.cell_of(n);
+                if ground.water[at] {
+                    return false;
+                }
+                let dx = (at % w) as f64 - cx;
+                let dy = (at / w) as f64 - cy;
+                dx * dx + dy * dy <= max_cells_sq
+            });
+        } else {
+            search.run_terrain(travel, [cell], Direction::RoundTrip, days, |n| {
+                let at = travel.cell_of(n);
+                !ground.water[at] && ground.grid.distance_km(cell, at) <= max_km
+            });
+        }
         Self {
             days,
             min_km: closest_share * max_km,
@@ -453,9 +690,38 @@ fn block_neighbors(
     search: &mut Search,
 ) {
     let spacing = Spacing::around(travel, cell, cfg.spacing_days, cfg.closest_share, search);
+    apply_blocking(travel, cell, cfg, &spacing, candidates, search);
+}
+
+fn apply_blocking(
+    travel: &Travel<'_>,
+    cell: usize,
+    cfg: PlacementConfig,
+    spacing: &Spacing,
+    candidates: &mut [Candidate],
+    search: &Search,
+) {
     let grid = &travel.ground.grid;
-    let here = (cell, grid.unit(cell));
     let reach_km = cfg.influence_km.max(spacing.max_km);
+    if let Some(cell_m) = grid.cell_m() {
+        let w = grid.geom.w;
+        let (cx, cy) = ((cell % w) as f64, (cell / w) as f64);
+        let scale_km = cell_m * 1.0e-3;
+        let reach_cells_sq = (reach_km / scale_km).powi(2);
+        for candidate in candidates.iter_mut().filter(|c| !c.blocked) {
+            let dx = (candidate.cell % w) as f64 - cx;
+            let dy = (candidate.cell / w) as f64 - cy;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > reach_cells_sq {
+                continue;
+            }
+            let km = dist_sq.sqrt() * scale_km;
+            candidate.stale |= km < cfg.influence_km;
+            candidate.blocked = spacing.rules_out(km, search.days(candidate.cell));
+        }
+        return;
+    }
+    let here = (cell, grid.unit(cell));
     for candidate in candidates.iter_mut().filter(|c| !c.blocked) {
         let there = (candidate.cell, candidate.unit);
         let Some(km) = grid.distance_within_km(here, there, reach_km) else {
@@ -466,27 +732,50 @@ fn block_neighbors(
     }
 }
 
-/// Worth of all candidates before any settlement is placed.
+/// Worth of all candidates before any settlement is placed, populating `pool` with reusable
+/// per-worker [`Search`] buffers for subsequent parallel batch reassessments.
 fn assess_all(
     travel: &Travel<'_>,
     people: &[f64],
     market_days: f32,
     candidates: &[Candidate],
+    pool: &mut Vec<Search>,
 ) -> Vec<f64> {
-    // A search has large buffers, so there are only a few for each thread and not one for each
-    // candidate.
-    let chunks = CHUNKS_PER_THREAD * rayon::current_num_threads();
-    let chunk = candidates.len().div_ceil(chunks).max(1);
-    candidates
-        .par_chunks(chunk)
-        .flat_map_iter(|chunk| {
-            let mut search = Search::new(travel);
-            chunk
-                .iter()
-                .map(|c| people_near(travel, c.cell, people, market_days, &mut search))
-                .collect::<Vec<_>>()
+    let pool_len = rayon::current_num_threads().clamp(1, candidates.len().max(1));
+    pool.resize_with(pool_len, || Search::new(travel));
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // Work-steal dynamic chunks across the pre-allocated per-worker `Search` pool so uneven
+    // coastal/mountain regions stay load-balanced without allocating extra `Search` buffers.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let chunk = candidates
+        .len()
+        .div_ceil(CHUNKS_PER_THREAD * pool_len)
+        .max(1);
+    let mut results = vec![0.0_f64; candidates.len()];
+    let parts: Vec<Vec<(usize, f64)>> = pool
+        .par_iter_mut()
+        .map(|search| {
+            let mut local = Vec::new();
+            loop {
+                let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                if start >= candidates.len() {
+                    break;
+                }
+                let end = (start + chunk).min(candidates.len());
+                for (offset, c) in candidates[start..end].iter().enumerate() {
+                    let near = people_near(travel, c.cell, people, market_days, search);
+                    local.push((start + offset, near));
+                }
+            }
+            local
         })
-        .collect()
+        .collect();
+    for (idx, near) in parts.into_iter().flatten() {
+        results[idx] = near;
+    }
+    results
 }
 
 /// The best open site in every patch of inhabited land.
@@ -681,7 +970,7 @@ pub(super) fn cell_at(grid: &TravelGrid, lat_deg: f64, lon_deg: f64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::Plain;
+    use super::super::tests::{Plain, even};
     use super::super::travel::TravelConfig;
     use super::*;
 
@@ -738,5 +1027,69 @@ mod tests {
             !exempt[east],
             "can_block must still be able to exempt cells across water"
         );
+    }
+
+    /// Names of the sites placed along a fast river by a pool of `threads`, in order.
+    ///
+    /// `hub` settles first and makes `second` and `lower` stale. `upper` and `lower` then compete
+    /// for the people at `SHARED`, although they are farther apart than `influence_km`. Without
+    /// these people, `rival` is a better site than `lower`, and there is only room for one.
+    fn place_on_fast_river(threads: usize) -> Vec<&'static str> {
+        const SHARED: (f64, f64) = (0.0, 0.0);
+        // Name, place, people, and worth of the location.
+        let open = [
+            ("hub", (-1.8, 1.08), 1.0e6, 20.0),
+            ("second", (-1.8, 2.16), 1.0e6, 10.0),
+            ("upper", (0.9, 0.0), 1.0e5, 3.0),
+            ("lower", (-1.8, 0.0), 1.0e5, 1.0),
+            ("rival", (-1.8, -0.7), 2.0e5, 1.5),
+        ];
+        let ground = Plain::new(|_, _| 10.0)
+            .with_river(0.0, (4.0, -6.0), 400.0)
+            .ground();
+        let travel = Travel::new(&ground, even());
+        let cell = |(lat, lon)| cell_at(&ground.grid, lat, lon);
+        let sites = open.map(|(name, place, people, bonus)| (name, cell(place), people, bonus));
+        let mut remaining = vec![0.0; ground.grid.len()];
+        remaining[cell(SHARED)] = 1.0e6;
+        for &(_, cell, people, _) in &sites {
+            remaining[cell] = people;
+        }
+        let cfg = PlacementConfig {
+            spacing_days: 3.0,
+            influence_km: 150.0,
+            chance: 0.0,
+            ..PlacementConfig::world(&RealmSettings::default())
+        };
+        let site_of = |cell| sites.iter().find(|site| site.1 == cell);
+        let (upper, lower) = (sites[2].1, sites[3].1);
+        assert!(ground.grid.distance_km(upper, lower) > cfg.influence_km);
+        let hooks = PlacementHooks {
+            is_closed: &|cell| site_of(cell).is_none(),
+            scorer: &|_, cell| (SiteKind::Plain, site_of(cell).map_or(1.0, |site| site.3)),
+            can_block: &|_, _| true,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let placed = pool
+            .install(|| {
+                place_with_config(&travel, &mut remaining, cfg, &[], &[], &hooks, &mut |_| {
+                    Ok(())
+                })
+            })
+            .unwrap();
+        placed
+            .iter()
+            .map(|site| site_of(site.cell).unwrap().0)
+            .collect()
+    }
+
+    #[test]
+    fn placement_does_not_depend_on_the_number_of_threads() {
+        let placed = [1, 2, 4, 18].map(place_on_fast_river);
+        let best_first = ["hub", "second", "upper", "rival"];
+        assert_eq!(placed, [best_first; 4]);
     }
 }

@@ -295,31 +295,53 @@ fn decide(
     /// The first round lets all hollows spill over. Few change after the second.
     const ROUNDS: u32 = 3;
     let mut fates = vec![Fate::Plain; hollows.len()];
+    let mut water_m3ps = vec![0.0_f64; own_m3ps.len()];
     for _ in 0..ROUNDS {
-        let mut water_m3ps = own_m3ps.to_vec();
-        for hollow in &mut *hollows {
-            hollow.inflow_m3ps = 0.0;
-        }
-        for &cell in &network.order {
-            let cell = cell as usize;
-            let next = network.receiver[cell] as usize;
-            let number = hollow_of[cell];
-            let mut leaving = water_m3ps[cell];
-            // Hollows drain through several cells side by side.
-            if number != NO_HOLLOW && hollow_of[next] != number {
-                hollows[number as usize].inflow_m3ps += leaving;
-                if matches!(fates[number as usize], Fate::ClosedLake(_) | Fate::Pan(_)) {
-                    leaving = 0.0;
+        water_m3ps.copy_from_slice(own_m3ps);
+        network.sum_downstream(&mut water_m3ps, |donor, cell| {
+            let hollow = hollow_of[donor];
+            hollow == NO_HOLLOW
+                || hollow == hollow_of[cell]
+                || !fates[hollow as usize].keeps_water()
+        });
+        hollows
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(h_idx, hollow)| {
+                let number = cell_u32(h_idx);
+                let mut inflow = 0.0_f64;
+                for &cell_u32 in &hollow.cells {
+                    let cell = cell_u32 as usize;
+                    if let Some(next) = network.downstream(cell)
+                        && hollow_of[next] != number
+                    {
+                        inflow += water_m3ps[cell];
+                    }
                 }
-            }
-            water_m3ps[next] += leaving;
-        }
-        fates = hollows
+                hollow.inflow_m3ps = inflow;
+            });
+        let next: Vec<Fate> = hollows
             .par_iter()
             .map(|hollow| hollow.fate(world.hollow_climate(surface, hollow.cells[0] as usize)))
             .collect();
+        // Water depends on the fates only through the hollows that keep it.
+        let settled = fates
+            .iter()
+            .zip(&next)
+            .all(|(old, new)| old.keeps_water() == new.keeps_water());
+        fates = next;
+        if settled {
+            break;
+        }
     }
     fates
+}
+
+impl Fate {
+    /// Whether the hollow keeps its water from those below it.
+    const fn keeps_water(self) -> bool {
+        matches!(self, Self::ClosedLake(_) | Self::Pan(_))
+    }
 }
 
 impl Hollow {

@@ -10,7 +10,7 @@ use crate::realms::grid::unit_at;
 use crate::realms::ground::Ground;
 use crate::realms::regional::clip::{PointM, clip_runs};
 use crate::realms::regional::fine::half_m;
-use crate::realms::regional::trace::{RiverLines, TracedLeg, trace_leg};
+use crate::realms::regional::trace::{CorridorBuf, RiverLines, TracedLeg, trace_leg};
 use crate::realms::regional::{ProjectedWorldCity, ProjectedWorldRoute, RegionalEndpoint};
 use crate::realms::travel::{Search, Travel};
 use crate::realms::{City, Route, RouteLevel, RouteWay, SavedRealms, WaterSpan, WaterSpanKind};
@@ -43,11 +43,17 @@ pub(super) struct ProjectedRoutes {
     pub(super) trace_fallbacks: usize,
 }
 
+struct TraceJob<'a> {
+    route: &'a Route,
+    run: Vec<PointM>,
+    extra_harbours: [usize; 2],
+}
+
 /// Re-traces the parts of world routes on the map onto the regional travel grid using unified
 /// `trace_leg`, snapping frame-edge gates to the matching land or water surface.
 pub(super) fn project_routes(
     region: &Region,
-    travel: &mut Travel<'_>,
+    travel: &Travel<'_>,
     world: &SavedRealms,
     projected_cities: &[ProjectedWorldCity],
     rivers: &RiverLines,
@@ -72,21 +78,8 @@ pub(super) fn project_routes(
         })
         .collect();
 
-    let mut tracer = RouteTracer {
-        region,
-        rivers,
-        search: Search::new(travel),
-        road_count: vec![0; cell_count],
-        out: ProjectedRoutes {
-            routes: Vec::new(),
-            main_road_cells: vec![false; cell_count],
-            world_road_cells: vec![false; cell_count],
-            world_route_junctions: Vec::new(),
-            gates: Vec::new(),
-            world_legs: Vec::new(),
-            trace_fallbacks: 0,
-        },
-    };
+    let mut gates = Vec::new();
+    let mut jobs: Vec<TraceJob<'_>> = Vec::new();
     for (route, line) in &lines {
         let bent = BentRoute {
             route,
@@ -95,12 +88,97 @@ pub(super) fn project_routes(
             in_frame: route.cities.map(|id| snapped_by_id.contains_key(&id)),
         };
         for mut run in clip_runs(line, half) {
-            tracer.project_run(travel, &bent, &mut run);
+            let Some(extra_harbours) = snap_run_gates(travel, &bent, &mut run, &mut gates) else {
+                continue;
+            };
+            if is_single_cell(travel.ground, &run) {
+                continue;
+            }
+            jobs.push(TraceJob {
+                route,
+                run,
+                extra_harbours,
+            });
         }
     }
-    let mut out = tracer.out;
-    out.world_route_junctions = tracer.road_count.into_iter().map(|n| n >= 2).collect();
+
+    let traced = trace_jobs_parallel(region, travel, rivers, &jobs);
+
+    let mut road_count = vec![0_u8; cell_count];
+    let mut out = ProjectedRoutes {
+        routes: Vec::with_capacity(jobs.len()),
+        main_road_cells: vec![false; cell_count],
+        world_road_cells: vec![false; cell_count],
+        world_route_junctions: Vec::new(),
+        gates,
+        world_legs: Vec::with_capacity(jobs.len()),
+        trace_fallbacks: 0,
+    };
+    let ground = travel.ground;
+    for (job, traced_leg) in jobs.into_iter().zip(traced) {
+        let route = job.route;
+        let (line_m, water_spans) = if let Some(leg) = traced_leg {
+            record_leg(ground, route, &job.run, leg, &mut road_count, &mut out)
+        } else {
+            out.trace_fallbacks += 1;
+            (
+                job.run
+                    .iter()
+                    .map(|&(e, n)| [to_f32(e), to_f32(n)])
+                    .collect(),
+                route.water_spans.clone(),
+            )
+        };
+        out.routes.push(ProjectedWorldRoute {
+            cities: route.cities,
+            way: route.way,
+            level: route.level,
+            days: route.days,
+            traffic: route.traffic,
+            water_spans,
+            line_m,
+        });
+    }
+    out.world_route_junctions = road_count.into_iter().map(|n| n >= 2).collect();
     out
+}
+
+/// Traces all clipped world-route runs in parallel using per-worker reusable `Search` and
+/// `CorridorBuf` scratch buffers, preserving input job order.
+fn trace_jobs_parallel(
+    region: &Region,
+    travel: &Travel<'_>,
+    rivers: &RiverLines,
+    jobs: &[TraceJob<'_>],
+) -> Vec<Option<TracedLeg>> {
+    let cell_count = travel.ground.grid.len();
+    let run_slice = |slice: &[TraceJob<'_>]| {
+        let mut search = Search::new(travel);
+        let mut corridor_buf = CorridorBuf::new(cell_count);
+        slice
+            .iter()
+            .map(|job| {
+                trace_leg(
+                    region,
+                    travel,
+                    &mut search,
+                    &mut corridor_buf,
+                    rivers,
+                    job.route.way,
+                    &job.run,
+                    job.extra_harbours,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    if jobs.len() <= 1 {
+        return run_slice(jobs);
+    }
+    let chunk = jobs
+        .len()
+        .div_ceil(rayon::current_num_threads().max(1))
+        .max(1);
+    jobs.par_chunks(chunk).flat_map(run_slice).collect()
 }
 
 /// Map position (`m`) of each point of a world route, which ends at its cities.
@@ -134,86 +212,38 @@ fn warp_route(
     warped
 }
 
-struct RouteTracer<'a> {
-    region: &'a Region,
-    rivers: &'a RiverLines,
-    search: Search,
-    /// Number of world roads through each travel cell.
-    road_count: Vec<u8>,
-    out: ProjectedRoutes,
-}
-
-impl RouteTracer<'_> {
-    /// Traces one part of a world route on the map.
-    fn project_run(&mut self, travel: &mut Travel<'_>, bent: &BentRoute<'_>, run: &mut [PointM]) {
-        let ground = travel.ground;
-        let route = bent.route;
-        let mut harbours = Vec::new();
-        // Two clipped corner points can also snap onto the same water cell.
-        let crosses_map = snap_run_gates(travel, bent, run, &mut self.out.gates, &mut harbours)
-            && !is_single_cell(ground, run);
-        let traced = crosses_map.then(|| {
-            let (region, rivers) = (self.region, self.rivers);
-            trace_leg(region, travel, &mut self.search, rivers, route.way, run)
-        });
-        for cell in harbours {
-            travel.harbour[cell] = false;
-        }
-        let Some(traced) = traced else {
-            return;
-        };
-        let (line_m, water_spans) = if let Some(leg) = traced {
-            self.record_leg(ground, route, run, leg)
-        } else {
-            self.out.trace_fallbacks += 1;
-            (
-                run.iter().map(|&(e, n)| [to_f32(e), to_f32(n)]).collect(),
-                route.water_spans.clone(),
-            )
-        };
-        self.out.routes.push(ProjectedWorldRoute {
-            cities: route.cities,
-            way: route.way,
-            level: route.level,
-            days: route.days,
-            traffic: route.traffic,
-            water_spans,
-            line_m,
-        });
-    }
-
-    /// Keeps the cells of a traced leg, and returns its line and water spans.
-    fn record_leg(
-        &mut self,
-        ground: &Ground,
-        route: &Route,
-        run: &[PointM],
-        leg: TracedLeg,
-    ) -> (Vec<[f32; 2]>, Vec<WaterSpan>) {
-        if route.way == RouteWay::Road {
-            for &c in leg.cells.iter().filter(|&&c| !ground.water[c]) {
-                if route.level == RouteLevel::Main {
-                    self.out.main_road_cells[c] = true;
-                } else {
-                    self.out.world_road_cells[c] = true;
-                }
-                self.road_count[c] = self.road_count[c].saturating_add(1);
+/// Keeps the cells of a traced leg, and returns its line and water spans.
+fn record_leg(
+    ground: &Ground,
+    route: &Route,
+    run: &[PointM],
+    leg: TracedLeg,
+    road_count: &mut [u8],
+    out: &mut ProjectedRoutes,
+) -> (Vec<[f32; 2]>, Vec<WaterSpan>) {
+    if route.way == RouteWay::Road {
+        for &c in leg.cells.iter().filter(|&&c| !ground.water[c]) {
+            if route.level == RouteLevel::Main {
+                out.main_road_cells[c] = true;
+            } else {
+                out.world_road_cells[c] = true;
             }
+            road_count[c] = road_count[c].saturating_add(1);
         }
-        let spans = spans_from_cell_kinds(route.way, &leg.cell_water_kinds);
-        self.out.world_legs.push(ProjectedWorldLeg {
-            route_idx: self.out.routes.len(),
-            endpoints: route.cities.map(RegionalEndpoint::WorldCity),
-            way: route.way,
-            level: route.level,
-            days: leg.days,
-            cells: leg.cells,
-            cell_water_kinds: leg.cell_water_kinds,
-            start_m: run[0],
-            end_m: run[run.len() - 1],
-        });
-        (leg.line_m, spans)
     }
+    let spans = spans_from_cell_kinds(route.way, &leg.cell_water_kinds);
+    out.world_legs.push(ProjectedWorldLeg {
+        route_idx: out.routes.len(),
+        endpoints: route.cities.map(RegionalEndpoint::WorldCity),
+        way: route.way,
+        level: route.level,
+        days: leg.days,
+        cells: leg.cells,
+        cell_water_kinds: leg.cell_water_kinds,
+        start_m: run[0],
+        end_m: run[run.len() - 1],
+    });
+    (leg.line_m, spans)
 }
 
 fn is_single_cell(ground: &Ground, run: &[PointM]) -> bool {

@@ -4,6 +4,8 @@
 //! ridges, so small catchments differ. Gauges on the main rivers make up for it: the runoff of the
 //! land between two gauges is scaled until the lower one shows the discharge of the world.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use rayon::prelude::*;
 
 use crate::climate::MM_YR_M2_TO_M3PS;
@@ -85,23 +87,15 @@ pub(super) fn route(world: &RegionSnapshot, surface: &Surface) -> Flow {
     let mut gauges = gauges(world, &surface.grid, 1);
     gauges.retain(|gauge| surface.waters.cover[gauge.cell as usize].has_rivers());
     match_gauges(&network, &gauges, &mut runoff, &mut inflow);
-    for (own, inflow) in runoff.iter_mut().zip(inflow) {
-        *own += inflow;
-    }
+    runoff
+        .par_iter_mut()
+        .zip(&inflow)
+        .for_each(|(own, inflow)| *own += inflow);
+    network.sum_downstream(&mut runoff, |_, _| true);
     Flow {
-        discharge_m3ps: downstream_sums(&network, runoff),
+        discharge_m3ps: runoff,
         network,
     }
-}
-
-/// Adds up a quantity along rivers.
-fn downstream_sums(network: &DrainageNetwork, mut amount: Vec<f64>) -> Vec<f64> {
-    for &cell in &network.order {
-        if let Some(next) = network.downstream(cell as usize) {
-            amount[next] += amount[cell as usize];
-        }
-    }
-    amount
 }
 
 /// Scales `runoff` so that gauges show the discharge of the world. Where even the least runoff is
@@ -112,36 +106,61 @@ fn match_gauges(
     runoff: &mut [f64],
     inflow: &mut [f64],
 ) {
+    const CHUNK: usize = 65_536;
     let mut gauge_at = vec![NO_GAUGE; runoff.len()];
     for (i, gauge) in gauges.iter().enumerate() {
         gauge_at[gauge.cell as usize] = cell_u32(i);
     }
     // First gauge downstream of every cell, itself included.
     let mut below = gauge_at.clone();
-    for &cell in network.order.iter().rev() {
-        let cell = cell as usize;
-        if below[cell] == NO_GAUGE
-            && let Some(next) = network.downstream(cell)
-        {
-            below[cell] = below[next];
+    let below_atom = AtomicU32::from_mut_slice(&mut below);
+    network.for_each_wave_downstream(|chunk| {
+        for &cell_u32 in chunk.iter().rev() {
+            let cell = cell_u32 as usize;
+            if below_atom[cell].load(Ordering::Relaxed) == NO_GAUGE
+                && let Some(next) = network.downstream(cell)
+            {
+                let next_gauge = below_atom[next].load(Ordering::Relaxed);
+                if next_gauge != NO_GAUGE {
+                    below_atom[cell].store(next_gauge, Ordering::Relaxed);
+                }
+            }
         }
-    }
-    // Runoff of the land between gauges, and rivers that enter there.
-    let mut between = vec![(0.0_f64, 0.0_f64); gauges.len()];
-    for (cell, &gauge) in below.iter().enumerate() {
-        if gauge != NO_GAUGE {
-            let sums = &mut between[gauge as usize];
-            sums.0 += runoff[cell];
-            sums.1 += inflow[cell];
+    });
+    // Runoff of the land between gauges, and rivers that enter there (deterministic chunk sum).
+    let gauge_count = gauges.len();
+    let partials: Vec<Vec<(f64, f64)>> = below
+        .par_chunks(CHUNK)
+        .zip(runoff.par_chunks(CHUNK))
+        .zip(inflow.par_chunks(CHUNK))
+        .map(|((b_chunk, r_chunk), i_chunk)| {
+            let mut local = vec![(0.0_f64, 0.0_f64); gauge_count];
+            for ((&gauge, &r), &inf) in b_chunk.iter().zip(r_chunk).zip(i_chunk) {
+                if gauge != NO_GAUGE {
+                    let sums = &mut local[gauge as usize];
+                    sums.0 += r;
+                    sums.1 += inf;
+                }
+            }
+            local
+        })
+        .collect();
+    let mut between = vec![(0.0_f64, 0.0_f64); gauge_count];
+    for part in partials {
+        for (dst, src) in between.iter_mut().zip(part) {
+            dst.0 += src.0;
+            dst.1 += src.1;
         }
     }
     let mut change = vec![1.0_f64; gauges.len()];
-    for &cell in &network.order {
-        let gauge = gauge_at[cell as usize];
-        if gauge == NO_GAUGE {
-            continue;
-        }
-        let i = gauge as usize;
+    let gauge_cells: Vec<u32> = network
+        .order
+        .par_iter()
+        .copied()
+        .filter(|&cell| gauge_at[cell as usize] != NO_GAUGE)
+        .collect();
+    for cell in gauge_cells {
+        let i = gauge_at[cell as usize] as usize;
         let (land, rivers) = between[i];
         let wanted = gauges[i].discharge_m3ps - rivers;
         if land > 0.0 {

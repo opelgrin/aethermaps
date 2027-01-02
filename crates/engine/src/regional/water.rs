@@ -2,8 +2,9 @@
 
 use rayon::prelude::*;
 
+use crate::d8::open_edges;
 use crate::hydrology::LakeKind;
-use crate::math::cell_u32;
+use crate::math::{PAR_MIN_CELLS, cell_u32};
 
 use super::frame::{MapGrid, Vec3, normalized};
 use super::patch::catmull_rom_weights;
@@ -124,6 +125,7 @@ impl Waters {
         let (cover, level_m): (Vec<_>, Vec<_>) = sites
             .par_iter()
             .zip(base_m)
+            .with_min_len(PAR_MIN_CELLS)
             .map(|(site, &base_m)| standing_water(world, site, base_m))
             .unzip();
         let sinks = (0..cover.len())
@@ -160,7 +162,13 @@ impl Waters {
             sinks,
         };
         waters.add_rivers(world, grid, bends);
+        waters.release_levels();
         waters
+    }
+
+    /// Drops `level_m` once terrain building no longer needs fixed-water levels (saves `8 B/cell`).
+    pub(super) fn release_levels(&mut self) {
+        self.level_m = Vec::new();
     }
 
     fn add_rivers(&mut self, world: &RegionSnapshot, grid: &MapGrid, bends: &Bends) {
@@ -175,10 +183,8 @@ impl Waters {
     fn close_lakes_at_edges(&mut self, grid: &MapGrid) {
         /// Less than the height of banks, over which water would leave otherwise.
         const RIM_M: f64 = 0.25;
-        for i in 0..self.cover.len() {
-            let (x, y) = (i % grid.w, i / grid.w);
-            let at_edge = x == 0 || y == 0 || x + 1 == grid.w || y + 1 == grid.h;
-            if at_edge && self.cover[i] == Cover::Lake {
+        for i in open_edges(grid.w, grid.h) {
+            if self.cover[i] == Cover::Lake {
                 self.level_m[i] += RIM_M;
             }
         }
@@ -333,6 +339,7 @@ fn standing_water(world: &RegionSnapshot, site: &Site, base_m: f32) -> (Cover, f
 pub(super) fn base_heights(world: &RegionSnapshot, sites: &[Site]) -> Vec<f32> {
     sites
         .par_iter()
+        .with_min_len(PAR_MIN_CELLS)
         .map(|site| {
             world
                 .layout

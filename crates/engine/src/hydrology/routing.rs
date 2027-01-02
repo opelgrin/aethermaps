@@ -6,6 +6,8 @@ use std::collections::{HashMap, VecDeque};
 use rayon::prelude::*;
 
 use crate::climate::SECONDS_PER_YEAR;
+use crate::d8::tiled_flood;
+use crate::d8::tiles::TiledTopology;
 use crate::d8::{
     FloodQueue, d8_dir_code, d8_neighbor_indices, d8_neighbor_indices_xy,
     precompute_row_d8_distances,
@@ -74,9 +76,26 @@ pub(super) struct FilledSurface {
     pub(super) flat_step: Vec<u32>,
 }
 
-/// Stage 1: Barnes (2014) Priority-Flood depression filling, seeded from coastal ocean cells
-/// (or from the global minimum cell on an all-land world).
+/// Stage 1: Barnes (2014/2016) Priority-Flood depression filling, seeded from coastal ocean cells
+/// (or from the global minimum cell on an all-land world). Uses the parallel tiled solver for
+/// large grids (`>= 65k` cells).
 pub(super) fn priority_flood_fill(grid: &RoutingGrid<'_>) -> FilledSurface {
+    let n = grid.len();
+    if tiled_flood::worth_tiling(n, grid.h) {
+        let topo = TiledTopology::spherical_uniform(grid.w, grid.h);
+        let mut filled_m = vec![0.0_f32; n];
+        let mut flat_step = vec![0_u32; n];
+        tiled_flood::priority_flood_tiled(grid.elev_s, &topo, &[], &mut filled_m, &mut flat_step);
+        return FilledSurface {
+            filled_m,
+            flat_step,
+        };
+    }
+    priority_flood_fill_serial(grid)
+}
+
+/// Serial Barnes (2014) Priority-Flood (grids too small for tiles, and the equivalence reference).
+pub(super) fn priority_flood_fill_serial(grid: &RoutingGrid<'_>) -> FilledSurface {
     let elev_s = grid.elev_s;
     let n = grid.len();
     let w = grid.w;
@@ -517,5 +536,102 @@ mod tests {
             q_across_seam > q_ridge * 3.0,
             "expected discharge accumulation across ±180° seam: ridge={q_ridge:.1}, seam={q_across_seam:.1}"
         );
+    }
+
+    #[test]
+    fn tiled_hydrology_priority_flood_matches_serial_and_is_acyclic() {
+        let (w, h) = (96, 48);
+        let mut state = 0x1234_ABCD_9988_7766_u64;
+        let mut next_u32 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 32) as u32
+        };
+
+        // Case 1: coastal world with a bowl straddling the ±180° antimeridian and quantized flats.
+        let mut data = vec![-200.0_f32; w * h];
+        for y in 6..42 {
+            for x in 0..w {
+                if !(20..76).contains(&x) {
+                    let is_bowl = (14..34).contains(&y) && (x < 10 || x >= w - 10);
+                    data[y * w + x] = if is_bowl {
+                        40.0 + ((next_u32() % 3) as f32) * 5.0
+                    } else {
+                        180.0 + ((next_u32() % 8) as f32) * 15.0
+                    };
+                }
+            }
+        }
+        // Case 2: all-land spherical world (global-minimum outlet fallback).
+        let all_land: Vec<f32> = (0..w * h)
+            .map(|_| 50.0 + ((next_u32() % 10) as f32) * 10.0)
+            .collect();
+
+        for elev_data in [data, all_land] {
+            let elev = Grid::from_vec(w, h, elev_data).unwrap();
+            let grid = RoutingGrid::new(&elev);
+            let serial = priority_flood_fill_serial(&grid);
+            let topo = TiledTopology::spherical_uniform(w, h);
+
+            let mut ref_steps: Option<Vec<u32>> = None;
+            for tile_side in [12, 24, 48] {
+                let mut filled_m = vec![0.0_f32; w * h];
+                let mut flat_step = vec![0_u32; w * h];
+                tiled_flood::priority_flood_with_tile_side(
+                    grid.elev_s,
+                    &topo,
+                    &[],
+                    tile_side,
+                    &mut filled_m,
+                    &mut flat_step,
+                );
+                for (i, (&got, &want)) in filled_m.iter().zip(&serial.filled_m).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "hydrology filled_m mismatch at {i} for tile_side={tile_side}"
+                    );
+                }
+                if let Some(ref base) = ref_steps {
+                    assert_eq!(
+                        flat_step, *base,
+                        "flat_step varied for tile_side={tile_side}"
+                    );
+                } else {
+                    ref_steps = Some(flat_step.clone());
+                }
+
+                // Every land cell must either reach ocean or the single all-land sink without cycles.
+                let surface = FilledSurface {
+                    filled_m,
+                    flat_step,
+                };
+                let routing = compute_flow_directions(&grid, &surface);
+                let mut visited_stamp = vec![0_u32; w * h];
+                for start in 0..w * h {
+                    if grid.elev_s[start] < 0.0 || visited_stamp[start] != 0 {
+                        continue;
+                    }
+                    let stamp = cell_u32(start + 1);
+                    let mut cur = start;
+                    loop {
+                        visited_stamp[cur] = stamp;
+                        let ds = routing.downstream_idx[cur];
+                        if ds == NO_DOWNSTREAM {
+                            break;
+                        }
+                        cur = ds as usize;
+                        assert_ne!(
+                            visited_stamp[cur], stamp,
+                            "cycle detected in tiled hydrology flow at cell {cur}"
+                        );
+                        if visited_stamp[cur] != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

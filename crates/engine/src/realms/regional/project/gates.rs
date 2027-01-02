@@ -3,7 +3,7 @@
 use crate::realms::ground::Ground;
 use crate::realms::regional::clip::PointM;
 use crate::realms::regional::trace::{BOAT_CORRIDOR_M, ROAD_CORRIDOR_M, world_river_floor_m3ps};
-use crate::realms::travel::Travel;
+use crate::realms::travel::{NO_EXTRA_HARBOURS, Travel};
 use crate::realms::{Route, RouteWay};
 
 /// A frame-edge crossing where a world route leaves the regional map toward an external city.
@@ -132,33 +132,31 @@ fn snap_gate_cell(
     None
 }
 
-/// Snaps the ends of a clipped run that are not at a city to gates, which open `harbours` for
-/// boats while the run is traced.
+/// Snaps the ends of a clipped run that are not at a city to gates, returning temporary gate
+/// harbours for boat runs without mutating `travel`.
 ///
-/// Returns whether all ends found a gate. Boats that find no water along the edge only graze a dry
-/// corner of the map, and must not be drawn across land.
+/// Returns `None` if an end failed to snap to the matching surface (boats that find no water along
+/// the edge only graze a dry corner of the map, and must not be drawn across land).
 pub(super) fn snap_run_gates(
-    travel: &mut Travel<'_>,
+    travel: &Travel<'_>,
     bent: &BentRoute<'_>,
     run: &mut [PointM],
     gates: &mut Vec<Gate>,
-    harbours: &mut Vec<usize>,
-) -> bool {
+) -> Option<[usize; 2]> {
     let route = bent.route;
     let reach_m = match route.way {
         RouteWay::Boat => BOAT_CORRIDOR_M,
         RouteWay::Road => ROAD_CORRIDOR_M,
     };
     let at_city = bent.ends_at_city(run);
+    let mut extra_harbours = NO_EXTRA_HARBOURS;
     for end in [0_usize, 1] {
         if at_city[end] {
             continue;
         }
         let slot = if end == 0 { 0 } else { run.len() - 1 };
         let pt = run[slot];
-        let Some((cell, snapped_m)) = snap_gate_cell(travel.ground, pt, route.way, reach_m) else {
-            return false;
-        };
+        let (cell, snapped_m) = snap_gate_cell(travel.ground, pt, route.way, reach_m)?;
         let before_m = prefix_len_before(bent.line, pt);
         let outside_m = if end == 0 {
             before_m
@@ -173,10 +171,9 @@ pub(super) fn snap_run_gates(
             remaining_days: (route.days * outside_m / bent.length_m).max(0.0),
         });
         if route.way == RouteWay::Boat && !travel.harbour[cell] {
-            travel.harbour[cell] = true;
-            harbours.push(cell);
+            extra_harbours[end] = cell;
         }
         run[slot] = snapped_m;
     }
-    true
+    Some(extra_harbours)
 }

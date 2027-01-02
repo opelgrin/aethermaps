@@ -171,9 +171,11 @@ impl RegionalSurface {
 
     /// Travel over this surface, with river valleys followed along their dry banks.
     pub(super) fn travel(&self) -> Travel<'_> {
-        let mut travel = Travel::new(&self.ground, TravelConfig::regional(self.relief_reach_m));
-        travel.set_bank_discharge(self.coarse_bank_discharge.clone());
-        travel
+        Travel::with_bank_discharge(
+            &self.ground,
+            TravelConfig::regional(self.relief_reach_m),
+            self.coarse_bank_discharge.clone(),
+        )
     }
 
     /// Whether boats can land at a travel cell: on the sea, a lake, or a navigable river.
