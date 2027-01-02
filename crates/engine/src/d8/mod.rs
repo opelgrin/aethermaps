@@ -1,5 +1,7 @@
 //! D8 grid topology shared by river routing and erosion: wrapped neighbors, spherical step
-//! distances, and the Priority-Flood queue.
+//! distances, the Priority-Flood queue, and parallel tiled Priority-Flood.
+
+pub(crate) mod tiled_flood;
 
 use crate::grid::Grid;
 

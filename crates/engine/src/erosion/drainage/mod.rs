@@ -1,11 +1,15 @@
 //! Drainage routing shared by every fluvial solver: depression filling, D8 receivers, an
 //! upstream-to-downstream order, and drainage area.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::VecDeque;
 use std::ops::Range;
 
 use rayon::prelude::*;
 
+use crate::d8::tiled_flood::{self, NOT_FLOODED, TiledTopology};
 use crate::d8::{
     D8_OFFSETS, FloodQueue, d8_neighbor, d8_row_distances, precompute_row_d8_distances,
 };
@@ -130,6 +134,15 @@ impl D8Geometry {
             row_area_m2: vec![area_m2; h],
             row_of_cell: rows_of_cells(&rows),
             rows,
+        }
+    }
+
+    /// Topology descriptor for the parallel tiled Priority-Flood solver.
+    pub(crate) fn tiled_topology(&self) -> TiledTopology {
+        if self.wraps {
+            TiledTopology::spherical_banded(self.rows.iter().map(|r| (r.start, r.count)))
+        } else {
+            TiledTopology::planar(self.w, self.h)
         }
     }
 
@@ -419,9 +432,6 @@ fn half_step_m(row_d8_dist: &[[f64; 8]], y: usize, ny: usize, half_columns: usiz
     (0.5 * half_columns as f64 * dx_m).hypot(north_m)
 }
 
-/// Rank of a cell that the flood has not reached yet.
-const NOT_FLOODED: u32 = u32::MAX;
-
 /// Drainage network of one surface; buffers are reused between iterations.
 pub(crate) struct DrainageNetwork {
     /// Surface with depressions filled to their spill level (`m`).
@@ -558,9 +568,28 @@ fn seed_priority_flood(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetw
     }
 }
 
-/// Barnes (2014) Improved Priority-Flood pass filling depressions and assigning strict monotone
-/// `flood_rank`. Cells at or below the current spill level bypass the heap via a FIFO pit queue.
+/// Barnes (2014/2016) Priority-Flood pass filling depressions and assigning strict monotone
+/// `flood_rank` for acyclic flat D8 routing. Uses the parallel tiled solver for large planar and
+/// spherical grids.
 fn priority_flood_order(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
+    if eff_m.len() >= tiled_flood::TILED_MIN_CELLS && geom.h >= tiled_flood::TILED_MIN_ROWS {
+        let topo = geom.tiled_topology();
+        tiled_flood::priority_flood_tiled(
+            eff_m,
+            &topo,
+            &flow.sinks,
+            tiled_flood::default_tile_side(eff_m.len()),
+            &mut flow.visited_bits,
+            &mut flow.filled_elev,
+            &mut flow.flood_rank,
+        );
+        return;
+    }
+    priority_flood_serial(eff_m, geom, flow);
+}
+
+/// Serial Barnes (2014) Priority-Flood (spherical grids and small planar grids).
+fn priority_flood_serial(eff_m: &[f32], geom: &D8Geometry, flow: &mut DrainageNetwork) {
     flow.filled_elev.copy_from_slice(eff_m);
     seed_priority_flood(eff_m, geom, flow);
     if !geom.wraps {

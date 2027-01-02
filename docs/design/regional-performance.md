@@ -1,6 +1,6 @@
 # Regional Map & Realms Performance: Profiling Report and Optimization Plan
 
-> **Status:** Draft (Quick wins shipped on `perf/regional-realms-quick-wins`; higher-risk parallel algorithms deferred to dedicated follow-up sessions.)
+> **Status:** In progress (Quick wins + Pass 1 parallel tiled Priority-Flood shipped on `perf/regional-realms-quick-wins`; Passes 2–5 pending.)
 
 ## 1. Summary & Methodology
 
@@ -119,18 +119,24 @@ All changes below preserve deterministic, exact simulation output (`report.json`
 
 After the quick wins, **~80–85% of the remaining ~19–20 s build time** sits in four serial algorithms. Implementing them cleanly can bring a `Detailed` regional map + dense realms from **`~20.6 s` down to `~6–8 s` (~4–5× faster than baseline)**. Each should be implemented in its own focused session with dedicated determinism and equivalence tests.
 
-### Pass 1: Parallel Tiled Priority-Flood for Planar Grids (Barnes 2016)
-- **Target:** `crates/engine/src/erosion/drainage.rs` (`priority_flood_planar`)
-- **Remaining cost:** ~`10–12 s` across 10 calls at `16.5M` cells + coarse levels (**~55% of post-quick-win `build_region`**).
-- **Estimated speedup:** **4–6×** on Priority-Flood → **`~8–10 s` saved**.
-- **Design:**
-  1. Partition the `w × h` planar grid into `T_x × T_y` tiles (e.g., `8×4 = 32` tiles of `~512×896`, keeping each tile's working set inside L2 cache).
-  2. **Stage A (parallel per tile):** Run Barnes (2014) Priority-Flood inside each tile, seeded from tile ocean/sink/global-open-edge cells AND the tile's perimeter cells, producing a local `filled_elev` and a compressed boundary-transfer graph (`spill_elev(b_in, b_out)` between tile perimeter cells, or Barnes 2016's simpler "label internal watersheds + build spill graph between tile perimeters").
-  3. **Stage B (serial, tiny):** Solve Priority-Flood on the tile-perimeter graph only (`~0.5%` of total cells, `< 5 ms`), yielding the exact global spill elevation for every perimeter cell (and every internal basin).
-  4. **Stage C (parallel per tile):** Re-flood or raise each tile from its exact global perimeter elevations to produce final `filled_elev` and tile-consistent strictly monotone `flood_rank` (or `(global_spill, flat_step)` tie-breaker matching `hydrology/routing.rs` so `assign_d8_receivers` remains guaranteed acyclic).
-- **Risks & Regression Tests:**
-  - Must handle depressions spanning multiple tiles, inland sinks (`flow.sinks`), open edges, and flat lakes/marshes without creating cycles in `assign_d8_receivers`.
-  - **Required test suite:** Compare `filled_elev` **bit-for-bit** against serial `priority_flood_order` across synthetic multi-tile bowls, nested saddles, meandering channels crossing tile seams, all-land worlds, and random noise terrains; assert zero cycles and identical lake/river counts across tile sizes (`2×2`, `4×4`, `8×4`).
+### Pass 1: Parallel Tiled Priority-Flood for Planar & Spherical Grids (Barnes 2016) — **Shipped**
+- **Target:** `crates/engine/src/d8/tiled_flood.rs` (shared by `crates/engine/src/erosion/drainage/mod.rs` and `crates/engine/src/hydrology/routing.rs`)
+- **Implementation:**
+  1. Unified `TiledTopology` supporting planar grids (`wraps = false`, open edges), unmerged spherical edit grids (`wraps = true`, antimeridian wrap), and polar-merged spherical `D8Geometry::from_grid` (`wraps = true`, uniform-merge latitude bands). Dispatches for grids `>= 65,536` cells (`>= 64` rows) with L2-sized tiles (`192` / `256` / `384`).
+  2. **Stage 1 (parallel per tile, `~41 ms` at `16.5M`):** Barnes (2014) local Priority-Flood seeded from global outlets (`label = 0`) and perimeter cells (`1..=P`), deduplicating cross-watershed saddle edges in a compact open-addressed `EdgeMap`.
+  3. **Stage 2 (serial CSR minimax Dijkstra, `~12.5 ms` at `16.5M`):** Solves exact global spill elevations on the compressed perimeter graph (including 8-connected diagonal 4-tile corners, antimeridian wrap seams, and polar band-transition seams).
+  4. **Stage 3 (parallel band row write, `~1.4 ms` at `16.5M`):** Applies `filled[u] = max(local_filled[u], global_dist[label[u]])` (bit-for-bit identical to serial Priority-Flood) and drops tile-local buffers immediately.
+  5. **Stage 4 (parallel flat-hop rank, `~8.5 ms` at `16.5M`):** Computes exact unweighted BFS hop distance on equal-`filled_elev` plateaus via `AtomicU32` per-tile BFS + seam relaxation, guaranteeing strictly acyclic D8 routing that is bit-for-bit invariant across tile sizes and thread counts (`1T` vs `18T`).
+- **Measured Results (`18` threads, Apple M5 Pro, `--release`):**
+  - **Regional maps (`16.5M` cells):** Priority-Flood per call dropped from **`~1,000 ms` (baseline) → `~63 ms`** (**~16× speedup**, `~0.64 s` across all 10 finest-level calls):
+    - **Earth Ukraine:** terrain `24.8 s → 18.8 s → 10.5 s` (`2.36×` vs baseline; combined `32.3 s → 12.3 s`, `2.63×`).
+    - **Earth Alps:** terrain `26.3 s → 19.8 s → 11.0 s` (`2.39×` vs baseline; combined `27.0 s → 11.4 s`, `2.37×`).
+    - **Earth France:** terrain `18.0 s → 13.3 s → 8.0 s` (`2.25×` vs baseline; combined `21.9 s → 9.2 s`, `2.37×`).
+    - **Plates Ocean:** terrain `5.3 s → 2.5 s → 2.3 s` (`2.30×` vs baseline).
+    - Combined `Ukraine + Alps` wall clock: `61.33 s → 42.82 s → 25.60 s` (`2.40×` vs baseline), peak memory footprint unchanged at **`2.86 GB`**.
+  - **Global Erosion (`erode-preview`, `2048×1024` work grid):** `1T` vs `18T` scaling **`3.06–3.71×`** with bit-identical erosion stats (`cordillera_mature`: `2,575 → 730 ms`, `cordillera_ancient`: `5,381 → 1,452 ms`, `procedural_ancient`: `6,915 → 2,263 ms`).
+  - **Stage 5 World Hydrology (`4096×2048`, `8.4M` cells):** `route_hydrology` `973 ms (1T) → 339 ms (18T)` (**2.87×** across the full hydrology pass including serial lake basins & Kahn accumulation).
+  - Verified bit-for-bit `filled_elev` equivalence vs serial, zero cycles, and tile-size invariance across planar, antimeridian, polar-band, all-land, and hydrology tests (`drainage/tests.rs`, `hydrology/routing.rs`).
 
 ### Pass 2: Parallel Tiled `plains::level_out`
 - **Target:** `crates/engine/src/regional/plains.rs`
